@@ -1,14 +1,17 @@
 import type { NextConfig } from "next";
 
+// All data + agent runs live in the Rust server (relie/server); Next is just the UI.
+// `next build` exports static files to ui/out, which the server serves itself next to /api (one origin).
+// `next dev` forwards /api to the server; the browser holds the launch token as a cookie (start.ps1 opens /api/auth).
+const dev = process.env.NODE_ENV === 'development';
+
 const nextConfig: NextConfig = {
-  // All data + agent runs live in the Rust server (relie/server); Next is just the UI.
-  async rewrites() {
-    return [{ source: '/api/:path*', destination: `${process.env.RELIE_API || 'http://127.0.0.1:7777'}/:path*` }];
-  },
-  // proxy.ts buffers request bodies; past this size it would cut uploads off (the server allows the same: UPLOAD_MAX).
-  experimental: { proxyClientMaxBodySize: '200mb' },
-  cacheComponents: true,
-  partialPrefetching: true,
+  output: dev ? undefined : 'export',
+  ...(dev && {
+    async rewrites() {
+      return [{ source: '/api/:path*', destination: `${process.env.RELIE_API || 'http://127.0.0.1:7777'}/api/:path*` }];
+    },
+  }),
   turbopack: {
     rules: {
       "*.css": {

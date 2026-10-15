@@ -1,6 +1,6 @@
 //! Telegram bot: send Relie a file, a text or a voice note from your phone.
 //! - Long polling (Relie asks Telegram for new messages): no public URL, port-forward or tunnel.
-//! - Paired to one chat: until you send "/pair <code>" (the code is in GET /telegram/status and the server log),
+//! - Paired to one chat: until you send "/pair <code>" (the code is on the /telegram/setup page and in the server log),
 //!   and after that from any other chat, messages are ignored.
 //! - Files are saved to downloads/telegram/ and an agent files them; texts become tasks; voice notes are
 //!   transcribed and become tasks. The agent's answer is sent back. Reply to one of the bot's answers to continue
@@ -380,7 +380,7 @@ pub fn start(s: AppState) {
                             bot.say(chat, "✅ Paired with Relie. Send me a PDF, a text or a voice note.").await;
                         } else {
                             // only while nobody is paired; once paired, other chats get silence
-                            bot.say(chat, "Not paired yet. Send /pair followed by the 6-digit code shown at 127.0.0.1:7777/telegram/status").await;
+                            bot.say(chat, &format!("Not paired yet. Send /pair followed by the 6-digit code shown at 127.0.0.1:{}/telegram/setup", s.port)).await;
                         }
                     }
                 }

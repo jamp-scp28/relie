@@ -63,5 +63,9 @@ if (-not (Listening $server)) {
 }
 for ($i = 0; $i -lt 60 -and -not (Listening $UiPort); $i++) { Start-Sleep 1 }
 
-Write-Host "Relie is up: http://127.0.0.1:$UiPort" -ForegroundColor Green
-if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$UiPort" }
+# The API wants the launch token: this link hands it to the browser as a cookie, then opens the UI.
+# The token changes on every server start, so after restarting the server open the link again (or rerun this).
+$token = (Get-Content -Raw (Join-Path $ws 'secrets\api.json') | ConvertFrom-Json).token
+$url = "http://127.0.0.1:$UiPort/api/auth?t=$token"
+Write-Host "Relie is up: $url" -ForegroundColor Green
+if (-not $NoBrowser) { Start-Process $url }

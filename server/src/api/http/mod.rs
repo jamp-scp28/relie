@@ -60,8 +60,25 @@ async fn events(State(s): State<AppState>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-cache, no-transform")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+/// Where the built UI is (`next build` → ui/out): RELIE_UI, else the one in this source tree.
+fn ui_dir() -> std::path::PathBuf {
+    std::env::var("RELIE_UI").map(Into::into).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/out"))
+}
+
+/// The API under /api; pages a browser opens directly at the root; everything else is the UI's files.
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .nest("/api", api())
+        .route("/drive/callback", get(integrations::drive_callback))
+        .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
+        .fallback_service(tower_http::services::ServeDir::new(ui_dir()))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
+        .with_state(state)
+}
+
+fn api() -> Router<AppState> {
+    Router::new()
+        .route("/auth", get(guard::auth))
         .route("/events", get(events))
         // agents
         .route("/sessions", get(agents::list).post(agents::create))
@@ -117,7 +134,6 @@ pub fn router(state: AppState) -> Router {
         // integrations
         .route("/drive/status", get(integrations::drive_status))
         .route("/drive/login", post(integrations::drive_login))
-        .route("/drive/callback", get(integrations::drive_callback))
         .route("/drive/upload", post(integrations::drive_upload))
         .route("/convert", post(integrations::convert))
         // up to 5 minutes of 16 kHz 16-bit audio (9.6 MB); axum's default limit is 2 MB
@@ -132,7 +148,4 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/drive/client", post(settings::drive_client))
         .route("/settings/drive/token", delete(settings::drive_sign_out))
         .route("/telegram/status", get(telegram_setup::status))
-        .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
-        .with_state(state)
 }

@@ -23,9 +23,14 @@ with active pauses, spaced-repetition study cards, a Telegram bot, and offline s
 - First run opens a setup wizard (programs Relie uses, optional Telegram/Google Drive). Later: the **Settings** hub —
   work clock and study numbers, default engine, agent timeout, voice language (`workspace/settings.json`), the
   workspace folder (pointer in `%APPDATA%\Relie\config.json`, used from the next start), and connections.
-- Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT`, `RELIE_PACKS`, `RELIE_API` (UI→server), `CLAUDE_PATH`, `AGY_PATH`.
+- Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT` (default 7777, else a free port), `RELIE_PACKS`, `RELIE_TEMPLATE`,
+  `RELIE_UI` (built UI folder), `RELIE_WHISPER_MODEL`, `RELIE_API` (dev UI→server), `CLAUDE_PATH`, `AGY_PATH`.
+- `next build` in `ui/` exports static files to `ui/out`; the server serves them at `/`, next to the API at `/api`,
+  so `http://127.0.0.1:7777` is the whole app without the Next dev server. The server is a library
+  (`relie_server::start`); `main.rs` is the dev binary, a desktop shell can run the same thing.
 - The API only answers local calls that carry its launch token (`x-relie-token`), new on every start and written
-  with the port to `workspace/secrets/api.json`. The UI's proxy (`ui/proxy.ts`) adds it; agents' tools get it as
+  with the port to `workspace/secrets/api.json`. A browser gets it as a cookie by opening `/api/auth?t=<token>`
+  once (`start.ps1` opens that link; after a server restart, open it again); agents' tools get it as
   `RELIE_TOKEN`; a tool or script you run yourself reads that file.
 - Roadmap to an installable app: `docs/release-plan.md`. License: MIT.
 
@@ -60,7 +65,7 @@ packs/<name>/
   folder into `workspace/packs/` after a review of the tools it would allow; uninstall private packs; set up a
   pack's `config.json` settings (Jira's are checked live before saving).
 - A private pack can ship its own program: the tool script builds and runs it (e.g. a Rust sidecar under
-  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /tasks`, `GET /links`...),
+  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /api/tasks`, `GET /api/links`...),
   sending `RELIE_TOKEN` as the `x-relie-token` header.
   `workspace.example/packs/hello` is a minimal example.
 

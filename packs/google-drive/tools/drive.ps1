@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $port = if ($env:RELIE_PORT) { $env:RELIE_PORT } else { 7777 }
 # Relie's launch token: agents' tools get RELIE_TOKEN; run by hand (from the workspace), it's in secrets/api.json.
 $token = if ($env:RELIE_TOKEN) { $env:RELIE_TOKEN } else { (Get-Content -Raw secrets/api.json | ConvertFrom-Json).token }
-$base = "http://127.0.0.1:$port/drive"
+$base = "http://127.0.0.1:$port/api/drive"
 
 # Invoke-WebRequest + explicit UTF-8: Windows PowerShell 5.1 would decode the JSON as Latin-1 and mangle accents.
 function Call($method, $path, $body, $timeout) {

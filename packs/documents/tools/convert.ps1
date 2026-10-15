@@ -20,7 +20,7 @@ try {
   $body = @{ path = $Path; to = $To; overwrite = [bool]$Overwrite }
   if ($Link) { $body.link = $Link.TrimStart('@') }
   # Invoke-WebRequest + explicit UTF-8: Windows PowerShell 5.1 would decode the JSON as Latin-1 and mangle accents.
-  $res = Invoke-WebRequest -Uri "http://127.0.0.1:$port/convert" -Method Post -UseBasicParsing -TimeoutSec 300 -Headers @{ 'x-relie-token' = $token } `
+  $res = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/convert" -Method Post -UseBasicParsing -TimeoutSec 300 -Headers @{ 'x-relie-token' = $token } `
     -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress)))
   [Text.Encoding]::UTF8.GetString($res.RawContentStream.ToArray())
 } catch {

@@ -111,7 +111,7 @@ function Push-RelieTask {
   if (-not $relieToken) { return $false }
   $body = @{ title = $Title; due = $Due; dueTime = "08:00"; priority = 1; source = $Source }
   try {
-    Invoke-WebRequest -Uri "http://127.0.0.1:$port/tasks" -Method Post `
+    Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/tasks" -Method Post `
       -Headers @{ "x-relie-token" = $relieToken } -ContentType "application/json; charset=utf-8" `
       -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) `
       -UseBasicParsing -TimeoutSec 10 | Out-Null

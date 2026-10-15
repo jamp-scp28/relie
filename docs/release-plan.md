@@ -1,6 +1,6 @@
 # Release plan: from "run it from source" to a public Windows app
 
-Status: steps 0–3 done (2026-10-15); step 4 planned. Audience: public users on Windows. Each step ships on its own and is useful
+Status: steps 0–3 done (2026-10-15); step 4 in progress (server side done, desktop shell next). Audience: public users on Windows. Each step ships on its own and is useful
 before the next one starts.
 
 ## Where we are
@@ -114,7 +114,7 @@ an installer.
 - **Packs with programs** ship them prebuilt (`tools/<name>.exe` + the `.ps1` that calls it). `cargo run` in a tool
   (what the UNAD sidecar does today) is for the author's own machine only.
 - **Pack API** for sidecars, documented and versioned: `GET /links`, `POST /tasks` (with `source`),
-  `POST /library/upload`, events, straight to `127.0.0.1:<port>` (the `/api/` prefix is only the UI's proxy).
+  `POST /library/upload`, events, at `127.0.0.1:<port>/api/...`.
   Calls carry the launch token (see Security).
 - Later: a pack index (a GitHub repo with a JSON list) for discovery. Not needed for the first release.
 
@@ -149,6 +149,22 @@ Work:
 - Updates: Tauri updater plugin + GitHub Releases, signed with an updater key (kept out of the repo).
 - CI: GitHub Actions on a Windows runner: `cargo test`, UI checks, `next build`, `tauri build`, upload release.
 
+Done (2026-10-15):
+- Server is a library: `relie_server::start() -> (port, server future)`; `main.rs` is the dev binary. Port: RELIE_PORT
+  (must be free), else 7777, else any free port; written to `secrets/api.json` (pack tools get `RELIE_PORT`).
+- API under `/api`; the Google callback and the Telegram setup page stay at the root (registered OAuth redirect).
+- The server serves the static UI (`ui/out`, or `RELIE_UI`) at `/` with tower-http's ServeDir, not embedded: the
+  installer ships the folder as a resource, and `cargo build` doesn't depend on a UI build.
+- UI: `output: 'export'` for builds, `/api` rewrite only in `next dev`; `cacheComponents` / `partialPrefetching`
+  dropped (server rendering features, "PPR cannot be enabled in export mode"); `ui/proxy.ts` removed.
+- Token for browsers: `GET /api/auth?t=<token>` sets an HttpOnly, SameSite=Strict cookie named per port and
+  redirects to `/`. The desktop window and `start.ps1` open that link.
+- Source-tree paths stay as dev defaults; the shell sets `RELIE_PACKS`, `RELIE_TEMPLATE`, `RELIE_UI`,
+  `RELIE_WHISPER_MODEL` to its resource / app-data folders.
+
+Left: Whisper as an optional `gpu` feature (CPU default), `desktop/` (Tauri v2: window on the auth link, tray,
+single instance, autostart, resources, NSIS), updater + signing, CI.
+
 ## Security (needed before anything is public)
 
 The API listens on 127.0.0.1 with no authentication. Any local program can call it, and a web page could try
@@ -164,7 +180,7 @@ through DNS rebinding. It can start agents and move files, so:
 
 | # | Milestone | Ships | Done when |
 |---|---|---|---|
-| 0 | Security baseline ✅ | launch token + Host/Origin check (`api/http/guard.rs`, `ui/proxy.ts`) | API refuses calls without the token; tools still work |
+| 0 | Security baseline ✅ | launch token + Host/Origin check (`api/http/guard.rs`) | API refuses calls without the token; tools still work |
 | 1 | Files in the app ✅ | upload, folders, subjects, paste notes, open in Explorer | study flow works without Explorer |
 | 2 | Setup & settings ✅ | wizard, settings.json, connections in the UI | fresh machine → working Relie with no file editing |
 | 3 | Packs hub ✅ | list, install (folder/git), enable/disable, trust dialog, pack settings | a third-party pack installs from a git URL |

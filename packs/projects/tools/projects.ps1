@@ -18,7 +18,7 @@ $token = if ($env:RELIE_TOKEN) { $env:RELIE_TOKEN } else { (Get-Content -Raw sec
 
 # Invoke-WebRequest + explicit UTF-8: Windows PowerShell 5.1 would decode the JSON as Latin-1 and mangle accents.
 function Call($method, $path, $body) {
-  $p = @{ Uri = "http://127.0.0.1:$port$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 30; Headers = @{ 'x-relie-token' = $token } }
+  $p = @{ Uri = "http://127.0.0.1:$port/api$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 30; Headers = @{ 'x-relie-token' = $token } }
   if ($body) {
     $p.ContentType = 'application/json; charset=utf-8'
     $p.Body = [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))

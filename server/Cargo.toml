@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 axum = "0.8"
+# Serves the built UI (ui/out) next to the API. Already in the dependency tree via reqwest.
+tower-http = { version = "0.6", features = ["fs"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

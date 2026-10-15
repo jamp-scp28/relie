@@ -16,8 +16,9 @@ export default function SkillsPanel({ skills, onRun }: { skills: { id: string; n
           e.preventDefault();
           if (!idea.trim()) return;
           onRun(
-            `Create a new skill in workspace/skills/<kebab-case-name>/SKILL.md for: ${idea.trim()}. ` +
-              'Follow the format of the existing SKILL.md files (title, **Description:** line, numbered instructions).'
+            `Create a new skill in workspace/packs/my-skills/skills/<kebab-case-name>/SKILL.md (your private pack) for: ${idea.trim()}. ` +
+              'Follow the format of the existing SKILL.md files in your Skills list (title, **Description:** line, numbered instructions). ' +
+              'If it needs a script, put it in workspace/packs/my-skills/tools/ with a first comment line saying what it does.'
           );
           setIdea('');
         }}

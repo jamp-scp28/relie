@@ -22,6 +22,9 @@ use serde_json::Value;
 use std::convert::Infallible;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
+/// Largest file the UI can upload in one request (the UI's proxy buffers up to the same size: ui/next.config.ts).
+const UPLOAD_MAX: usize = 200 * 1024 * 1024;
+
 /// What most handlers answer: JSON, or an Error mapped to its status code.
 type Answer = Result<Json<Value>, Error>;
 
@@ -74,6 +77,9 @@ pub fn router(state: AppState) -> Router {
         .route("/library/gaps", get(library::gaps))
         .route("/library/move", post(library::move_doc))
         .route("/library/trash", post(library::trash_doc))
+        .route("/library/upload", post(library::upload).layer(DefaultBodyLimit::max(UPLOAD_MAX)))
+        .route("/library/folder", post(library::new_folder))
+        .route("/library/reveal", post(library::reveal))
         .route("/links", get(library::links).post(library::add_link))
         .route("/links/{name}", delete(library::delete_link))
         .route("/links/{name}/files", get(library::link_files))
@@ -89,6 +95,10 @@ pub fn router(state: AppState) -> Router {
         .route("/clock", get(planning::clock))
         .route("/clock/{action}", post(planning::clock_action))
         .route("/learn", get(planning::learn))
+        .route("/learn/subjects", post(planning::new_subject))
+        .route("/learn/{subject}/upload", post(planning::add_source).layer(DefaultBodyLimit::max(UPLOAD_MAX)))
+        .route("/learn/{subject}/note", post(planning::add_note))
+        .route("/learn/{subject}/reveal", post(planning::reveal_subject))
         .route("/study", get(planning::study))
         .route("/study/{action}", post(planning::study_action))
         // integrations

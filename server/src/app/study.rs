@@ -8,7 +8,8 @@
 //! rebuilt from the cards files; `card_state` (seen / when due) and `reviews` persist, keyed by "<Subject>/<card id>",
 //! so editing or re-ordering a cards file keeps your progress as long as the ids stay.
 use super::{clock, e500, emit, AppState, Error, Result};
-use crate::domain::cards::{masked, parse, same, schedule};
+use crate::domain::cards::{masked, next_unit, parse, same, schedule, valid_subject};
+use crate::domain::paths::{safe_name, slug};
 use crate::infra::db::{self, CardRow};
 use chrono::Local;
 use rusqlite::Connection;
@@ -79,6 +80,83 @@ fn pending(subject: &FsPath) -> Vec<String> {
     let loose = sorted_dir(subject).into_iter().filter(|p| p.is_file() && !matches!(name(p).as_str(), "README.md" | "log.md")).map(|p| name(&p));
     let sources = sorted_dir(&subject.join("sources")).into_iter().filter(|p| p.is_file() && !done.contains(&stem(p))).map(|p| format!("sources/{}", name(&p)));
     loose.chain(sources).collect()
+}
+
+/// An existing subject's folder; the name must be one the hub lists.
+fn subject_dir(s: &AppState, subject: &str) -> Result<std::path::PathBuf> {
+    let dir = learn_dir(&s.ws).join(subject.trim());
+    if !valid_subject(subject) || !dir.is_dir() {
+        return Err(Error::NotFound(format!("No subject named {subject}")));
+    }
+    Ok(dir)
+}
+
+/// library/Learn/<name>/ with sources/, cards/, a README (the project wiki brief) and log.md.
+pub fn new_subject(s: &AppState, name: &str) -> Result<Value> {
+    let name = name.trim();
+    if !valid_subject(name) {
+        return Err(Error::Bad("A subject name is 1-40 letters, digits, spaces or dashes".into()));
+    }
+    let dir = learn_dir(&s.ws).join(name);
+    if dir.exists() {
+        return Err(Error::Conflict(format!("{name} already exists")));
+    }
+    for sub in ["sources", "cards"] {
+        std::fs::create_dir_all(dir.join(sub)).map_err(e500)?;
+    }
+    let readme = format!(
+        "# {name}
+
+Study material for {name}. Sources in `sources/` are learned in their NN- order; each gets its cards in          `cards/<same name>.md` (the study-cards skill).
+
+## Units
+
+## Index
+"
+    );
+    std::fs::write(dir.join("README.md"), readme).map_err(e500)?;
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    std::fs::write(dir.join("log.md"), format!("# {name} log
+
+## [{today}] create | {name}
+Subject created from the Learn hub.
+")).map_err(e500)?;
+    emit(s, json!({ "type": "library" }));
+    Ok(json!({ "name": name }))
+}
+
+/// Adds a source as the subject's next unit: sources/NN-<name>. It shows as pending until it's ingested.
+pub fn add_source(s: &AppState, subject: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+    let sources = subject_dir(s, subject)?.join("sources");
+    std::fs::create_dir_all(&sources).map_err(e500)?;
+    let names: Vec<String> = sorted_dir(&sources).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+    let unit = next_unit(names.iter().map(String::as_str));
+    // keep the extension; the rest becomes a slug so the cards file name is predictable
+    let p = std::path::Path::new(name.trim());
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+    let base = slug(&p.file_stem().unwrap_or_default().to_string_lossy());
+    let file = safe_name(&sources, &format!("{unit:02}-{}{ext}", if base.is_empty() { "source" } else { &base }));
+    std::fs::write(&file, bytes).map_err(e500)?;
+    emit(s, json!({ "type": "library" }));
+    Ok(json!({ "path": format!("sources/{}", file.file_name().unwrap().to_string_lossy()) }))
+}
+
+/// Pasted notes become a Markdown source.
+pub fn add_note(s: &AppState, subject: &str, title: &str, text: &str) -> Result<Value> {
+    let (title, text) = (title.trim(), text.trim());
+    if title.is_empty() || text.is_empty() {
+        return Err(Error::Bad("Notes need a title and some text".into()));
+    }
+    add_source(s, subject, &format!("{title}.md"), format!("# {title}
+
+{text}
+").as_bytes())
+}
+
+/// Shows the subject's folder in Explorer.
+pub fn reveal(s: &AppState, subject: &str) -> Result<Value> {
+    crate::infra::os::reveal(&subject_dir(s, subject)?).map_err(e500)?;
+    Ok(json!({ "ok": true }))
 }
 
 fn new_today(c: &Connection, subject: &str) -> i64 {
@@ -261,6 +339,25 @@ mod tests {
         // tomorrow: the 3 are due again (reviews first), and new cards go on where they stopped
         let q = queue(&c, "Italian", now + 86_400).unwrap();
         assert_eq!(q, ["Italian/g01", "Italian/g02", "Italian/g03", "Italian/g04", "Italian/g05"]); // + 2 new: 5 a day
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn subjects_and_numbered_sources() {
+        let ws = std::env::temp_dir().join(format!("relie-subject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(), db: std::sync::Arc::new(Mutex::new(crate::infra::db::open(&ws).unwrap())), procs: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0, token: "t".into(),
+        };
+        new_subject(&s, "Italian A1").unwrap();
+        assert!(new_subject(&s, "Italian A1").is_err() && new_subject(&s, "../x").is_err());
+        assert_eq!(add_source(&s, "Italian A1", "Saludos y Presentación.PDF", b"%PDF").unwrap()["path"], "sources/01-saludos-y-presentación.pdf");
+        assert_eq!(add_note(&s, "Italian A1", "Numbers 0-20", "uno, due").unwrap()["path"], "sources/02-numbers-0-20.md");
+        assert!(add_source(&s, "Nope", "x.md", b"x").is_err());
+        let dir = ws.join("library/Learn/Italian A1");
+        assert_eq!(pending(&dir), vec!["sources/01-saludos-y-presentación.pdf", "sources/02-numbers-0-20.md"]);
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

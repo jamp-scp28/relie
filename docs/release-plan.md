@@ -1,6 +1,6 @@
 # Release plan: from "run it from source" to a public Windows app
 
-Status: step 0 done (2026-10-15); steps 1–4 planned. Audience: public users on Windows. Each step ships on its own and is useful
+Status: steps 0–1 done (2026-10-15); steps 2–4 planned. Audience: public users on Windows. Each step ships on its own and is useful
 before the next one starts.
 
 ## Where we are
@@ -158,7 +158,7 @@ through DNS rebinding. It can start agents and move files, so:
 | # | Milestone | Ships | Done when |
 |---|---|---|---|
 | 0 | Security baseline ✅ | launch token + Host/Origin check (`api/http/guard.rs`, `ui/proxy.ts`) | API refuses calls without the token; tools still work |
-| 1 | Files in the app | upload, folders, subjects, paste notes, open in Explorer | study flow works without Explorer |
+| 1 | Files in the app ✅ | upload, folders, subjects, paste notes, open in Explorer | study flow works without Explorer |
 | 2 | Setup & settings | wizard, settings.json, connections in the UI | fresh machine → working Relie with no file editing |
 | 3 | Packs hub | list, install (folder/zip/git), enable/disable, trust dialog | a third-party pack installs from a git URL |
 | 4 | Desktop app | Tauri shell, embedded UI, installer, updater, CI | a signed installer from GitHub Releases updates itself |

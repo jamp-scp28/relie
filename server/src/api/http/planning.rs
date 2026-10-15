@@ -2,7 +2,8 @@
 use super::{done, Answer};
 use crate::app::{clock, launchpad, study, tasks, AppState};
 use axum::{
-    extract::{Path, State},
+    body::Bytes,
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -67,6 +68,39 @@ pub async fn clock_action(State(s): State<AppState>, Path(action): Path<String>,
 
 pub async fn learn(State(s): State<AppState>) -> Answer {
     study::list(&s).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct NewSubject {
+    name: String,
+}
+
+pub async fn new_subject(State(s): State<AppState>, Json(r): Json<NewSubject>) -> Answer {
+    study::new_subject(&s, &r.name).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct SourceQ {
+    name: String,
+}
+
+/// POST /learn/{subject}/upload?name=notes.pdf with the file as the raw body: becomes the next unit.
+pub async fn add_source(State(s): State<AppState>, Path(subject): Path<String>, Query(q): Query<SourceQ>, body: Bytes) -> Answer {
+    study::add_source(&s, &subject, &q.name, &body).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct Note {
+    title: String,
+    text: String,
+}
+
+pub async fn add_note(State(s): State<AppState>, Path(subject): Path<String>, Json(r): Json<Note>) -> Answer {
+    study::add_note(&s, &subject, &r.title, &r.text).map(Json)
+}
+
+pub async fn reveal_subject(State(s): State<AppState>, Path(subject): Path<String>) -> Answer {
+    study::reveal(&s, &subject).map(Json)
 }
 
 pub async fn study(State(s): State<AppState>) -> Answer {

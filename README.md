@@ -78,13 +78,15 @@ packs/<name>/
 - **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
 - **Access by mention.** `@<link>` grants a linked folder; `@drive`, `@gmail`, `@calendar`... grant a pack's tools or
   an MCP server (`claude mcp list`, re-checked every 10 min). File access stays inside the working folders.
-- **Library.** Files under `workspace/library/`, full-text search, a viewer, move/trash; each top-level folder is a
-  project with an LLM wiki (README index + log + wiki/), updated on ingest.
+- **Library.** Files under `workspace/library/`: drop files on a folder (or Add files, up to 200 MB each), new
+  folders, open in Explorer, full-text search, a viewer, move/trash; each top-level folder is a project with an LLM
+  wiki (README index + log + wiki/), updated on ingest.
 - **Priorities + Launchpad.** Tasks with dates, times and reminders (`/remind tomorrow 9am ...`); one-click links
   and prompt shortcuts with `{blanks}`.
 - **Work clock.** Clock in (UI bar or Telegram `/in [minutes] [note]`); every 50 min an active pause (7 min) with
   Start / +10 / Skip; "I'm back → study" runs a few cards and finishing them ends the pause.
-- **Learn.** `library/Learn/<Subject>/sources/` → `cards/<same name>.md` (an agent writes them with the study-cards
+- **Learn.** New subject, then drop files / Add files / Paste notes: each becomes the next unit in
+  `library/Learn/<Subject>/sources/`; Ingest → `cards/<same name>.md` (an agent writes them with the study-cards
   skill); spaced repetition, subjects rotate, 3 new cards a session / 5 a day per subject.
 - **Voice.** Hold Right Ctrl (or the mic): Whisper transcribes offline on the GPU.
 - **Telegram.** Pair a bot (`/telegram/setup`); send files, texts or voice notes; replies continue the same agent.

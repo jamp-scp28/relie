@@ -1,7 +1,7 @@
 //! Library: documents filed under library/, the project wikis' index gaps, and housekeeping (move/rename/trash,
 //! never delete). The files on disk stay the source of truth; every change ends with a rescan + a "library" event.
 use super::{e500, emit, AppState, Error, Result};
-use crate::domain::paths::inside;
+use crate::domain::paths::{inside, safe_name};
 use crate::infra::db;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -134,9 +134,65 @@ pub fn trash_doc(s: &AppState, rel: &str) -> Result<Value> {
     Ok(json!({ "trashed": format!("trash/{stamp}-{name}") }))
 }
 
+/// Every document, plus every folder (so empty ones show up in the tree too).
 pub fn documents(s: &AppState) -> Result<Value> {
+    fn folders(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten().filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')) {
+            out.push(e.path().strip_prefix(root).unwrap_or(&e.path()).to_string_lossy().replace('\\', "/"));
+            folders(root, &e.path(), out);
+        }
+    }
+    let lib = s.ws.join("library");
+    let mut dirs = Vec::new();
+    folders(&lib, &lib, &mut dirs);
+    dirs.sort();
     let c = s.db.lock().unwrap();
-    Ok(json!({ "documents": db::list_documents(&c).map_err(e500)? }))
+    Ok(json!({ "documents": db::list_documents(&c).map_err(e500)?, "folders": dirs }))
+}
+
+/// library/<dir> ("" = the library itself), checked.
+fn library_dir(s: &AppState, dir: &str) -> Result<std::path::PathBuf> {
+    let lib = s.ws.join("library");
+    let dir = dir.trim().trim_matches('/');
+    if dir.is_empty() {
+        return Ok(lib);
+    }
+    inside(&lib, dir).map_err(Error::Bad)
+}
+
+/// Saves an uploaded file into library/<dir> (created if missing). A taken name gets " (2)", never overwritten.
+pub fn upload(s: &AppState, dir: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+    let folder = library_dir(s, dir)?;
+    std::fs::create_dir_all(&folder).map_err(e500)?;
+    let path = safe_name(&folder, name);
+    std::fs::write(&path, bytes).map_err(e500)?;
+    reindex(s)?;
+    let lib = s.ws.join("library");
+    Ok(json!({ "path": path.strip_prefix(&lib).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
+}
+
+pub fn new_folder(s: &AppState, rel: &str) -> Result<Value> {
+    if rel.trim().trim_matches('/').is_empty() {
+        return Err(Error::Bad("Give the folder a name".into()));
+    }
+    let folder = library_dir(s, rel)?;
+    if folder.exists() {
+        return Err(Error::Conflict(format!("library/{} already exists", rel.trim())));
+    }
+    std::fs::create_dir_all(&folder).map_err(e500)?;
+    emit(s, json!({ "type": "library" }));
+    Ok(json!({ "path": rel.trim().trim_matches('/') }))
+}
+
+/// Shows a library folder (or a file, selected) in Explorer.
+pub fn reveal(s: &AppState, rel: &str) -> Result<Value> {
+    let path = library_dir(s, rel)?;
+    if !path.exists() {
+        return Err(Error::NotFound(format!("library/{rel} not found")));
+    }
+    crate::infra::os::reveal(&path).map_err(e500)?;
+    Ok(json!({ "ok": true }))
 }
 
 pub fn search(s: &AppState, q: &str) -> Result<Value> {

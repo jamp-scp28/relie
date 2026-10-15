@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { X, Sparkles, Loader2, FileText, Folder, CornerDownLeft, Check, Pencil, Trash2, Eye } from 'lucide-react';
+import { X, Sparkles, Loader2, FileText, Folder, FolderOpen, CornerDownLeft, Check, Pencil, Trash2, Eye } from 'lucide-react';
 import { addToOmnibar } from '../bars/Omnibar';
 import FileViewer from '../viewer/FileViewer';
 import { postJson } from './shared';
@@ -10,8 +10,13 @@ import { postJson } from './shared';
 export type Doc = { path: string; name: string; category: string; pages?: number | null; size: number; summary?: string | null };
 export type Tree = { docs: Doc[]; dirs: Record<string, Tree> };
 
-export function buildTree(docs: Doc[]): Tree {
+/** `folders`: every folder path, so empty ones show up too. */
+export function buildTree(docs: Doc[], folders: string[] = []): Tree {
   const root: Tree = { docs: [], dirs: {} };
+  for (const f of folders) {
+    let node = root;
+    for (const part of f.split('/').filter(Boolean)) node = node.dirs[part] ??= { docs: [], dirs: {} };
+  }
   for (const d of docs) {
     let node = root;
     for (const part of d.category.split('/').filter(Boolean)) node = node.dirs[part] ??= { docs: [], dirs: {} };
@@ -44,6 +49,9 @@ export type DocOps = {
   // Library projects: files missing from each top-level folder's README index, and the button that fixes it
   gaps?: Record<string, string[]>;
   onIndex?: (folder: string, missing: number) => void;
+  // Library only: files dropped on a folder are uploaded into it; Open shows the folder in Explorer
+  onDropFiles?: (dir: string, files: FileList) => void;
+  onReveal?: (dir: string) => void;
 };
 
 export const libraryOps = {
@@ -52,14 +60,27 @@ export const libraryOps = {
   refOf: (d: Doc) => `the workspace file "library/${d.path}"`,
   move: (from: string, to: string) => postJson('/api/library/move', { from, to }), trash: (path: string) => postJson('/api/library/trash', { path }) };
 
-export function TreeView({ tree, ops, depth = 0 }: { tree: Tree; ops: DocOps; depth?: number }) {
+export function TreeView({ tree, ops, depth = 0, base = '' }: { tree: Tree; ops: DocOps; depth?: number; base?: string }) {
   return (
     <ul className="space-y-0.5">
       {Object.entries(tree.dirs).map(([name, sub]) => {
         // a top-level Library folder is a project; its README index may be missing files (copied in by hand)
         const missing = depth === 0 ? (ops.gaps?.[name]?.length ?? 0) : 0;
+        const dir = base ? `${base}/${name}` : name;
         return (
-        <li key={name}>
+        <li
+          key={name}
+          onDragOver={ops.onDropFiles && ((e) => e.preventDefault())}
+          onDrop={
+            ops.onDropFiles &&
+            ((e) => {
+              if (!e.dataTransfer.files.length) return;
+              e.preventDefault();
+              e.stopPropagation(); // the innermost folder wins, not the panel
+              ops.onDropFiles?.(dir, e.dataTransfer.files);
+            })
+          }
+        >
           {/* native <details> = collapsible folder, no state needed */}
           <details open={ops.expand || undefined}>
             <summary className="group/f cursor-pointer list-none flex items-center gap-1.5 py-1 text-xs text-ink hover:text-azure">
@@ -85,9 +106,21 @@ export function TreeView({ tree, ops, depth = 0 }: { tree: Tree; ops: DocOps; de
                   <Sparkles className="w-3 h-3" /> {missing ? 'Index' : 'Check wiki'}
                 </button>
               )}
+              {ops.onReveal && (
+                <button
+                  onClick={(e) => {
+                    e.preventDefault();
+                    ops.onReveal?.(dir);
+                  }}
+                  title={`Open library/${dir} in Explorer`}
+                  className={`${depth === 0 && ops.onIndex ? '' : 'ml-auto'} shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-muted opacity-0 group-hover/f:opacity-100 hover:bg-azure-soft`}
+                >
+                  <FolderOpen className="w-3 h-3" /> Open
+                </button>
+              )}
             </summary>
             <div className="pl-4 border-l border-line ml-1.5">
-              <TreeView tree={sub} ops={ops} depth={depth + 1} />
+              <TreeView tree={sub} ops={ops} depth={depth + 1} base={dir} />
             </div>
           </details>
         </li>

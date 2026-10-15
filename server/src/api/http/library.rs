@@ -7,6 +7,7 @@ use super::{done, Answer};
 use crate::app::{e500, files, library, links, AppState, Error};
 use crate::infra::pandoc::{self, PANDOC_HTML};
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
@@ -55,6 +56,28 @@ pub struct PathReq {
 /// POST /library/trash {path}
 pub async fn trash_doc(State(s): State<AppState>, Json(r): Json<PathReq>) -> Answer {
     library::trash_doc(&s, &r.path).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct UploadQ {
+    #[serde(default)]
+    dir: String,
+    name: String,
+}
+
+/// POST /library/upload?dir=courses/big-data&name=guide.pdf with the file as the raw body.
+pub async fn upload(State(s): State<AppState>, Query(q): Query<UploadQ>, body: Bytes) -> Answer {
+    library::upload(&s, &q.dir, &q.name, &body).map(Json)
+}
+
+/// POST /library/folder {path}
+pub async fn new_folder(State(s): State<AppState>, Json(r): Json<PathReq>) -> Answer {
+    library::new_folder(&s, &r.path).map(Json)
+}
+
+/// POST /library/reveal {path}: show it in Explorer ("" = the library).
+pub async fn reveal(State(s): State<AppState>, Json(r): Json<PathReq>) -> Answer {
+    library::reveal(&s, &r.path).map(Json)
 }
 
 pub async fn links(State(s): State<AppState>) -> Answer {

@@ -110,6 +110,18 @@ pub fn schedule(prev: Option<(f64, f64, i64, i64)>, grade: i64) -> (f64, f64, i6
     (iv, ease, reps + 1, lapses, (iv * 86_400.0) as i64)
 }
 
+/// The next unit number in a subject's sources/ ("01-greetings.md", "02-numbers.pdf" → 3): sources are learned in
+/// that order, so a new one goes last.
+pub fn next_unit<'a>(names: impl IntoIterator<Item = &'a str>) -> u32 {
+    names.into_iter().filter_map(|n| n.split_once('-')?.0.parse::<u32>().ok()).max().unwrap_or(0) + 1
+}
+
+/// A subject name: letters, digits, spaces and dashes, 1-40 characters (it's a folder name and shows in the hub).
+pub fn valid_subject(name: &str) -> bool {
+    let n = name.trim();
+    (1..=40).contains(&n.chars().count()) && n.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +137,13 @@ mod tests {
         assert_eq!((cards[1].kind.as_str(), cards[1].a.as_str()), ("cloze", "Ciao … stai"));
         assert_eq!(masked(&cards[1].q), "____, come ____?");
         assert!(same(" CIAO! ", "ciao") && !same("ciao", "hola"));
+    }
+
+    #[test]
+    fn units_and_subjects() {
+        assert_eq!(next_unit(["01-greetings.md", "02-numbers.pdf", "notes.txt"]), 3);
+        assert_eq!(next_unit(Vec::<&str>::new()), 1);
+        assert!(valid_subject("Italian A1") && valid_subject("Git") && !valid_subject("../x") && !valid_subject(""));
     }
 
     #[test]

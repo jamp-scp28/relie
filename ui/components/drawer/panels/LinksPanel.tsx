@@ -153,7 +153,7 @@ function LinkedFolderItem({
             onClick={(e) => {
               e.preventDefault();
               onAsk(
-                `@${link.name} Create or update an index of this linked folder following skills/project-wiki (Bulk index, linked folder: write INDEX.md and log.md at its root; leave any README alone). Resume from what INDEX.md already lists.`
+                `@${link.name} Create or update an index of this linked folder following the project-wiki skill (Bulk index, linked folder: write INDEX.md and log.md at its root; leave any README alone). Resume from what INDEX.md already lists.`
               ).catch((err: Error) => onError(err.message));
             }}
             title="An agent writes INDEX.md: one line per file, so later agents find things fast"

@@ -45,7 +45,6 @@ pub fn open(s: &AppState, id: i64, values: &HashMap<String, String>) -> Result<V
     if !openable(&target) {
         return Err(bad("That doesn't resolve to an allowed link"));
     }
-    // explorer.exe hands a URL to its registered app (browser, Apple Music, mail) without a shell.
-    std::process::Command::new("explorer.exe").arg(&target).spawn().map_err(e500)?;
+    crate::infra::os::open_url(&target).map_err(e500)?;
     Ok(json!({ "opened": target }))
 }

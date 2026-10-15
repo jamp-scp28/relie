@@ -53,9 +53,29 @@ pub fn safe_name(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// "Past Tense (regular)!" → "past-tense-regular": a file/folder name part that needs no escaping.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(60).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Past Tense (regular)!"), "past-tense-regular");
+        assert_eq!(slug("  Números 0–20 "), "números-0-20");
+        assert_eq!(slug("!!!"), "");
+    }
 
     #[test]
     fn link_paths_stay_inside() {

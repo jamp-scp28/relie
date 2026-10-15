@@ -28,3 +28,29 @@ export async function postJson(url: string, body: object) {
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
   return res.json();
 }
+
+/** Sends one file as the raw request body (the server's upload routes take ?name=...). Resolves to the server's answer. */
+export async function uploadFile(url: string, file: File) {
+  const sep = url.includes('?') ? '&' : '?';
+  const res = await fetch(`${url}${sep}name=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  if (!res.ok) throw new Error(`${file.name}: ${(await res.text()) || `HTTP ${res.status}`}`);
+  return res.json();
+}
+
+/** Uploads files one by one; returns how many made it, and reports progress and the first error. */
+export async function uploadAll(url: string, files: FileList | File[], onProgress: (msg: string | null) => void) {
+  const list = Array.from(files);
+  let ok = 0;
+  for (const f of list) {
+    onProgress(`Uploading ${f.name} (${ok + 1}/${list.length})…`);
+    await uploadFile(url, f);
+    ok++;
+  }
+  onProgress(null);
+  return ok;
+}
+

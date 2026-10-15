@@ -1,6 +1,6 @@
 # Release plan: from "run it from source" to a public Windows app
 
-Status: steps 0–2 done (2026-10-15); steps 3–4 planned. Audience: public users on Windows. Each step ships on its own and is useful
+Status: steps 0–3 done (2026-10-15); step 4 planned. Audience: public users on Windows. Each step ships on its own and is useful
 before the next one starts.
 
 ## Where we are
@@ -113,12 +113,19 @@ an installer.
   runs code on the user's PC with the user's rights; the dialog says so plainly.
 - **Packs with programs** ship them prebuilt (`tools/<name>.exe` + the `.ps1` that calls it). `cargo run` in a tool
   (what the UNAD sidecar does today) is for the author's own machine only.
-- **Pack API** for sidecars, documented and versioned: `GET /api/links`, `POST /api/tasks` (with `source`),
-  `POST /api/library/upload`, events. Calls carry the launch token (see Security).
+- **Pack API** for sidecars, documented and versioned: `GET /links`, `POST /tasks` (with `source`),
+  `POST /library/upload`, events, straight to `127.0.0.1:<port>` (the `/api/` prefix is only the UI's proxy).
+  Calls carry the launch token (see Security).
 - Later: a pack index (a GitHub repo with a JSON list) for discovery. Not needed for the first release.
 
 Optional per-pack metadata, only if needed (still no required manifest): `pack.md` with a description and
 version shown in the hub. Packs without it work exactly as today.
+
+Shipped 2026-10-15: the hub (Packs tab + All Skills tab), enable/disable in `packs.json`, install from a git URL or
+a folder after a review of the tools it would allow, uninstall, and `config.json` (fields the hub asks for, saved
+to `workspace/secrets/packs/`; the `jira` pack is the first user). Not yet: `.zip` install, "Update" (pull again),
+listing executables in the review, a pack index. Pack settings are plain JSON on disk, not DPAPI like Relie's own
+tokens, because the pack's PowerShell tools have to read them.
 
 ## Step 4: the Tauri release
 
@@ -160,7 +167,7 @@ through DNS rebinding. It can start agents and move files, so:
 | 0 | Security baseline ✅ | launch token + Host/Origin check (`api/http/guard.rs`, `ui/proxy.ts`) | API refuses calls without the token; tools still work |
 | 1 | Files in the app ✅ | upload, folders, subjects, paste notes, open in Explorer | study flow works without Explorer |
 | 2 | Setup & settings ✅ | wizard, settings.json, connections in the UI | fresh machine → working Relie with no file editing |
-| 3 | Packs hub | list, install (folder/zip/git), enable/disable, trust dialog | a third-party pack installs from a git URL |
+| 3 | Packs hub ✅ | list, install (folder/git), enable/disable, trust dialog, pack settings | a third-party pack installs from a git URL |
 | 4 | Desktop app | Tauri shell, embedded UI, installer, updater, CI | a signed installer from GitHub Releases updates itself |
 
 0 comes first because steps 1–3 add endpoints that write files; they should be born behind the token.

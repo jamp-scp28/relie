@@ -34,7 +34,10 @@ pub fn add(s: &AppState, name: &str, path: &str) -> Result<Value> {
 
 /// False when there was no such link.
 pub fn delete(s: &AppState, name: &str) -> bool {
-    let deleted = db::delete_link(&s.db.lock().unwrap(), name).unwrap_or(false);
+    let c = s.db.lock().unwrap();
+    let deleted = db::delete_link(&c, name).unwrap_or(false);
+    let _ = db::tag_project_item(&c, "link", name, None);
+    drop(c);
     if deleted {
         emit(s, json!({ "type": "links" }));
     }

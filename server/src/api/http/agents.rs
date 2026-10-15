@@ -28,10 +28,27 @@ pub async fn get(State(s): State<AppState>, Path(id): Path<String>) -> Answer {
 pub struct NewSession {
     pub prompt: String,
     pub engine: Option<String>,
+    pub project: Option<String>,
 }
 
 pub async fn create(State(s): State<AppState>, Json(r): Json<NewSession>) -> Answer {
-    sessions::create(&s, r.prompt, r.engine).await.map(Json)
+    sessions::create(&s, r.prompt, r.engine, r.project).await.map(Json)
+}
+
+pub async fn projects(State(s): State<AppState>) -> Answer {
+    sessions::projects(&s).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct TagReq {
+    kind: String,
+    #[serde(rename = "ref")]
+    rf: String,
+    project: String,
+}
+
+pub async fn tag_project(State(s): State<AppState>, Json(r): Json<TagReq>) -> Answer {
+    sessions::tag(&s, &r.kind, &r.rf, &r.project).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -65,4 +82,45 @@ pub async fn skills(State(s): State<AppState>) -> Answer {
 pub async fn services(State(s): State<AppState>) -> Answer {
     let list: Vec<_> = sessions::available_services(&s).iter().map(|m| json!({ "server": m, "alias": service_alias(m) })).collect();
     Ok(Json(json!({ "services": list })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePermissionsReq {
+    pub dirs: Option<Vec<String>>,
+    pub mcp: Option<Vec<String>>,
+    /// Missing = keep; null = back to the Settings default; a value = pin it for this session.
+    #[serde(default, deserialize_with = "present")]
+    pub permission_mode: Option<Option<String>>,
+    pub resume_prompt: Option<String>,
+}
+
+/// Plain Option<Option<T>> reads `null` as missing; this keeps "field sent as null" as Some(None).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// Inspect the permissions granted to this session and available links/services.
+pub async fn get_permissions(State(s): State<AppState>, Path(id): Path<String>) -> Answer {
+    sessions::get_permissions(&s, &id).map(Json)
+}
+
+/// Grant or revoke permissions, change mode, and optionally unblock/resume the session.
+pub async fn update_permissions(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<UpdatePermissionsReq>) -> Answer {
+    sessions::update_permissions(&s, &id, r.dirs, r.mcp, r.permission_mode, r.resume_prompt).await.map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_mode_null_differs_from_missing() {
+        let r: UpdatePermissionsReq = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(r.permission_mode, None);
+        let r: UpdatePermissionsReq = serde_json::from_value(json!({ "permissionMode": null })).unwrap();
+        assert_eq!(r.permission_mode, Some(None));
+        let r: UpdatePermissionsReq = serde_json::from_value(json!({ "permissionMode": "acceptEdits" })).unwrap();
+        assert_eq!(r.permission_mode, Some(Some("acceptEdits".into())));
+    }
 }

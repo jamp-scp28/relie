@@ -2,7 +2,7 @@
 
 A personal AI orchestrator that runs locally on Windows. You type (or say) a task; Relie "hires" a `claude -p`
 agent for it and you watch it work at its desk on a canvas UI. Agents only touch what the prompt grants with an
-`@mention`. Around that: a document library with per-project wikis, a priorities board with reminders, a work clock
+`@mention`. Around that: a Packs hub to install and switch packs, a document library with per-project wikis, a priorities board with reminders, a work clock
 with active pauses, spaced-repetition study cards, a Telegram bot, and offline speech-to-text.
 
 ```
@@ -14,7 +14,9 @@ with active pauses, spaced-repetition study cards, a Telegram bot, and offline s
 ## Run it
 
 - `start.cmd` (or `.\start.ps1 [-NoBrowser] [-UiPort 3001]`) opens two windows, server + UI. Safe to run twice.
-  The first run creates `workspace/` from `workspace.example/`. Server output is appended to `server.log`.
+  The workspace is `RELIE_WORKSPACE`, else the folder in `%APPDATA%\Relie\config.json` (Settings writes it), else
+  `relie/workspace/` for a fresh clone; keep yours outside the repo. If it's missing, the first run creates it from
+  `workspace.example/`. Server output is appended to `server.log`.
 - The server build needs LLVM (`LIBCLANG_PATH`), CUDA 12 and CMake for Whisper (`server/.cargo/config.toml`), and
   a Whisper model at `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
 - Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
@@ -39,8 +41,11 @@ A **pack** is any folder in `packs/` or `workspace/packs/`:
 
 ```
 packs/<name>/
-  skills/<skill>/SKILL.md     instructions agents read; "**Description:**" shows in the Skills hub
+  skills/<skill>/SKILL.md     instructions agents read; "**Description:**" shows in the Packs hub
   tools/<tool>.ps1 | .py      the only scripts agents may run; the first comment line describes it
+  pack.md                     optional: "**Description:**" / "**Version:**" for the Packs hub
+  config.json                 optional: settings the Packs hub asks for (fields), saved to
+                              workspace/secrets/packs/<secret> for the pack's tools to read
 ```
 
 - Relie scans packs on every agent turn: drop a folder in, no restart. Each tool becomes an exact allowed command
@@ -48,7 +53,12 @@ packs/<name>/
 - A `**Mention:** @name` line in a pack's skill gates its tools: they're allowed only when the prompt mentions
   `@name` (e.g. `@drive` for uploads).
 - Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only),
-  `google-drive` (@drive), `library` (project wikis), `learn` (study cards), `music`.
+  `google-drive` (@drive), `jira` (@jira: pull issues to Markdown, deadlines to Priorities, transition/comment),
+  `library` (project wikis), `learn` (study cards), `music`, `projects` (@projects: file things under a project).
+- **Packs hub** (canvas): every pack with its skills and allowed tools; enable/disable (kept in
+  `workspace/packs.json`; a disabled pack's skills and tools leave the briefing); install from a git URL or a local
+  folder into `workspace/packs/` after a review of the tools it would allow; uninstall private packs; set up a
+  pack's `config.json` settings (Jira's are checked live before saving).
 - A private pack can ship its own program: the tool script builds and runs it (e.g. a Rust sidecar under
   `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /tasks`, `GET /links`...),
   sending `RELIE_TOKEN` as the `x-relie-token` header.
@@ -58,17 +68,17 @@ packs/<name>/
 
 | Layer | Path | What |
 |---|---|---|
-| api | `server/src/api/http/` | Router + thin handlers (`agents`, `library`, `planning`, `integrations`, `telegram_setup`). Only place that knows HTTP status codes |
+| api | `server/src/api/http/` | Router + thin handlers (`agents`, `packs`, `library`, `planning`, `integrations`, `settings`, `telegram_setup`). Only place that knows HTTP status codes |
 | | `server/src/api/telegram.rs` | The bot chat: commands, files, voice notes, clock and study buttons |
-| app | `server/src/app/` | Use cases: `sessions` (agent turns), `packs`, `library`, `links`, `files`, `tasks` (+ reminders), `launchpad`, `clock`, `study`, `voice`. `mod.rs` = `AppState`, `Error`, `emit` |
-| infra | `server/src/infra/` | `db/` (SQLite, one file per area), `cli` (claude/agy), `packs` (scan disk), `whisper`, `pandoc`, `google_drive`, `telegram_bot`, `dpapi` |
-| domain | `server/src/domain/` | Pure rules: `agents` (mentions, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `shortcuts`, `tasks` |
+| app | `server/src/app/` | Use cases: `sessions` (agent turns, projects), `packs` (briefing, hub, install), `library`, `links`, `files`, `tasks` (+ reminders), `launchpad`, `clock`, `study`, `voice`. `mod.rs` = `AppState`, `Error`, `emit` |
+| infra | `server/src/infra/` | `db/` (SQLite, one file per area), `cli` (claude/agy), `packs` (scan, packs.json, install, pack settings), `whisper`, `pandoc`, `google_drive`, `telegram_bot`, `dpapi` |
+| domain | `server/src/domain/` | Pure rules: `agents` (mentions, `p:` project tags, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `shortcuts`, `tasks` |
 
 ## UI layout
 
 | Path | What |
 |---|---|
-| `ui/components/canvas/` | React Flow canvas: Core → hubs (Launchpad, Skills, Library, Links, History, Learn), the Office (a desk per agent), Priorities |
+| `ui/components/canvas/` | React Flow canvas: Core → hubs (Launchpad, Packs, Library, Links, History, Learn), the Office (desks grouped in project cubicles), Priorities |
 | `ui/components/drawer/` | Side panel shell, shared helpers, document trees; `panels/` = one file per hub |
 | `ui/components/bars/` | Task bar (Omnibar: send, `/remind`, push-to-talk) and the work clock bar |
 | `ui/components/study/`, `viewer/` | Study card; sandboxed file viewer |
@@ -79,8 +89,19 @@ packs/<name>/
 ## Features
 
 - **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
+- **Projects.** `p:Name` (or `project:Name`) anywhere in a task files the agent under that project: its own cubicle
+  in the Office, a tag in History, and, if `library/Name/` exists, a pointer to its README in the briefing. Linked
+  folders and library files/folders can be filed under a project too ("+ project" in Links / Library, or ask an agent
+  with `@projects`): they show in the cubicle, Links groups by project, and the project's agents get its linked
+  folders (as if @mentioned) and a list of its library items. The folder button in the task bar picks a project.
+- **Task bar completions.** `p:` completes projects, `@` linked folders, services and library files (`@link/` then
+  files inside that folder), and `/` as the first word: `/remind`, Launchpad prompts and skills. Tab / Enter picks.
 - **Access by mention.** `@<link>` grants a linked folder; `@drive`, `@gmail`, `@calendar`... grant a pack's tools or
   an MCP server (`claude mcp list`, re-checked every 10 min). File access stays inside the working folders.
+- **Permissions per agent.** The Permissions button on an agent's panel lists what it was granted and lets you add or
+  revoke folders (registered links or any existing folder by full path) and services, then resume it. Claude agents
+  run in `acceptEdits` (only the allowlist from mentions and packs); `bypassPermissions` lifts every limit, including
+  reading `workspace/secrets/`. It's set per agent or as the default in Settings → Agents; desks show a `bypass` tag.
 - **Library.** Files under `workspace/library/`: drop files on a folder (or Add files, up to 200 MB each), new
   folders, open in Explorer, full-text search, a viewer, move/trash; each top-level folder is a project with an LLM
   wiki (README index + log + wiki/), updated on ingest.

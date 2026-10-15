@@ -1,13 +1,38 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Square, Archive, CornerDownLeft, Bot } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Loader2,
+  Square,
+  Archive,
+  CornerDownLeft,
+  Bot,
+  Shield,
+  Folder,
+  Plug,
+  X,
+  Plus,
+  AlertTriangle,
+  Check,
+  Zap,
+} from 'lucide-react';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, input } from '../shared';
 
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
 
-// One agent's conversation: its turns, live progress while working, and a box for more orders.
+type PermissionsData = {
+  sessionId: string;
+  engine: string;
+  dirs: string[];
+  mcp: string[];
+  permissionMode: 'acceptEdits' | 'bypassPermissions' | null;
+  defaultPermissionMode: 'acceptEdits' | 'bypassPermissions';
+  availableLinks: { name: string; path: string }[];
+  availableServices: { server: string; alias: string }[];
+};
+
+// One agent's conversation: its turns, live progress while working, permissions manager, and a box for more orders.
 export default function SessionPanel({ id, live, logs, actions }: { id: string; live?: Session; logs: string[]; actions: SessionActions }) {
   // Refetch whenever the live session changes (new turn / status); History items load once.
   const { session, turns } = useApi<{ session?: Session; turns: Turn[] }>(`/api/sessions/${id}`, live?.updatedAt, { turns: [] });
@@ -16,6 +41,67 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
   const [order, setOrder] = useState('');
   const [error, setError] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+
+  // Permissions state
+  const [showPermissions, setShowPermissions] = useState(false);
+  const [permissions, setPermissions] = useState<PermissionsData | null>(null);
+  const [loadingPerms, setLoadingPerms] = useState(false);
+  const [savingPerms, setSavingPerms] = useState(false);
+  const [draftDirs, setDraftDirs] = useState<string[]>([]);
+  const [draftMcp, setDraftMcp] = useState<string[]>([]);
+  const [draftMode, setDraftMode] = useState<'acceptEdits' | 'bypassPermissions' | null>(null);
+  const [customPath, setCustomPath] = useState('');
+  const [selectedLink, setSelectedLink] = useState('');
+  const [selectedService, setSelectedService] = useState('');
+  const [permSuccessMsg, setPermSuccessMsg] = useState<string | null>(null);
+
+  const loadPermissions = useCallback(async () => {
+    setLoadingPerms(true);
+    try {
+      const res = await fetch(`/api/sessions/${id}/permissions`);
+      if (res.ok) {
+        const data: PermissionsData = await res.json();
+        setPermissions(data);
+        setDraftDirs(data.dirs);
+        setDraftMcp(data.mcp);
+        setDraftMode(data.permissionMode);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingPerms(false);
+    }
+  }, [id]);
+
+  useEffect(() => {
+    let ignore = false;
+    fetch(`/api/sessions/${id}/permissions`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: PermissionsData | null) => {
+        if (!ignore && data) {
+          setPermissions(data);
+          setDraftDirs(data.dirs);
+          setDraftMcp(data.mcp);
+          setDraftMode(data.permissionMode);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [id]);
+
+  const togglePermissions = () => {
+    setShowPermissions((prev) => {
+      if (!prev) void loadPermissions();
+      return !prev;
+    });
+  };
+
+  const openPermissions = () => {
+    setShowPermissions(true);
+    void loadPermissions();
+  };
 
   // Braces matter: scrollIntoView returns a Promise in newer browsers, and an effect may only return a cleanup fn.
   useEffect(() => {
@@ -26,19 +112,123 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
     setError(null);
     try {
       await fn();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError((e as Error).message);
     }
   };
+
+  const savePermissions = async (resumePrompt?: string) => {
+    setSavingPerms(true);
+    setPermSuccessMsg(null);
+    setError(null);
+    try {
+      const res = await fetch(`/api/sessions/${id}/permissions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dirs: draftDirs,
+          mcp: draftMcp,
+          permissionMode: draftMode,
+          resumePrompt,
+        }),
+      });
+      if (res.ok) {
+        const updated: PermissionsData = await res.json();
+        setPermissions(updated);
+        setDraftDirs(updated.dirs);
+        setDraftMcp(updated.mcp);
+        setDraftMode(updated.permissionMode);
+        setPermSuccessMsg(resumePrompt ? 'Permissions applied & agent resumed!' : 'Permissions updated.');
+        setTimeout(() => setPermSuccessMsg(null), 3500);
+        if (resumePrompt) {
+          setShowPermissions(false);
+        }
+      } else {
+        const errText = await res.text();
+        setError(errText);
+      }
+    } catch (e: unknown) {
+      setError((e as Error).message);
+    } finally {
+      setSavingPerms(false);
+    }
+  };
+
+  const addDir = (dirPath: string) => {
+    const trimmed = dirPath.trim();
+    if (trimmed && !draftDirs.includes(trimmed)) {
+      setDraftDirs([...draftDirs, trimmed]);
+      setCustomPath('');
+      setSelectedLink('');
+    }
+  };
+
+  const removeDir = (dirPath: string) => {
+    setDraftDirs(draftDirs.filter((d) => d !== dirPath));
+  };
+
+  const addService = (srv: string) => {
+    const trimmed = srv.trim();
+    if (trimmed && !draftMcp.includes(trimmed)) {
+      setDraftMcp([...draftMcp, trimmed]);
+      setSelectedService('');
+    }
+  };
+
+  const removeService = (srv: string) => {
+    setDraftMcp(draftMcp.filter((m) => m !== srv));
+  };
+
+  const quickUnblockBypass = async () => {
+    await savePermissions(
+      'Permissions updated: unrestricted mode enabled (--dangerously-skip-permissions). Please proceed with the previous task.'
+    );
+  };
+
+  const lastTurn = turns[turns.length - 1];
+  const isPermissionStuck =
+    s?.status === 'error' ||
+    (lastTurn && lastTurn.role === 'error') ||
+    (lastTurn &&
+      lastTurn.role === 'agent' &&
+      /(permission|denied|outside the workspace|not allowed|say @|allowedTools)/i.test(lastTurn.text));
+
+  const effectiveMode = draftMode ?? permissions?.defaultPermissionMode ?? 'acceptEdits';
+  const isBypass = (permissions?.permissionMode ?? s?.permissionMode) === 'bypassPermissions';
+  const totalGrants = (permissions?.dirs.length ?? 0) + (permissions?.mcp.length ?? 0);
 
   const statusColor = running ? 'text-apricot' : s?.status === 'error' ? 'text-red-700' : s?.status === 'closed' ? 'text-faint' : 'text-emerald-700';
 
   return (
     <>
-      <div className="px-5 py-2 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted">
+      <div className="px-5 py-2 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted flex-wrap">
         <Bot className="w-3.5 h-3.5 text-azure" />
         <span>{s?.engine}</span>
+        {s?.project && (
+          <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-azure-soft text-azure border border-azure-line">
+            {s.project}
+          </span>
+        )}
         <span className={statusColor}>{s?.status === 'idle' ? 'done · waiting for orders' : s?.status}</span>
+
+        {/* Permissions manager button */}
+        <button
+          type="button"
+          onClick={togglePermissions}
+          className={`flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border transition ${
+            showPermissions
+              ? 'bg-azure text-white border-azure'
+              : isBypass
+              ? 'bg-amber-100 text-amber-900 border-amber-300 hover:border-amber-400'
+              : 'bg-card hover:bg-paper text-muted border-line hover:text-ink'
+          }`}
+          title="Inspect and manage permissions (linked folders, MCP services, bypass mode)"
+        >
+          <Shield className="w-3 h-3" />
+          <span>{isBypass ? 'Bypass' : 'Permissions'}</span>
+          {totalGrants > 0 && <span className="px-1 rounded bg-black/10 font-bold">{totalGrants}</span>}
+        </button>
+
         <div className="ml-auto flex gap-1.5">
           {running && (
             <button
@@ -60,6 +250,325 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
         </div>
       </div>
 
+      {/* Permissions Stuck / Alert Banner */}
+      {isPermissionStuck && !showPermissions && (
+        <div className="mx-5 my-2 p-3 rounded-xl border border-amber-200 bg-amber-50/90 flex items-start gap-2.5 text-xs text-amber-900">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="flex-1 space-y-1.5">
+            <p className="font-semibold text-[11px]">Agent stuck or permission issue detected</p>
+            <p className="text-[10px] text-amber-800 leading-tight">
+              The agent may be blocked by missing folder access, MCP service grants, or tool confirmation prompts.
+            </p>
+            <div className="pt-0.5 flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={openPermissions}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white flex items-center gap-1"
+              >
+                <Shield className="w-3 h-3" /> Manage Permissions
+              </button>
+              {s?.engine === 'claude' && (
+                <button
+                  type="button"
+                  onClick={quickUnblockBypass}
+                  disabled={savingPerms || running}
+                  className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 flex items-center gap-1 shadow-sm disabled:opacity-40"
+                >
+                  <Zap className="w-3 h-3 text-amber-600" /> Grant Bypass & Resume
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permissions Management Drawer / Card */}
+      {showPermissions && (
+        <div className="border-b border-line bg-card/60 p-4 space-y-4 text-xs select-text">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 font-semibold text-ink">
+              <Shield className="w-4 h-4 text-azure" />
+              <span>Agent Permissions & Grants</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowPermissions(false)}
+              className="p-1 rounded hover:bg-paper text-muted hover:text-ink"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {loadingPerms && !permissions ? (
+            <div className="flex items-center gap-2 py-4 text-muted justify-center text-[11px]">
+              <Loader2 className="w-4 h-4 animate-spin text-azure" />
+              <span>Loading permissions…</span>
+            </div>
+          ) : (
+            <>
+              {/* Linked Folders */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1">
+                    <Folder className="w-3.5 h-3.5 text-apricot" /> Linked Folders ({draftDirs.length})
+                  </span>
+                  <span className="text-[10px] text-faint">Agents can read and edit inside these folders</span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 min-h-[26px]">
+                  {draftDirs.length === 0 ? (
+                    <span className="text-[11px] text-faint italic py-0.5">Workspace only (no outside folders granted)</span>
+                  ) : (
+                    draftDirs.map((dir) => {
+                      const linkMatch = permissions?.availableLinks.find((l) => l.path.toLowerCase() === dir.toLowerCase());
+                      return (
+                        <span
+                          key={dir}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-paper text-[11px] font-mono text-ink"
+                          title={dir}
+                        >
+                          <Folder className="w-3 h-3 text-apricot shrink-0" />
+                          <span className="truncate max-w-[200px]">{linkMatch ? `@${linkMatch.name}` : dir}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeDir(dir)}
+                            className="text-muted hover:text-red-600 p-0.5 rounded"
+                            title="Revoke access"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </span>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Add folder controls */}
+                <div className="flex items-center gap-1.5 pt-1 flex-wrap">
+                  {permissions && permissions.availableLinks.filter((l) => !draftDirs.includes(l.path)).length > 0 && (
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={selectedLink}
+                        onChange={(e) => setSelectedLink(e.target.value)}
+                        className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink"
+                      >
+                        <option value="">-- Add Registered Link --</option>
+                        {permissions.availableLinks
+                          .filter((l) => !draftDirs.includes(l.path))
+                          .map((l) => (
+                            <option key={l.name} value={l.path}>
+                              @{l.name} ({l.path})
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => selectedLink && addDir(selectedLink)}
+                        disabled={!selectedLink}
+                        className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40"
+                      >
+                        <Plus className="w-3 h-3 inline mr-0.5" /> Add
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1 flex-1 min-w-[200px]">
+                    <input
+                      value={customPath}
+                      onChange={(e) => setCustomPath(e.target.value)}
+                      placeholder="Or enter path e.g. C:\repos\my-proj"
+                      className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink flex-1 placeholder-faint focus:outline-none focus:border-azure"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addDir(customPath);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addDir(customPath)}
+                      disabled={!customPath.trim()}
+                      className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40 shrink-0"
+                    >
+                      <Plus className="w-3 h-3 inline mr-0.5" /> Add Path
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Connected Services & MCP */}
+              <div className="space-y-1.5 pt-1 border-t border-line/60">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1">
+                    <Plug className="w-3.5 h-3.5 text-azure" /> Connected Services & MCP ({draftMcp.length})
+                  </span>
+                  <span className="text-[10px] text-faint">MCP servers and pack integrations</span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 min-h-[26px]">
+                  {draftMcp.length === 0 ? (
+                    <span className="text-[11px] text-faint italic py-0.5">None (basic agent tools only)</span>
+                  ) : (
+                    draftMcp.map((srv) => (
+                      <span
+                        key={srv}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-paper text-[11px] font-mono text-ink"
+                      >
+                        <Plug className="w-3 h-3 text-azure shrink-0" />
+                        <span>@{srv}</span>
+                        <button
+                          type="button"
+                          onClick={() => removeService(srv)}
+                          className="text-muted hover:text-red-600 p-0.5 rounded"
+                          title="Revoke service"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+
+                {permissions && permissions.availableServices.filter((s) => !draftMcp.includes(s.server)).length > 0 && (
+                  <div className="flex items-center gap-1 pt-1">
+                    <select
+                      value={selectedService}
+                      onChange={(e) => setSelectedService(e.target.value)}
+                      className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink"
+                    >
+                      <option value="">-- Add Service / MCP Server --</option>
+                      {permissions.availableServices
+                        .filter((s) => !draftMcp.includes(s.server))
+                        .map((s) => (
+                          <option key={s.server} value={s.server}>
+                            @{s.alias} ({s.server})
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => selectedService && addService(selectedService)}
+                      disabled={!selectedService}
+                      className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40"
+                    >
+                      <Plus className="w-3 h-3 inline mr-0.5" /> Grant Service
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Execution Permission Mode (Claude) */}
+              {s?.engine === 'claude' && (
+                <div className="space-y-1.5 pt-1 border-t border-line/60">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-ink text-[11px]">Execution Mode (Claude)</span>
+                    <span className="text-[10px] text-faint">How Claude handles tool/command permissions</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <label
+                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                        effectiveMode === 'acceptEdits'
+                          ? 'border-azure bg-azure-soft text-azure'
+                          : 'border-line bg-paper text-muted hover:border-azure-line'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 font-semibold text-ink">
+                        <input
+                          type="radio"
+                          name="permMode"
+                          checked={effectiveMode === 'acceptEdits'}
+                          onChange={() => setDraftMode('acceptEdits')}
+                          className="text-azure"
+                        />
+                        <span>Safe (acceptEdits)</span>
+                      </div>
+                      <span className="text-[10px] text-muted leading-tight">
+                        Allows edits inside workspace & linked dirs; requires explicit tool grants.
+                      </span>
+                    </label>
+
+                    <label
+                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                        effectiveMode === 'bypassPermissions'
+                          ? 'border-amber-400 bg-amber-50 text-amber-900'
+                          : 'border-line bg-paper text-muted hover:border-amber-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 font-semibold text-ink">
+                        <input
+                          type="radio"
+                          name="permMode"
+                          checked={effectiveMode === 'bypassPermissions'}
+                          onChange={() => setDraftMode('bypassPermissions')}
+                          className="text-amber-600"
+                        />
+                        <span className="flex items-center gap-1">
+                          <Zap className="w-3 h-3 text-amber-600" /> Unrestricted (Bypass)
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-muted leading-tight">
+                        Runs with --dangerously-skip-permissions. Bypasses stalls and confirmation prompts.
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* Actions & Feedback */}
+              <div className="pt-2 flex items-center justify-between flex-wrap gap-2 border-t border-line/60">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => savePermissions()}
+                    disabled={savingPerms}
+                    className="px-3 py-1.5 rounded-xl bg-azure hover:bg-azure/85 text-white font-semibold text-xs disabled:opacity-40"
+                  >
+                    {savingPerms ? 'Saving…' : 'Save Grants'}
+                  </button>
+
+                  {!running && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        savePermissions(
+                          `Permissions updated. Granted access to ${
+                            draftDirs.length > 0 ? `${draftDirs.length} folders, ` : ''
+                          }${draftMcp.length > 0 ? `${draftMcp.map((m) => `@${m}`).join(', ')}, ` : ''}${
+                            draftMode === 'bypassPermissions' ? 'unrestricted bypass mode enabled. ' : ''
+                          }Please continue.`
+                        )
+                      }
+                      disabled={savingPerms}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1 disabled:opacity-40 shadow-sm"
+                      title="Save permissions and immediately prompt agent to resume"
+                    >
+                      <Zap className="w-3.5 h-3.5" /> Save & Resume Agent
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowPermissions(false)}
+                  className="px-2.5 py-1 text-xs text-muted hover:text-ink"
+                >
+                  Close
+                </button>
+              </div>
+
+              {permSuccessMsg && (
+                <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] flex items-center gap-1">
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>{permSuccessMsg}</span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Turns conversation history */}
       <div className="flex-1 overflow-y-auto p-5 space-y-3 select-text">
         {turns.map((t) => (
           <div
@@ -107,7 +616,13 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
             value={order}
             onChange={(e) => setOrder(e.target.value)}
             disabled={running}
-            placeholder={running ? 'Working… stop it or wait to give more orders' : s?.status === 'closed' ? 'Reopen with a new order…' : 'Give more orders…'}
+            placeholder={
+              running
+                ? 'Working… stop it or wait to give more orders'
+                : s?.status === 'closed'
+                ? 'Reopen with a new order…'
+                : 'Give more orders…'
+            }
             className={input}
           />
           <button disabled={running || !order.trim()} className="px-3 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white">

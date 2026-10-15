@@ -4,6 +4,7 @@ import React, { useRef, useState } from 'react';
 import { Sparkles, Upload, FolderPlus, FolderOpen } from 'lucide-react';
 import { useApi, input, postJson, uploadAll } from '../shared';
 import { libraryOps, buildTree, dupKey, TreeView, type Doc } from '../docs';
+import { useProjects, tagItem } from '../ProjectTag';
 
 const tool = 'shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg border border-line bg-card hover:bg-paper text-[11px] text-ink';
 
@@ -15,6 +16,8 @@ export default function LibraryPanel({ version, onTidy, onAsk }: { version: unkn
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const { documents, folders } = useApi<{ documents: Doc[]; folders: string[] }>('/api/library', version, { documents: [], folders: [] });
+  const { projects, tags } = useProjects(version);
+  const project = { projects, tags: tags.library, onSet: (path: string, p: string) => tagItem('library', path, p).catch((e) => setError(e.message)) };
   const { gaps } = useApi<{ gaps: Record<string, string[]> }>('/api/library/gaps', version, { gaps: {} });
   // Index button on a project folder: an agent runs the project-wiki bulk index (or a wiki check when nothing's missing)
   const onIndex = (folder: string, missing: number) =>
@@ -134,11 +137,12 @@ export default function LibraryPanel({ version, onTidy, onAsk }: { version: unkn
         <>
           <TreeView
             tree={buildTree(documents, folders)}
-            ops={{ dupes, onError: setError, onAsk, gaps, onIndex, onDropFiles: upload, onReveal: reveal, ...libraryOps }}
+            ops={{ dupes, onError: setError, onAsk, gaps, onIndex, onDropFiles: upload, onReveal: reveal, project, ...libraryOps }}
           />
           <p className="text-[10px] text-faint">
             Drop files on a folder to add them there. Hover a file to rename or move it (edit its folder path), or trash it. Trash lives in
-            workspace/trash.
+            workspace/trash. &quot;+ project&quot; files a file or folder under a project: it shows in that project&apos;s cubicle and its agents
+            are pointed to it.
           </p>
         </>
       ) : (

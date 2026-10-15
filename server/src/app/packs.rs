@@ -1,7 +1,9 @@
-//! Packs as agents and the Skills hub see them: which tools a session may run, what its briefing lists.
-use super::AppState;
+//! Packs as agents and the Packs hub see them: which tools a session may run, what its briefing lists,
+//! and installing / enabling / disabling packs.
+use super::{emit, AppState, Error, Result};
 use crate::domain::packs::{open_for, slash, Pack};
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// Pack tool commands a session with these @mention grants may run.
 pub fn allowed_tools(packs: &[Pack], services: &[String]) -> Vec<String> {
@@ -37,14 +39,14 @@ pub fn briefing(packs: &[Pack], services: &[String]) -> String {
     )
 }
 
-/// @mentions that open a pack's tools (e.g. "drive"), for the services list.
+/// @mentions that open a pack's tools (e.g. "drive"), for the services list. Active packs only.
 pub fn mentions(s: &AppState) -> Vec<String> {
     let mut m: Vec<String> = crate::infra::packs::scan(&s.ws).into_iter().filter_map(|p| p.mention).collect();
     m.dedup();
     m
 }
 
-/// GET /skills: every pack's skills for the Skills hub.
+/// GET /skills: every pack's skills for the Skills/Packs hub. Active packs only.
 pub fn skills(s: &AppState) -> Value {
     let out: Vec<Value> = crate::infra::packs::scan(&s.ws)
         .iter()
@@ -57,6 +59,64 @@ pub fn skills(s: &AppState) -> Value {
     json!({ "skills": out })
 }
 
+/// GET /packs: all packs (enabled and disabled) with their skills, tools, and metadata.
+pub fn list(s: &AppState) -> Value {
+    let packs = crate::infra::packs::scan_all(&s.ws);
+    json!({ "packs": packs })
+}
+
+/// Enables or disables a pack.
+pub fn set_enabled(s: &AppState, name: &str, enabled: bool) -> Result<Value> {
+    let pack = crate::infra::packs::set_enabled(&s.ws, name, enabled).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "packs" }));
+    Ok(json!({ "pack": pack }))
+}
+
+/// Inspects a pack from git or a folder to preview its skills and tools before installing.
+pub async fn inspect(_s: &AppState, source: &str, target: &str) -> Result<Value> {
+    let pack = crate::infra::packs::inspect(source, target).await.map_err(Error::Bad)?;
+    Ok(json!({ "pack": pack }))
+}
+
+/// Installs a pack from a git repo URL or a local folder.
+pub async fn install(s: &AppState, source: &str, target: &str, name: Option<&str>) -> Result<Value> {
+    let pack = match source {
+        "git" => crate::infra::packs::install_git(&s.ws, target, name).await.map_err(Error::Bad)?,
+        "folder" => crate::infra::packs::install_folder(&s.ws, Path::new(target), name).map_err(Error::Bad)?,
+        _ => return Err(Error::Bad("Invalid source: must be 'git' or 'folder'".into())),
+    };
+    emit(s, json!({ "type": "packs" }));
+    Ok(json!({ "pack": pack }))
+}
+
+/// Deletes a private pack from the workspace.
+pub fn delete(s: &AppState, name: &str) -> Result<Value> {
+    crate::infra::packs::delete_pack(&s.ws, name).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "packs" }));
+    Ok(json!({ "deleted": name }))
+}
+
+/// Returns the configuration schema and connection status for a pack.
+pub fn get_config(s: &AppState, name: &str) -> Result<Value> {
+    let pack = crate::infra::packs::scan_all(&s.ws).into_iter().find(|p| p.name == name).ok_or_else(|| Error::NotFound(format!("Pack '{name}' not found")))?;
+    let cfg = pack.config.ok_or_else(|| Error::Bad(format!("Pack '{name}' does not require configuration")))?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+/// Saves credentials / configuration for a pack (validating credentials live if supported).
+pub async fn save_config(s: &AppState, name: &str, body: &Value) -> Result<Value> {
+    let res = crate::infra::packs::save_pack_config(&s.ws, name, body).await.map_err(Error::Bad)?;
+    emit(s, json!({ "type": "packs" }));
+    Ok(res)
+}
+
+/// Disconnects / removes credentials for a pack.
+pub fn delete_config(s: &AppState, name: &str) -> Result<Value> {
+    crate::infra::packs::delete_pack_config(&s.ws, name).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "packs" }));
+    Ok(json!({ "disconnected": name }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,8 +125,8 @@ mod tests {
     #[test]
     fn gated_tools_need_their_mention() {
         let tool = |n: &str| Tool { name: n.into(), description: "does it".into(), command: format!("powershell -NoProfile -File C:/p/{n}") };
-        let open = Pack { name: "git".into(), dir: "C:/r/packs/git".into(), private: false, mention: None, skills: vec![], tools: vec![tool("git.ps1")] };
-        let gated = Pack { name: "campus".into(), dir: "C:/ws/packs/campus".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![tool("campus.ps1")] };
+        let open = Pack { name: "git".into(), dir: "C:/r/packs/git".into(), private: false, mention: None, skills: vec![], tools: vec![tool("git.ps1")], ..Default::default() };
+        let gated = Pack { name: "campus".into(), dir: "C:/ws/packs/campus".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![tool("campus.ps1")], ..Default::default() };
         let packs = [open, gated];
         assert_eq!(allowed_tools(&packs, &[]).len(), 1);
         assert_eq!(allowed_tools(&packs, &["campus".into()]).len(), 2);

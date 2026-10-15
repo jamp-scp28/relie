@@ -6,14 +6,16 @@
 //! prompt mentioned @name (e.g. @drive).
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub file: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Tool {
     pub name: String,
     pub description: String,
@@ -21,15 +23,94 @@ pub struct Tool {
     pub command: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigField {
+    pub name: String,
+    pub label: String,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(rename = "type", default = "default_text")]
+    pub field_type: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+}
+
+fn default_text() -> String {
+    "text".into()
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackConfigSchema {
+    pub secret: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub fields: Vec<ConfigField>,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_info: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pack {
     pub name: String,
     pub dir: PathBuf,
     /// From workspace/packs: personal, never in the public repo.
     pub private: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_builtin")]
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub mention: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<PackConfigSchema>,
     pub skills: Vec<Skill>,
     pub tools: Vec<Tool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_builtin() -> String {
+    "builtin".into()
+}
+
+impl Default for Pack {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            dir: PathBuf::new(),
+            private: false,
+            enabled: true,
+            source: "builtin".into(),
+            ref_url: None,
+            installed_at: None,
+            description: None,
+            version: None,
+            mention: None,
+            config: None,
+            skills: Vec::new(),
+            tools: Vec::new(),
+        }
+    }
 }
 
 /// Forward slashes: the same string works in prompts, allow rules and both shells.
@@ -89,7 +170,7 @@ mod tests {
         assert_eq!(command_for(Path::new(r"C:\r\packs\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/packs/git/tools/git.ps1");
         assert!(command_for(Path::new("notes.md")).is_none());
 
-        let mut p = Pack { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![] };
+        let mut p = Pack { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![], ..Default::default() };
         assert!(!open_for(&p, &[]) && open_for(&p, &["campus".into()]));
         p.mention = Some("drive".into());
         assert!(open_for(&p, &["claude_ai_Google_Drive".into()]) && !open_for(&p, &["jira".into()]));

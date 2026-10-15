@@ -23,7 +23,7 @@ pub fn delete_link(c: &Connection, name: &str) -> rusqlite::Result<bool> {
 pub fn get_link(c: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
     let mut st = c.prepare("SELECT path FROM links WHERE name = ?1")?;
     let mut rows = st.query_map([name], |r| r.get(0))?;
-    Ok(rows.next().transpose()?)
+    rows.next().transpose()
 }
 
 /// {name: path} for the registered links among `paths` (a session's folders), for the RELIE_LINKS env var.

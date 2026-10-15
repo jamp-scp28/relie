@@ -38,8 +38,15 @@ pub async fn discover_mcp() -> Vec<String> {
 }
 
 /// (binary, args). `resume` continues an earlier CLI conversation; `dirs` are linked folders the agent may use;
-/// `grants`: what a claude agent may use (agy runs unrestricted).
-pub fn engine_cmd(engine: &str, prompt: &str, resume: Option<&str>, dirs: &[String], grants: &Grants) -> Option<(String, Vec<String>)> {
+/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: optional override ("acceptEdits" or "bypassPermissions").
+pub fn engine_cmd(
+    engine: &str,
+    prompt: &str,
+    resume: Option<&str>,
+    dirs: &[String],
+    grants: &Grants,
+    permission_mode: Option<&str>,
+) -> Option<(String, Vec<String>)> {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let mut args: Vec<String> = vec!["-p".into(), prompt.into(), "--output-format".into(), "stream-json".into()];
     // Both CLIs take --add-dir. It must come before claude's variadic --allowedTools.
@@ -55,7 +62,12 @@ pub fn engine_cmd(engine: &str, prompt: &str, resume: Option<&str>, dirs: &[Stri
             std::env::var("AGY_PATH").unwrap_or_else(|_| format!(r"{}\agy\bin\agy.exe", env("LOCALAPPDATA")))
         }
         "claude" => {
-            args.extend(["--verbose".into(), "--permission-mode".into(), "acceptEdits".into()]);
+            let perm = permission_mode.unwrap_or("acceptEdits");
+            if perm == "bypassPermissions" {
+                args.extend(["--verbose".into(), "--permission-mode".into(), "bypassPermissions".into(), "--dangerously-skip-permissions".into()]);
+            } else {
+                args.extend(["--verbose".into(), "--permission-mode".into(), "acceptEdits".into()]);
+            }
             if let Some(id) = resume {
                 args.extend(["--resume".into(), id.into()]);
             }
@@ -92,10 +104,10 @@ mod tests {
     #[test]
     fn resume_flags_per_engine() {
         let none = Grants::default();
-        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none).unwrap();
+        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none, None).unwrap();
         assert!(a.windows(2).any(|w| w == ["--conversation", "c1"]));
         let grants = Grants { mcp: vec!["jira".into()], tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()], read: vec!["C:/r/packs".into()] };
-        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants).unwrap();
+        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants, None).unwrap();
         assert!(c.contains(&"mcp__jira".to_string()));
         assert!(c.contains(&"PowerShell(python -I C:/r/packs/documents/tools/pdf_unlock.py:*)".to_string()));
         assert!(c.contains(&"Read(//c/r/packs/**)".to_string()));
@@ -104,6 +116,12 @@ mod tests {
         let tools = c.iter().position(|x| x == "--allowedTools").unwrap();
         assert!(add < tools && c[add + 1] == "C:/repo");
         assert!(c.windows(2).any(|w| w == ["--resume", "s1"]));
-        assert!(engine_cmd("nope", "hi", None, &[], &none).is_none());
+        assert!(c.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+
+        // bypassPermissions passes --dangerously-skip-permissions
+        let (_, bypass) = engine_cmd("claude", "hi", None, &[], &none, Some("bypassPermissions")).unwrap();
+        assert!(bypass.contains(&"--dangerously-skip-permissions".to_string()));
+
+        assert!(engine_cmd("nope", "hi", None, &[], &none, None).is_none());
     }
 }

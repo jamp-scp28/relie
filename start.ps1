@@ -13,11 +13,17 @@ param(
 $root = $PSScriptRoot
 $server = 7777
 
-# First run: your private workspace starts as a copy of the template (it's gitignored).
-if (-not (Test-Path "$root\workspace")) {
-  Copy-Item -Recurse "$root\workspace.example" "$root\workspace"
-  Write-Host 'Created workspace/ from workspace.example/'
+# The workspace, found the way the server finds it: RELIE_WORKSPACE, else the pointer in %APPDATA%\Relie\config.json
+# (Settings writes it), else relie\workspace (a fresh clone). First run: it starts as a copy of the template.
+$pointer = Join-Path $env:APPDATA 'Relie\config.json'
+$ws = if ($env:RELIE_WORKSPACE) { $env:RELIE_WORKSPACE }
+      elseif (Test-Path $pointer) { (Get-Content -Raw $pointer | ConvertFrom-Json).workspace }
+      else { "$root\workspace" }
+if (-not (Test-Path $ws)) {
+  Copy-Item -Recurse "$root\workspace.example" $ws
+  Write-Host "Created the workspace at $ws from workspace.example/"
 }
+Write-Host "Workspace: $ws"
 
 function Listening([int]$port) {
   [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)

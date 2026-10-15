@@ -36,7 +36,7 @@ pub fn watch_mcp(s: AppState) {
 pub fn available_services(s: &AppState) -> Vec<String> {
     let mut v = s.mcp.read().unwrap().clone();
     for b in packs::mentions(s) {
-        if !v.iter().any(|m| *m == b) {
+        if !v.contains(&b) {
             v.push(b);
         }
     }
@@ -62,23 +62,78 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
     Ok(json!({ "session": session, "turns": db::get_turns(&c, id).map_err(e500)? }))
 }
 
+/// GET /projects: names for the p:Name picker (tags already used, library project folders, linked folders) and
+/// `items`, every link / library item filed under a project. Names: only ones a p: tag can carry (no spaces),
+/// case-insensitively unique.
+pub fn projects(s: &AppState) -> Result<Value> {
+    let mut names = {
+        let c = s.db.lock().unwrap();
+        let mut v = db::list_projects(&c).map_err(e500)?;
+        v.extend(db::list_links(&c).map_err(e500)?.iter().filter_map(|l| l["name"].as_str().map(String::from)));
+        v
+    };
+    if let Ok(dir) = std::fs::read_dir(s.ws.join("library")) {
+        names.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "Learn"));
+    }
+    names.retain(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
+    names.sort_by_key(|a| a.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let items = db::list_project_items(&s.db.lock().unwrap()).map_err(e500)?;
+    Ok(json!({ "projects": names, "items": items }))
+}
+
+/// Files a linked folder (kind "link", ref = its name), a library file/folder (kind "library", ref = its path) or
+/// a session (kind "session", ref = its id) under `project`; an empty project takes it out.
+pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
+    let project = project.trim().trim_start_matches("p:");
+    if !project.is_empty() && !project.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
+    }
+    let rf = rf.trim().trim_matches('/');
+    let c = s.db.lock().unwrap();
+    let project_opt = Some(project).filter(|p| !p.is_empty());
+    if kind == "session" {
+        if !db::set_session_project(&c, rf, project_opt).map_err(e500)? {
+            return Err(Error::NotFound(format!("No session \"{rf}\"")));
+        }
+        drop(c);
+        emit_session(s, rf);
+        return Ok(json!({ "kind": kind, "ref": rf, "project": project }));
+    }
+    match kind {
+        "link" if db::get_link(&c, rf).map_err(e500)?.is_some() => {}
+        "library" if crate::domain::paths::inside(&s.ws.join("library"), rf).map_err(Error::Bad)?.exists() => {}
+        "link" | "library" => return Err(Error::NotFound(format!("No {kind} \"{rf}\""))),
+        _ => return Err(Error::Bad("kind must be link, library or session".into())),
+    }
+    db::tag_project_item(&c, kind, rf, project_opt).map_err(e500)?;
+    drop(c);
+    emit(s, json!({ "type": "projects" }));
+    Ok(json!({ "kind": kind, "ref": rf, "project": project }))
+}
+
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
-pub async fn create(s: &AppState, prompt: String, engine: Option<String>) -> Result<Value> {
+pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explicit_proj: Option<String>) -> Result<Value> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let engine = engine.unwrap_or_else(|| s.settings.read().unwrap().engine.clone());
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
-    if cli::engine_cmd(&engine, "", None, &[], &cli::Grants::default()).is_none() {
+    if cli::engine_cmd(&engine, "", None, &[], &cli::Grants::default(), None).is_none() {
         return Err(Error::Bad(format!("Unknown engine \"{engine}\"")));
     }
+    let (parsed_proj, clean_prompt) = crate::domain::agents::extract_project(&prompt);
+    let project = explicit_proj.filter(|p| !p.trim().is_empty()).or(parsed_proj);
+    let run_prompt = if !clean_prompt.trim().is_empty() { clean_prompt } else { prompt.clone() };
+
     let now = chrono::Utc::now();
     let id = format!("sess-{}-{}", now.timestamp_millis(), SEQ.fetch_add(1, Ordering::Relaxed) % 1000);
-    let title: String = prompt.trim().chars().take(120).collect();
-    db::create_session(&s.db.lock().unwrap(), &id, &title, &engine, &now.to_rfc3339()).map_err(e500)?;
-    start_turn(s, &id, prompt).await?;
+    let title: String = run_prompt.trim().chars().take(120).collect();
+    db::create_session(&s.db.lock().unwrap(), &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
+    start_turn(s, &id, run_prompt).await?;
     get(s, &id)
 }
+
 
 /// More orders for an existing session (also reopens a closed one).
 pub async fn send(s: &AppState, id: &str, prompt: String) -> Result<Value> {
@@ -132,12 +187,25 @@ async fn refresh_mcp_for(s: &AppState, names: &[String]) {
 async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
     let names = mentions(&prompt);
     refresh_mcp_for(s, &names).await;
-    let (meta, linked) = {
+    let (meta, mut linked) = {
         let c = s.db.lock().unwrap();
         let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
         (meta, db::links_named(&c, &names).map_err(e500)?)
     };
-    let db::SessionMeta { engine, cli_id, mut dirs, mcp: mut services } = meta;
+    let db::SessionMeta { engine, cli_id, project, mut dirs, mcp: mut services, permission_mode } = meta;
+    // A project's linked folders come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
+    let mut proj_files = Vec::new();
+    if let Some(ref p) = project {
+        let c = s.db.lock().unwrap();
+        let (links, files): (Vec<_>, Vec<_>) = db::project_items_of(&c, p).map_err(e500)?.into_iter().partition(|(k, _)| k == "link");
+        let names: Vec<String> = links.into_iter().map(|(_, n)| n).collect();
+        for l in db::links_named(&c, &names).map_err(e500)? {
+            if !dirs.contains(&l.1) && !linked.contains(&l) {
+                linked.push(l);
+            }
+        }
+        proj_files = files.into_iter().map(|(_, f)| format!("library/{f}")).collect();
+    }
     // @mentioned folders and services join this session for good (follow-ups keep access); nothing else is allowed.
     for (_, path) in &linked {
         if !dirs.contains(path) {
@@ -157,6 +225,18 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         let list: Vec<String> = new_services.iter().map(|m| format!("@{}", service_alias(m))).collect();
         note += &format!("\n\nConnected services you may use for this task: {}.", list.join(", "));
     }
+    if let Some(ref proj) = project {
+        note += &format!("\n\nProject context: This task is assigned to project \"{proj}\".");
+        if s.ws.join("library").join(proj).is_dir() {
+            note += &format!(" You can consult its project documentation at library/{proj}/README.md.");
+        }
+        if !proj_files.is_empty() {
+            // ponytail: the first 50; a project with more should get a library folder + wiki instead
+            let more = if proj_files.len() > 50 { format!(" (and {} more)", proj_files.len() - 50) } else { String::new() };
+            note += &format!(" Files and folders filed under it: {}{more}.", proj_files[..proj_files.len().min(50)].join(", "));
+        }
+    }
+
     // First turn gets the workspace briefing; follow-ups resume the CLI conversation, which already has it.
     let packs = crate::infra::packs::scan(&s.ws);
     let full = if cli_id.is_some() {
@@ -166,8 +246,17 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
     };
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = packs::allowed_tools(&packs, &services);
-    let (bin, args) = cli::engine_cmd(&engine, &full, cli_id.as_deref(), &dirs, &cli::Grants { mcp, tools, read: packs::read_dirs(&packs) })
-        .ok_or_else(|| Error::Bad("Unknown engine".into()))?;
+    let default_perm = s.settings.read().unwrap().permission_mode.clone();
+    let perm = permission_mode.as_deref().unwrap_or(&default_perm);
+    let (bin, args) = cli::engine_cmd(
+        &engine,
+        &full,
+        cli_id.as_deref(),
+        &dirs,
+        &cli::Grants { mcp, tools, read: packs::read_dirs(&packs) },
+        Some(perm),
+    )
+    .ok_or_else(|| Error::Bad("Unknown engine".into()))?;
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
@@ -264,4 +353,74 @@ async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String
     result.map(|r| r.trim().to_string()).ok_or_else(|| "Agent finished without a result".into())
 }
 
-// ---------- handlers ----------
+// ---------- permissions management ----------
+
+/// Returns the current permissions granted to session `id`, plus all available links and services.
+pub fn get_permissions(s: &AppState, id: &str) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
+    let available_links = db::list_links(&c).map_err(e500)?;
+    let available_services: Vec<_> = available_services(s)
+        .into_iter()
+        .map(|srv| json!({ "server": srv, "alias": crate::domain::agents::service_alias(&srv) }))
+        .collect();
+    let default_mode = s.settings.read().unwrap().permission_mode.clone();
+    Ok(json!({
+        "sessionId": id,
+        "engine": meta.engine,
+        "dirs": meta.dirs,
+        "mcp": meta.mcp,
+        "permissionMode": meta.permission_mode,
+        "defaultPermissionMode": default_mode,
+        "availableLinks": available_links,
+        "availableServices": available_services,
+    }))
+}
+
+/// Updates the session's permissions (linked folders, MCP servers, and/or permission mode).
+/// If `resume_prompt` is provided and the agent is not currently running, it triggers a resume turn to unblock it.
+pub async fn update_permissions(
+    s: &AppState,
+    id: &str,
+    dirs: Option<Vec<String>>,
+    mcp: Option<Vec<String>>,
+    permission_mode: Option<Option<String>>,
+    resume_prompt: Option<String>,
+) -> Result<Value> {
+    if let Some(Some(m)) = &permission_mode {
+        if !matches!(m.as_str(), "acceptEdits" | "bypassPermissions") {
+            return Err(Error::Bad("Permission mode must be acceptEdits or bypassPermissions".into()));
+        }
+    }
+    // Folders become --add-dir: whole, existing folders only. Services: only ones Relie knows (MCP or pack mentions).
+    if let Some(bad) = dirs.iter().flatten().find(|d| !std::path::Path::new(d.as_str()).is_absolute() || !std::path::Path::new(d.as_str()).is_dir()) {
+        return Err(Error::Bad(format!("Not an existing folder (full path needed): {bad}")));
+    }
+    if let Some(m) = &mcp {
+        let known = available_services(s);
+        if let Some(bad) = m.iter().find(|x| !known.contains(x)) {
+            return Err(Error::Bad(format!("Unknown service: {bad}")));
+        }
+    }
+    {
+        let c = s.db.lock().unwrap();
+        let _ = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
+        if let Some(ref d) = dirs {
+            db::set_dirs(&c, id, d).map_err(e500)?;
+        }
+        if let Some(ref m) = mcp {
+            db::set_mcp(&c, id, m).map_err(e500)?;
+        }
+        if let Some(ref pm) = permission_mode {
+            db::set_permission_mode(&c, id, pm.as_deref()).map_err(e500)?;
+        }
+    }
+    emit_session(s, id);
+    if let Some(prompt) = resume_prompt {
+        let is_running = s.procs.lock().unwrap().contains_key(id);
+        if !is_running && !prompt.trim().is_empty() {
+            start_turn(s, id, prompt).await?;
+        }
+    }
+    get_permissions(s, id)
+}

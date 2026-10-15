@@ -132,7 +132,7 @@ pub async fn transcribe_voice(bytes: Vec<u8>) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let audio: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let audio: Vec<f32> = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     tokio::task::spawn_blocking(move || crate::infra::whisper::transcribe(audio, None)).await.map_err(|e| e.to_string())?
 }
 

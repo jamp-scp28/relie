@@ -5,8 +5,9 @@ import { X } from 'lucide-react';
 import type { Session, SessionActions } from '../canvas/CanvasDashboard';
 
 import SessionPanel from './panels/SessionPanel';
-import SkillsPanel from './panels/SkillsPanel';
+import PacksPanel from './panels/PacksPanel';
 import LibraryPanel from './panels/LibraryPanel';
+
 import HistoryPanel from './panels/HistoryPanel';
 import LinksPanel from './panels/LinksPanel';
 import LaunchpadPanel from './panels/LaunchpadPanel';
@@ -14,8 +15,10 @@ import LearnPanel from './panels/LearnPanel';
 import SettingsPanel from './panels/SettingsPanel';
 
 interface DetailDrawerProps {
-  selectedNode: any | null;
+  selectedNode: { id: string; type?: string; data?: { label?: string; rev?: unknown } } | null;
   sessionId: string | null;
+
+
   liveSession?: Session;
   logs: string[];
   actions: SessionActions;
@@ -43,7 +46,7 @@ export default function DetailDrawer({ selectedNode, sessionId, liveSession, log
         <SessionPanel key={sessionId} id={sessionId} live={liveSession} logs={logs} actions={actions} />
       ) : (
         <div className="flex-1 overflow-y-auto p-5">
-          {id === 'skills' && <SkillsPanel skills={data.skills ?? []} onRun={actions.create} />}
+          {id === 'packs' && <PacksPanel version={data.rev} onAsk={ask} />}
           {id === 'library' && <LibraryPanel version={data.rev} onTidy={actions.create} onAsk={ask} />}
           {id === 'links' && <LinksPanel version={data.rev} onAsk={ask} />}
           {id === 'launchpad' && <LaunchpadPanel version={data.rev} onPrompt={actions.create} />}

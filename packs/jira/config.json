@@ -1,0 +1,30 @@
+{
+  "secret": "jira.json",
+  "title": "Jira Cloud Credentials",
+  "description": "Connect to your Jira Cloud workspace using your email and an Atlassian API token.",
+  "fields": [
+    {
+      "name": "domain",
+      "label": "Jira Domain",
+      "placeholder": "your-company.atlassian.net",
+      "type": "text",
+      "required": true
+    },
+    {
+      "name": "email",
+      "label": "Atlassian Email",
+      "placeholder": "you@company.com",
+      "type": "email",
+      "required": true
+    },
+    {
+      "name": "token",
+      "label": "Atlassian API Token",
+      "placeholder": "Paste your API token here",
+      "type": "password",
+      "required": true,
+      "help": "Generate an API token in your Atlassian account settings.",
+      "helpUrl": "https://id.atlassian.com/manage-profile/security/api-tokens"
+    }
+  ]
+}

@@ -17,6 +17,8 @@ pub struct Settings {
     /// Agents: "claude" or "agy", and how long one turn may run.
     pub engine: String,
     pub agent_timeout_min: i64,
+    /// Permission mode for claude agents: "acceptEdits" (default) or "bypassPermissions"
+    pub permission_mode: String,
     /// Speech-to-text language: "auto", "es", "en", ...
     pub voice_lang: String,
 }
@@ -33,6 +35,7 @@ impl Default for Settings {
             session_cards: 8,
             engine: "claude".into(),
             agent_timeout_min: 10,
+            permission_mode: "acceptEdits".into(),
             voice_lang: "auto".into(),
         }
     }
@@ -51,6 +54,9 @@ impl Settings {
         range("Agent timeout minutes", self.agent_timeout_min, 1, 240)?;
         if !matches!(self.engine.as_str(), "claude" | "agy") {
             return Err("Engine must be claude or agy".into());
+        }
+        if !matches!(self.permission_mode.as_str(), "acceptEdits" | "bypassPermissions") {
+            return Err("Permission mode must be acceptEdits or bypassPermissions".into());
         }
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());
@@ -83,14 +89,15 @@ mod tests {
     fn defaults_patches_and_limits() {
         let d = Settings::default();
         assert!(d.validate().is_ok());
-        let s = d.merged(&json!({ "workMin": 25, "voiceLang": "es" })).unwrap();
-        assert_eq!((s.work_min, s.voice_lang.as_str(), s.pause_min), (25, "es", 7));
+        let s = d.merged(&json!({ "workMin": 25, "voiceLang": "es", "permissionMode": "bypassPermissions" })).unwrap();
+        assert_eq!((s.work_min, s.voice_lang.as_str(), s.permission_mode.as_str()), (25, "es", "bypassPermissions"));
+        assert!(d.merged(&json!({ "permissionMode": "invalidMode" })).is_err());
         assert!(d.merged(&json!({ "workMin": 1 })).is_err());
         assert!(d.merged(&json!({ "nope": 1 })).is_err());
         assert!(d.merged(&json!({ "engine": "gpt" })).is_err());
         assert!(d.merged(&json!({ "workMin": "lots" })).is_err());
         // an old file with fewer fields still loads, with defaults for the rest
         let old: Settings = serde_json::from_value(json!({ "workMin": 30 })).unwrap();
-        assert_eq!((old.work_min, old.new_per_day), (30, 5));
+        assert_eq!((old.work_min, old.new_per_day, old.permission_mode.as_str()), (30, 5, "acceptEdits"));
     }
 }

@@ -10,23 +10,26 @@ export type Session = {
   title: string;
   engine: 'claude' | 'agy';
   status: 'running' | 'idle' | 'error' | 'closed';
+  project?: string | null;
   last: string | null;
+  permissionMode?: 'acceptEdits' | 'bypassPermissions' | null;
   createdAt: string;
   updatedAt: string;
 };
 
 // claude wears apricot, agy wears light blue.
-const SHIRT = { claude: '#e8912d', agy: '#5e9fd0' };
-const SCREEN = { claude: '#fdf0dc', agy: '#e6f2fb' };
+
+export const SHIRT = { claude: '#e8912d', agy: '#5e9fd0' };
+export const SCREEN = { claude: '#fdf0dc', agy: '#e6f2fb' };
 
 const ICON: Record<ActivityKind, LucideIcon> = {
   think: MessageSquare, read: FileText, write: PenLine, search: Search, web: Globe,
   shell: Terminal, service: Plug, git: GitBranch, music: Music,
 };
 
-type SceneState = 'working' | 'done' | 'error';
+export type SceneState = 'working' | 'done' | 'error';
 
-const BULB: Record<SceneState, string> = { working: '#e8912d', done: '#10b981', error: '#dc2626' };
+export const BULB: Record<SceneState, string> = { working: '#e8912d', done: '#10b981', error: '#dc2626' };
 
 // The little scene: a robot at a desk with a monitor and a coffee. Pure SVG + CSS animations (globals.css).
 function Scene({ id, engine, state }: { id: string; engine: Session['engine']; state: SceneState }) {
@@ -123,16 +126,34 @@ const BUBBLE: Record<SceneState, string> = {
   done: 'bg-[#e3f1e8] border-[#b9dcc6] text-emerald-700',
 };
 
-// One agent at its desk. Lives inside the Office node.
-export default function DeskNode({ data, selected }: { data: { session: Session; log?: string; close?: (id: string) => void }; selected?: boolean }) {
-  const { session, log, close } = data;
+// What an agent is up to: its scene state, the icon and the line for its speech bubble.
+export function deskStatus(session: Session, log?: string) {
   const state: SceneState = session.status === 'running' ? 'working' : session.status === 'error' ? 'error' : 'done';
   const act = activity(log);
   const Icon = state === 'working' ? ICON[act.kind] : state === 'error' ? AlertTriangle : Coffee;
   const text = state === 'working' ? act.text : state === 'error' ? session.last || 'Something went wrong' : session.last || 'Done · waiting for orders';
+  return { state, Icon, text };
+}
+
+// One agent at its desk, inside its cubicle in the Office.
+export function DeskView({
+  session,
+  log,
+  selected,
+  onSelect,
+  close,
+}: {
+  session: Session;
+  log?: string;
+  selected?: boolean;
+  onSelect?: () => void;
+  close?: (id: string) => void;
+}) {
+  const { state, Icon, text } = deskStatus(session, log);
 
   return (
     <div
+      onClick={onSelect}
       className={`animate-deskIn w-[236px] h-[132px] rounded-xl bg-card border cursor-pointer transition flex flex-col overflow-hidden shadow-[0_4px_14px_-8px_rgba(58,50,39,0.35)] ${
         selected ? 'border-azure ring-2 ring-azure-soft' : state === 'working' ? 'border-apricot-line' : state === 'error' ? 'border-red-200' : 'border-line hover:border-azure-line'
       }`}
@@ -157,6 +178,16 @@ export default function DeskNode({ data, selected }: { data: { session: Session;
         >
           {session.engine}
         </span>
+        {session.project && (
+          <span className="text-[9px] font-mono px-1 rounded bg-azure-soft text-azure border border-azure-line max-w-[65px] truncate" title={`Project: ${session.project}`}>
+            {session.project}
+          </span>
+        )}
+        {session.permissionMode === 'bypassPermissions' && (
+          <span className="text-[9px] font-mono px-1 rounded bg-amber-100 text-amber-800 border border-amber-300" title="Bypass permissions active">
+            bypass
+          </span>
+        )}
         <p className="text-[11px] font-semibold text-ink truncate flex-1">{session.title}</p>
         {/* hold 1.5 s: stops it if working and moves it to History */}
         {close && <HoldButton label="Close this agent" ms={1500} onConfirm={() => close(session.id)} />}
@@ -164,3 +195,4 @@ export default function DeskNode({ data, selected }: { data: { session: Session;
     </div>
   );
 }
+

@@ -5,6 +5,7 @@ import { X, Sparkles, Loader2, FileText, Folder, FolderOpen, CornerDownLeft, Che
 import { addToOmnibar } from '../bars/Omnibar';
 import FileViewer from '../viewer/FileViewer';
 import { postJson } from './shared';
+import { ProjectTag } from './ProjectTag';
 
 // Document trees (the Library and linked folders): folders, rows, quick asks, the viewer.
 export type Doc = { path: string; name: string; category: string; pages?: number | null; size: number; summary?: string | null };
@@ -52,6 +53,8 @@ export type DocOps = {
   // Library only: files dropped on a folder are uploaded into it; Open shows the folder in Explorer
   onDropFiles?: (dir: string, files: FileList) => void;
   onReveal?: (dir: string) => void;
+  // Library only: file a file or folder under a project (tags: path → project)
+  project?: { projects: string[]; tags: Record<string, string>; onSet: (path: string, project: string) => void };
 };
 
 export const libraryOps = {
@@ -87,6 +90,7 @@ export function TreeView({ tree, ops, depth = 0, base = '' }: { tree: Tree; ops:
               <Folder className="w-3.5 h-3.5 text-azure" />
               <span>{name}</span>
               <span className="text-faint font-mono">{countDocs(sub)}</span>
+              {ops.project && <ProjectTag value={ops.project.tags[dir]} projects={ops.project.projects} onSet={(p) => ops.project?.onSet(dir, p)} />}
               {missing > 0 && (
                 <span className="text-[9px] font-semibold px-1 rounded bg-apricot-soft text-apricot border border-apricot-line" title={ops.gaps?.[name]?.join('\n')}>
                   {missing} not indexed
@@ -270,6 +274,7 @@ export function DocRow({ d, ops }: { d: Doc; ops: DocOps }) {
           ×{copies}
         </span>
       )}
+      {ops.project && <ProjectTag value={ops.project.tags[d.path]} projects={ops.project.projects} onSet={(p) => ops.project?.onSet(d.path, p)} />}
       {d.pages && <span className="ml-auto text-faint font-mono shrink-0">{d.pages}p</span>}
       <span className={`flex gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition ${d.pages ? '' : 'ml-auto'}`}>
         <button

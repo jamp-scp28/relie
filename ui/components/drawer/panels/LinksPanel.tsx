@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { Sparkles, Loader2, Link2 } from 'lucide-react';
 import { useApi, input, postJson } from '../shared';
 import { buildTree, TreeView, type Doc, type DocOps } from '../docs';
+import { ProjectTag, useProjects, tagItem } from '../ProjectTag';
 
 type Link = { name: string; path: string; createdAt: string };
 
@@ -13,6 +14,9 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
   const [path, setPath] = useState('');
   const [error, setError] = useState<string | null>(null);
   const { links } = useApi<{ links: Link[] }>('/api/links', version, { links: [] });
+  const { projects, tags } = useProjects(version);
+  // grouped by project (unfiled last), so a project's folders sit together
+  const sorted = [...links].sort((a, b) => (tags.link[a.name] ?? '￿').localeCompare(tags.link[b.name] ?? '￿') || a.name.localeCompare(b.name));
   const { services } = useApi<{ services: { server: string; alias: string }[] }>('/api/services', version, { services: [] });
 
   const call = (p: Promise<Response>) => {
@@ -49,15 +53,22 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
       </form>
       {error && <p className="text-[11px] text-red-700">{error}</p>}
       <ul className="space-y-2">
-        {links.map((l) => (
+        {sorted.map((l, i) => (
+          <React.Fragment key={l.name}>
+          {tags.link[l.name] !== tags.link[sorted[i - 1]?.name] && (
+            <li className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted">{tags.link[l.name] ?? 'No project'}</li>
+          )}
           <LinkedFolderItem
-            key={l.name}
             link={l}
+            project={tags.link[l.name]}
+            projects={projects}
+            onTag={(p) => tagItem('link', l.name, p).catch((e) => setError(e.message))}
             version={version}
             onAsk={onAsk}
             onUnlink={() => call(fetch(`/api/links/${encodeURIComponent(l.name)}`, { method: 'DELETE' }))}
             onError={setError}
           />
+          </React.Fragment>
         ))}
         {links.length === 0 && <p className="text-xs text-faint">No linked folders yet.</p>}
       </ul>
@@ -93,12 +104,18 @@ type LinkFiles = { files: Doc[]; truncated: boolean };
 // rename / move / trash, all kept inside that folder by the server.
 function LinkedFolderItem({
   link,
+  project,
+  projects,
+  onTag,
   version,
   onAsk,
   onUnlink,
   onError,
 }: {
   link: Link;
+  project?: string;
+  projects: string[];
+  onTag: (project: string) => void;
   version: unknown;
   onAsk: (prompt: string) => Promise<unknown>;
   onUnlink: () => void;
@@ -141,7 +158,7 @@ function LinkedFolderItem({
   return (
     <li className="bg-card border border-line rounded-xl">
       <details onToggle={(e) => setOpen(e.currentTarget.open)}>
-        <summary className="cursor-pointer list-none flex items-center gap-2 p-3 hover:bg-azure-soft/40 rounded-xl">
+        <summary className="group cursor-pointer list-none flex items-center gap-2 p-3 hover:bg-azure-soft/40 rounded-xl">
           <Link2 className="w-3.5 h-3.5 text-azure shrink-0" />
           <div className="min-w-0 flex-1">
             <p className="text-xs font-mono text-azure">@{link.name}</p>
@@ -149,6 +166,7 @@ function LinkedFolderItem({
               {link.path}
             </p>
           </div>
+          <ProjectTag value={project} projects={projects} onSet={onTag} />
           <button
             onClick={(e) => {
               e.preventDefault();

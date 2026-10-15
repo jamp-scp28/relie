@@ -4,6 +4,7 @@ mod agents;
 mod guard;
 mod integrations;
 mod library;
+mod packs;
 mod planning;
 mod settings;
 mod telegram_setup;
@@ -68,8 +69,19 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/messages", post(agents::send))
         .route("/sessions/{id}/stop", post(agents::stop))
         .route("/sessions/{id}/close", post(agents::close))
+        .route("/sessions/{id}/permissions", get(agents::get_permissions).post(agents::update_permissions))
         .route("/skills", get(agents::skills))
         .route("/services", get(agents::services))
+        .route("/projects", get(agents::projects))
+        .route("/projects/tag", post(agents::tag_project))
+
+        // packs hub
+        .route("/packs", get(packs::list))
+        .route("/packs/inspect", post(packs::inspect))
+        .route("/packs/install", post(packs::install))
+        .route("/packs/{name}", axum::routing::patch(packs::toggle).delete(packs::delete_pack))
+        .route("/packs/{name}/config", get(packs::get_config).post(packs::save_config).delete(packs::delete_config))
+
         // library and linked folders
         .route("/library", get(library::documents))
         .route("/search", get(library::search))

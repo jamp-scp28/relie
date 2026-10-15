@@ -15,6 +15,7 @@ export type Settings = {
   sessionCards: number;
   engine: 'claude' | 'agy';
   agentTimeoutMin: number;
+  permissionMode: 'acceptEdits' | 'bypassPermissions';
   voiceLang: string;
 };
 type SettingsInfo = { settings: Settings; firstRun: boolean; workspace: string; nextWorkspace: string | null };
@@ -99,13 +100,33 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 </label>
               ))}
               {g === 'Agents' && (
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-                  Default engine
-                  <select value={draft.engine} onChange={(e) => setDraft({ ...draft, engine: e.target.value as Settings['engine'] })} className="bg-paper border border-line rounded px-1 text-xs text-ink">
-                    <option value="claude">claude</option>
-                    <option value="agy">agy</option>
-                  </select>
-                </label>
+                <>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+                    Default engine
+                    <select value={draft.engine} onChange={(e) => setDraft({ ...draft, engine: e.target.value as Settings['engine'] })} className="bg-paper border border-line rounded px-1 text-xs text-ink">
+                      <option value="claude">claude</option>
+                      <option value="agy">agy</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+                    <div>
+                      <p className="font-medium text-ink">Permission mode (Claude)</p>
+                      <p className="text-[10px] text-muted font-normal">
+                        {draft.permissionMode === 'bypassPermissions'
+                          ? 'Unrestricted (--dangerously-skip-permissions) · Never stalls on external tool prompts'
+                          : 'Safe (acceptEdits) · Edits in workspace & linked folders; prompts/blocks others'}
+                      </p>
+                    </div>
+                    <select
+                      value={draft.permissionMode || 'acceptEdits'}
+                      onChange={(e) => setDraft({ ...draft, permissionMode: e.target.value as Settings['permissionMode'] })}
+                      className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink shrink-0"
+                    >
+                      <option value="acceptEdits">Safe (acceptEdits)</option>
+                      <option value="bypassPermissions">Unrestricted (Bypass)</option>
+                    </select>
+                  </label>
+                </>
               )}
             </div>
           </div>

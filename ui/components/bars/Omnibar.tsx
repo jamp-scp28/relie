@@ -1,12 +1,15 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Sparkles, CornerDownLeft, Loader2, Mic } from 'lucide-react';
+import { Sparkles, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { parseReminder } from '@/lib/remind';
 import { askNotifyPermission } from '@/lib/notify';
 import { startRecording, transcribe } from '@/lib/voice';
+import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
+
+const getJson = (url: string) => fetch(url).then((r) => r.json()).catch(() => ({}));
 
 type Voice = 'idle' | 'recording' | 'transcribing';
 
@@ -21,19 +24,66 @@ export function addToOmnibar(text: string) {
   window.dispatchEvent(new CustomEvent('relie:omnibar-add', { detail: text }));
 }
 
+const TAG = /(?:^|\s)(?:p|project):([\p{L}\p{N}_-]+)(?=\s|$)/iu;
+
+export function focusOmnibar() {
+  window.dispatchEvent(new CustomEvent('relie:omnibar-focus'));
+}
+
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
 export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps) {
   const [query, setQuery] = useState('');
+  const [projects, setProjects] = useState<string[]>([]);
+  const [showProjectPicker, setShowProjectPicker] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  // What @ and / can complete to; reloaded each time the bar gets focus (all local, cheap).
+  const [sources, setSources] = useState<Omit<Sources, 'projects'>>({ links: [], services: [], files: [], linkFiles: {}, commands: [] });
+  const [pick, setPick] = useState(0);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const loadSources = () =>
+    Promise.all(['/api/links', '/api/services', '/api/library', '/api/shortcuts', '/api/skills'].map(getJson)).then(([l, sv, lib, sc, sk]) =>
+      setSources({
+        links: (l.links ?? []).map((x: { name: string }) => x.name),
+        services: (sv.services ?? []).map((x: { alias: string }) => x.alias),
+        files: (lib.documents ?? []).map((d: { path: string }) => d.path),
+        linkFiles: {},
+        commands: [
+          { label: '/remind', hint: 'reminder, no agent', insert: '/remind' },
+          ...(sc.shortcuts ?? [])
+            .filter((x: { kind: string }) => x.kind === 'prompt')
+            .map((x: { label: string; value: string }) => ({ label: `/${x.label}`, hint: 'launchpad', insert: x.value })),
+          ...(sk.skills ?? []).map((x: { name: string; pack: string }) => ({ label: `/${x.name}`, hint: `skill · ${x.pack}`, insert: `Use the ${x.name} skill:` })),
+        ],
+      })
+    );
+
+  // Fetched on mount and again when the picker opens, so tags used since then show up.
+  const loadProjects = () =>
+    fetch('/api/projects')
+      .then((r) => r.json())
+      .then((data) => {
+        if (Array.isArray(data.projects)) setProjects(data.projects);
+      })
+      .catch(() => {});
+  useEffect(() => {
+    loadProjects();
+  }, []);
+
   useEffect(() => {
     const add = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
       setQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
       inputRef.current?.focus();
     };
+    const focus = () => inputRef.current?.focus();
     window.addEventListener('relie:omnibar-add', add);
-    return () => window.removeEventListener('relie:omnibar-add', add);
+    window.addEventListener('relie:omnibar-focus', focus);
+    return () => {
+      window.removeEventListener('relie:omnibar-add', add);
+      window.removeEventListener('relie:omnibar-focus', focus);
+    };
   }, []);
+
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -115,24 +165,73 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
     setTimeout(() => setNote(null), 4000);
   };
 
+  // Same rule as the server's extract_project: the first whole word p:Name / project:Name.
+  const detectedProject = query.match(TAG)?.[1];
+  const sug = suggest(query, { ...sources, projects });
+  const items = dismissed === query ? [] : sug.items;
+  useEffect(() => {
+    // @link/… : that folder's files load the first time they're asked for
+    const link = sug.need;
+    if (!link) return;
+    getJson(`/api/links/${encodeURIComponent(link)}/files`).then((d) =>
+      setSources((s) => ({ ...s, linkFiles: { ...s.linkFiles, [link]: (d.files ?? []).map((f: { path: string }) => f.path) } }))
+    );
+  }, [sug.need]);
+
+  const choose = (i: number) => {
+    const it = items[i];
+    if (!it) return;
+    setQuery(applySuggestion(query, sug.start, it));
+    setPick(0);
+    inputRef.current?.focus();
+  };
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!items.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setPick((p) => (p + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      choose(pick);
+    } else if (e.key === 'Escape') {
+      setDismissed(query);
+    }
+  };
+
+  const removeDetectedProject = () => {
+    setQuery(query.replace(TAG, '').trim() + (query.endsWith(' ') ? ' ' : ''));
+    inputRef.current?.focus();
+  };
+
+  const pickProject = (proj: string) => {
+    setShowProjectPicker(false);
+    if (detectedProject) {
+      setQuery(query.replace(TAG, ` p:${proj}`).trim() + ' ');
+    } else {
+      setQuery(`p:${proj} ${query.trim()}`.trim() + ' ');
+    }
+    inputRef.current?.focus();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim() || sending) return;
     setSending(true);
     setError(null);
+    setShowProjectPicker(false);
     try {
       const text = query.trim();
       await (/^\/(remind|recordar)\b/i.test(text) ? remind(text) : onRun(text));
       setQuery('');
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError((err as Error).message);
     } finally {
       setSending(false);
     }
   };
 
   return (
-    <div className="w-full mx-auto flex flex-col gap-1">
+    <div className="w-full mx-auto flex flex-col gap-1.5">
       <form onSubmit={handleSubmit} className="relative w-full">
         <div className="relative flex items-center">
           <div className="absolute left-3.5">
@@ -142,16 +241,76 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setPick(0);
+            }}
+            onFocus={() => {
+              loadSources();
+              loadProjects();
+            }}
+            onKeyDown={onKeyDown}
             placeholder={
               voice === 'recording' ? 'Listening… release Right Ctrl to stop'
               : voice === 'transcribing' ? 'Transcribing…'
-              : 'Give Relie a task…  (hold Right Ctrl to speak · @name for folders/services · /remind …)'
+              : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
             }
             title="Each task gets its own agent in the Office"
-            className="w-full bg-card/80 text-ink placeholder-faint text-sm pl-10 pr-40 py-2 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
+            className="w-full bg-card/80 text-ink placeholder-faint text-sm pl-10 pr-52 py-2 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
           />
           <div className="absolute right-1.5 flex items-center gap-1">
+            {detectedProject && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
+                <Folder className="w-3 h-3" />
+                <span>{detectedProject}</span>
+                <button
+                  type="button"
+                  onClick={removeDetectedProject}
+                  className="hover:text-red-600 transition"
+                  title="Remove project tag"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            )}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!showProjectPicker) loadProjects();
+                  setShowProjectPicker(!showProjectPicker);
+                }}
+                title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to project cubicle'}
+                className={`w-7 h-7 rounded-full border transition flex items-center justify-center ${
+                  detectedProject
+                    ? 'bg-azure-soft text-azure border-azure-line'
+                    : 'text-muted hover:bg-sun/40 border-transparent hover:border-line'
+                }`}
+              >
+                <Folder className="w-3.5 h-3.5" />
+              </button>
+              {showProjectPicker && (
+                <div className="absolute right-0 bottom-full mb-2 w-48 max-h-48 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
+                  <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
+                    Project Cubicles
+                  </p>
+                  {projects.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => pickProject(p)}
+                      className="w-full text-left px-2 py-1 rounded-lg text-[11px] font-mono hover:bg-paper hover:text-azure flex items-center gap-1.5 transition"
+                    >
+                      <Folder className="w-3 h-3 text-azure shrink-0" />
+                      <span className="truncate">{p}</span>
+                    </button>
+                  ))}
+                  {projects.length === 0 && (
+                    <p className="px-2 py-1 text-[11px] text-faint">No projects yet. Type p:Name in prompt.</p>
+                  )}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onPointerDown={(e) => {
@@ -192,6 +351,32 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
           </div>
         </div>
       </form>
+
+      {/* Completions for the word being typed: p:Project, @mention / file, /command. Tab or Enter picks. */}
+      {items.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 py-1 bg-card/95 border border-line rounded-xl shadow-lg backdrop-blur-md animate-fadeIn text-xs">
+          {items.map((it, i) => {
+            const Icon = it.hint === 'project' ? Folder : it.label.startsWith('/') ? Slash : it.label.startsWith('@') ? AtSign : FileText;
+            return (
+              <button
+                key={it.label + it.hint}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()} // keep the input focused
+                onClick={() => choose(i)}
+                title={it.insert}
+                className={`flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md border transition max-w-[22rem] ${
+                  i === pick ? 'border-azure bg-azure-soft text-azure' : 'bg-paper border-line hover:border-azure hover:text-azure'
+                }`}
+              >
+                <Icon className="w-2.5 h-2.5 text-azure shrink-0" />
+                <span className="truncate">{it.label}</span>
+                <span className="text-[9px] text-faint shrink-0">{it.hint}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {error && <p className="px-4 text-[11px] text-red-700">{error}</p>}
       {note && <p className="px-4 text-[11px] text-emerald-700">{note}</p>}
     </div>

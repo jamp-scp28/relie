@@ -16,9 +16,15 @@ export default function HistoryPanel({ version, onOpen }: { version: unknown; on
           <li key={s.id}>
             <button onClick={() => onOpen(s.id)} className="w-full text-left p-3 bg-card border border-line hover:border-azure-line rounded-xl">
               <p className="text-xs text-ink line-clamp-2">{s.title}</p>
-              <p className="text-[10px] text-faint font-mono mt-1">
-                {s.engine} · {new Date(s.updatedAt).toLocaleString()}
+              <p className="text-[10px] text-faint font-mono mt-1 flex items-center gap-1.5 flex-wrap">
+                {s.project && (
+                  <span className="text-[9px] px-1 rounded bg-azure-soft text-azure border border-azure-line">
+                    {s.project}
+                  </span>
+                )}
+                <span>{s.engine} · {new Date(s.updatedAt).toLocaleString()}</span>
               </p>
+
             </button>
           </li>
         ))}

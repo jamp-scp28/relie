@@ -32,7 +32,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          -- A session is one agent conversation (cli_id = claude session / agy conversation id, for resuming).
          CREATE TABLE IF NOT EXISTS sessions (
            id TEXT PRIMARY KEY, title TEXT NOT NULL, engine TEXT NOT NULL, status TEXT NOT NULL,
-           cli_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+           cli_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, project TEXT);
          CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at);
          CREATE TABLE IF NOT EXISTS turns (
            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -49,6 +49,10 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            created_at TEXT NOT NULL);
          -- Outside folders (repos...) agents can be given access to by mentioning @name.
          CREATE TABLE IF NOT EXISTS links (name TEXT PRIMARY KEY, path TEXT NOT NULL, created_at TEXT NOT NULL);
+         -- What's filed under a project besides its agents: kind 'link' (ref = link name) or 'library' (ref = a
+         -- file or folder path inside library/). One project per item.
+         CREATE TABLE IF NOT EXISTS project_items (
+           kind TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (kind, ref));
          -- Work clock (clock.rs): alternating 'work' / 'pause' blocks while clocked in; the open one has ended_at NULL.
          -- Times are unix seconds. base_min = the shift's work length (carried to each new block; planned_min grows on +10).
          -- outcome: done | skipped | missed | out. prompted_at: when the pause prompt went out for a work block.
@@ -74,7 +78,10 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     // Columns that arrived after their table did.
     add_column(&c, "sessions", "dirs", "TEXT NOT NULL DEFAULT '[]'")?; // linked folder paths (JSON)
     add_column(&c, "sessions", "mcp", "TEXT NOT NULL DEFAULT '[]'")?; // MCP servers given via @mention (JSON)
+    add_column(&c, "sessions", "project", "TEXT")?; // project tag (e.g. Redhuellas)
+    add_column(&c, "sessions", "permission_mode", "TEXT")?; // permission mode: acceptEdits | bypassPermissions
     add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires
+
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
     add_column(&c, "tasks", "source", "TEXT")?; // where an imported task came from (e.g. a course activity URL); re-imports update it
     Ok(c)
@@ -121,15 +128,41 @@ mod tests {
         assert_eq!(search(&c, "\"broken (syntax").unwrap().len(), 0);
 
         // a finishing turn can't reopen a closed session, but a new order can
-        create_session(&c, "s1", "t", "agy", "2026-01-02").unwrap();
+        create_session(&c, "s1", "t", "agy", Some("Redhuellas"), "2026-01-02").unwrap();
         set_status(&c, "s1", "closed", "n").unwrap();
         set_status(&c, "s1", "idle", "n").unwrap();
         assert_eq!(get_session(&c, "s1").unwrap().unwrap()["status"], "closed");
         set_status(&c, "s1", "running", "n").unwrap();
         add_turn(&c, "s1", "agent", "hi", "n").unwrap();
         let s1 = get_session(&c, "s1").unwrap().unwrap();
-        assert_eq!((s1["status"].as_str(), s1["last"].as_str()), (Some("running"), Some("hi")));
+        assert_eq!((s1["status"].as_str(), s1["last"].as_str(), s1["project"].as_str()), (Some("running"), Some("hi"), Some("Redhuellas")));
+        assert_eq!(list_projects(&c).unwrap(), vec!["Redhuellas"]);
         assert_eq!(counts(&c).unwrap(), (1, 0, 2));
+
+        // links and library items filed under projects; a moved file keeps its tag
+        tag_project_item(&c, "link", "web", Some("Redhuellas")).unwrap();
+        tag_project_item(&c, "library", "taxes/bank.md", Some("Taxes")).unwrap();
+        tag_project_item(&c, "library", "taxes/bank.md", Some("Redhuellas")).unwrap();
+        move_project_item(&c, "library", "taxes/bank.md", "taxes/bank-2025.md").unwrap();
+        assert_eq!(list_projects(&c).unwrap(), vec!["Redhuellas"]);
+        assert_eq!(
+            project_items_of(&c, "redhuellas").unwrap(),
+            vec![("library".into(), "taxes/bank-2025.md".into()), ("link".into(), "web".into())]
+        );
+        tag_project_item(&c, "link", "web", None).unwrap();
+        assert_eq!(list_project_items(&c).unwrap().len(), 1);
+
+        // session permissions and mode
+        set_dirs(&c, "s1", &["C:/outside".into()]).unwrap();
+        set_mcp(&c, "s1", &["jira".into()]).unwrap();
+        set_permission_mode(&c, "s1", Some("bypassPermissions")).unwrap();
+        let meta = session_meta(&c, "s1").unwrap();
+        assert_eq!(meta.dirs, vec!["C:/outside".to_string()]);
+        assert_eq!(meta.mcp, vec!["jira".to_string()]);
+        assert_eq!(meta.permission_mode.as_deref(), Some("bypassPermissions"));
+        let s1 = get_session(&c, "s1").unwrap().unwrap();
+        assert_eq!(s1["permissionMode"].as_str(), Some("bypassPermissions"));
+
 
         // priorities: add, patch (done / clear due / link agent), delete
         // reminders fire once, when date+time arrives, and re-arm when the time moves

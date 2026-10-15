@@ -16,12 +16,14 @@ import '@xyflow/react/dist/style.css';
 
 import CoreNode from './nodes/CoreNode';
 import HubNode from './nodes/HubNode';
+import type { ProjectItem } from '../drawer/ProjectTag';
 import OfficeNode from './nodes/OfficeNode';
-import DeskNode, { type Session } from './nodes/DeskNode';
+import { type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
 import DetailDrawer from '../drawer/DetailDrawer';
-import Omnibar from '../bars/Omnibar';
+import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
 import ClockBar, { type Clock } from '../bars/ClockBar';
+
 import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
@@ -36,13 +38,13 @@ const TOAST_TONE = {
 export type Engine = 'claude' | 'agy';
 export type { Session };
 
-const nodeTypes = { core: CoreNode, hub: HubNode, office: OfficeNode, desk: DeskNode, priorities: PriorityNode };
+const nodeTypes = { core: CoreNode, hub: HubNode, office: OfficeNode, priorities: PriorityNode };
 
 const CORE = { x: 300, y: 250 };
 // Fixed hubs: lists live in the drawer, so the canvas never grows with data.
 const HUBS = [
   { id: 'launchpad', label: 'Launchpad', y: 110 },
-  { id: 'skills', label: 'Skills', y: 185 },
+  { id: 'packs', label: 'Packs', y: 185 },
   { id: 'library', label: 'Library', y: 260 },
   { id: 'links', label: 'Links', y: 335 },
   { id: 'history', label: 'History', y: 410 },
@@ -89,6 +91,8 @@ function InnerCanvas() {
   // Recent progress lines per session (live only; the final answer is saved as a turn).
   const [logs, setLogs] = useState<Record<string, string[]>>({});
   const [hubData, setHubData] = useState<Record<string, object>>({});
+  // Links and library items filed under projects; each shows in its project's cubicle.
+  const [projectItems, setProjectItems] = useState<ProjectItem[]>([]);
   // Bumped on every "tasks" event so the Priorities board refetches.
   const [tasksVersion, setTasksVersion] = useState(0);
   // In-app toasts (agent finished / failed, reminder due). System notifications too when the tab is hidden.
@@ -109,17 +113,19 @@ function InnerCanvas() {
 
   const refreshHubs = useCallback(async () => {
     try {
-      const [skills, stats, links, shortcuts, learn] = await Promise.all([
-        fetch('/api/skills').then((r) => r.json()),
+      const [packs, stats, links, shortcuts, learn, projects] = await Promise.all([
+        fetch('/api/packs').then((r) => r.json()).catch(() => ({ packs: [] })),
         fetch('/api/stats').then((r) => r.json()),
         fetch('/api/links').then((r) => r.json()),
         fetch('/api/shortcuts').then((r) => r.json()),
         fetch('/api/learn').then((r) => r.json()),
+        fetch('/api/projects').then((r) => r.json()).catch(() => ({ items: [] })),
       ]);
+      setProjectItems(projects.items ?? []);
       // rev changes on every refresh so open drawer panels refetch (renames don't change counts).
       const rev = Date.now();
       setHubData({
-        skills: { skills: skills.skills ?? [], count: skills.skills?.length ?? 0 },
+        packs: { count: packs.packs?.length ?? 0, rev },
         library: { count: stats.documents ?? 0, rev },
         links: { count: links.links?.length ?? 0, rev },
         history: { count: stats.closed ?? 0, rev },
@@ -183,7 +189,7 @@ function InnerCanvas() {
         setClock(msg.clock);
         if (msg.event === 'pause_due') alertUser({ tone: 'reminder', title: '☕ Pause time', body: 'Stand up, drink water, look away from the screen.' });
         if (msg.event === 'pause_over') alertUser({ tone: 'done', title: '💪 Back to work', body: msg.clock.note ?? '' });
-      } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts' || msg.type === 'settings') {
+      } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts' || msg.type === 'settings' || msg.type === 'packs' || msg.type === 'projects') {
         refreshHubs();
       } else if (msg.type === 'tasks') {
         setTasksVersion((v) => v + 1);
@@ -224,8 +230,6 @@ function InnerCanvas() {
   // Everything on the canvas is derived from data; nothing is dragged around.
   const nodes = useMemo<Node[]>(() => {
     const open = Object.values(sessions).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const rows = Math.max(1, Math.ceil(open.length / DESK.cols));
-    const officeH = DESK.top + rows * (DESK.h + DESK.gap) + DESK.gap;
     const working = open.filter((s) => s.status === 'running').length;
 
     const all: Node[] = [
@@ -234,29 +238,30 @@ function InnerCanvas() {
       {
         id: 'office',
         type: 'office',
-        position: { x: CORE.x - 80 - OFFICE_W, y: CORE.y + 40 - officeH / 2 },
-        style: { width: OFFICE_W, height: officeH },
+        position: { x: CORE.x - 80 - OFFICE_W, y: Math.min(CORE.y - 120, 80) },
+        style: { width: OFFICE_W },
         selectable: false,
-        data: { working, total: open.length },
-      },
-      ...open.map((s, i) => ({
-        id: s.id,
-        type: 'desk',
-        parentId: 'office',
-        extent: 'parent' as const,
-        position: {
-          x: DESK.gap + (i % DESK.cols) * (DESK.w + DESK.gap),
-          y: DESK.top + Math.floor(i / DESK.cols) * (DESK.h + DESK.gap),
-        },
         data: {
-          session: s,
-          log: logs[s.id]?.at(-1),
-          close: (id: string) => {
-            if (id === selectedId) setSelectedId(null); // its conversation was open in the drawer
+          working,
+          total: open.length,
+          sessions: open,
+          projectItems,
+          logs,
+          selectedId,
+          onSelectSession: (id: string) => setSelectedId(id),
+          onCloseSession: (id: string) => {
+            if (id === selectedId) setSelectedId(null);
             actions.close(id).catch((e) => console.error('close failed', e));
           },
+          onNewTask: (project?: string) => {
+            if (project) {
+              addToOmnibar(`p:${project} `);
+            } else {
+              focusOmnibar();
+            }
+          },
         },
-      })),
+      },
       // Always-open board under the core; it links tasks to agents in the Office.
       {
         id: 'priorities',
@@ -267,9 +272,10 @@ function InnerCanvas() {
       },
     ];
     return all.map((n) => ({ ...n, draggable: false, selected: n.id === selectedId }));
-  }, [sessions, logs, hubData, selectedId, tasksVersion, actions]);
+  }, [sessions, logs, hubData, selectedId, tasksVersion, actions, projectItems]);
 
-  const selectedNode = nodes.find((n) => n.id === selectedId && n.type !== 'desk') ?? null;
+  const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
+
   // A session opens in the drawer whether it's at a desk or picked from History.
   const isSession = !!selectedId && !selectedNode;
 
@@ -307,7 +313,7 @@ function InnerCanvas() {
         <Background variant={BackgroundVariant.Dots} gap={24} size={1.8} color="rgba(232, 145, 45, 0.65)" />
         <Controls className="!bg-card !border !border-line !rounded-xl !overflow-hidden !shadow-[0_6px_18px_-10px_rgba(58,50,39,0.35)]" />
         <MiniMap
-          nodeColor={(n) => (n.type === 'core' ? '#e8912d' : n.type === 'desk' ? '#e3b877' : n.type === 'office' ? '#f6dfb8' : '#5e9fd0')}
+          nodeColor={(n) => (n.type === 'core' ? '#e8912d' : n.type === 'office' ? '#f6dfb8' : '#5e9fd0')}
           className="!rounded-2xl"
           maskColor="rgba(232, 220, 196, 0.7)"
         />

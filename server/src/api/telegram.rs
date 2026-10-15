@@ -122,9 +122,10 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
     let create = |prompt: String| {
         let s = s.clone();
         async move {
-            sessions::create(&s, prompt, None).await.map(|v| v["session"]["id"].as_str().unwrap_or_default().to_string())
+            sessions::create(&s, prompt, None, None).await.map(|v| v["session"]["id"].as_str().unwrap_or_default().to_string())
         }
     };
+
     let started = match session {
         Some(id) => match sessions::send(&s, &id, prompt.clone()).await {
             Ok(_) => Ok(id),
@@ -343,9 +344,12 @@ pub fn start(s: AppState) {
                     u
                 }
                 Err(e) => {
-                    eprintln!("[relie] Telegram: {e}");
+                    let transient = e.contains("error sending request") || e.contains("timed out") || e.contains("connection closed");
+                    if !transient {
+                        eprintln!("[relie] Telegram: {e}");
+                    }
                     HEALTH.lock().unwrap().1 = e;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    tokio::time::sleep(Duration::from_secs(if transient { 5 } else { 10 })).await;
                     continue;
                 }
             };

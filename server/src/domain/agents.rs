@@ -106,6 +106,26 @@ pub fn mentions(prompt: &str) -> Vec<String> {
     out
 }
 
+/// Extracts a project tag from prompt: "p:ProjectName", "P:ProjectName", or "project:ProjectName".
+/// Returns (Option<project>, cleaned_prompt).
+/// Only the first whole-word tag is taken out; the rest of the prompt (newlines, code) stays as typed.
+pub fn extract_project(prompt: &str) -> (Option<String>, String) {
+    let mut at = 0;
+    for word in prompt.split_whitespace() {
+        let start = at + prompt[at..].find(word).unwrap_or(0);
+        at = start + word.len();
+        let lower = word.to_ascii_lowercase();
+        let Some(tag) = lower.strip_prefix("project:").or_else(|| lower.strip_prefix("p:")).map(|t| &word[word.len() - t.len()..]) else { continue };
+        if !tag.is_empty() && tag.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            let rest = format!("{}{}", &prompt[..start], prompt[at..].trim_start());
+            let rest = rest.trim().to_string();
+            return (Some(tag.to_string()), if rest.is_empty() { prompt.to_string() } else { rest });
+        }
+    }
+    (None, prompt.to_string())
+}
+
+
 /// MCP server names as tool prefixes, from `claude mcp list` lines like
 /// "claude.ai Google Calendar: https://... - ✔ Connected" → "claude_ai_Google_Calendar".
 pub fn parse_mcp_list(out: &str) -> Vec<String> {
@@ -258,4 +278,32 @@ mod tests {
         assert!(mentions("mail ana@example.com about it").is_empty());
         assert!(mentions("just @ alone").is_empty());
     }
+
+    #[test]
+    fn extracts_project_tags() {
+        let (proj, clean) = extract_project("P:Redhuellas build the landing page");
+        assert_eq!(proj.as_deref(), Some("Redhuellas"));
+        assert_eq!(clean, "build the landing page");
+
+        let (proj, clean) = extract_project("fix bug in auth p:backend-core");
+        assert_eq!(proj.as_deref(), Some("backend-core"));
+        assert_eq!(clean, "fix bug in auth");
+
+        let (proj, clean) = extract_project("project:Marketing launch campaign");
+        assert_eq!(proj.as_deref(), Some("Marketing"));
+        assert_eq!(clean, "launch campaign");
+
+        let (proj, clean) = extract_project("just a regular prompt without tags");
+        assert_eq!(proj, None);
+        assert_eq!(clean, "just a regular prompt without tags");
+
+        // the prompt keeps its lines; only the tag goes
+        let (proj, clean) = extract_project("p:Diseño fix this:\n```\nlet  x = 1;\n```");
+        assert_eq!(proj.as_deref(), Some("Diseño"));
+        assert_eq!(clean, "fix this:\n```\nlet  x = 1;\n```");
+        assert_eq!(extract_project("line one\n\nline  two").1, "line one\n\nline  two");
+        assert_eq!(extract_project("open P:\\docs\\a.txt").0, None);
+        assert_eq!(extract_project("p:Solo"), (Some("Solo".into()), "p:Solo".into()));
+    }
 }
+

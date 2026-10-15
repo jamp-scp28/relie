@@ -2,10 +2,10 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-pub fn create_session(c: &Connection, id: &str, title: &str, engine: &str, now: &str) -> rusqlite::Result<()> {
+pub fn create_session(c: &Connection, id: &str, title: &str, engine: &str, project: Option<&str>, now: &str) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO sessions (id, title, engine, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'idle', ?4, ?4)",
-        params![id, title, engine, now],
+        "INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project) VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5)",
+        params![id, title, engine, now, project],
     )?;
     Ok(())
 }
@@ -37,21 +37,26 @@ pub fn set_cli_id(c: &Connection, session: &str, cli_id: &str) -> rusqlite::Resu
 pub struct SessionMeta {
     pub engine: String,
     pub cli_id: Option<String>,
+    pub project: Option<String>,
     /// Linked folders this agent may use.
     pub dirs: Vec<String>,
     /// MCP servers this agent may use.
     pub mcp: Vec<String>,
+    /// Permission mode override ("acceptEdits" | "bypassPermissions" | None).
+    pub permission_mode: Option<String>,
 }
 
 /// What's needed to run the next turn of a session.
 pub fn session_meta(c: &Connection, session: &str) -> rusqlite::Result<SessionMeta> {
-    c.query_row("SELECT engine, cli_id, dirs, mcp FROM sessions WHERE id = ?1", [session], |r| {
+    c.query_row("SELECT engine, cli_id, dirs, mcp, project, permission_mode FROM sessions WHERE id = ?1", [session], |r| {
         let (dirs, mcp): (String, String) = (r.get(2)?, r.get(3)?);
         Ok(SessionMeta {
             engine: r.get(0)?,
             cli_id: r.get(1)?,
             dirs: serde_json::from_str(&dirs).unwrap_or_default(),
             mcp: serde_json::from_str(&mcp).unwrap_or_default(),
+            project: r.get(4)?,
+            permission_mode: r.get(5)?,
         })
     })
 }
@@ -66,16 +71,72 @@ pub fn set_dirs(c: &Connection, session: &str, dirs: &[String]) -> rusqlite::Res
     Ok(())
 }
 
-pub const SESSION_COLS: &str = "id, title, engine, status, created_at, updated_at,
-  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1)";
+pub fn set_permission_mode(c: &Connection, session: &str, mode: Option<&str>) -> rusqlite::Result<()> {
+    c.execute("UPDATE sessions SET permission_mode = ?2 WHERE id = ?1", params![session, mode])?;
+    Ok(())
+}
+
+pub const SESSION_COLS: &str = "id, title, engine, status, created_at, updated_at, project,
+  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1), permission_mode";
 
 pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "engine": r.get::<_, String>(2)?,
         "status": r.get::<_, String>(3)?, "createdAt": r.get::<_, String>(4)?, "updatedAt": r.get::<_, String>(5)?,
-        "last": r.get::<_, Option<String>>(6)?,
+        "project": r.get::<_, Option<String>>(6)?,
+        "last": r.get::<_, Option<String>>(7)?,
+        "permissionMode": r.get::<_, Option<String>>(8)?,
     }))
 }
+
+pub fn list_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT project FROM sessions WHERE project IS NOT NULL AND project != ''
+         UNION SELECT project FROM project_items ORDER BY project",
+    )?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Every link / library item filed under a project, as {kind, ref, project}.
+pub fn list_project_items(c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT kind, ref, project FROM project_items ORDER BY project, kind, ref")?;
+    let rows = st.query_map([], |r| {
+        Ok(json!({ "kind": r.get::<_, String>(0)?, "ref": r.get::<_, String>(1)?, "project": r.get::<_, String>(2)? }))
+    })?;
+    rows.collect()
+}
+
+/// (kind, ref) of everything filed under `project` (case-insensitive, like the p: picker).
+pub fn project_items_of(c: &Connection, project: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT kind, ref FROM project_items WHERE project = ?1 COLLATE NOCASE ORDER BY kind, ref")?;
+    let rows = st.query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// Files an item under `project`, or takes it out with None.
+pub fn tag_project_item(c: &Connection, kind: &str, rf: &str, project: Option<&str>) -> rusqlite::Result<()> {
+    match project {
+        Some(p) => c.execute(
+            "INSERT INTO project_items (kind, ref, project) VALUES (?1, ?2, ?3)
+             ON CONFLICT (kind, ref) DO UPDATE SET project = excluded.project",
+            params![kind, rf, p],
+        ),
+        None => c.execute("DELETE FROM project_items WHERE kind = ?1 AND ref = ?2", params![kind, rf]),
+    }
+    .map(|_| ())
+}
+
+/// Moves a session to another project cubicle (None = General). False when there's no such session.
+pub fn set_session_project(c: &Connection, id: &str, project: Option<&str>) -> rusqlite::Result<bool> {
+    Ok(c.execute("UPDATE sessions SET project = ?2 WHERE id = ?1", params![id, project])? == 1)
+}
+
+/// The item moved (a library file renamed): its tag follows it.
+pub fn move_project_item(c: &Connection, kind: &str, from: &str, to: &str) -> rusqlite::Result<()> {
+    c.execute("UPDATE OR REPLACE project_items SET ref = ?3 WHERE kind = ?1 AND ref = ?2", params![kind, from, to]).map(|_| ())
+}
+
 
 pub fn get_session(c: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let mut st = c.prepare(&format!("SELECT {SESSION_COLS} FROM sessions s WHERE id = ?1"))?;

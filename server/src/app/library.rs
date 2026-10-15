@@ -91,6 +91,8 @@ pub fn move_doc(s: &AppState, from_rel: &str, to_rel: &str) -> Result<Value> {
         std::fs::create_dir_all(parent).map_err(e500)?;
     }
     std::fs::rename(&from, &to).map_err(e500)?;
+    // ponytail: only an exact file tag follows; folder tags stay put (folders aren't moved from the UI)
+    let _ = db::move_project_item(&s.db.lock().unwrap(), "library", from_rel.trim(), to_rel.trim());
 
     // a PDF's summary goes with it; "notes.txt" must not drag an unrelated "notes.md" along
     let md = from.with_extension("md");
@@ -124,6 +126,7 @@ pub fn trash_doc(s: &AppState, rel: &str) -> Result<Value> {
     let name = from.file_name().unwrap_or_default().to_string_lossy().to_string();
     let to = trash.join(format!("{stamp}-{name}"));
     std::fs::rename(&from, &to).map_err(e500)?;
+    let _ = db::tag_project_item(&s.db.lock().unwrap(), "library", rel.trim(), None);
     // a PDF's summary goes with it; "notes.txt" must not drag an unrelated "notes.md" along
     let md = from.with_extension("md");
     if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && md.exists() {

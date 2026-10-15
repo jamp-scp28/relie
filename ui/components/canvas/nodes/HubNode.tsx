@@ -4,9 +4,9 @@ import React from 'react';
 import { Handle, Position } from '@xyflow/react';
 import { Wrench, FolderTree, History, Link2, Rocket, GraduationCap, Settings } from 'lucide-react';
 
-const ICONS = { launchpad: Rocket, skills: Wrench, library: FolderTree, links: Link2, history: History, learn: GraduationCap, settings: Settings };
+const ICONS = { launchpad: Rocket, packs: Wrench, library: FolderTree, links: Link2, history: History, learn: GraduationCap, settings: Settings };
 
-// One small node per area (Skills / Library / Links / History); clicking opens its list in the drawer.
+// One small node per area (Packs / Library / Links / History); clicking opens its list in the drawer.
 export default function HubNode({ id, data, selected }: { id: string; data: any; selected?: boolean }) {
   const Icon = ICONS[id as keyof typeof ICONS] ?? Wrench;
   return (

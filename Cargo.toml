@@ -1,0 +1,5 @@
+# One workspace: the server (also run alone by start.ps1) and the desktop shell share a lockfile, a target/ folder
+# and the build settings in .cargo/config.toml.
+[workspace]
+members = ["server", "desktop"]
+resolver = "2"

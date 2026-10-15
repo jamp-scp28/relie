@@ -17,8 +17,15 @@ with active pauses, spaced-repetition study cards, a Telegram bot, and offline s
   The workspace is `RELIE_WORKSPACE`, else the folder in `%APPDATA%\Relie\config.json` (Settings writes it), else
   `relie/workspace/` for a fresh clone; keep yours outside the repo. If it's missing, the first run creates it from
   `workspace.example/`. Server output is appended to `server.log`.
-- The server build needs LLVM (`LIBCLANG_PATH`), CUDA 12 and CMake for Whisper (`server/.cargo/config.toml`), and
-  a Whisper model at `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
+- The server build needs LLVM (`LIBCLANG_PATH`) and CMake for Whisper (`.cargo/config.toml`); `start.ps1` builds
+  with `--features gpu` (CUDA 12), a plain `cargo build` is CPU-only. Whisper model at
+  `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
+- **Desktop app** (`desktop/`, Tauri v2): `npm run build` in `ui/`, then `npx @tauri-apps/cli@2 build` in `desktop/`
+  → `target/release/bundle/nsis/Relie_<version>_x64-setup.exe` (per-user install, no admin). It runs the same server
+  in-process, opens a window on it, and lives in the tray (closing the window keeps agents running; Quit is in the
+  tray menu, with "Start with Windows"). Bundled packs, template and UI ship as resources; the workspace defaults
+  to `Documents\Relie` until one is chosen in Settings. Add `--features gpu` for the GPU voice build.
+  CI (`.github/workflows/build.yml`) tests and builds it on every push; a `v*` tag publishes a GitHub Release.
 - Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
 - First run opens a setup wizard (programs Relie uses, optional Telegram/Google Drive). Later: the **Settings** hub —
   work clock and study numbers, default engine, agent timeout, voice language (`workspace/settings.json`), the

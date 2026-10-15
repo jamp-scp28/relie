@@ -19,5 +19,9 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 # Google Drive uploads: OAuth PKCE (random + SHA-256) and base64url. Both were already in the dependency tree.
 ring = "0.17"
 base64 = "0.22"
-# Speech-to-text (offline Whisper on the GPU). Build needs LLVM (LIBCLANG_PATH), CUDA 12 and CMake: .cargo/config.toml.
-whisper-rs = { version = "0.16", features = ["cuda"] }
+# Speech-to-text (offline Whisper). Build needs LLVM (LIBCLANG_PATH) and CMake; CPU by default.
+whisper-rs = "0.16"
+
+[features]
+# Whisper on an NVIDIA GPU: needs CUDA 12 to build (.cargo/config.toml). start.ps1 builds with it.
+gpu = ["whisper-rs/cuda"]

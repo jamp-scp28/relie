@@ -1,0 +1,125 @@
+//! Relie desktop: a thin shell around the server. It runs relie_server in-process and opens a window on it; all
+//! logic stays in the server, so the app and a browser at http://127.0.0.1:<port> behave the same. No Tauri commands.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use std::path::Path;
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_autostart::ManagerExt;
+
+const WHISPER_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
+
+/// Point the server at what the installer ships (packs, the workspace template, the built UI) and at a workspace
+/// in Documents until one is chosen in Settings. Anything already set in the environment wins.
+fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
+    let set = |var: &str, value: &Path| {
+        if std::env::var_os(var).is_none() {
+            std::env::set_var(var, value);
+        }
+    };
+    let res = app.path().resource_dir()?;
+    for (var, dir) in [("RELIE_PACKS", "packs"), ("RELIE_TEMPLATE", "workspace.example"), ("RELIE_UI", "ui")] {
+        if res.join(dir).is_dir() {
+            set(var, &res.join(dir));
+        }
+    }
+    // ponytail: the model isn't bundled (~550 MB); voice reports it missing until it's put here. Downloader: later.
+    if !cfg!(debug_assertions) {
+        set("RELIE_WHISPER_MODEL", &app.path().app_data_dir()?.join("models").join(WHISPER_MODEL));
+    }
+    let pointer = std::env::var_os("APPDATA").map(|a| Path::new(&a).join("Relie").join("config.json"));
+    if !pointer.is_some_and(|p| p.is_file()) {
+        set("RELIE_WORKSPACE", &app.path().document_dir()?.join("Relie"));
+    }
+    Ok(())
+}
+
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Relie", true, None::<&str>)?;
+    let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Relie", true, None::<&str>)?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().cloned().expect("app icon"))
+        .tooltip("Relie")
+        .menu(&Menu::with_items(app, &[&open, &autostart, &quit])?)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "open" => show(app),
+            "autostart" => {
+                let a = app.autolaunch();
+                let _ = if a.is_enabled().unwrap_or(false) { a.disable() } else { a.enable() };
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                show(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        // a second launch just brings the window back: one server per workspace
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            point_at_bundle(app.handle())?;
+            let (port, token, server) = tauri::async_runtime::block_on(relie_server::start());
+            tauri::async_runtime::spawn(server);
+            let origin = format!("http://127.0.0.1:{port}");
+            let ours = move |url: &tauri::Url| url.origin().ascii_serialization() == origin;
+            let ours2 = ours.clone();
+            // The auth link turns the token into a cookie, then redirects to the UI.
+            let url = format!("http://127.0.0.1:{port}/api/auth?t={token}").parse().expect("auth url");
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("Relie")
+                .inner_size(1440.0, 900.0)
+                .maximized(true)
+                // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
+                // web goes to the default browser.
+                .on_new_window(move |url, _| {
+                    if ours(&url) {
+                        NewWindowResponse::Allow
+                    } else {
+                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                        NewWindowResponse::Deny
+                    }
+                })
+                .on_navigation(move |url| {
+                    ours2(url) || {
+                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                        false
+                    }
+                })
+                .build()?;
+            tray(app.handle())?;
+            Ok(())
+        })
+        // closing the window keeps Relie (agents, reminders, Telegram) running in the tray; Quit is in the tray menu
+        .on_window_event(|w, e| {
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                if w.label() == "main" {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("run Relie");
+}

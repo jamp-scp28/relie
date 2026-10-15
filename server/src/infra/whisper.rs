@@ -1,4 +1,4 @@
-//! Speech-to-text, offline: Whisper on this PC's GPU. The model loads on the first recording and stays in memory.
+//! Speech-to-text, offline: Whisper on this PC's GPU (built with `--features gpu`) or CPU. The model loads on the first recording and stays in memory.
 use std::sync::Mutex;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
@@ -20,7 +20,7 @@ pub fn load() -> Result<WhisperState, String> {
         return Err(format!("Whisper model not found at {p} (set RELIE_WHISPER_MODEL)"));
     }
     let mut params = WhisperContextParameters::default();
-    params.use_gpu(true).flash_attn(true);
+    params.use_gpu(cfg!(feature = "gpu")).flash_attn(cfg!(feature = "gpu"));
     let ctx = WhisperContext::new_with_params(p, params).map_err(|e| format!("loading Whisper: {e:?}"))?;
     ctx.create_state().map_err(|e| format!("Whisper state: {e:?}"))
 }

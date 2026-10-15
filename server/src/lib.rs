@@ -18,9 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Opens the workspace, binds the port and starts the background jobs. Returns the port it listens on and the
-/// server future (await or spawn it). RELIE_PORT must be free if set; otherwise 7777, else any free port.
-pub async fn start() -> (u16, impl Future<Output = ()>) {
+/// Opens the workspace, binds the port and starts the background jobs. Returns the port it listens on, the launch
+/// token and the server future (await or spawn it). RELIE_PORT must be free if set; otherwise 7777, else any free port.
+pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     // RELIE_WORKSPACE, else the folder chosen in Settings, else ../workspace (running from source)
     let ws = std::env::var("RELIE_WORKSPACE").map(PathBuf::from).ok().or_else(infra::settings::chosen_workspace).unwrap_or_else(|| PathBuf::from("../workspace"));
     // absolute, not canonicalize: avoids Windows \\?\ paths leaking into agent prompts.
@@ -52,7 +52,7 @@ pub async fn start() -> (u16, impl Future<Output = ()>) {
         events: tokio::sync::broadcast::channel(1024).0,
         mcp: Default::default(),
         port,
-        token: token.into(),
+        token: token.clone().into(),
         settings: Arc::new(std::sync::RwLock::new(settings)),
     };
     app::sessions::watch_mcp(state.clone());
@@ -62,5 +62,5 @@ pub async fn start() -> (u16, impl Future<Output = ()>) {
 
     let packs: Vec<String> = infra::packs::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();
     println!("[relie] http://127.0.0.1:{port} · workspace {} · {docs} documents · packs: {}", ws.display(), packs.join(", "));
-    (port, async move { axum::serve(listener, api::http::router(state)).await.unwrap() })
+    (port, token, async move { axum::serve(listener, api::http::router(state)).await.unwrap() })
 }

@@ -162,8 +162,19 @@ Done (2026-10-15):
 - Source-tree paths stay as dev defaults; the shell sets `RELIE_PACKS`, `RELIE_TEMPLATE`, `RELIE_UI`,
   `RELIE_WHISPER_MODEL` to its resource / app-data folders.
 
-Left: Whisper as an optional `gpu` feature (CPU default), `desktop/` (Tauri v2: window on the auth link, tray,
-single instance, autostart, resources, NSIS), updater + signing, CI.
+- Whisper: `gpu` Cargo feature (CUDA); default build is CPU. `start.ps1` uses `--features gpu`.
+- Cargo workspace at the repo root (`server`, `desktop`): one lockfile, one `target/`, `.cargo/config.toml` at root.
+- `desktop/`: Tauri v2 shell, window on the auth link (own-origin popups stay in the app, other links go to the
+  default browser), tray (Open / Start with Windows / Quit), single instance, close = hide. Resources: packs,
+  workspace.example, ui/out. NSIS per-user installer, ~5 MB.
+- CI: `.github/workflows/build.yml` (UI checks + export, server tests, installer artifact; release on `v*` tags).
+
+Left:
+- Updater: generate the key (`npx @tauri-apps/cli@2 signer generate`), pubkey + GitHub Releases endpoint in
+  `tauri.conf.json`, private key as a CI secret, `createUpdaterArtifacts`, plugin + a check on start.
+- Code signing certificate (or Azure Trusted Signing) before going public.
+- Whisper model download from Settings (the app expects it in `%APPDATA%\dev.relie.desktop\models`).
+- Quit doesn't stop running agents' CLI processes yet.
 
 ## Security (needed before anything is public)
 

@@ -1,0 +1,18 @@
+[package]
+name = "relie-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+relie-server = { path = "../server" }
+tauri = { version = "2.12", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-autostart = "2.7"
+tauri-plugin-opener = "2.7"
+
+[features]
+# Whisper on an NVIDIA GPU (the "GPU voice" build); the default installer is CPU-only.
+gpu = ["relie-server/gpu"]

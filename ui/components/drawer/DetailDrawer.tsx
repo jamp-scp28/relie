@@ -11,6 +11,7 @@ import HistoryPanel from './panels/HistoryPanel';
 import LinksPanel from './panels/LinksPanel';
 import LaunchpadPanel from './panels/LaunchpadPanel';
 import LearnPanel from './panels/LearnPanel';
+import SettingsPanel from './panels/SettingsPanel';
 
 interface DetailDrawerProps {
   selectedNode: any | null;
@@ -48,6 +49,7 @@ export default function DetailDrawer({ selectedNode, sessionId, liveSession, log
           {id === 'launchpad' && <LaunchpadPanel version={data.rev} onPrompt={actions.create} />}
           {id === 'history' && <HistoryPanel version={data.rev} onOpen={onOpenSession} />}
           {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
+          {id === 'settings' && <SettingsPanel version={data.rev} />}
           {id === 'core-brain' && (
             <p className="text-xs text-ink leading-relaxed">
               Every prompt hires an agent (claude -p or agy) that works inside workspace/ at its own desk in the Office.

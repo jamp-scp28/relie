@@ -3,7 +3,8 @@
 //! restart doesn't lose it. When a block ends: pause prompt → Start / +10 min / Skip. A prompt ignored for 10 min
 //! counts as a missed pause and the next block starts quietly; a pause ends by itself when its time is up.
 use super::{emit, AppState, Error, Result};
-use crate::domain::clock::{tick_for, Tick, PAUSE_MIN, SNOOZE_MIN, WORK_MIN};
+use crate::domain::clock::{tick_for, Tick};
+use crate::domain::settings::Settings;
 use crate::infra::{db, telegram_bot};
 use chrono::{Local, TimeZone};
 use rusqlite::Connection;
@@ -11,9 +12,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// Applies the automatic step; returns the event name for the UI when something happened.
-fn tick(c: &Connection, now: i64) -> rusqlite::Result<Option<&'static str>> {
+fn tick(c: &Connection, now: i64, cfg: &Settings) -> rusqlite::Result<Option<&'static str>> {
     let b = db::open_block(c)?;
-    Ok(match (tick_for(b.as_ref(), now), b) {
+    Ok(match (tick_for(b.as_ref(), now, cfg.grace_min), b) {
         (Tick::PromptPause, Some(b)) => {
             db::set_prompted(c, b.id, Some(now))?;
             Some("pause_due")
@@ -32,11 +33,11 @@ fn tick(c: &Connection, now: i64) -> rusqlite::Result<Option<&'static str>> {
 }
 
 /// A user action: in (note, minutes), out, pause (start it now), snooze (+10 min), skip, back (pause is over).
-fn act(c: &Connection, action: &str, note: &str, minutes: Option<i64>, now: i64) -> Result<()> {
+fn act(c: &Connection, action: &str, note: &str, minutes: Option<i64>, now: i64, cfg: &Settings) -> Result<()> {
     let b = db::open_block(c).map_err(super::e500)?;
     let r = match (action, &b) {
         ("in", _) => {
-            let min = minutes.unwrap_or(WORK_MIN);
+            let min = minutes.unwrap_or(cfg.work_min);
             if !(5..=240).contains(&min) {
                 return Err(Error::Bad("A work block is 5 to 240 minutes".into()));
             }
@@ -47,10 +48,10 @@ fn act(c: &Connection, action: &str, note: &str, minutes: Option<i64>, now: i64)
         }
         ("out", Some(b)) => db::end_block(c, b.id, now, "out"),
         ("pause", Some(b)) if b.kind == "work" => {
-            db::end_block(c, b.id, now, "done").and_then(|_| db::begin_block(c, "pause", &b.note, PAUSE_MIN, b.base_min, now))
+            db::end_block(c, b.id, now, "done").and_then(|_| db::begin_block(c, "pause", &b.note, cfg.pause_min, b.base_min, now))
         }
         // 10 more minutes from now (never shortens a block that isn't due yet)
-        ("snooze", Some(b)) if b.kind == "work" => db::set_planned(c, b.id, b.planned_min.max((now - b.started_at + 59) / 60 + SNOOZE_MIN))
+        ("snooze", Some(b)) if b.kind == "work" => db::set_planned(c, b.id, b.planned_min.max((now - b.started_at + 59) / 60 + cfg.snooze_min))
             .and_then(|_| db::set_prompted(c, b.id, None)),
         ("skip", Some(b)) if b.kind == "work" => db::no_pause(c, b, now, "skipped"),
         ("back", Some(b)) if b.kind == "pause" => {
@@ -74,14 +75,14 @@ pub fn midnight() -> i64 {
 }
 
 /// Current block + today's totals, for GET /clock and the "clock" event.
-fn state(c: &Connection, now: i64) -> rusqlite::Result<Value> {
+fn state(c: &Connection, now: i64, cfg: &Settings) -> rusqlite::Result<Value> {
     let (worked, pauses, skipped, missed) = db::totals_since(c, midnight(), now)?;
     let today = json!({ "workedMin": worked / 60, "pauses": pauses, "skipped": skipped, "missed": missed });
     Ok(match db::open_block(c)? {
         None => json!({ "status": "off", "today": today }),
         Some(b) => json!({
             "status": b.kind, "note": b.note, "startedAt": b.started_at, "endsAt": b.ends_at(),
-            "prompted": b.prompted_at.is_some(), "baseMin": b.base_min, "pauseMin": PAUSE_MIN, "today": today,
+            "prompted": b.prompted_at.is_some(), "baseMin": b.base_min, "pauseMin": cfg.pause_min, "today": today,
         }),
     })
 }
@@ -109,12 +110,14 @@ fn notify(s: &AppState, event: Option<&str>) -> Value {
 
 /// Runs a user action from the UI or Telegram; returns the new state.
 pub fn apply(s: &AppState, action: &str, note: &str, minutes: Option<i64>) -> Result<Value> {
-    act(&s.db.lock().unwrap(), action, note, minutes, Local::now().timestamp())?;
+    let cfg = s.settings.read().unwrap().clone();
+    act(&s.db.lock().unwrap(), action, note, minutes, Local::now().timestamp(), &cfg)?;
     Ok(notify(s, Some(action)))
 }
 
 pub fn get(s: &AppState) -> Value {
-    state(&s.db.lock().unwrap(), Local::now().timestamp()).unwrap_or_else(|e| json!({ "status": "off", "error": e.to_string() }))
+    let cfg = s.settings.read().unwrap().clone();
+    state(&s.db.lock().unwrap(), Local::now().timestamp(), &cfg).unwrap_or_else(|e| json!({ "status": "off", "error": e.to_string() }))
 }
 
 /// Every 20 s: prompt pauses, count ignored ones as missed, end pauses. Telegram gets the prompt with buttons.
@@ -123,7 +126,8 @@ pub fn start_clock(s: AppState) {
         let mut every = tokio::time::interval(Duration::from_secs(20));
         loop {
             every.tick().await;
-            let event = tick(&s.db.lock().unwrap(), Local::now().timestamp());
+            let cfg = s.settings.read().unwrap().clone();
+            let event = tick(&s.db.lock().unwrap(), Local::now().timestamp(), &cfg);
             let Ok(Some(event)) = event else { continue };
             let st = notify(&s, Some(event));
             println!("[relie] clock: {event}");
@@ -166,31 +170,32 @@ mod tests {
     #[test]
     fn work_pause_cycle() {
         let c = db();
+        let d = Settings::default();
         let t0 = 1_000_000;
-        assert!(act(&c, "pause", "", None, t0).is_err()); // not clocked in
-        act(&c, "in", "ads audit", Some(50), t0).unwrap();
-        act(&c, "snooze", "", None, t0 + 60).unwrap();
+        assert!(act(&c, "pause", "", None, t0, &d).is_err()); // not clocked in
+        act(&c, "in", "ads audit", Some(50), t0, &d).unwrap();
+        act(&c, "snooze", "", None, t0 + 60, &d).unwrap();
         assert_eq!(db::open_block(&c).unwrap().unwrap().planned_min, 50);
-        assert_eq!(tick(&c, t0 + 49 * 60).unwrap(), None);
-        assert_eq!(tick(&c, t0 + 50 * 60).unwrap(), Some("pause_due"));
-        assert_eq!(tick(&c, t0 + 51 * 60).unwrap(), None); // prompted once
+        assert_eq!(tick(&c, t0 + 49 * 60, &d).unwrap(), None);
+        assert_eq!(tick(&c, t0 + 50 * 60, &d).unwrap(), Some("pause_due"));
+        assert_eq!(tick(&c, t0 + 51 * 60, &d).unwrap(), None); // prompted once
         // +10 min re-arms the prompt 10 min from now
-        act(&c, "snooze", "", None, t0 + 52 * 60).unwrap();
+        act(&c, "snooze", "", None, t0 + 52 * 60, &d).unwrap();
         assert_eq!(status(&c), ("work".into(), false));
-        assert_eq!(tick(&c, t0 + 61 * 60).unwrap(), None);
-        assert_eq!(tick(&c, t0 + 62 * 60).unwrap(), Some("pause_due"));
-        act(&c, "pause", "", None, t0 + 63 * 60).unwrap();
-        assert!(act(&c, "skip", "", None, t0 + 63 * 60).is_err());
-        assert_eq!(tick(&c, t0 + 70 * 60).unwrap(), Some("pause_over")); // 7 min
+        assert_eq!(tick(&c, t0 + 61 * 60, &d).unwrap(), None);
+        assert_eq!(tick(&c, t0 + 62 * 60, &d).unwrap(), Some("pause_due"));
+        act(&c, "pause", "", None, t0 + 63 * 60, &d).unwrap();
+        assert!(act(&c, "skip", "", None, t0 + 63 * 60, &d).is_err());
+        assert_eq!(tick(&c, t0 + 70 * 60, &d).unwrap(), Some("pause_over")); // 7 min
         let b = db::open_block(&c).unwrap().unwrap();
         assert_eq!((b.kind.as_str(), b.note.as_str(), b.planned_min), ("work", "ads audit", 50)); // base length, not the snoozed one
         // an ignored prompt becomes a missed pause after 10 min and work goes on
-        assert_eq!(tick(&c, t0 + 120 * 60).unwrap(), Some("pause_due"));
-        assert_eq!(tick(&c, t0 + 130 * 60).unwrap(), Some("missed"));
+        assert_eq!(tick(&c, t0 + 120 * 60, &d).unwrap(), Some("pause_due"));
+        assert_eq!(tick(&c, t0 + 130 * 60, &d).unwrap(), Some("missed"));
         assert_eq!(status(&c), ("work".into(), false));
-        act(&c, "skip", "", None, t0 + 140 * 60).unwrap();
-        act(&c, "out", "", None, t0 + 150 * 60).unwrap();
-        assert_eq!(state(&c, t0 + 150 * 60).unwrap()["status"], "off");
+        act(&c, "skip", "", None, t0 + 140 * 60, &d).unwrap();
+        act(&c, "out", "", None, t0 + 150 * 60, &d).unwrap();
+        assert_eq!(state(&c, t0 + 150 * 60, &d).unwrap()["status"], "off");
         assert!(db::open_block(&c).unwrap().is_none());
         let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(n("SELECT COUNT(*) FROM work_blocks WHERE outcome = 'missed'"), 1);

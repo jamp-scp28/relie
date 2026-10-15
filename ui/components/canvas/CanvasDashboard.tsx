@@ -23,6 +23,7 @@ import DetailDrawer from '../drawer/DetailDrawer';
 import Omnibar from '../bars/Omnibar';
 import ClockBar, { type Clock } from '../bars/ClockBar';
 import StudyCard, { type Study } from '../study/StudyCard';
+import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
@@ -46,6 +47,7 @@ const HUBS = [
   { id: 'links', label: 'Links', y: 335 },
   { id: 'history', label: 'History', y: 410 },
   { id: 'learn', label: 'Learn', y: 485 },
+  { id: 'settings', label: 'Settings', y: 560 },
 ];
 
 // Office grid: desks (a little scene each) are 236x132, laid out 3 per row.
@@ -93,6 +95,8 @@ function InnerCanvas() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [clock, setClock] = useState<Clock | null>(null);
   const [study, setStudy] = useState<Study | null>(null);
+  // first run (no settings.json yet): the setup wizard, over everything
+  const [setup, setSetup] = useState<{ workspace: string } | null>(null);
   // Last known status per session, to spot running → done/error transitions.
   const statusRef = useRef<Record<string, string>>({});
 
@@ -121,6 +125,7 @@ function InnerCanvas() {
         history: { count: stats.closed ?? 0, rev },
         launchpad: { count: shortcuts.shortcuts?.length ?? 0, rev },
         learn: { count: learn.subjects?.length ?? 0, rev },
+        settings: { rev },
       });
     } catch (e) {
       console.error('Relie server unreachable (is relie/server running?):', e);
@@ -149,6 +154,7 @@ function InnerCanvas() {
       refreshHubs();
       loadSessions().catch(() => {});
       fetch('/api/clock').then((r) => r.json()).then(setClock).catch(() => {});
+      fetch('/api/settings').then((r) => r.json()).then((v) => setSetup(v.firstRun ? { workspace: v.workspace } : null)).catch(() => {});
       fetch('/api/study').then((r) => r.json()).then((s: Study) => setStudy(s.active ? s : null)).catch(() => {});
     };
     es.onmessage = (e) => {
@@ -177,7 +183,7 @@ function InnerCanvas() {
         setClock(msg.clock);
         if (msg.event === 'pause_due') alertUser({ tone: 'reminder', title: '☕ Pause time', body: 'Stand up, drink water, look away from the screen.' });
         if (msg.event === 'pause_over') alertUser({ tone: 'done', title: '💪 Back to work', body: msg.clock.note ?? '' });
-      } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts') {
+      } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts' || msg.type === 'settings') {
         refreshHubs();
       } else if (msg.type === 'tasks') {
         setTasksVersion((v) => v + 1);
@@ -316,6 +322,8 @@ function InnerCanvas() {
         onOpenSession={setSelectedId}
         onClose={() => setSelectedId(null)}
       />
+
+      {setup && <SetupWizard workspace={setup.workspace} onDone={() => setSetup(null)} />}
 
       {/* Toasts: newest at the bottom; click an agent's toast to open it */}
       <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 w-[300px] pointer-events-none">

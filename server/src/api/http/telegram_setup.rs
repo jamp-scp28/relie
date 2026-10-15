@@ -1,21 +1,11 @@
 //! Telegram setup pages: paste the BotFather token, see the pairing code.
-use crate::app::AppState;
-use crate::infra::telegram_bot::{paired_chat, secrets, token, token_problem, Bot, CODE, HEALTH};
-use crate::infra::dpapi;
+use crate::app::{connections, AppState};
+use crate::infra::telegram_bot::{paired_chat, CODE, HEALTH};
 use axum::{extract::State, Json};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
-    let paired = paired_chat(&s.ws).is_some();
-    let code = if paired { None } else { Some(CODE.lock().unwrap().clone()).filter(|c| !c.is_empty()) };
-    let (bot, error, polled) = HEALTH.lock().unwrap().clone();
-    let tok = token(&s.ws);
-    Json(json!({
-        "configured": tok.is_some(), "paired": paired, "pairCode": code,
-        "tokenProblem": tok.as_deref().and_then(token_problem),
-        "bot": (!bot.is_empty()).then(|| format!("@{bot}")), "lastError": (!error.is_empty()).then_some(error),
-        "lastPoll": (!polled.is_empty()).then_some(polled),
-    }))
+    Json(connections::telegram_status(&s))
 }
 
 fn page(body: &str) -> axum::response::Html<String> {
@@ -55,23 +45,12 @@ pub async fn setup_save(State(s): State<AppState>, headers: axum::http::HeaderMa
     if !(origin.is_empty() || origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")) {
         return page("<p>⚠️ Refused: this form only works from Relie's own page.</p>");
     }
-    let tok = f.token.trim();
-    if let Some(problem) = token_problem(tok) {
-        return page(&format!("<p>⚠️ That doesn't look like a bot token: {}.</p><p><a href=setup>Try again</a></p>", esc(&problem)));
-    }
-    let probe = Bot { http: reqwest::Client::new(), base: format!("https://api.telegram.org/bot{tok}"), files: String::new() };
-    match probe.call("getMe", json!({})).await {
-        Ok(me) => {
-            let saved = std::fs::create_dir_all(secrets(&s.ws))
-                .and_then(|_| dpapi::protect(tok.as_bytes()))
-                .and_then(|enc| std::fs::write(secrets(&s.ws).join("telegram.token.dpapi"), enc));
-            if let Err(e) = saved {
-                return page(&format!("<p>⚠️ Couldn't save it: {}</p>", esc(&e.to_string())));
-            }
-            let name = me["username"].as_str().unwrap_or("your bot");
-            page(&format!("<p>✅ Telegram knows this token: <b>@{}</b>. Relie connects within 30 seconds; <a href=setup>reload</a> to see the pairing code.</p>", esc(name)))
-        }
-        Err(e) => page(&format!("<p>⚠️ Telegram rejected it ({}). Copy the token again from @BotFather.</p><p><a href=setup>Try again</a></p>", esc(&e))),
+    match connections::telegram_set_token(&s, &f.token).await {
+        Ok(v) => page(&format!(
+            "<p>✅ Telegram knows this token: <b>{}</b>. Relie connects within 30 seconds; <a href=setup>reload</a> to see the pairing code.</p>",
+            esc(v["bot"].as_str().unwrap_or(""))
+        )),
+        Err(e) => page(&format!("<p>⚠️ {}</p><p><a href=setup>Try again</a></p>", esc(&e.to_string()))),
     }
 }
 

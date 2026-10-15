@@ -18,6 +18,9 @@ with active pauses, spaced-repetition study cards, a Telegram bot, and offline s
 - The server build needs LLVM (`LIBCLANG_PATH`), CUDA 12 and CMake for Whisper (`server/.cargo/config.toml`), and
   a Whisper model at `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
 - Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
+- First run opens a setup wizard (programs Relie uses, optional Telegram/Google Drive). Later: the **Settings** hub —
+  work clock and study numbers, default engine, agent timeout, voice language (`workspace/settings.json`), the
+  workspace folder (pointer in `%APPDATA%\Relie\config.json`, used from the next start), and connections.
 - Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT`, `RELIE_PACKS`, `RELIE_API` (UI→server), `CLAUDE_PATH`, `AGY_PATH`.
 - The API only answers local calls that carry its launch token (`x-relie-token`), new on every start and written
   with the port to `workspace/secrets/api.json`. The UI's proxy (`ui/proxy.ts`) adds it; agents' tools get it as

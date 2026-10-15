@@ -4,5 +4,6 @@ pub mod cards;
 pub mod clock;
 pub mod packs;
 pub mod paths;
+pub mod settings;
 pub mod shortcuts;
 pub mod tasks;

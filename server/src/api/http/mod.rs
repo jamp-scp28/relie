@@ -5,6 +5,7 @@ mod guard;
 mod integrations;
 mod library;
 mod planning;
+mod settings;
 mod telegram_setup;
 
 use crate::app::{AppState, Error};
@@ -109,6 +110,15 @@ pub fn router(state: AppState) -> Router {
         .route("/convert", post(integrations::convert))
         // up to 5 minutes of 16 kHz 16-bit audio (9.6 MB); axum's default limit is 2 MB
         .route("/transcribe", post(integrations::transcribe).layer(DefaultBodyLimit::max(10_000_000)))
+        // settings and setup
+        .route("/settings", get(settings::get).patch(settings::update))
+        .route("/settings/workspace", post(settings::choose_workspace))
+        .route("/settings/checks", get(settings::checks))
+        .route("/settings/checks/claude", post(settings::test_claude))
+        .route("/settings/telegram", get(settings::telegram).delete(settings::telegram_forget))
+        .route("/settings/telegram/token", post(settings::telegram_token))
+        .route("/settings/drive/client", post(settings::drive_client))
+        .route("/settings/drive/token", delete(settings::drive_sign_out))
         .route("/telegram/status", get(telegram_setup::status))
         .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))

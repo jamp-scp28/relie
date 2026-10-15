@@ -75,6 +75,6 @@ pub struct VoiceQ {
 
 /// POST /transcribe?lang=es with the recording as raw 16 kHz mono 16-bit little-endian PCM.
 /// (16-bit, not float: 5 minutes is 9.6 MB, under the UI proxy's 10 MB body limit.)
-pub async fn transcribe(Query(q): Query<VoiceQ>, body: Bytes) -> Answer {
-    voice::transcribe(&body, q.lang).await.map(Json)
+pub async fn transcribe(State(s): State<AppState>, Query(q): Query<VoiceQ>, body: Bytes) -> Answer {
+    voice::transcribe(&s, &body, q.lang).await.map(Json)
 }

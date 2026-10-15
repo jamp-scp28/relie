@@ -11,12 +11,18 @@ pub struct Grants {
     pub read: Vec<String>,
 }
 
-/// The real claude binary behind the npm claude.cmd shim.
+/// The claude binary: CLAUDE_PATH, else the native installer's (~/.local/bin), else npm's (behind the claude.cmd
+/// shim), else whatever `claude.exe` is on PATH.
 pub fn claude_bin() -> String {
-    std::env::var("CLAUDE_PATH").unwrap_or_else(|_| {
-        let appdata = std::env::var("APPDATA").unwrap_or_default();
-        format!(r"{appdata}\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe")
-    })
+    if let Ok(p) = std::env::var("CLAUDE_PATH") {
+        return p;
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let candidates = [
+        Path::new(&env("USERPROFILE")).join(".local").join("bin").join("claude.exe"),
+        Path::new(&env("APPDATA")).join("npm").join("node_modules").join("@anthropic-ai").join("claude-code").join("bin").join("claude.exe"),
+    ];
+    candidates.into_iter().find(|c| c.is_file()).map_or_else(|| "claude".into(), |c| c.display().to_string())
 }
 
 /// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).

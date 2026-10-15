@@ -16,10 +16,15 @@ use std::{
 
 #[tokio::main]
 async fn main() {
-    let ws = std::env::var("RELIE_WORKSPACE").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("../workspace"));
+    // RELIE_WORKSPACE, else the folder chosen in Settings, else ../workspace (running from source)
+    let ws = std::env::var("RELIE_WORKSPACE").map(PathBuf::from).ok().or_else(infra::settings::chosen_workspace).unwrap_or_else(|| PathBuf::from("../workspace"));
     // absolute, not canonicalize: avoids Windows \\?\ paths leaking into agent prompts.
-    let ws = std::path::absolute(&ws).expect("bad RELIE_WORKSPACE");
-    assert!(ws.is_dir(), "workspace folder not found: {}", ws.display());
+    let ws = std::path::absolute(&ws).expect("bad workspace path");
+    if !ws.is_dir() {
+        infra::settings::copy_tree(&infra::settings::template_dir(), &ws).expect("create the workspace from workspace.example");
+        println!("[relie] created a new workspace at {}", ws.display());
+    }
+    let (settings, _) = infra::settings::load(&ws);
 
     let port: u16 = std::env::var("RELIE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7777);
     let token = infra::secrets::write_api_access(&ws, port).expect("write secrets/api.json");
@@ -33,6 +38,7 @@ async fn main() {
         mcp: Default::default(),
         port,
         token: token.into(),
+        settings: Arc::new(std::sync::RwLock::new(settings)),
     };
     app::sessions::watch_mcp(state.clone());
     app::tasks::start_reminder_clock(state.clone());

@@ -65,7 +65,7 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
 pub async fn create(s: &AppState, prompt: String, engine: Option<String>) -> Result<Value> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let engine = engine.or_else(|| std::env::var("RELIE_ENGINE").ok()).unwrap_or_else(|| "claude".into());
+    let engine = engine.unwrap_or_else(|| s.settings.read().unwrap().engine.clone());
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
@@ -192,9 +192,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
     let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
-        let timeout = Duration::from_millis(
-            std::env::var("RELIE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10 * 60 * 1000),
-        );
+        let timeout = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
         // Dropping the drive future (timeout/stop) drops the child, and kill_on_drop ends the CLI.
         let outcome = tokio::select! {
             r = tokio::time::timeout(timeout, drive(&s, &id, &engine, &bin, args, &links_env)) =>

@@ -10,16 +10,13 @@
 use super::{clock, e500, emit, AppState, Error, Result};
 use crate::domain::cards::{masked, next_unit, parse, same, schedule, valid_subject};
 use crate::domain::paths::{safe_name, slug};
+use crate::domain::settings::Settings;
 use crate::infra::db::{self, CardRow};
 use chrono::Local;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{collections::VecDeque, path::Path as FsPath, sync::Mutex};
 
-/// New cards a subject introduces per day, and per session; cards per session.
-const NEW_PER_DAY: i64 = 5;
-const NEW_PER_SESSION: i64 = 3;
-const SESSION_CARDS: i64 = 8;
 
 /// The study session in progress (one at a time; Telegram and the UI drive the same one).
 struct Study {
@@ -164,15 +161,16 @@ fn new_today(c: &Connection, subject: &str) -> i64 {
 }
 
 /// Card ids for one session of `subject`: due reviews first (oldest due first), then new cards in file order.
-fn queue(c: &Connection, subject: &str, now: i64) -> rusqlite::Result<VecDeque<String>> {
-    let mut q = db::due_ids(c, subject, now, SESSION_CARDS)?;
-    let new = NEW_PER_SESSION.min(NEW_PER_DAY - new_today(c, subject)).min(SESSION_CARDS - q.len() as i64).max(0);
+/// `cfg`: cards per session, new cards per session and per day.
+fn queue(c: &Connection, subject: &str, now: i64, cfg: &Settings) -> rusqlite::Result<VecDeque<String>> {
+    let mut q = db::due_ids(c, subject, now, cfg.session_cards)?;
+    let new = cfg.new_per_session.min(cfg.new_per_day - new_today(c, subject)).min(cfg.session_cards - q.len() as i64).max(0);
     q.extend(db::new_ids(c, subject, new)?);
     Ok(q.into())
 }
 
 /// Every subject folder: card counts, what's pending ingest, when you last studied it.
-fn subjects(c: &Connection, ws: &FsPath, now: i64) -> rusqlite::Result<Vec<Value>> {
+fn subjects(c: &Connection, ws: &FsPath, now: i64, cfg: &Settings) -> rusqlite::Result<Vec<Value>> {
     let mut out = Vec::new();
     for dir in sorted_dir(&learn_dir(ws)).into_iter().filter(|p| p.is_dir()) {
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
@@ -180,8 +178,8 @@ fn subjects(c: &Connection, ws: &FsPath, now: i64) -> rusqlite::Result<Vec<Value
         let last = db::last_review(c, &name);
         out.push(json!({
             "name": name, "cards": cards, "new": unseen, "due": due, "learned": learned,
-            "newToday": new_today(c, &name), "newPerDay": NEW_PER_DAY, "pending": pending(&dir),
-            "lastStudied": last, "ready": queue(c, &name, now)?.len(),
+            "newToday": new_today(c, &name), "newPerDay": cfg.new_per_day, "pending": pending(&dir),
+            "lastStudied": last, "ready": queue(c, &name, now, cfg)?.len(),
         }));
     }
     Ok(out)
@@ -211,6 +209,7 @@ fn view(c: &Connection, st: &Study) -> Value {
 /// ({active: false, finished, done, again} once it's over).
 pub fn act(s: &AppState, action: &str, b: &Value, via: &str) -> Result<Value> {
     let now = Local::now().timestamp();
+    let cfg = s.settings.read().unwrap().clone();
     let mut guard = STUDY.lock().unwrap();
     let c = s.db.lock().unwrap();
     let err = e500;
@@ -222,9 +221,9 @@ pub fn act(s: &AppState, action: &str, b: &Value, via: &str) -> Result<Value> {
         let subject = match b["subject"].as_str().filter(|x| !x.is_empty()) {
             Some(x) => x.to_string(),
             // the subject you studied longest ago that has something to do
-            None => subjects(&c, &s.ws, now).map_err(err)?.into_iter().filter(|v| v["ready"].as_u64() > Some(0)).min_by_key(|v| v["lastStudied"].as_i64().unwrap_or(0)).and_then(|v| v["name"].as_str().map(String::from)).ok_or_else(|| Error::Conflict("Nothing to study right now: no cards due and today's new cards are done 🎉".into()))?,
+            None => subjects(&c, &s.ws, now, &cfg).map_err(err)?.into_iter().filter(|v| v["ready"].as_u64() > Some(0)).min_by_key(|v| v["lastStudied"].as_i64().unwrap_or(0)).and_then(|v| v["name"].as_str().map(String::from)).ok_or_else(|| Error::Conflict("Nothing to study right now: no cards due and today's new cards are done 🎉".into()))?,
         };
-        let queue = queue(&c, &subject, now).map_err(err)?;
+        let queue = queue(&c, &subject, now, &cfg).map_err(err)?;
         if queue.is_empty() {
             return Err(Error::Conflict(format!("Nothing to study in {subject} right now")));
         }
@@ -306,7 +305,8 @@ pub fn current(s: &AppState) -> Value {
 pub fn list(s: &AppState) -> Result<Value> {
     let c = s.db.lock().unwrap();
     let problems = rescan(&c, &s.ws).map_err(e500)?;
-    Ok(json!({ "subjects": subjects(&c, &s.ws, Local::now().timestamp()).map_err(e500)?, "problems": problems }))
+    let cfg = s.settings.read().unwrap().clone();
+    Ok(json!({ "subjects": subjects(&c, &s.ws, Local::now().timestamp(), &cfg).map_err(e500)?, "problems": problems }))
 }
 
 #[cfg(test)]
@@ -330,14 +330,14 @@ mod tests {
         assert!(rescan(&c, &ws).unwrap().is_empty());
         assert_eq!(pending(&dir), vec!["my notes.txt", "sources/02-numbers.md"]); // loose files too, README isn't
         let now = Local::now().timestamp();
-        let q = queue(&c, "Italian", now).unwrap();
+        let q = queue(&c, "Italian", now, &Settings::default()).unwrap();
         assert_eq!(q, ["Italian/g01", "Italian/g02", "Italian/g03"]); // new cards in file order, 3 per session
         for id in &q {
             record(&c, id, 3, now).unwrap();
         }
         assert_eq!(new_today(&c, "Italian"), 3);
         // tomorrow: the 3 are due again (reviews first), and new cards go on where they stopped
-        let q = queue(&c, "Italian", now + 86_400).unwrap();
+        let q = queue(&c, "Italian", now + 86_400, &Settings::default()).unwrap();
         assert_eq!(q, ["Italian/g01", "Italian/g02", "Italian/g03", "Italian/g04", "Italian/g05"]); // + 2 new: 5 a day
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -349,7 +349,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(Mutex::new(crate::infra::db::open(&ws).unwrap())), procs: Default::default(),
-            events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0, token: "t".into(),
+            events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0, token: "t".into(), settings: Default::default(),
         };
         new_subject(&s, "Italian A1").unwrap();
         assert!(new_subject(&s, "Italian A1").is_err() && new_subject(&s, "../x").is_err());

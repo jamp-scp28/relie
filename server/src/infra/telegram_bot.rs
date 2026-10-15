@@ -123,6 +123,7 @@ pub async fn transcribe_voice(bytes: Vec<u8>) -> Result<String, String> {
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     let out = tokio::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
+        .creation_flags(crate::infra::os::NO_WINDOW)
         .arg(&tmp)
         .args(["-f", "f32le", "-ar", "16000", "-ac", "1", "-"])
         .output()

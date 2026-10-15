@@ -185,6 +185,7 @@ fn repo_name(from: &str) -> &str {
 async fn clone(url: &str, dest: &Path) -> Result<(), String> {
     let out = tokio::process::Command::new("git")
         .args(["clone", "--depth", "1", "--", url])
+        .creation_flags(crate::infra::os::NO_WINDOW)
         .arg(dest)
         .output()
         .await

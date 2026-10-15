@@ -27,7 +27,7 @@ pub fn claude_bin() -> String {
 
 /// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).
 pub async fn discover_mcp() -> Vec<String> {
-    let out = Command::new(claude_bin()).args(["mcp", "list"]).stdin(Stdio::null()).output().await;
+    let out = Command::new(claude_bin()).args(["mcp", "list"]).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
     match out {
         Ok(o) => parse_mcp_list(&String::from_utf8_lossy(&o.stdout)),
         Err(e) => {
@@ -85,6 +85,7 @@ pub fn engine_cmd(
 pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path, port: u16, token: &str) -> Result<Child, String> {
     Command::new(bin)
         .args(args)
+        .creation_flags(crate::infra::os::NO_WINDOW)
         .env("RELIE_LINKS", links_env)
         .env("RELIE_PORT", port.to_string())
         .env("RELIE_TOKEN", token)

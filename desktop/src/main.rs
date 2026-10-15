@@ -17,7 +17,9 @@ const WHISPER_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
     let set = |var: &str, value: &Path| {
         if std::env::var_os(var).is_none() {
-            std::env::set_var(var, value);
+            // Tauri hands out \\?\C:\... paths; agents' permission checks read those as network paths and refuse them.
+            let value = value.to_string_lossy();
+            std::env::set_var(var, value.strip_prefix(r"\\?\").unwrap_or(&value));
         }
     };
     let res = app.path().resource_dir()?;

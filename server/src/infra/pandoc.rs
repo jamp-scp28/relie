@@ -17,7 +17,7 @@ pub fn pandoc_bin() -> String {
 
 /// Runs a converter; its stderr becomes the error message.
 pub async fn run(bin: &str, args: &[&std::ffi::OsStr], cwd: &Path) -> Result<String> {
-    let out = Command::new(bin).args(args).current_dir(cwd).kill_on_drop(true).output().await
+    let out = Command::new(bin).args(args).creation_flags(crate::infra::os::NO_WINDOW).current_dir(cwd).kill_on_drop(true).output().await
         .map_err(|e| Error::Internal(format!("couldn't run {bin}: {e}")))?;
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     if out.status.success() { Ok(err) } else { Err(Error::Unprocessable(err.trim().to_string())) }
@@ -79,6 +79,7 @@ pub const PANDOC_HTML: &[&str] = &["docx", "odt", "pptx", "epub", "rtf"];
 pub async fn to_html(file: &Path) -> Result<Vec<u8>> {
     let name = file.file_name().unwrap_or_default().to_string_lossy().replace('"', "");
     let out = Command::new(pandoc_bin())
+        .creation_flags(crate::infra::os::NO_WINDOW)
         .arg(file)
         .args(["-t", "html", "--standalone", "--embed-resources", "--metadata", &format!("title={name}")])
         .current_dir(file.parent().unwrap())

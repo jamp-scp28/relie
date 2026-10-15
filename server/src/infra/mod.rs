@@ -5,5 +5,6 @@ pub mod dpapi;
 pub mod google_drive;
 pub mod packs;
 pub mod pandoc;
+pub mod secrets;
 pub mod telegram_bot;
 pub mod whisper;

@@ -226,7 +226,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
 }
 
 async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String>, links_env: &str) -> std::result::Result<String, String> {
-    let mut child = cli::spawn(bin, args, links_env, &s.ws)?;
+    let mut child = cli::spawn(bin, args, links_env, &s.ws, s.port, &s.token)?;
 
     let mut stderr = child.stderr.take().unwrap();
     let stderr_task = tokio::spawn(async move {

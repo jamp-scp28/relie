@@ -19,6 +19,10 @@ with active pauses, spaced-repetition study cards, a Telegram bot, and offline s
   a Whisper model at `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
 - Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
 - Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT`, `RELIE_PACKS`, `RELIE_API` (UI→server), `CLAUDE_PATH`, `AGY_PATH`.
+- The API only answers local calls that carry its launch token (`x-relie-token`), new on every start and written
+  with the port to `workspace/secrets/api.json`. The UI's proxy (`ui/proxy.ts`) adds it; agents' tools get it as
+  `RELIE_TOKEN`; a tool or script you run yourself reads that file.
+- Roadmap to an installable app: `docs/release-plan.md`. License: MIT.
 
 ## Core, packs, workspace
 
@@ -43,7 +47,8 @@ packs/<name>/
 - Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only),
   `google-drive` (@drive), `library` (project wikis), `learn` (study cards), `music`.
 - A private pack can ship its own program: the tool script builds and runs it (e.g. a Rust sidecar under
-  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /tasks`, `GET /links`...).
+  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /tasks`, `GET /links`...),
+  sending `RELIE_TOKEN` as the `x-relie-token` header.
   `workspace.example/packs/hello` is a minimal example.
 
 ## Server layout (onion: dependencies point inward)

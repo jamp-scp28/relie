@@ -1,6 +1,7 @@
 //! The local HTTP API (127.0.0.1 only): the UI and pack tools talk to Relie through it. Handlers are thin:
 //! read the request, call a use case in app/, turn its answer or Error into a response.
 mod agents;
+mod guard;
 mod integrations;
 mod library;
 mod planning;
@@ -100,5 +101,6 @@ pub fn router(state: AppState) -> Router {
         .route("/transcribe", post(integrations::transcribe).layer(DefaultBodyLimit::max(10_000_000)))
         .route("/telegram/status", get(telegram_setup::status))
         .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
         .with_state(state)
 }

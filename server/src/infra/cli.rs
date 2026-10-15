@@ -62,11 +62,14 @@ pub fn engine_cmd(engine: &str, prompt: &str, resume: Option<&str>, dirs: &[Stri
     Some((bin, args))
 }
 
-/// Starts an agent CLI in the workspace. RELIE_LINKS hands the git/pdf tools exactly the folders it was given.
-pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path) -> Result<Child, String> {
+/// Starts an agent CLI in the workspace. RELIE_LINKS hands the git/pdf tools exactly the folders it was given;
+/// RELIE_PORT + RELIE_TOKEN let pack tools call Relie's API.
+pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path, port: u16, token: &str) -> Result<Child, String> {
     Command::new(bin)
         .args(args)
         .env("RELIE_LINKS", links_env)
+        .env("RELIE_PORT", port.to_string())
+        .env("RELIE_TOKEN", token)
         .current_dir(ws)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

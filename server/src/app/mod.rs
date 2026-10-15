@@ -29,6 +29,9 @@ pub struct AppState {
     pub events: broadcast::Sender<String>,
     /// MCP servers (Jira, Gmail, ...) claude agents may use; discovered at startup.
     pub mcp: Arc<RwLock<Vec<String>>>,
+    /// The API's port and launch token (random per start; api/http/guard.rs).
+    pub port: u16,
+    pub token: Arc<str>,
 }
 
 /// Broadcasts an event to the UI. No listeners is fine.

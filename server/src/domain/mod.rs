@@ -1,0 +1,8 @@
+//! Rules: pure logic with no I/O to speak of (no database, network, processes or HTTP). Easy to test.
+pub mod agents;
+pub mod cards;
+pub mod clock;
+pub mod packs;
+pub mod paths;
+pub mod shortcuts;
+pub mod tasks;

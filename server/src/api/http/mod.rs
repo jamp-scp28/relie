@@ -1,0 +1,104 @@
+//! The local HTTP API (127.0.0.1 only): the UI and pack tools talk to Relie through it. Handlers are thin:
+//! read the request, call a use case in app/, turn its answer or Error into a response.
+mod agents;
+mod integrations;
+mod library;
+mod planning;
+mod telegram_setup;
+
+use crate::app::{AppState, Error};
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, StatusCode},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde_json::Value;
+use std::convert::Infallible;
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
+
+/// What most handlers answer: JSON, or an Error mapped to its status code.
+type Answer = Result<Json<Value>, Error>;
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let code = match self {
+            Error::Bad(_) => StatusCode::BAD_REQUEST,
+            Error::NotFound(_) => StatusCode::NOT_FOUND,
+            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Error::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+            Error::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (code, self.to_string()).into_response()
+    }
+}
+
+/// 204 when it happened, 404 when there was nothing to act on.
+fn done(found: bool) -> StatusCode {
+    if found { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// GET /events: every app event as one SSE line ({"type":"session"|"log"|"clock"|"study"|...}).
+/// `no-transform` stops the Next proxy from gzipping the stream; gzip buffers it and the UI never sees events.
+async fn events(State(s): State<AppState>) -> impl IntoResponse {
+    let stream = BroadcastStream::new(s.events.subscribe())
+        .filter_map(|m| m.ok()) // a lagging client just skips lines
+        .map(|m| Ok::<_, Infallible>(SseEvent::default().data(m)));
+    ([(header::CACHE_CONTROL, "no-cache, no-transform")], Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/events", get(events))
+        // agents
+        .route("/sessions", get(agents::list).post(agents::create))
+        .route("/sessions/{id}", get(agents::get))
+        .route("/sessions/{id}/messages", post(agents::send))
+        .route("/sessions/{id}/stop", post(agents::stop))
+        .route("/sessions/{id}/close", post(agents::close))
+        .route("/skills", get(agents::skills))
+        .route("/services", get(agents::services))
+        // library and linked folders
+        .route("/library", get(library::documents))
+        .route("/search", get(library::search))
+        .route("/stats", get(library::stats))
+        .route("/library/file", get(library::library_file))
+        .route("/library/gaps", get(library::gaps))
+        .route("/library/move", post(library::move_doc))
+        .route("/library/trash", post(library::trash_doc))
+        .route("/links", get(library::links).post(library::add_link))
+        .route("/links/{name}", delete(library::delete_link))
+        .route("/links/{name}/files", get(library::link_files))
+        .route("/links/{name}/file", get(library::link_file))
+        .route("/links/{name}/move", post(library::move_link_file))
+        .route("/links/{name}/trash", post(library::trash_link_file))
+        // planning: priorities, launchpad, work clock, study
+        .route("/tasks", get(planning::tasks).post(planning::add_task))
+        .route("/tasks/{id}", axum::routing::patch(planning::update_task).delete(planning::delete_task))
+        .route("/shortcuts", get(planning::shortcuts).post(planning::add_shortcut))
+        .route("/shortcuts/{id}", delete(planning::delete_shortcut))
+        .route("/shortcuts/{id}/open", post(planning::open_shortcut))
+        .route("/clock", get(planning::clock))
+        .route("/clock/{action}", post(planning::clock_action))
+        .route("/learn", get(planning::learn))
+        .route("/study", get(planning::study))
+        .route("/study/{action}", post(planning::study_action))
+        // integrations
+        .route("/drive/status", get(integrations::drive_status))
+        .route("/drive/login", post(integrations::drive_login))
+        .route("/drive/callback", get(integrations::drive_callback))
+        .route("/drive/upload", post(integrations::drive_upload))
+        .route("/convert", post(integrations::convert))
+        // up to 5 minutes of 16 kHz 16-bit audio (9.6 MB); axum's default limit is 2 MB
+        .route("/transcribe", post(integrations::transcribe).layer(DefaultBodyLimit::max(10_000_000)))
+        .route("/telegram/status", get(telegram_setup::status))
+        .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
+        .with_state(state)
+}

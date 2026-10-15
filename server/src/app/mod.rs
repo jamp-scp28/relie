@@ -1,0 +1,73 @@
+//! Use cases: what Relie does. Calls domain rules and infra adapters; knows nothing about HTTP or Telegram.
+pub mod clock;
+pub mod files;
+pub mod launchpad;
+pub mod library;
+pub mod links;
+pub mod packs;
+pub mod sessions;
+pub mod study;
+pub mod tasks;
+pub mod voice;
+
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+};
+use tokio::sync::{broadcast, oneshot};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub ws: PathBuf,
+    // ponytail: one connection behind a mutex; fine for a single local user, pool it if it ever serves many.
+    pub db: Arc<Mutex<rusqlite::Connection>>,
+    /// Sessions with a live CLI process → stop signal (taken once a stop was sent).
+    pub procs: Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>,
+    /// JSON lines fanned out to every event listener (the UI's SSE stream).
+    pub events: broadcast::Sender<String>,
+    /// MCP servers (Jira, Gmail, ...) claude agents may use; discovered at startup.
+    pub mcp: Arc<RwLock<Vec<String>>>,
+}
+
+/// Broadcasts an event to the UI. No listeners is fine.
+pub fn emit(s: &AppState, v: Value) {
+    let _ = s.events.send(v.to_string());
+}
+
+/// Why a use case failed. The HTTP layer maps each kind to a status code; Telegram just shows the message.
+#[derive(Debug)]
+pub enum Error {
+    Bad(String),
+    NotFound(String),
+    Conflict(String),
+    Unauthorized(String),
+    Timeout(String),
+    Unprocessable(String),
+    /// Something this PC talks to (Google, Telegram, a CLI) failed.
+    Upstream(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use Error::*;
+        let (Bad(m) | NotFound(m) | Conflict(m) | Unauthorized(m) | Timeout(m) | Unprocessable(m) | Upstream(m) | Internal(m)) = self;
+        f.write_str(m)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn e500(e: impl std::fmt::Display) -> Error {
+    Error::Internal(e.to_string())
+}
+
+pub fn e502(e: impl std::fmt::Display) -> Error {
+    Error::Upstream(e.to_string())
+}
+
+pub fn bad(msg: impl Into<String>) -> Error {
+    Error::Bad(msg.into())
+}

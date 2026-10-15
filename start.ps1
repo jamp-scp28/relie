@@ -1,0 +1,61 @@
+# Starts Relie: the Rust server (agents, data, speech-to-text) + the UI.
+# Each runs in its own window so you can watch its logs; close a window (or Ctrl+C in it) to stop that part.
+# Anything already running is left alone, so running this twice is harmless.
+# Voice: in the UI, hold Right Ctrl (or the mic button) to speak a task; the server transcribes it offline.
+#
+#   .\start.ps1                 server + UI, opens the browser
+#   .\start.ps1 -NoBrowser      don't open the browser
+param(
+  [switch]$NoBrowser,
+  [int]$UiPort = 3001
+)
+
+$root = $PSScriptRoot
+$server = 7777
+
+# First run: your private workspace starts as a copy of the template (it's gitignored).
+if (-not (Test-Path "$root\workspace")) {
+  Copy-Item -Recurse "$root\workspace.example" "$root\workspace"
+  Write-Host 'Created workspace/ from workspace.example/'
+}
+
+function Listening([int]$port) {
+  [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+}
+
+# Open a titled window that runs $cmd in $dir and stays open if it crashes, so the error is readable.
+function Launch([string]$title, [string]$dir, [string]$cmd) {
+  $script = "`$Host.UI.RawUI.WindowTitle = '$title'; Set-Location '$dir'; $cmd; Write-Host ''; Write-Host '$title stopped. Press Enter to close.'; Read-Host"
+  Start-Process powershell -ArgumentList '-NoProfile', '-NoExit', '-Command', $script | Out-Null
+}
+
+# 1. Rust server: agents, sessions, library, priorities. Release build: faster, and `cargo run` rebuilds if code changed.
+if (Listening $server) {
+  Write-Host "Relie server: already running on :$server"
+} else {
+  Write-Host 'Relie server: starting (first build can take a minute)...'
+  # Output also goes to relie/server.log, so a crash (panic, error) can be read after the window is gone.
+  # cmd merges stderr: Windows PowerShell would wrap cargo's stderr status lines ("Finished", "Running") as fake NativeCommandErrors.
+  Launch 'Relie server' "$root\server" "cmd /c 'cargo run --release 2>&1' | Tee-Object -FilePath '$root\server.log' -Append"
+}
+
+# 2. UI (Next.js), localhost only.
+if (Listening $UiPort) {
+  Write-Host "Relie UI: already running on :$UiPort"
+} else {
+  Write-Host "Relie UI: starting on :$UiPort..."
+  Launch 'Relie UI' "$root\ui" "npx next dev -H 127.0.0.1 -p $UiPort"
+}
+
+# Wait for the server before opening the UI, so the page doesn't load with no data.
+Write-Host -NoNewline 'Waiting for the server'
+for ($i = 0; $i -lt 180 -and -not (Listening $server); $i++) { Write-Host -NoNewline '.'; Start-Sleep 1 }
+Write-Host ''
+if (-not (Listening $server)) {
+  Write-Host 'The server did not come up; check the "Relie server" window.' -ForegroundColor Red
+  exit 1
+}
+for ($i = 0; $i -lt 60 -and -not (Listening $UiPort); $i++) { Start-Sleep 1 }
+
+Write-Host "Relie is up: http://127.0.0.1:$UiPort" -ForegroundColor Green
+if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$UiPort" }

@@ -1,0 +1,151 @@
+@import "tailwindcss";
+
+/* Palette: beige paper + beige cards (never white), light blue for structure/navigation,
+   apricot (yellow-orange) for activity/agents. Each accent has a dark text tone (azure / apricot, >= 4.5:1 on cards)
+   and light tones for fills/borders (-soft / -line). `sun` is the bright orange for solid fills, always with ink text. */
+@theme inline {
+  --color-paper: #e8dcc4;
+  --color-card: #f2e9d8;
+  --color-line: #d6c6a8;
+  --color-ink: #2b2419;
+  --color-muted: #5c5040;
+  --color-faint: #6f6252;
+  --color-azure: #1e6aa3;
+  --color-azure-soft: #d6e8f5;
+  --color-azure-line: #9cc8e8;
+  --color-apricot: #93500b;
+  --color-apricot-soft: #f6dfb8;
+  --color-apricot-line: #e3b877;
+  --color-sun: #e8912d;
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: Arial, Helvetica, sans-serif;
+  overflow: hidden;
+}
+
+/* Scrollbars: thin, no track, faint thumb that brightens while hovering the scroll area */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(92, 80, 64, 0.25) transparent;
+}
+*:hover {
+  scrollbar-color: rgba(92, 80, 64, 0.5) transparent;
+}
+/* Safari / older WebKit (Chrome 121+ uses the standard properties above) */
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(92, 80, 64, 0.25);
+  border-radius: 9999px;
+}
+:hover::-webkit-scrollbar-thumb {
+  background: rgba(92, 80, 64, 0.5);
+}
+
+@keyframes slideLeft {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-slideLeft {
+  animation: slideLeft 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* React Flow controls + minimap on paper */
+.react-flow__controls-button {
+  background: var(--color-card) !important;
+  border-bottom: 1px solid var(--color-line) !important;
+  fill: var(--color-muted) !important;
+}
+.react-flow__controls-button:hover {
+  background: var(--color-azure-soft) !important;
+  fill: var(--color-azure) !important;
+}
+.react-flow__minimap {
+  box-shadow: 0 10px 25px -10px rgba(58, 50, 39, 0.25) !important;
+  border: 1px solid var(--color-line) !important;
+  background: var(--color-card) !important;
+}
+
+/* Office: desk pops in, agent bobs while working, typing dots */
+@keyframes deskIn {
+  from { transform: scale(0.85) translateY(6px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+.animate-deskIn { animation: deskIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+@keyframes bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+.animate-bob { animation: bob 1.6s ease-in-out infinite; }
+
+@keyframes typing {
+  0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-1.5px); }
+}
+.animate-typing { animation: typing 1s ease-in-out infinite; }
+
+/* Desk scene: typing arms, scrolling code, glowing screen, coffee steam, bubble pop, error shake, leaning back */
+@keyframes typeL { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-1.6px); } }
+@keyframes typeR { 0%, 100% { transform: translateY(-1.6px); } 50% { transform: translateY(0); } }
+.animate-typeL { animation: typeL 0.28s ease-in-out infinite; }
+.animate-typeR { animation: typeR 0.28s ease-in-out infinite; }
+
+/* code lines repeat every 10 rows (40 units), so scrolling exactly that far loops seamlessly */
+@keyframes code { from { transform: translateY(0); } to { transform: translateY(-40px); } }
+.animate-code { animation: code 4s linear infinite; }
+
+@keyframes glow { 0%, 100% { opacity: 1; } 50% { opacity: 0.82; } }
+.animate-glow { animation: glow 2.4s ease-in-out infinite; }
+
+@keyframes steam { 0% { transform: translateY(1px); opacity: 0; } 40% { opacity: 0.9; } 100% { transform: translateY(-3px); opacity: 0; } }
+.animate-steam { animation: steam 2.2s ease-out infinite; }
+
+@keyframes lean { 0%, 100% { transform: rotate(-4deg); } 50% { transform: rotate(-6deg); } }
+.animate-lean { animation: lean 4s ease-in-out infinite; }
+
+@keyframes pop { 0% { transform: scale(0.85); opacity: 0; } 70% { transform: scale(1.04); opacity: 1; } 100% { transform: scale(1); } }
+.animate-pop { animation: pop 0.3s cubic-bezier(0.16, 1, 0.3, 1) both; transform-origin: left bottom; }
+
+@keyframes shake { 0%, 100% { transform: translateX(0); } 20%, 60% { transform: translateX(-2px); } 40%, 80% { transform: translateX(2px); } }
+.animate-shake { animation: shake 0.45s ease-in-out 1; }
+
+/* Robot eyes: drift toward the monitor, with a quick blink */
+@keyframes glance {
+  0%, 100% { transform: translateX(0) scaleY(1); }
+  30%, 70% { transform: translateX(1.2px) scaleY(1); }
+  76% { transform: translateX(1.2px) scaleY(0.15); }
+  80% { transform: translateX(1.2px) scaleY(1); }
+}
+.animate-glance { animation: glance 3.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+
+/* Office floor: faint tiles */
+.office-floor {
+  background-color: rgba(246, 223, 184, 0.35);
+  background-image:
+    linear-gradient(rgba(208, 138, 53, 0.09) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(208, 138, 53, 0.09) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-deskIn, .animate-bob, .animate-typing, .animate-typeL, .animate-typeR, .animate-code,
+  .animate-glow, .animate-steam, .animate-lean, .animate-pop, .animate-shake, .animate-glance { animation: none; }
+}

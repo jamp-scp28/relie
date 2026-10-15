@@ -1,0 +1,100 @@
+//! The agent CLIs (claude, agy): where they live, how they're started, which MCP servers claude knows.
+use crate::domain::agents::{claude_tools, parse_mcp_list};
+use std::{path::Path, process::Stdio};
+use tokio::process::{Child, Command};
+
+/// What a claude session may use beyond the basics: MCP servers, pack tool commands, folders it may read.
+#[derive(Default)]
+pub struct Grants {
+    pub mcp: Vec<String>,
+    pub tools: Vec<String>,
+    pub read: Vec<String>,
+}
+
+/// The real claude binary behind the npm claude.cmd shim.
+pub fn claude_bin() -> String {
+    std::env::var("CLAUDE_PATH").unwrap_or_else(|_| {
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        format!(r"{appdata}\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe")
+    })
+}
+
+/// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).
+pub async fn discover_mcp() -> Vec<String> {
+    let out = Command::new(claude_bin()).args(["mcp", "list"]).stdin(Stdio::null()).output().await;
+    match out {
+        Ok(o) => parse_mcp_list(&String::from_utf8_lossy(&o.stdout)),
+        Err(e) => {
+            eprintln!("[relie] couldn't list MCP servers: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// (binary, args). `resume` continues an earlier CLI conversation; `dirs` are linked folders the agent may use;
+/// `grants`: what a claude agent may use (agy runs unrestricted).
+pub fn engine_cmd(engine: &str, prompt: &str, resume: Option<&str>, dirs: &[String], grants: &Grants) -> Option<(String, Vec<String>)> {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let mut args: Vec<String> = vec!["-p".into(), prompt.into(), "--output-format".into(), "stream-json".into()];
+    // Both CLIs take --add-dir. It must come before claude's variadic --allowedTools.
+    for d in dirs {
+        args.extend(["--add-dir".into(), d.clone()]);
+    }
+    let bin = match engine {
+        "agy" => {
+            args.push("--dangerously-skip-permissions".into());
+            if let Some(id) = resume {
+                args.extend(["--conversation".into(), id.into()]);
+            }
+            std::env::var("AGY_PATH").unwrap_or_else(|_| format!(r"{}\agy\bin\agy.exe", env("LOCALAPPDATA")))
+        }
+        "claude" => {
+            args.extend(["--verbose".into(), "--permission-mode".into(), "acceptEdits".into()]);
+            if let Some(id) = resume {
+                args.extend(["--resume".into(), id.into()]);
+            }
+            args.push("--allowedTools".into());
+            args.extend(claude_tools(&grants.mcp, &grants.tools, &grants.read));
+            claude_bin()
+        }
+        _ => return None,
+    };
+    Some((bin, args))
+}
+
+/// Starts an agent CLI in the workspace. RELIE_LINKS hands the git/pdf tools exactly the folders it was given.
+pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path) -> Result<Child, String> {
+    Command::new(bin)
+        .args(args)
+        .env("RELIE_LINKS", links_env)
+        .current_dir(ws)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start {bin}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_flags_per_engine() {
+        let none = Grants::default();
+        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none).unwrap();
+        assert!(a.windows(2).any(|w| w == ["--conversation", "c1"]));
+        let grants = Grants { mcp: vec!["jira".into()], tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()], read: vec!["C:/r/packs".into()] };
+        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants).unwrap();
+        assert!(c.contains(&"mcp__jira".to_string()));
+        assert!(c.contains(&"PowerShell(python -I C:/r/packs/documents/tools/pdf_unlock.py:*)".to_string()));
+        assert!(c.contains(&"Read(//c/r/packs/**)".to_string()));
+        // linked dir lands before the variadic --allowedTools list, which stays last
+        let add = c.iter().position(|x| x == "--add-dir").unwrap();
+        let tools = c.iter().position(|x| x == "--allowedTools").unwrap();
+        assert!(add < tools && c[add + 1] == "C:/repo");
+        assert!(c.windows(2).any(|w| w == ["--resume", "s1"]));
+        assert!(engine_cmd("nope", "hi", None, &[], &none).is_none());
+    }
+}

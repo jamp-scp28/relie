@@ -1,0 +1,10 @@
+target/
+node_modules/
+.next/
+*.log
+.DS_Store
+models/
+.env*
+# Your workspace: documents, database, secrets and private packs. Never in this repo
+# (make it a private repo of its own if you want it backed up).
+workspace/

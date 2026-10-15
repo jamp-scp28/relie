@@ -1,0 +1,97 @@
+//! Packs: folders Relie loads as it finds them, no manifest. A pack is any folder with
+//!   skills/<name>/SKILL.md   instructions agents read ("**Description:**" line = what the Skills hub shows)
+//!   tools/<file>.ps1 | .py    the only scripts agents may run (the first comment line describes the tool)
+//! Built-in packs live in relie/packs (public); your own in workspace/packs (private).
+//! A "**Mention:** @name" line in any of a pack's skills gates its tools: they're allowed only in sessions whose
+//! prompt mentioned @name (e.g. @drive).
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    /// What the agent runs (and what the allow rule matches), arguments follow.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pack {
+    pub name: String,
+    pub dir: PathBuf,
+    /// From workspace/packs: personal, never in the public repo.
+    pub private: bool,
+    pub mention: Option<String>,
+    pub skills: Vec<Skill>,
+    pub tools: Vec<Tool>,
+}
+
+/// Forward slashes: the same string works in prompts, allow rules and both shells.
+pub fn slash(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// The command for a tool file; None for files that aren't tools.
+/// ponytail: unquoted path, so pack folders can't contain spaces.
+pub fn command_for(file: &Path) -> Option<String> {
+    match file.extension()?.to_str()? {
+        "ps1" => Some(format!("powershell -NoProfile -File {}", slash(file))),
+        "py" => Some(format!("python {}", slash(file))),
+        _ => None,
+    }
+}
+
+/// The value of a "**Key:**" line in a SKILL.md.
+pub fn field(md: &str, key: &str) -> Option<String> {
+    let tag = format!("**{key}:**");
+    md.lines().find_map(|l| l.split_once(tag.as_str()).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty())
+}
+
+/// "@Drive" / "drive" → "drive".
+pub fn mention(md: &str) -> Option<String> {
+    field(md, "Mention").map(|m| m.trim_start_matches('@').to_ascii_lowercase())
+}
+
+/// A tool's description: its first comment line (# ... in PowerShell, the docstring's first line in Python).
+pub fn tool_description(text: &str) -> String {
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('#').trim().trim_start_matches("\"\"\"").trim())
+        .find(|l| !l.is_empty() && !l.starts_with("import") && !l.starts_with("param"))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Whether a session that was granted `services` (@mentions) may use this pack's tools. A mention matches like
+/// MCP aliases do: "@drive" also opens a pack gated by "drive" for a "google-drive" service.
+pub fn open_for(pack: &Pack, services: &[String]) -> bool {
+    match &pack.mention {
+        None => true,
+        Some(m) => services.iter().any(|s| crate::domain::agents::service_alias(s).split('-').any(|p| p == m) || crate::domain::agents::service_alias(s) == *m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_skills_and_tools() {
+        let md = "# Skill: Drive\n**Mention:** @Drive\n**Description:** Uploads files.\n";
+        assert_eq!((mention(md).as_deref(), field(md, "Description").as_deref()), (Some("drive"), Some("Uploads files.")));
+        assert_eq!(tool_description("# Safe git for agents.\n# Usage: ..."), "Safe git for agents.");
+        assert_eq!(tool_description("\"\"\"Removes PDF passwords.\n\nUsage\"\"\"\nimport os"), "Removes PDF passwords.");
+        assert_eq!(command_for(Path::new(r"C:\r\packs\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/packs/git/tools/git.ps1");
+        assert!(command_for(Path::new("notes.md")).is_none());
+
+        let mut p = Pack { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![] };
+        assert!(!open_for(&p, &[]) && open_for(&p, &["campus".into()]));
+        p.mention = Some("drive".into());
+        assert!(open_for(&p, &["claude_ai_Google_Drive".into()]) && !open_for(&p, &["jira".into()]));
+    }
+}

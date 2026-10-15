@@ -1,0 +1,96 @@
+# Relie
+
+A personal AI orchestrator that runs locally on Windows. You type (or say) a task; Relie "hires" a `claude -p`
+agent for it and you watch it work at its desk on a canvas UI. Agents only touch what the prompt grants with an
+`@mention`. Around that: a document library with per-project wikis, a priorities board with reminders, a work clock
+with active pauses, spaced-repetition study cards, a Telegram bot, and offline speech-to-text.
+
+```
+ UI (Next 16, :3001) ──/api/*──► server (Rust axum, 127.0.0.1:7777) ──spawns──► claude -p / agy (agents)
+   canvas + task bar               SQLite, SSE /events, Whisper,              work inside workspace/
+   push-to-talk, clock, study      Telegram, Google Drive, pandoc             with the skills + tools of packs/
+```
+
+## Run it
+
+- `start.cmd` (or `.\start.ps1 [-NoBrowser] [-UiPort 3001]`) opens two windows, server + UI. Safe to run twice.
+  The first run creates `workspace/` from `workspace.example/`. Server output is appended to `server.log`.
+- The server build needs LLVM (`LIBCLANG_PATH`), CUDA 12 and CMake for Whisper (`server/.cargo/config.toml`), and
+  a Whisper model at `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
+- Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
+- Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT`, `RELIE_PACKS`, `RELIE_API` (UI→server), `CLAUDE_PATH`, `AGY_PATH`.
+
+## Core, packs, workspace
+
+| | What | In this repo |
+|---|---|---|
+| **Core** | `server/` (Rust) + `ui/` (Next): agents, library, priorities, launchpad, clock, study, voice, Telegram, Drive | yes |
+| **Packs** | Folders of skills + tools that agents use. Loaded as found, no manifest | built-in ones in `packs/` |
+| **Workspace** | Your data, secrets and **private packs** (`workspace/packs/`) | no (gitignored) |
+
+A **pack** is any folder in `packs/` or `workspace/packs/`:
+
+```
+packs/<name>/
+  skills/<skill>/SKILL.md     instructions agents read; "**Description:**" shows in the Skills hub
+  tools/<tool>.ps1 | .py      the only scripts agents may run; the first comment line describes it
+```
+
+- Relie scans packs on every agent turn: drop a folder in, no restart. Each tool becomes an exact allowed command
+  (`powershell -NoProfile -File <path>` / `python <path>`) and is listed in the agent's briefing.
+- A `**Mention:** @name` line in a pack's skill gates its tools: they're allowed only when the prompt mentions
+  `@name` (e.g. `@drive` for uploads).
+- Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only),
+  `google-drive` (@drive), `library` (project wikis), `learn` (study cards), `music`.
+- A private pack can ship its own program: the tool script builds and runs it (e.g. a Rust sidecar under
+  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /tasks`, `GET /links`...).
+  `workspace.example/packs/hello` is a minimal example.
+
+## Server layout (onion: dependencies point inward)
+
+| Layer | Path | What |
+|---|---|---|
+| api | `server/src/api/http/` | Router + thin handlers (`agents`, `library`, `planning`, `integrations`, `telegram_setup`). Only place that knows HTTP status codes |
+| | `server/src/api/telegram.rs` | The bot chat: commands, files, voice notes, clock and study buttons |
+| app | `server/src/app/` | Use cases: `sessions` (agent turns), `packs`, `library`, `links`, `files`, `tasks` (+ reminders), `launchpad`, `clock`, `study`, `voice`. `mod.rs` = `AppState`, `Error`, `emit` |
+| infra | `server/src/infra/` | `db/` (SQLite, one file per area), `cli` (claude/agy), `packs` (scan disk), `whisper`, `pandoc`, `google_drive`, `telegram_bot`, `dpapi` |
+| domain | `server/src/domain/` | Pure rules: `agents` (mentions, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `shortcuts`, `tasks` |
+
+## UI layout
+
+| Path | What |
+|---|---|
+| `ui/components/canvas/` | React Flow canvas: Core → hubs (Launchpad, Skills, Library, Links, History, Learn), the Office (a desk per agent), Priorities |
+| `ui/components/drawer/` | Side panel shell, shared helpers, document trees; `panels/` = one file per hub |
+| `ui/components/bars/` | Task bar (Omnibar: send, `/remind`, push-to-talk) and the work clock bar |
+| `ui/components/study/`, `viewer/` | Study card; sandboxed file viewer |
+| `ui/lib/` | Small pure logic + `*.check.ts` self-checks |
+
+`ui/` uses Next 16: read `ui/AGENTS.md`, its APIs differ from older Next.
+
+## Features
+
+- **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
+- **Access by mention.** `@<link>` grants a linked folder; `@drive`, `@gmail`, `@calendar`... grant a pack's tools or
+  an MCP server (`claude mcp list`, re-checked every 10 min). File access stays inside the working folders.
+- **Library.** Files under `workspace/library/`, full-text search, a viewer, move/trash; each top-level folder is a
+  project with an LLM wiki (README index + log + wiki/), updated on ingest.
+- **Priorities + Launchpad.** Tasks with dates, times and reminders (`/remind tomorrow 9am ...`); one-click links
+  and prompt shortcuts with `{blanks}`.
+- **Work clock.** Clock in (UI bar or Telegram `/in [minutes] [note]`); every 50 min an active pause (7 min) with
+  Start / +10 / Skip; "I'm back → study" runs a few cards and finishing them ends the pause.
+- **Learn.** `library/Learn/<Subject>/sources/` → `cards/<same name>.md` (an agent writes them with the study-cards
+  skill); spaced repetition, subjects rotate, 3 new cards a session / 5 a day per subject.
+- **Voice.** Hold Right Ctrl (or the mic): Whisper transcribes offline on the GPU.
+- **Telegram.** Pair a bot (`/telegram/setup`); send files, texts or voice notes; replies continue the same agent.
+- **Google Drive.** `@drive` uploads files of any size (your own OAuth client in `workspace/secrets/`).
+
+## Rules for working on Relie
+
+- Product code goes in Rust (server) + the UI. Keep diffs minimal.
+- New capability for agents = a pack (skill + vetted tool), not a looser permission. Personal or specialized
+  ones go in `workspace/packs/`, general ones in `packs/`.
+- Respect the layers: rules in `domain/`, use cases in `app/`, I/O in `infra/`, HTTP/Telegram in `api/`.
+- Files on disk are the source of truth; indexes (documents, cards) are rebuilt from them.
+- Wiki updates happen on ingest (filing, the Index button), never as an automatic reindex every turn.
+- Tests: `cargo test` in `server/`; UI checks via `node --experimental-strip-types ui/lib/*.check.ts`.

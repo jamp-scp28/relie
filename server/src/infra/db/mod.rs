@@ -1,0 +1,175 @@
+//! SQLite (workspace/relie.db): the schema and one file of queries per area. Everything is re-exported, so
+//! callers write `db::add_task(..)`.
+mod cards;
+mod clock;
+mod documents;
+mod links;
+mod sessions;
+mod shortcuts;
+mod tasks;
+
+pub use cards::*;
+pub use clock::*;
+pub use documents::*;
+pub use links::*;
+pub use sessions::*;
+pub use shortcuts::*;
+pub use tasks::*;
+
+use rusqlite::Connection;
+use std::path::Path;
+
+pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(ws.join("relie.db"))?;
+    c.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         -- documents is a derived index rebuilt from library/ on start, so dropping it is the schema migration.
+         DROP TABLE IF EXISTS documents;
+         CREATE TABLE documents (
+           path TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+           size INTEGER NOT NULL, modified TEXT NOT NULL, pages INTEGER, summary TEXT);
+         CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(path UNINDEXED, name, category, body);
+         -- A session is one agent conversation (cli_id = claude session / agy conversation id, for resuming).
+         CREATE TABLE IF NOT EXISTS sessions (
+           id TEXT PRIMARY KEY, title TEXT NOT NULL, engine TEXT NOT NULL, status TEXT NOT NULL,
+           cli_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions(updated_at);
+         CREATE TABLE IF NOT EXISTS turns (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id),
+           role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, id);
+         -- Priorities board. priority: 1 high, 2 medium, 3 low. due: YYYY-MM-DD. session_id: agent handling it.
+         CREATE TABLE IF NOT EXISTS tasks (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, due TEXT,
+           priority INTEGER NOT NULL DEFAULT 2, done_at TEXT, session_id TEXT, created_at TEXT NOT NULL);
+         -- Launchpad: one-click shortcuts. kind 'url' (opened by the server) or 'prompt' (hires an agent).
+         -- value may hold {blanks} the user fills in before running.
+         CREATE TABLE IF NOT EXISTS shortcuts (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+           created_at TEXT NOT NULL);
+         -- Outside folders (repos...) agents can be given access to by mentioning @name.
+         CREATE TABLE IF NOT EXISTS links (name TEXT PRIMARY KEY, path TEXT NOT NULL, created_at TEXT NOT NULL);
+         -- Work clock (clock.rs): alternating 'work' / 'pause' blocks while clocked in; the open one has ended_at NULL.
+         -- Times are unix seconds. base_min = the shift's work length (carried to each new block; planned_min grows on +10).
+         -- outcome: done | skipped | missed | out. prompted_at: when the pause prompt went out for a work block.
+         CREATE TABLE IF NOT EXISTS work_blocks (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+           planned_min INTEGER NOT NULL, base_min INTEGER NOT NULL, started_at INTEGER NOT NULL,
+           prompted_at INTEGER, ended_at INTEGER, outcome TEXT);
+         CREATE INDEX IF NOT EXISTS work_blocks_started ON work_blocks(started_at);
+         -- Study cards (learn.rs). cards is rebuilt from library/Learn/<Subject>/cards/*.md; id = '<Subject>/<card id>'.
+         -- card_state (a row = the card was introduced) and reviews persist across rebuilds. Times are unix seconds.
+         CREATE TABLE IF NOT EXISTS cards (
+           id TEXT PRIMARY KEY, subject TEXT NOT NULL, file TEXT NOT NULL, ord INTEGER NOT NULL,
+           kind TEXT NOT NULL, q TEXT NOT NULL, a TEXT NOT NULL, note TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS card_state (
+           id TEXT PRIMARY KEY, due INTEGER NOT NULL, interval_days REAL NOT NULL, ease REAL NOT NULL,
+           reps INTEGER NOT NULL, lapses INTEGER NOT NULL, introduced INTEGER NOT NULL, last_review INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS reviews (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL, at INTEGER NOT NULL, grade INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS reviews_card ON reviews(card_id, at);
+         -- No process survives a restart, so nothing can still be running.
+         UPDATE sessions SET status = 'idle' WHERE status = 'running';",
+    )?;
+    // Columns that arrived after their table did.
+    add_column(&c, "sessions", "dirs", "TEXT NOT NULL DEFAULT '[]'")?; // linked folder paths (JSON)
+    add_column(&c, "sessions", "mcp", "TEXT NOT NULL DEFAULT '[]'")?; // MCP servers given via @mention (JSON)
+    add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires
+    add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
+    add_column(&c, "tasks", "source", "TEXT")?; // where an imported task came from (e.g. a course activity URL); re-imports update it
+    Ok(c)
+}
+
+pub fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    let exists = c.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([col])?;
+    if !exists {
+        c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn index_and_search_roundtrip() {
+        let ws = std::env::temp_dir().join(format!("relie-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("library/courses/big-data")).unwrap();
+        std::fs::create_dir_all(ws.join("output")).unwrap();
+        std::fs::write(ws.join("library/courses/big-data/guia.pdf"), b"%PDF").unwrap();
+        std::fs::write(ws.join("output/guia.txt"), "--- PAGE 1 of 17 ---\nApache Kafka streaming").unwrap();
+        std::fs::write(ws.join("library/courses/big-data/guia.md"), "# Guia\nDeadline friday").unwrap();
+        // a standalone note is a document of its own, searchable by its content; hidden files are skipped
+        std::fs::create_dir_all(ws.join("library/taxes")).unwrap();
+        std::fs::write(ws.join("library/taxes/bank.md"), "Bank withholding certificate").unwrap();
+        std::fs::write(ws.join("library/taxes/.DS_Store"), "x").unwrap();
+
+        let mut c = open(&ws).unwrap();
+        assert_eq!(rescan_library(&mut c, &ws).unwrap(), 2);
+        let docs = list_documents(&c).unwrap();
+        let guia = docs.iter().find(|d| d["name"] == "guia.pdf").unwrap();
+        assert_eq!(guia["category"], "courses/big-data");
+        assert_eq!(guia["pages"], 17);
+        assert_eq!(guia["summary"], "# Guia\nDeadline friday");
+        assert!(docs.iter().any(|d| d["path"] == "taxes/bank.md") && !docs.iter().any(|d| d["name"] == "guia.md"));
+        assert_eq!(search(&c, "kafka").unwrap().len(), 1);
+        assert_eq!(search(&c, "deadline").unwrap().len(), 1);
+        assert_eq!(search(&c, "withholding").unwrap().len(), 1);
+        assert_eq!(search(&c, "\"broken (syntax").unwrap().len(), 0);
+
+        // a finishing turn can't reopen a closed session, but a new order can
+        create_session(&c, "s1", "t", "agy", "2026-01-02").unwrap();
+        set_status(&c, "s1", "closed", "n").unwrap();
+        set_status(&c, "s1", "idle", "n").unwrap();
+        assert_eq!(get_session(&c, "s1").unwrap().unwrap()["status"], "closed");
+        set_status(&c, "s1", "running", "n").unwrap();
+        add_turn(&c, "s1", "agent", "hi", "n").unwrap();
+        let s1 = get_session(&c, "s1").unwrap().unwrap();
+        assert_eq!((s1["status"].as_str(), s1["last"].as_str()), (Some("running"), Some("hi")));
+        assert_eq!(counts(&c).unwrap(), (1, 0, 2));
+
+        // priorities: add, patch (done / clear due / link agent), delete
+        // reminders fire once, when date+time arrives, and re-arm when the time moves
+        let r = add_task(&c, "Call the bank", Some("2026-10-14"), Some("09:00"), 2, "now").unwrap();
+        assert!(take_due_reminders(&c, "2026-10-14 08:59").unwrap().is_empty());
+        assert_eq!(take_due_reminders(&c, "2026-10-14 09:00").unwrap()[0]["id"], r);
+        assert!(take_due_reminders(&c, "2026-10-14 09:05").unwrap().is_empty());
+        update_task(&c, r, &json!({ "dueTime": "10:30" }), "x").unwrap();
+        assert!(take_due_reminders(&c, "2026-10-14 10:00").unwrap().is_empty());
+        assert_eq!(take_due_reminders(&c, "2026-10-14 10:31").unwrap().len(), 1);
+        assert!(delete_task(&c, r).unwrap());
+
+        // launchpad
+        let sc = add_shortcut(&c, "Airbnb", "url", "https://www.airbnb.com/s/{city}/homes", "now").unwrap();
+        assert_eq!(get_shortcut(&c, sc).unwrap().unwrap().0, "url");
+        assert_eq!(list_shortcuts(&c).unwrap().len(), 1);
+        assert!(delete_shortcut(&c, sc).unwrap() && get_shortcut(&c, sc).unwrap().is_none());
+
+        let t = add_task(&c, "Entregar Fase 3", Some("2026-10-18"), None, 1, "now").unwrap();
+        assert!(update_task(&c, t, &json!({ "done": true, "due": null, "sessionId": "s1" }), "later").unwrap());
+        let task = &list_tasks(&c).unwrap()[0];
+        assert_eq!((task["doneAt"].as_str(), task["due"].is_null(), task["sessionId"].as_str()), (Some("later"), true, Some("s1")));
+        assert!(update_task(&c, t, &json!({ "done": false }), "x").unwrap());
+        assert!(list_tasks(&c).unwrap()[0]["doneAt"].is_null());
+        assert!(!update_task(&c, 999, &json!({ "title": "x" }), "x").unwrap());
+        assert!(delete_task(&c, t).unwrap());
+        assert!(list_tasks(&c).unwrap().is_empty());
+
+        // links + per-session dirs
+        assert!(add_link(&c, "repo", "C:/code/repo", "now").unwrap());
+        assert!(!add_link(&c, "repo", "C:/other", "now").unwrap());
+        assert_eq!(links_named(&c, &["repo".into(), "ghost".into()]).unwrap(), vec![("repo".to_string(), "C:/code/repo".to_string())]);
+        set_dirs(&c, "s1", &["C:/code/repo".into()]).unwrap();
+        set_mcp(&c, "s1", &["jira".into()]).unwrap();
+        let meta = session_meta(&c, "s1").unwrap();
+        assert_eq!((meta.dirs, meta.mcp), (vec!["C:/code/repo".to_string()], vec!["jira".to_string()]));
+        assert_eq!(links_json_for(&c, &["C:/code/repo".into()]).unwrap(), r#"{"repo":"C:/code/repo"}"#);
+        assert_eq!(links_json_for(&c, &[]).unwrap(), "{}");
+        assert!(delete_link(&c, "repo").unwrap());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

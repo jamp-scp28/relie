@@ -84,13 +84,13 @@ packs/<name>/
 | | `server/src/api/telegram.rs` | The bot chat: commands, files, voice notes, clock and study buttons |
 | app | `server/src/app/` | Use cases: `sessions` (agent turns, projects), `packs` (briefing, hub, install), `library`, `links`, `files`, `tasks` (+ reminders), `launchpad`, `clock`, `study`, `voice`. `mod.rs` = `AppState`, `Error`, `emit` |
 | infra | `server/src/infra/` | `db/` (SQLite, one file per area), `cli` (claude/agy), `packs` (scan, packs.json, install, pack settings), `whisper`, `pandoc`, `google_drive`, `telegram_bot`, `dpapi` |
-| domain | `server/src/domain/` | Pure rules: `agents` (mentions, `p:` project tags, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `shortcuts`, `tasks` |
+| domain | `server/src/domain/` | Pure rules: `agents` (mentions, `p:` project tags, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `markdown` (agent answers → Telegram HTML), `shortcuts`, `tasks` |
 
 ## UI layout
 
 | Path | What |
 |---|---|
-| `ui/components/canvas/` | React Flow canvas: Core → hubs (Launchpad, Packs, Library, Links, History, Learn), the Office (desks grouped in project cubicles), Priorities |
+| `ui/components/canvas/` | React Flow canvas: Home in the center (project count, New project) and a node per project around it, one character showing its latest session (hover lists the sessions, click one to open it); floating top-right: Priorities (top task, hover for the rest); the brain button at the end of the task bar (hover for Launchpad, Packs, Library, Links, History, Learn, Settings) |
 | `ui/components/drawer/` | Side panel shell, shared helpers, document trees; `panels/` = one file per hub |
 | `ui/components/bars/` | Task bar (Omnibar: send, `/remind`, push-to-talk) and the work clock bar |
 | `ui/components/study/`, `viewer/` | Study card; sandboxed file viewer |
@@ -101,10 +101,10 @@ packs/<name>/
 ## Features
 
 - **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
-- **Projects.** `p:Name` (or `project:Name`) anywhere in a task files the agent under that project: its own cubicle
-  in the Office, a tag in History, and, if `library/Name/` exists, a pointer to its README in the briefing. Linked
+- **Projects.** `p:Name` (or `project:Name`) anywhere in a task files the agent under that project: its own node
+  around Home, a tag in History, and, if `library/Name/` exists, a pointer to its README in the briefing. Linked
   folders and library files/folders can be filed under a project too ("+ project" in Links / Library, or ask an agent
-  with `@projects`): they show in the cubicle, Links groups by project, and the project's agents get its linked
+  with `@projects`): they show in the project's hover list, Links groups by project, and the project's agents get its linked
   folders (as if @mentioned) and a list of its library items. The folder button in the task bar picks a project.
 - **Task bar completions.** `p:` completes projects, `@` linked folders, services and library files (`@link/` then
   files inside that folder), and `/` as the first word: `/remind`, Launchpad prompts and skills. Tab / Enter picks.
@@ -126,6 +126,7 @@ packs/<name>/
   skill); spaced repetition, subjects rotate, 3 new cards a session / 5 a day per subject.
 - **Voice.** Hold Right Ctrl (or the mic): Whisper transcribes offline on the GPU.
 - **Telegram.** Pair a bot (`/telegram/setup`); send files, texts or voice notes; replies continue the same agent.
+  Answers arrive formatted (Telegram's HTML subset: bold, code, links, quotes; tables as monospace blocks).
 - **Google Drive.** `@drive` uploads files of any size (your own OAuth client in `workspace/secrets/`).
 
 ## Rules for working on Relie

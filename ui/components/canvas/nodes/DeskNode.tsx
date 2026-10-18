@@ -3,7 +3,6 @@
 import React from 'react';
 import { FileText, PenLine, Terminal, Search, Globe, Plug, GitBranch, Music, MessageSquare, Coffee, AlertTriangle, type LucideIcon } from 'lucide-react';
 import { activity, type ActivityKind } from '@/lib/activity';
-import HoldButton from '../HoldButton';
 
 export type Session = {
   id: string;
@@ -32,7 +31,7 @@ export type SceneState = 'working' | 'done' | 'error';
 export const BULB: Record<SceneState, string> = { working: '#e8912d', done: '#10b981', error: '#dc2626' };
 
 // The little scene: a robot at a desk with a monitor and a coffee. Pure SVG + CSS animations (globals.css).
-function Scene({ id, engine, state }: { id: string; engine: Session['engine']; state: SceneState }) {
+export function Scene({ id, engine, state }: { id: string; engine: Session['engine']; state: SceneState }) {
   const working = state === 'working';
   const screen = state === 'error' ? '#fde2dd' : SCREEN[engine];
   const clip = `scr-${id}`;
@@ -120,12 +119,6 @@ function Scene({ id, engine, state }: { id: string; engine: Session['engine']; s
   );
 }
 
-const BUBBLE: Record<SceneState, string> = {
-  working: 'bg-apricot-soft border-apricot-line text-apricot',
-  error: 'bg-red-50 border-red-200 text-red-700',
-  done: 'bg-[#e3f1e8] border-[#b9dcc6] text-emerald-700',
-};
-
 // What an agent is up to: its scene state, the icon and the line for its speech bubble.
 export function deskStatus(session: Session, log?: string) {
   const state: SceneState = session.status === 'running' ? 'working' : session.status === 'error' ? 'error' : 'done';
@@ -134,65 +127,3 @@ export function deskStatus(session: Session, log?: string) {
   const text = state === 'working' ? act.text : state === 'error' ? session.last || 'Something went wrong' : session.last || 'Done · waiting for orders';
   return { state, Icon, text };
 }
-
-// One agent at its desk, inside its cubicle in the Office.
-export function DeskView({
-  session,
-  log,
-  selected,
-  onSelect,
-  close,
-}: {
-  session: Session;
-  log?: string;
-  selected?: boolean;
-  onSelect?: () => void;
-  close?: (id: string) => void;
-}) {
-  const { state, Icon, text } = deskStatus(session, log);
-
-  return (
-    <div
-      onClick={onSelect}
-      className={`animate-deskIn w-[236px] h-[132px] rounded-xl bg-card border cursor-pointer transition flex flex-col overflow-hidden shadow-[0_4px_14px_-8px_rgba(58,50,39,0.35)] ${
-        selected ? 'border-azure ring-2 ring-azure-soft' : state === 'working' ? 'border-apricot-line' : state === 'error' ? 'border-red-200' : 'border-line hover:border-azure-line'
-      }`}
-    >
-      <div className="flex items-end gap-1 px-2 pt-1 bg-gradient-to-b from-paper/40 to-transparent">
-        <Scene id={session.id} engine={session.engine} state={state} />
-        {/* speech bubble, re-keyed on every new step so it pops */}
-        <div key={text} className={`animate-pop mb-6 min-w-0 flex-1 relative rounded-lg border px-1.5 py-1 text-[10px] leading-tight ${BUBBLE[state]}`} title={text}>
-          <span className="flex items-start gap-1">
-            <Icon className="w-3 h-3 shrink-0 mt-px" />
-            <span className="line-clamp-2 break-all">{text}</span>
-          </span>
-          <span className={`absolute -left-1 bottom-1.5 w-2 h-2 rotate-45 border-l border-b ${BUBBLE[state]}`} />
-        </div>
-      </div>
-
-      <div className="px-2.5 pb-2 pt-1 border-t border-line/70 flex items-center gap-1.5">
-        <span
-          className={`text-[9px] font-mono px-1 rounded border ${
-            session.engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
-          }`}
-        >
-          {session.engine}
-        </span>
-        {session.project && (
-          <span className="text-[9px] font-mono px-1 rounded bg-azure-soft text-azure border border-azure-line max-w-[65px] truncate" title={`Project: ${session.project}`}>
-            {session.project}
-          </span>
-        )}
-        {session.permissionMode === 'bypassPermissions' && (
-          <span className="text-[9px] font-mono px-1 rounded bg-amber-100 text-amber-800 border border-amber-300" title="Bypass permissions active">
-            bypass
-          </span>
-        )}
-        <p className="text-[11px] font-semibold text-ink truncate flex-1">{session.title}</p>
-        {/* hold 1.5 s: stops it if working and moves it to History */}
-        {close && <HoldButton label="Close this agent" ms={1500} onConfirm={() => close(session.id)} />}
-      </div>
-    </div>
-  );
-}
-

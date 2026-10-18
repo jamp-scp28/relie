@@ -16,6 +16,7 @@ import {
   Check,
   Zap,
 } from 'lucide-react';
+import { renderMarkdown } from '@/lib/markdown';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, input } from '../shared';
 
@@ -573,16 +574,16 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
         {turns.map((t) => (
           <div
             key={t.id}
-            className={`p-3 rounded-xl border text-xs whitespace-pre-wrap ${
+            className={`p-3 rounded-xl border text-xs ${
               t.role === 'user'
-                ? 'ml-10 bg-azure-soft border-azure-line text-ink'
+                ? 'ml-10 bg-azure-soft border-azure-line text-ink whitespace-pre-wrap'
                 : t.role === 'error'
-                ? 'mr-6 bg-red-50 border-red-200 text-red-700'
-                : 'mr-6 bg-card border-line text-ink'
+                ? 'mr-6 bg-red-50 border-red-200 text-red-700 whitespace-pre-wrap'
+                : 'mr-6 bg-card border-line text-ink md'
             }`}
-          >
-            {t.text}
-          </div>
+            // agent replies are Markdown; renderMarkdown escapes raw HTML and drops unsafe links
+            {...(t.role === 'user' || t.role === 'error' ? { children: t.text } : { dangerouslySetInnerHTML: { __html: renderMarkdown(t.text) } })}
+          />
         ))}
         {running && (
           <div className="mr-6 px-3 py-2 rounded-xl border border-line text-[10px] leading-4 font-mono text-faint max-h-32 overflow-y-auto">

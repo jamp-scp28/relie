@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { Handle, Position } from '@xyflow/react';
 import { Flag, Plus, Bot, Check, X, CalendarDays, Clock } from 'lucide-react';
 import { dueLabel, sortTasks, today, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
@@ -36,7 +35,7 @@ async function call(method: string, url: string, body?: object) {
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
 }
 
-// Always-open board of what's pending. Interactive inside a React Flow node, hence nodrag/nopan/nowheel.
+// Floating board of what's pending: the top task shows; hovering (or focusing) slides open the rest and the add form.
 export default function PriorityNode({ data }: { data: Data }) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [title, setTitle] = useState('');
@@ -84,11 +83,12 @@ export default function PriorityNode({ data }: { data: Data }) {
         .then((sessionId) => call('PATCH', `/api/tasks/${t.id}`, { sessionId }))
     );
 
-  return (
-    <div className="nodrag nopan cursor-default w-[360px] rounded-2xl bg-card border border-line shadow-[0_8px_24px_-14px_rgba(58,50,39,0.45)]">
-      <Handle type="target" position={Position.Top} id="top" className="!bg-sun !w-2 !h-2 !border-0" />
+  const [top, ...rest] = pending;
+  const row = (t: Task) => <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />;
 
-      <div className="flex items-center gap-2 px-4 pt-3.5 pb-2">
+  return (
+    <div className="group w-[280px] rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_8px_24px_-14px_rgba(58,50,39,0.45)] transition-shadow duration-300 hover:shadow-[0_16px_36px_-16px_rgba(58,50,39,0.55)]">
+      <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
         <Flag className="w-4 h-4 text-apricot" />
         <h3 className="text-sm font-bold text-ink">Priorities</h3>
         <span className="text-[11px] font-mono text-muted">{pending.length} pending</span>
@@ -99,54 +99,62 @@ export default function PriorityNode({ data }: { data: Data }) {
         )}
       </div>
 
-      <form onSubmit={add} className="mx-3 mb-2 flex items-center gap-1.5 rounded-xl bg-paper/60 border border-line px-2 py-1.5">
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="Add something important…"
-          className="flex-1 min-w-0 bg-transparent text-xs text-ink placeholder-faint focus:outline-none"
-        />
-        <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={due ? `Due ${due}` : 'Due date'}>
-          <CalendarDays className={`w-3.5 h-3.5 ${due ? 'text-azure' : ''}`} />
-          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-        </label>
-        <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={dueTime ? `Remind at ${dueTime}` : 'Reminder time'}>
-          <Clock className={`w-3.5 h-3.5 ${dueTime ? 'text-azure' : ''}`} />
-          <input type="time" value={dueTime} onChange={(e) => setDueTime(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-        </label>
-        {(due || dueTime) && (
-          <span className="text-[10px] font-mono text-azure whitespace-nowrap">
-            {due && due.slice(5)}
-            {dueTime && ` ${dueTime}`}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={() => setPriority(((priority % 3) + 1) as 1 | 2 | 3)}
-          title="Priority (click to change)"
-          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${PRIORITY[priority].chip}`}
-        >
-          {PRIORITY[priority].label}
-        </button>
-        <button disabled={!title.trim()} className="w-6 h-6 rounded-lg bg-sun text-ink flex items-center justify-center disabled:opacity-40" title="Add">
-          <Plus className="w-3.5 h-3.5" />
-        </button>
-      </form>
+      <ul className="px-2 pb-1.5">
+        {top ? row(top) : <li className="px-2 py-1.5 text-[11px] text-faint">Nothing pending. Hover to add what matters.</li>}
+      </ul>
       {error && <p className="px-4 pb-1 text-[11px] text-red-700">{error}</p>}
 
-      <ul className="nowheel max-h-[340px] overflow-y-auto px-2 pb-2 space-y-1">
-        {pending.map((t) => (
-          <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />
-        ))}
-        {pending.length === 0 && <li className="px-2 py-3 text-[11px] text-faint">Nothing pending. Add what matters above.</li>}
-        {showDone && done.map((t) => <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />)}
-      </ul>
+      {/* grid rows 0fr → 1fr animates to the content's real height */}
+      <div className="grid grid-rows-[0fr] group-hover:grid-rows-[1fr] group-focus-within:grid-rows-[1fr] transition-[grid-template-rows] duration-300 ease-out">
+        <div className="min-h-0 overflow-hidden opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300">
+          {(rest.length > 0 || showDone) && (
+            <ul className="max-h-[320px] overflow-y-auto px-2 pb-2 space-y-1 border-t border-line/60 pt-1.5">
+              {rest.map(row)}
+              {showDone && done.map(row)}
+            </ul>
+          )}
 
-      {done.length > 0 && (
-        <button onClick={() => setShowDone(!showDone)} className="w-full px-4 py-2 border-t border-line text-[11px] text-muted hover:text-azure text-left">
-          {showDone ? 'Hide' : 'Show'} {done.length} done
-        </button>
-      )}
+          <form onSubmit={add} className="mx-3 mb-2 flex items-center gap-1.5 rounded-xl bg-paper/60 border border-line px-2 py-1.5">
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Add something important…"
+              className="flex-1 min-w-0 bg-transparent text-xs text-ink placeholder-faint focus:outline-none"
+            />
+            <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={due ? `Due ${due}` : 'Due date'}>
+              <CalendarDays className={`w-3.5 h-3.5 ${due ? 'text-azure' : ''}`} />
+              <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+            </label>
+            <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={dueTime ? `Remind at ${dueTime}` : 'Reminder time'}>
+              <Clock className={`w-3.5 h-3.5 ${dueTime ? 'text-azure' : ''}`} />
+              <input type="time" value={dueTime} onChange={(e) => setDueTime(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+            </label>
+            {(due || dueTime) && (
+              <span className="text-[10px] font-mono text-azure whitespace-nowrap">
+                {due && due.slice(5)}
+                {dueTime && ` ${dueTime}`}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setPriority(((priority % 3) + 1) as 1 | 2 | 3)}
+              title="Priority (click to change)"
+              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${PRIORITY[priority].chip}`}
+            >
+              {PRIORITY[priority].label}
+            </button>
+            <button disabled={!title.trim()} className="w-6 h-6 rounded-lg bg-sun text-ink flex items-center justify-center disabled:opacity-40" title="Add">
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </form>
+
+          {done.length > 0 && (
+            <button onClick={() => setShowDone(!showDone)} className="w-full px-4 py-2 border-t border-line text-[11px] text-muted hover:text-azure text-left">
+              {showDone ? 'Hide' : 'Show'} {done.length} done
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

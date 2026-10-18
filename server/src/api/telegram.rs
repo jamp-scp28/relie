@@ -162,7 +162,7 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
         Some(v) => v["last"].as_str().unwrap_or("Done.").to_string(),
         None => "⚠️ Lost track of the agent.".to_string(),
     };
-    if let Some(msg) = bot.say(chat, &answer).await {
+    if let Some(msg) = bot.say_markdown(chat, &answer).await {
         THREADS.lock().unwrap().get_or_insert_with(HashMap::new).insert(msg, id);
     }
 }

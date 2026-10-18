@@ -11,15 +11,18 @@ import {
   Edge,
   ConnectionLineType,
   ReactFlowProvider,
+  useReactFlow,
+  type FitViewOptions,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
-import CoreNode from './nodes/CoreNode';
-import HubNode from './nodes/HubNode';
+import CoreMenu, { HUBS } from './nodes/CoreNode';
 import type { ProjectItem } from '../drawer/ProjectTag';
-import OfficeNode from './nodes/OfficeNode';
+import HomeNode from './nodes/HomeNode';
+import ProjectNode from './nodes/ProjectNode';
 import { type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
+import Plant from './Plant';
 import DetailDrawer from '../drawer/DetailDrawer';
 import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
 import ClockBar, { type Clock } from '../bars/ClockBar';
@@ -38,32 +41,23 @@ const TOAST_TONE = {
 export type Engine = 'claude' | 'agy';
 export type { Session };
 
-const nodeTypes = { core: CoreNode, hub: HubNode, office: OfficeNode, priorities: PriorityNode };
+const nodeTypes = { home: HomeNode, project: ProjectNode };
 
-const CORE = { x: 300, y: 250 };
-// Fixed hubs: lists live in the drawer, so the canvas never grows with data.
-const HUBS = [
-  { id: 'launchpad', label: 'Launchpad', y: 110 },
-  { id: 'packs', label: 'Packs', y: 185 },
-  { id: 'library', label: 'Library', y: 260 },
-  { id: 'links', label: 'Links', y: 335 },
-  { id: 'history', label: 'History', y: 410 },
-  { id: 'learn', label: 'Learn', y: 485 },
-  { id: 'settings', label: 'Settings', y: 560 },
-];
-
-// Office grid: desks (a little scene each) are 236x132, laid out 3 per row.
-const DESK = { w: 236, h: 132, gap: 18, cols: 3, top: 46 };
-const OFFICE_W = DESK.cols * DESK.w + (DESK.cols + 1) * DESK.gap;
-
-// Light blue links to the hubs, apricot to the Office where agents work.
-const edgeStyle = { stroke: '#5e9fd0', strokeWidth: 1.5, strokeDasharray: '4 4' };
-const officeEdge = { stroke: '#d08a35', strokeWidth: 1.75, strokeDasharray: '4 4' };
-const edges: Edge[] = [
-  ...HUBS.map((h) => ({ id: `e-${h.id}`, source: 'core-brain', target: h.id, sourceHandle: 'right', targetHandle: 'left', style: edgeStyle })),
-  { id: 'e-office', source: 'core-brain', target: 'office', sourceHandle: 'left', targetHandle: 'right', animated: true, style: officeEdge },
-  { id: 'e-priorities', source: 'core-brain', target: 'priorities', sourceHandle: 'bottom', targetHandle: 'top', style: officeEdge },
-];
+const GENERAL = 'General';
+// Fit below the task bar and clock, and not up close: a few nodes would otherwise fill the screen.
+const FIT: FitViewOptions = { padding: { top: '190px', bottom: '60px', left: '80px', right: '80px' }, maxZoom: 1 };
+// Home sits at the origin; projects go around it on a ring that grows with their number.
+const HOME = { w: 250, h: 132 };
+const PROJECT = { w: 210, h: 148 };
+function ring(i: number, n: number) {
+  const r = Math.max(340, n * 70);
+  const a = (i / n) * 2 * Math.PI - Math.PI / 2;
+  const x = Math.cos(a) * r;
+  const y = Math.sin(a) * r * 0.75;
+  // the edge leaves Home on the side facing the project and enters the project on the opposite side
+  const side = Math.abs(x) > Math.abs(y) * 1.4 ? (x > 0 ? ['right', 'left'] : ['left', 'right']) : y > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
+  return { position: { x: HOME.w / 2 + x - PROJECT.w / 2, y: HOME.h / 2 + y - PROJECT.h / 2 }, side };
+}
 
 async function post(url: string, body?: object) {
   const res = await fetch(url, {
@@ -228,62 +222,94 @@ function InnerCanvas() {
   );
 
   // Everything on the canvas is derived from data; nothing is dragged around.
-  const nodes = useMemo<Node[]>(() => {
-    const open = Object.values(sessions).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const working = open.filter((s) => s.status === 'running').length;
+  const { nodes, edges } = useMemo(() => {
+    const open = Object.values(sessions);
+    const byProject: Record<string, Session[]> = {};
+    for (const s of open) {
+      const p = s.project?.trim();
+      (byProject[!p || p.toLowerCase() === 'general' ? GENERAL : p] ??= []).push(s);
+    }
+    // a project with filed links/files but no agents still gets its node
+    for (const i of projectItems) byProject[i.project] ??= [];
+    const names = Object.keys(byProject).sort((a, b) => (a === GENERAL ? -1 : b === GENERAL ? 1 : a.localeCompare(b)));
 
-    const all: Node[] = [
-      { id: 'core-brain', type: 'core', position: CORE, data: { label: 'Relie Core' } },
-      ...HUBS.map((h) => ({ id: h.id, type: 'hub', position: { x: 700, y: h.y }, data: { label: h.label, ...hubData[h.id] } })),
+    const nodes: Node[] = [
       {
-        id: 'office',
-        type: 'office',
-        position: { x: CORE.x - 80 - OFFICE_W, y: Math.min(CORE.y - 120, 80) },
-        style: { width: OFFICE_W },
-        selectable: false,
+        id: 'home',
+        type: 'home',
+        position: { x: 0, y: 0 },
+        // the MiniMap only draws nodes with a size on the node itself (measured sizes stay internal here)
+        initialWidth: HOME.w,
+        initialHeight: HOME.h,
         data: {
-          working,
-          total: open.length,
-          sessions: open,
-          projectItems,
+          projects: names.filter((n) => n !== GENERAL).length,
+          sessions: open.length,
+          working: open.filter((s) => s.status === 'running').length,
+          onNewProject: (name: string) => addToOmnibar(`p:${name} `),
+        },
+      },
+    ];
+    const edges: Edge[] = [];
+    names.forEach((name, i) => {
+      const { position, side } = ring(i, names.length);
+      const list = byProject[name].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const busy = list.some((s) => s.status === 'running');
+      nodes.push({
+        id: `project:${name}`,
+        type: 'project',
+        position,
+        initialWidth: PROJECT.w,
+        initialHeight: PROJECT.h,
+        data: {
+          name,
+          sessions: list,
+          items: projectItems.filter((it) => it.project === name),
           logs,
           selectedId,
-          onSelectSession: (id: string) => setSelectedId(id),
-          onCloseSession: (id: string) => {
+          onSelect: setSelectedId,
+          onClose: (id: string) => {
             if (id === selectedId) setSelectedId(null);
             actions.close(id).catch((e) => console.error('close failed', e));
           },
-          onNewTask: (project?: string) => {
-            if (project) {
-              addToOmnibar(`p:${project} `);
-            } else {
-              focusOmnibar();
-            }
-          },
+          onNewTask: () => (name === GENERAL ? focusOmnibar() : addToOmnibar(`p:${name} `)),
         },
-      },
-      // Always-open board under the core; it links tasks to agents in the Office.
-      {
-        id: 'priorities',
-        type: 'priorities',
-        position: { x: CORE.x - 50, y: CORE.y + 170 },
-        selectable: false,
-        data: { version: tasksVersion, sessions, hire: actions.create, openSession: setSelectedId },
-      },
-    ];
-    return all.map((n) => ({ ...n, draggable: false, selected: n.id === selectedId }));
-  }, [sessions, logs, hubData, selectedId, tasksVersion, actions, projectItems]);
+      });
+      edges.push({
+        id: `e-${name}`,
+        source: 'home',
+        target: `project:${name}`,
+        sourceHandle: side[0],
+        targetHandle: side[1],
+        animated: busy,
+        style: { stroke: busy ? '#d08a35' : '#5e9fd0', strokeWidth: 1.6, strokeDasharray: '4 4' },
+      });
+    });
+    return { nodes: nodes.map((n) => ({ ...n, draggable: false, selectable: false })), edges };
+  }, [sessions, logs, selectedId, actions, projectItems]);
 
-  const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
+  // Refit when a project appears or goes, so the ring stays in view.
+  const { fitView } = useReactFlow();
+  const projectCount = nodes.length;
+  useEffect(() => {
+    const t = setTimeout(() => fitView({ ...FIT, duration: 400 }), 50);
+    return () => clearTimeout(t);
+  }, [projectCount, fitView]);
 
-  // A session opens in the drawer whether it's at a desk or picked from History.
+  // The drawer shows a hub (or the Core's About), else a session, at a desk or picked from History.
+  const hub = selectedId === 'core-brain' ? { id: 'core-brain', label: 'Relie Core' } : HUBS.find((h) => h.id === selectedId);
+  const selectedNode = hub ? { id: hub.id, data: { label: hub.label, ...hubData[hub.id] } } : null;
   const isSession = !!selectedId && !selectedNode;
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-paper bg-[radial-gradient(ellipse_80%_70%_at_50%_-10%,#efe4d0,#e8dcc4)] font-sans select-none">
-      <div className="absolute top-4 inset-x-0 z-40 px-6 pointer-events-none flex flex-col items-center gap-2.5">
-        <div className="pointer-events-auto w-full max-w-xl">
-          <Omnibar onRun={actions.create} engine={engine} onEngineChange={setEngine} />
+      <div className="absolute top-8 inset-x-0 z-40 px-6 pointer-events-none flex flex-col items-center gap-2.5">
+        <div className="pointer-events-auto w-full max-w-2xl">
+          <Omnibar
+            onRun={actions.create}
+            engine={engine}
+            onEngineChange={setEngine}
+            menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
+          />
         </div>
         <div className="pointer-events-auto">
           <ClockBar clock={clock} />
@@ -295,16 +321,18 @@ function InnerCanvas() {
         )}
       </div>
 
+      {/* Priorities float top-right like the task bar: the top one shows, hover for the rest */}
+      <div className="absolute top-4 right-4 z-40">
+        <PriorityNode data={{ version: tasksVersion, sessions, hire: actions.create, openSession: setSelectedId }} />
+      </div>
+
       <ReactFlow
         nodes={nodes}
         edges={edges}
-        onNodeClick={(_, node) => {
-          if (node.type !== 'office' && node.type !== 'priorities') setSelectedId(node.id);
-        }}
         onPaneClick={() => setSelectedId(null)}
         nodeTypes={nodeTypes}
         fitView
-        fitViewOptions={{ padding: 0.3 }}
+        fitViewOptions={FIT}
         minZoom={0.2}
         maxZoom={1.8}
         proOptions={{ hideAttribution: true }}
@@ -313,11 +341,22 @@ function InnerCanvas() {
         <Background variant={BackgroundVariant.Dots} gap={24} size={1.8} color="rgba(232, 145, 45, 0.65)" />
         <Controls className="!bg-card !border !border-line !rounded-xl !overflow-hidden !shadow-[0_6px_18px_-10px_rgba(58,50,39,0.35)]" />
         <MiniMap
-          nodeColor={(n) => (n.type === 'core' ? '#e8912d' : n.type === 'office' ? '#f6dfb8' : '#5e9fd0')}
+          // home in orange; projects light blue, apricot while one of their sessions runs
+          nodeColor={(n) =>
+            n.type === 'home' ? '#e8912d' : (n.data as { sessions?: Session[] }).sessions?.some((s) => s.status === 'running') ? '#f0b46a' : '#8fbde0'
+          }
+          nodeStrokeColor="#c9b896"
+          nodeStrokeWidth={2}
+          nodeBorderRadius={12}
           className="!rounded-2xl"
           maskColor="rgba(232, 220, 196, 0.7)"
         />
       </ReactFlow>
+
+      {/* a plant on the desk, right of the zoom controls (they sit at left 15px, 26px wide) */}
+      <div className="absolute left-16 bottom-3 z-10 pointer-events-none">
+        <Plant />
+      </div>
 
       <DetailDrawer
         selectedNode={selectedNode}

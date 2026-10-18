@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Sparkles, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash } from 'lucide-react';
+import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { parseReminder } from '@/lib/remind';
@@ -17,6 +17,8 @@ interface OmnibarProps {
   onRun: (prompt: string) => Promise<unknown>;
   engine: Engine;
   onEngineChange: (engine: Engine) => void;
+  /** Extra button after Send (the Relie menu). */
+  menu?: React.ReactNode;
 }
 
 // Other panels (e.g. a file's "Add to task bar") append text to the task bar with this.
@@ -31,7 +33,7 @@ export function focusOmnibar() {
 }
 
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
-export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps) {
+export default function Omnibar({ onRun, engine, onEngineChange, menu }: OmnibarProps) {
   const [query, setQuery] = useState('');
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
@@ -234,8 +236,9 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
     <div className="w-full mx-auto flex flex-col gap-1.5">
       <form onSubmit={handleSubmit} className="relative w-full">
         <div className="relative flex items-center">
-          <div className="absolute left-3.5">
-            {sending ? <Loader2 className="w-4 h-4 text-apricot animate-spin" /> : <Sparkles className="w-4 h-4 text-apricot" />}
+          {/* the assistant you're talking to: a face, not just a bar */}
+          <div className="absolute left-2 z-10 pointer-events-none w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center" title="Relie">
+            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
           </div>
           <input
             ref={inputRef}
@@ -256,9 +259,9 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
               : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
             }
             title="Each task gets its own agent in the Office"
-            className="w-full bg-card/80 text-ink placeholder-faint text-sm pl-10 pr-52 py-2 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
+            className="w-full bg-card/80 text-ink placeholder-faint text-base pl-14 pr-[18rem] py-3 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
           />
-          <div className="absolute right-1.5 flex items-center gap-1">
+          <div className="absolute right-2 flex items-center gap-1.5">
             {detectedProject && (
               <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
                 <Folder className="w-3 h-3" />
@@ -280,19 +283,19 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
                   if (!showProjectPicker) loadProjects();
                   setShowProjectPicker(!showProjectPicker);
                 }}
-                title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to project cubicle'}
-                className={`w-7 h-7 rounded-full border transition flex items-center justify-center ${
+                title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to a project'}
+                className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
                   detectedProject
                     ? 'bg-azure-soft text-azure border-azure-line'
                     : 'text-muted hover:bg-sun/40 border-transparent hover:border-line'
                 }`}
               >
-                <Folder className="w-3.5 h-3.5" />
+                <Folder className="w-4 h-4" />
               </button>
               {showProjectPicker && (
-                <div className="absolute right-0 bottom-full mb-2 w-48 max-h-48 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
+                <div className="absolute right-0 top-full mt-2 w-48 max-h-60 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
                   <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
-                    Project Cubicles
+                    Projects
                   </p>
                   {projects.map((p) => (
                     <button
@@ -323,17 +326,17 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
               title="Hold to speak (or hold Right Ctrl). The mic is only on while held."
               aria-label="Hold to speak"
               aria-pressed={voice === 'recording'}
-              className={`w-7 h-7 rounded-full flex items-center justify-center transition ${
+              className={`w-9 h-9 rounded-full flex items-center justify-center transition ${
                 voice === 'recording' ? 'bg-red-600 text-white animate-pulse' : 'text-muted hover:bg-sun/40'
               }`}
             >
-              {voice === 'transcribing' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
+              {voice === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
             </button>
             <select
               value={engine}
               onChange={(e) => onEngineChange(e.target.value as Engine)}
               title="Engine for new agents"
-              className={`text-[11px] font-mono rounded-full px-2 py-1 border focus:outline-none ${
+              className={`text-xs font-mono rounded-full px-2.5 py-1.5 border focus:outline-none ${
                 engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
               }`}
             >
@@ -344,10 +347,11 @@ export default function Omnibar({ onRun, engine, onEngineChange }: OmnibarProps)
               type="submit"
               disabled={sending || !query.trim()}
               title="Send"
-              className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-7 h-7 rounded-full flex items-center justify-center transition"
+              className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-9 h-9 rounded-full flex items-center justify-center transition"
             >
-              <CornerDownLeft className="w-3.5 h-3.5" aria-label="Send" />
+              <CornerDownLeft className="w-4 h-4" aria-label="Send" />
             </button>
+            {menu}
           </div>
         </div>
       </form>

@@ -1,5 +1,6 @@
 //! The Telegram Bot API: the bot token (encrypted with DPAPI), pairing with one chat, sending messages.
 use super::dpapi;
+use crate::domain::markdown;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -41,6 +42,24 @@ impl Bot {
         for part in chars.chunks(4000) {
             let r = self.call("sendMessage", json!({ "chat_id": chat, "text": part.iter().collect::<String>() })).await;
             last = r.ok().and_then(|m| m["message_id"].as_i64());
+        }
+        last
+    }
+
+    /// Sends an agent's Markdown answer formatted (Telegram HTML), split between paragraphs; a piece Telegram
+    /// can't parse goes again as plain text. Returns the last message id.
+    pub async fn say_markdown(&self, chat: i64, md: &str) -> Option<i64> {
+        let mut last = None;
+        for part in markdown::split(md, 3500) {
+            let html = json!({ "chat_id": chat, "text": markdown::to_telegram_html(&part), "parse_mode": "HTML", "link_preview_options": { "is_disabled": true } });
+            let r = match self.call("sendMessage", html).await {
+                Ok(m) => Ok(m),
+                Err(e) => {
+                    eprintln!("[relie] Telegram HTML rejected ({e}); sending plain text");
+                    self.call("sendMessage", json!({ "chat_id": chat, "text": part })).await
+                }
+            };
+            last = r.ok().and_then(|m| m["message_id"].as_i64()).or(last);
         }
         last
     }

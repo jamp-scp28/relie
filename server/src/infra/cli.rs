@@ -25,6 +25,20 @@ pub fn claude_bin() -> String {
     candidates.into_iter().find(|c| c.is_file()).map_or_else(|| "claude".into(), |c| c.display().to_string())
 }
 
+/// The agy binary: AGY_PATH, else the native installer's (%LOCALAPPDATA%\agy\bin\agy.exe or ~/.local/bin/agy.exe),
+/// else `agy.exe` on PATH (explicit `.exe` avoids any `.cmd` shim).
+pub fn agy_bin() -> String {
+    if let Ok(p) = std::env::var("AGY_PATH") {
+        return p;
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let candidates = [
+        Path::new(&env("LOCALAPPDATA")).join("agy").join("bin").join("agy.exe"),
+        Path::new(&env("USERPROFILE")).join(".local").join("bin").join("agy.exe"),
+    ];
+    candidates.into_iter().find(|c| c.is_file()).map_or_else(|| "agy.exe".into(), |c| c.display().to_string())
+}
+
 /// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).
 pub async fn discover_mcp() -> Vec<String> {
     let out = Command::new(claude_bin()).args(["mcp", "list"]).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
@@ -49,7 +63,6 @@ pub fn engine_cmd(
     permission_mode: Option<&str>,
     model: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
-    let env = |k: &str| std::env::var(k).unwrap_or_default();
     let mut args: Vec<String> = vec!["-p".into(), prompt.into(), "--output-format".into(), "stream-json".into()];
     if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default")) {
         args.extend(["--model".into(), m.into()]);
@@ -64,7 +77,7 @@ pub fn engine_cmd(
             if let Some(id) = resume {
                 args.extend(["--conversation".into(), id.into()]);
             }
-            std::env::var("AGY_PATH").unwrap_or_else(|_| format!(r"{}\agy\bin\agy.exe", env("LOCALAPPDATA")))
+            agy_bin()
         }
         "claude" => {
             let perm = permission_mode.unwrap_or("acceptEdits");
@@ -87,10 +100,13 @@ pub fn engine_cmd(
 
 /// Starts an agent CLI in the workspace. RELIE_LINKS hands the git/pdf tools exactly the folders it was given;
 /// RELIE_PORT + RELIE_TOKEN let pack tools call Relie's API.
+/// AGY_CLI_DISABLE_AUTO_UPDATE=1 stops agy from spawning `agy.exe --bg-updater` with DETACHED_PROCESS (0x8), which
+/// detaches from our hidden CREATE_NO_WINDOW console and flashes a visible console window when it runs `agy --version`.
 pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path, port: u16, token: &str) -> Result<Child, String> {
     Command::new(bin)
         .args(args)
         .creation_flags(crate::infra::os::NO_WINDOW)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
         .env("RELIE_LINKS", links_env)
         .env("RELIE_PORT", port.to_string())
         .env("RELIE_TOKEN", token)

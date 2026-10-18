@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
+import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
 import { parseReminder } from '@/lib/remind';
 import { askNotifyPermission } from '@/lib/notify';
 import { startRecording, transcribe } from '@/lib/voice';
@@ -17,6 +18,8 @@ interface OmnibarProps {
   onRun: (prompt: string) => Promise<unknown>;
   engine: Engine;
   onEngineChange: (engine: Engine) => void;
+  model: string;
+  onModelChange: (model: string) => void;
   /** Extra button after Send (the Relie menu). */
   menu?: React.ReactNode;
 }
@@ -33,7 +36,7 @@ export function focusOmnibar() {
 }
 
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
-export default function Omnibar({ onRun, engine, onEngineChange, menu }: OmnibarProps) {
+export default function Omnibar({ onRun, engine, onEngineChange, model, onModelChange, menu }: OmnibarProps) {
   const [query, setQuery] = useState('');
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
@@ -259,7 +262,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, menu }: Omnibar
               : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
             }
             title="Each task gets its own agent in the Office"
-            className="w-full bg-card/80 text-ink placeholder-faint text-base pl-14 pr-[18rem] py-3 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
+            className="w-full bg-card/80 text-ink placeholder-faint text-base pl-14 pr-[24rem] py-3 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
           />
           <div className="absolute right-2 flex items-center gap-1.5">
             {detectedProject && (
@@ -335,13 +338,28 @@ export default function Omnibar({ onRun, engine, onEngineChange, menu }: Omnibar
             <select
               value={engine}
               onChange={(e) => onEngineChange(e.target.value as Engine)}
-              title="Engine for new agents"
+              title="Engine for agents (synced with Settings & Telegram)"
               className={`text-xs font-mono rounded-full px-2.5 py-1.5 border focus:outline-none ${
                 engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
               }`}
             >
               <option value="claude">claude</option>
               <option value="agy">agy</option>
+            </select>
+            <select
+              value={model}
+              onChange={(e) => onModelChange(e.target.value)}
+              title={`Model for ${engine} (synced with Settings & Telegram)`}
+              className="text-[11px] font-mono rounded-full px-2 py-1.5 border border-line bg-paper text-ink max-w-[9.5rem] truncate focus:outline-none focus:border-azure-line"
+            >
+              {(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+              {model && !(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === model) && (
+                <option value={model}>{model}</option>
+              )}
             </select>
             <button
               type="submit"

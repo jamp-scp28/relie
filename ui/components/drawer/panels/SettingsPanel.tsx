@@ -14,10 +14,35 @@ export type Settings = {
   newPerSession: number;
   sessionCards: number;
   engine: 'claude' | 'agy';
+  claudeModel: string;
+  agyModel: string;
   agentTimeoutMin: number;
   permissionMode: 'acceptEdits' | 'bypassPermissions';
   voiceLang: string;
 };
+
+export const CLAUDE_MODELS: { id: string; label: string }[] = [
+  { id: '', label: 'Default (CLI)' },
+  { id: 'opus', label: 'Opus 5.5' },
+  { id: 'sonnet', label: 'Sonnet 5.5' },
+  { id: 'haiku', label: 'Haiku' },
+];
+
+export const AGY_MODELS: { id: string; label: string }[] = [
+  { id: '', label: 'Default (CLI)' },
+  { id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' },
+  { id: 'gemini-4-argon-medium', label: 'Gemini 4 Argon (Med)' },
+  { id: 'gemini-4-argon-low', label: 'Gemini 4 Argon (Low)' },
+  { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
+  { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Med)' },
+  { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' },
+  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+  { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Med)' },
+  { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
+  { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Med)' },
+  { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Med)' },
+];
+
 type SettingsInfo = { settings: Settings; firstRun: boolean; workspace: string; nextWorkspace: string | null };
 
 const NUMBERS: { key: keyof Settings; label: string; group: string }[] = [
@@ -106,6 +131,40 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                     <select value={draft.engine} onChange={(e) => setDraft({ ...draft, engine: e.target.value as Settings['engine'] })} className="bg-paper border border-line rounded px-1 text-xs text-ink">
                       <option value="claude">claude</option>
                       <option value="agy">agy</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+                    Claude model
+                    <select
+                      value={draft.claudeModel ?? ''}
+                      onChange={(e) => setDraft({ ...draft, claudeModel: e.target.value })}
+                      className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+                    >
+                      {CLAUDE_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                      {draft.claudeModel && !CLAUDE_MODELS.some((m) => m.id === draft.claudeModel) && (
+                        <option value={draft.claudeModel}>{draft.claudeModel}</option>
+                      )}
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+                    AGY model
+                    <select
+                      value={draft.agyModel ?? ''}
+                      onChange={(e) => setDraft({ ...draft, agyModel: e.target.value })}
+                      className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+                    >
+                      {AGY_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                      {draft.agyModel && !AGY_MODELS.some((m) => m.id === draft.agyModel) && (
+                        <option value={draft.agyModel}>{draft.agyModel}</option>
+                      )}
                     </select>
                   </label>
                   <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">

@@ -1,145 +1,141 @@
 # Relie
 
-A personal AI orchestrator that runs locally on Windows. You type (or say) a task; Relie "hires" a `claude -p`
-agent for it and you watch it work at its desk on a canvas UI. Agents only touch what the prompt grants with an
-`@mention`. Around that: a Packs hub to install and switch packs, a document library with per-project wikis, a priorities board with reminders, a work clock
-with active pauses, spaced-repetition study cards, a Telegram bot, and offline speech-to-text.
+**A local-first workspace and visual wrapper for managing AI agent sessions (`claude` & `agy`), files, priorities, and daily workflows from one place.**
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](https://github.com/jamp-scp28/relie/releases)
+
+---
+
+## Why Relie?
+
+Working with CLI coding agents like Claude Code (`claude`) and Antigravity (`agy`) is powerful, but managing multiple active sessions across scattered terminal windows quickly turns into chaos—especially when you also need to keep track of project files, task priorities, deadlines, and notes.
+
+**I wanted a single, clean place to manage my sessions, files, priorities, and daily tools without context-switching across a dozen apps—so we built Relie.**
+
+Instead of reinventing the agent or locking you into separate API billing, Relie wraps the `claude` and `agy` CLIs already installed on your machine and gives them a unified home:
+- **One visual canvas for all your sessions:** See which agents are working, waiting, or finished at a glance, organized around interactive desks.
+- **Files, priorities, and context in the same room:** Keep your document library, linked code/course folders, project wikis, prioritized tasks, work clock, and spaced-repetition flashcards right next to the agents that read and update them.
+- **One source of truth across Desktop & Telegram:** Start or continue a session from your desktop or from your phone via Telegram. Switch engines (`claude` ↔ `agy`) or models from either side, and your settings sync live everywhere.
+- **100% local & private:** Your documents, SQLite database, and DPAPI-encrypted secrets live in your local workspace folder—never in the cloud and never in this repository.
+
+---
+
+## Key Features
+
+### 1. Visual Agent Desks (`claude` & `agy`)
+- **Multi-session canvas:** Spawn parallel agent sessions, inspect live tool/activity streams, and review full conversation histories from an interactive 2D desk view or side drawer.
+- **Two-way Engine & Model Sync:** Pick your engine (**Claude Code** or **Antigravity**) and model (`claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5`, `gemini-3.1-pro-high`, `claude-opus-4-6-thinking`, or any custom model ID) from the Desktop Omnibar, the Settings panel, or Telegram (`/model`, `/engine`). Everything writes to `workspace/settings.json` and syncs in real time over Server-Sent Events (SSE).
+- **Project Wikis:** Tag any session with a project (`library/Projects/<Project>/`); the agent automatically reads the project's `README.md` and `log.md` before acting and logs what it accomplished when done.
+- **Granular Permissions:** Sessions run in a sandboxed allowlist mode by default (workspace read/write + active pack tools), or can be toggled to `bypass` mode per session or in Settings when full system access is needed.
+
+### 2. Library, Linked Folders & Full-Text Search
+- **Built-in Library (`workspace/library/`):** Drag-and-drop uploads, folder management, and instant full-text search powered by SQLite FTS5 (`.md`, `.txt`, `.pdf`, `.docx`, `.csv`, code files, and more).
+- **External Linked Folders:** Mount existing folders on your PC (repositories, university semesters, vaults) into Relie without moving them.
+- **Sandboxed File Viewer:** Preview PDFs, Markdown, code, images, audio/video, and Office/EPUB documents (rendered via Pandoc) directly inside the app under strict `Content-Security-Policy: sandbox` headers.
+
+### 3. Priorities, Work Clock & Spaced Repetition (Learn)
+- **Priorities:** Manage tasks with priority levels (`P1`–`P3`), due dates, and automated reminders. Agents and packs (like `@jira`) can create and update tasks directly.
+- **Work Clock:** Built-in focus timer with configurable work/break intervals, snooze, water reminders, and Telegram notifications.
+- **Learn Hub (FSRS):** Organize study subjects, drop in lecture PDFs or notes, ask an agent to generate flashcards, and review them on an FSRS spaced-repetition schedule (`Again / Hard / Good / Easy`).
+
+### 4. Telegram Remote Control
+- Pair your own private Telegram bot (created via `@BotFather`) to your local Relie instance with a one-time 6-digit pairing code.
+- Send text prompts, documents, photos, or voice notes (transcribed locally via `ffmpeg` + `whisper.cpp`) from your phone.
+- Reply to any bot message to continue that specific agent session, or use `/engine`, `/model`, `/new`, `/status`, `/tasks`, `/study`, and `/clock` on the go.
+
+### 5. Packs Hub (`skills/` + `tools/`)
+Capabilities in Relie aren't hardcoded into the server—they live as modular **Packs**. Each pack is a folder containing Markdown `skills/` and executable `tools/` (`.ps1` or `.py`), optionally gated behind an `@mention` so sensitive integrations only run when you explicitly invoke them:
+
+| Built-in Pack | Gate | What it gives the agent |
+| :--- | :--- | :--- |
+| **`documents`** | *(always available)* | Read, unlock, split, and organize PDFs; convert Markdown/Typst/Office documents to PDF, Word, or HTML |
+| **`git`** | *(always available)* | Inspect status/diffs, switch branches, commit (with automatic secret-file blocking), push, and open PRs |
+| **`study`** | *(always available)* | Turn sources in `library/Learn/<Subject>/sources/` into FSRS study notes and flashcards |
+| **`google-drive`** | `@drive` | Upload files of any size to Google Drive using your own OAuth client (`workspace/secrets/google-oauth.json`) |
+| **`jira`** | `@jira` | Pull Jira boards and issues into local Markdown, sync due dates to Priorities, and transition/comment on tickets |
+
+You can enable/disable packs, configure pack credentials, or install new packs from a local folder or Git repository URL directly from the **Packs** hub in the UI.
+
+---
+
+## Installation & Quick Start
+
+### Prerequisites
+- **Windows 10 / 11 (x64)**
+- At least one supported agent CLI installed and signed in on your `PATH`:
+  - **Claude Code:** `npm install -g @anthropic-ai/claude-code` (then run `claude` once to log in)
+  - **Antigravity CLI:** `agy` on your `PATH`
+- *(Optional tools, detected in Settings → System Checks)*: `pandoc`, `typst`, `python` + `pymupdf` (for PDF tools), `ffmpeg` (for Telegram voice notes).
+
+### Option 1: Download the Windows Installer (Recommended)
+1. Download the latest **`Relie_x.x.x_x64-setup.exe`** installer from [**GitHub Releases**](https://github.com/jamp-scp28/relie/releases).
+2. Run the installer (per-user install, no administrator rights required).
+   > **Note:** Because the binary is not signed with a commercial Authenticode certificate yet, Windows SmartScreen may show a *"Windows protected your PC"* prompt on first launch. Click **More info → Run anyway**.
+3. On first launch, Relie creates your local workspace in `Documents\Relie` (configurable in **Settings → Workspace**) and opens the desktop app.
+
+### Option 2: Run from Source (Development)
+Requires **Rust (stable)** and **Node.js 22+**.
+
+```powershell
+# Clone the repository
+git clone https://github.com/jamp-scp28/relie.git
+cd relie
+
+# Install UI dependencies
+cd ui
+npm install
+cd ..
+
+# Start the Rust server (:7777) + Next.js dev UI (:3001) and open the browser
+# (Note: start.ps1 enables the `gpu` CUDA feature by default; see below for CPU builds)
+.\start.ps1
 ```
- UI (Next 16, :3001) ──/api/*──► server (Rust axum, 127.0.0.1:7777) ──spawns──► claude -p / agy (agents)
-   canvas + task bar               SQLite, SSE /events, Whisper,              work inside workspace/
-   push-to-talk, clock, study      Telegram, Google Drive, pandoc             with the skills + tools of packs/
+
+To run the server without CUDA (CPU-only Whisper) or run the test suite:
+
+```powershell
+# Run server unit tests
+cargo test -p relie-server --lib
+
+# Build the static UI export and the Tauri Windows installer (.exe)
+cd ui
+npm run build
+cd ..\desktop
+npx @tauri-apps/cli@2.12.3 build
+```
+The compiled installer will be written to `target\release\bundle\nsis\Relie_0.1.0_x64-setup.exe`.
+
+---
+
+## Architecture & Security
+
+Relie is split into a clean 4-layer Rust backend (`server/`), a Next.js static UI (`ui/`), and a thin Tauri v2 desktop shell (`desktop/`):
+
+```text
+relie/
+├── desktop/             Tauri v2 shell (window, system tray, autostart, single-instance)
+├── server/              Rust (Axum + SQLite) backend library & dev binary
+│   └── src/
+│       ├── domain/      Pure business rules (paths, clock, study FSRS, markdown, settings)
+│       ├── infra/       OS/IO adapters (SQLite, CLI spawning, DPAPI, Whisper, Drive, Telegram)
+│       ├── app/         Use cases orchestrating domain + infra + SSE events
+│       └── api/         HTTP handlers (127.0.0.1) and Telegram long-polling bot
+├── ui/                  Next.js + Tailwind CSS visual canvas & drawer panels
+├── packs/               Built-in skill & tool packs (documents, git, google-drive, jira, study)
+└── workspace.example/   Template copied to create a fresh user workspace on first run
 ```
 
-## Run it
+### Security Model
+Because Relie runs locally and can spawn agent CLIs and manage files, it enforces several layers of defense-in-depth:
+- **Loopback-only & DNS Rebinding Protection:** The HTTP server binds strictly to `127.0.0.1` and verifies both the `Host` header (`127.0.0.1:<port>` / `localhost:<port>`) and the `Origin` header on every request, blocking cross-origin browser attacks and DNS rebinding.
+- **Per-Start CSPRNG Launch Token:** Every server start generates a fresh 192-bit random token (`ring::rand::SystemRandom`) saved to `workspace/secrets/api.json`. Every `/api/*` call requires this token via the `x-relie-token` header (used by pack scripts) or an `HttpOnly; SameSite=Strict` port-scoped cookie (used by the desktop window and browser).
+- **DPAPI Credential Encryption:** Your Telegram bot token (`telegram.token.dpapi`) and Google OAuth tokens (`google-token.dpapi`) are encrypted at rest using Windows DPAPI tied to your Windows user account. Plaintext token files are immediately deleted after encryption, and secret values are never returned to the UI.
+- **Path Traversal & Symlink Containment:** File operations in `domain::paths` reject `..` and root/prefix components and canonicalize the deepest existing ancestor on disk so symlinks or Windows junctions cannot escape `library/` or linked directories.
+- **Viewer Sandboxing:** Uploaded or library files served to the browser carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and active text formats (`.html`, `.svg`) are served strictly as `text/plain`.
 
-- `start.cmd` (or `.\start.ps1 [-NoBrowser] [-UiPort 3001]`) opens two windows, server + UI. Safe to run twice.
-  The workspace is `RELIE_WORKSPACE`, else the folder in `%APPDATA%\Relie\config.json` (Settings writes it), else
-  `relie/workspace/` for a fresh clone; keep yours outside the repo. If it's missing, the first run creates it from
-  `workspace.example/`. Server output is appended to `server.log`.
-- The server build needs LLVM (`LIBCLANG_PATH`) and CMake for Whisper (`.cargo/config.toml`); `start.ps1` builds
-  with `--features gpu` (CUDA 12), a plain `cargo build` is CPU-only. Whisper model at
-  `models/ggml-large-v3-turbo-q5_0.bin` (gitignored; `RELIE_WHISPER_MODEL` overrides).
-- **Desktop app** (`desktop/`, Tauri v2): `npm run build` in `ui/`, then `npx @tauri-apps/cli@2 build` in `desktop/`
-  → `target/release/bundle/nsis/Relie_<version>_x64-setup.exe` (per-user install, no admin). It runs the same server
-  in-process, opens a window on it, and lives in the tray (closing the window keeps agents running; Quit is in the
-  tray menu, with "Start with Windows"). Bundled packs, template and UI ship as resources; the workspace defaults
-  to `Documents\Relie` until one is chosen in Settings. Add `--features gpu` for the GPU voice build.
-  CI (`.github/workflows/build.yml`) tests and builds it on every push; a `v*` tag publishes a GitHub Release.
-- Agents need the `claude` CLI (or `agy`). Documents: `pandoc`, `typst`, Python with `pymupdf` for PDFs.
-- First run opens a setup wizard (programs Relie uses, optional Telegram/Google Drive). Later: the **Settings** hub —
-  work clock and study numbers, default engine, agent timeout, voice language (`workspace/settings.json`), the
-  workspace folder (pointer in `%APPDATA%\Relie\config.json`, used from the next start), and connections.
-- Env overrides: `RELIE_WORKSPACE`, `RELIE_PORT` (default 7777, else a free port), `RELIE_PACKS`, `RELIE_TEMPLATE`,
-  `RELIE_UI` (built UI folder), `RELIE_WHISPER_MODEL`, `RELIE_API` (dev UI→server), `CLAUDE_PATH`, `AGY_PATH`.
-- `next build` in `ui/` exports static files to `ui/out`; the server serves them at `/`, next to the API at `/api`,
-  so `http://127.0.0.1:7777` is the whole app without the Next dev server. The server is a library
-  (`relie_server::start`); `main.rs` is the dev binary, a desktop shell can run the same thing.
-- The API only answers local calls that carry its launch token (`x-relie-token`), new on every start and written
-  with the port to `workspace/secrets/api.json`. A browser gets it as a cookie by opening `/api/auth?t=<token>`
-  once (`start.ps1` opens that link; after a server restart, open it again); agents' tools get it as
-  `RELIE_TOKEN`; a tool or script you run yourself reads that file.
-- Roadmap to an installable app: `docs/release-plan.md`. License: MIT.
+---
 
-## Core, packs, workspace
+## License
 
-| | What | In this repo |
-|---|---|---|
-| **Core** | `server/` (Rust) + `ui/` (Next): agents, library, priorities, launchpad, clock, study, voice, Telegram, Drive | yes |
-| **Packs** | Folders of skills + tools that agents use. Loaded as found, no manifest | built-in ones in `packs/` |
-| **Workspace** | Your data, secrets and **private packs** (`workspace/packs/`) | no (gitignored) |
-
-A **pack** is any folder in `packs/` or `workspace/packs/`:
-
-```
-packs/<name>/
-  skills/<skill>/SKILL.md     instructions agents read; "**Description:**" shows in the Packs hub
-  tools/<tool>.ps1 | .py      the only scripts agents may run; the first comment line describes it
-  pack.md                     optional: "**Description:**" / "**Version:**" for the Packs hub
-  config.json                 optional: settings the Packs hub asks for (fields), saved to
-                              workspace/secrets/packs/<secret> for the pack's tools to read
-```
-
-- Relie scans packs on every agent turn: drop a folder in, no restart. Each tool becomes an exact allowed command
-  (`powershell -NoProfile -File <path>` / `python <path>`) and is listed in the agent's briefing.
-- A `**Mention:** @name` line in a pack's skill gates its tools: they're allowed only when the prompt mentions
-  `@name` (e.g. `@drive` for uploads).
-- Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only: commits,
-  squash/fixup/rebase, stacked branches, worktrees, force-with-lease never on main),
-  `google-drive` (@drive), `jira` (@jira: pull issues to Markdown, deadlines to Priorities, transition/comment),
-  `library` (project wikis), `learn` (study cards), `music`, `projects` (@projects: file things under a project).
-- **Packs hub** (canvas): every pack with its skills and allowed tools; enable/disable (kept in
-  `workspace/packs.json`; a disabled pack's skills and tools leave the briefing); install from a git URL or a local
-  folder into `workspace/packs/` after a review of the tools it would allow; uninstall private packs; set up a
-  pack's `config.json` settings (Jira's are checked live before saving).
-- A private pack can ship its own program: the tool script builds and runs it (e.g. a Rust sidecar under
-  `workspace/packs/<name>/sidecar/`) and talks back to Relie through the local API (`POST /api/tasks`, `GET /api/links`...),
-  sending `RELIE_TOKEN` as the `x-relie-token` header.
-  `workspace.example/packs/hello` is a minimal example.
-
-## Server layout (onion: dependencies point inward)
-
-| Layer | Path | What |
-|---|---|---|
-| api | `server/src/api/http/` | Router + thin handlers (`agents`, `packs`, `library`, `planning`, `integrations`, `settings`, `telegram_setup`). Only place that knows HTTP status codes |
-| | `server/src/api/telegram.rs` | The bot chat: commands, files, voice notes, clock and study buttons |
-| app | `server/src/app/` | Use cases: `sessions` (agent turns, projects), `packs` (briefing, hub, install), `library`, `links`, `files`, `tasks` (+ reminders), `launchpad`, `clock`, `study`, `voice`. `mod.rs` = `AppState`, `Error`, `emit` |
-| infra | `server/src/infra/` | `db/` (SQLite, one file per area), `cli` (claude/agy), `packs` (scan, packs.json, install, pack settings), `whisper`, `pandoc`, `google_drive`, `telegram_bot`, `dpapi` |
-| domain | `server/src/domain/` | Pure rules: `agents` (mentions, `p:` project tags, allowlist, prompt, CLI events), `packs`, `paths`, `cards` (format + SM-2), `clock`, `markdown` (agent answers → Telegram HTML), `shortcuts`, `tasks` |
-
-## UI layout
-
-| Path | What |
-|---|---|
-| `ui/components/canvas/` | React Flow canvas: Home in the center (project count, New project) and a node per project around it, one character showing its latest session (hover lists the sessions, click one to open it); floating top-right: Priorities (top task, hover for the rest); the brain button at the end of the task bar (hover for Launchpad, Packs, Library, Links, History, Learn, Settings) |
-| `ui/components/drawer/` | Side panel shell, shared helpers, document trees; `panels/` = one file per hub |
-| `ui/components/bars/` | Task bar (Omnibar: send, `/remind`, push-to-talk) and the work clock bar |
-| `ui/components/study/`, `viewer/` | Study card; sandboxed file viewer |
-| `ui/lib/` | Small pure logic + `*.check.ts` self-checks |
-
-`ui/` uses Next 16: read `ui/AGENTS.md`, its APIs differ from older Next.
-
-## Features
-
-- **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
-  **Compact** (button, or send `/compact`) has a claude agent summarize its own conversation to free context.
-- **Handoff (`next/<name>.md`).** Every session filed under a project (or, without one, given a linked folder) gets
-  that file on its first turn and rewrites it when done: last thing done, next steps, notes. A new conversation on
-  the same project starts where the last one stopped.
-- **Projects.** `p:Name` (or `project:Name`) anywhere in a task files the agent under that project: its own node
-  around Home, a tag in History, and, if `library/Name/` exists, a pointer to its README in the briefing. Linked
-  folders and library files/folders can be filed under a project too ("+ project" in Links / Library, or ask an agent
-  with `@projects`): they show in the project's hover list, Links groups by project, and the project's agents get its linked
-  folders (as if @mentioned) and a list of its library items. The folder button in the task bar picks a project.
-- **Task bar completions.** `p:` completes projects, `@` linked folders, services and library files (`@link/` then
-  files inside that folder), and `/` as the first word: `/remind`, Launchpad prompts and skills. Tab / Enter picks.
-- **Access by mention.** `@<link>` grants a linked folder; `@drive`, `@gmail`, `@calendar`... grant a pack's tools or
-  an MCP server (`claude mcp list`, re-checked every 10 min). File access stays inside the working folders.
-- **Permissions per agent.** The Permissions button on an agent's panel lists what it was granted and lets you add or
-  revoke folders (registered links or any existing folder by full path) and services, then resume it. Claude agents
-  run in `acceptEdits` (only the allowlist from mentions and packs); `bypassPermissions` lifts every limit, including
-  reading `workspace/secrets/`. It's set per agent or as the default in Settings → Agents; desks show a `bypass` tag.
-- **Library.** Files under `workspace/library/`: drop files on a folder (or Add files, up to 200 MB each), new
-  folders, open in Explorer, full-text search, a viewer, move/trash; each top-level folder is a project with an LLM
-  wiki (README index + log + wiki/), updated on ingest.
-- **Priorities + Launchpad.** Tasks with dates, times and reminders (`/remind tomorrow 9am ...`); one-click links
-  and prompt shortcuts with `{blanks}`.
-- **Work clock.** Clock in (UI bar or Telegram `/in [minutes] [note]`); every 50 min an active pause (7 min) with
-  Start / +10 / Skip; "I'm back → study" runs a few cards and finishing them ends the pause.
-- **Learn.** New subject, then drop files / Add files / Paste notes: each becomes the next unit in
-  `library/Learn/<Subject>/sources/`; Ingest → `cards/<same name>.md` (an agent writes them with the study-cards
-  skill); spaced repetition, subjects rotate, 3 new cards a session / 5 a day per subject.
-- **Voice.** Hold Right Ctrl (or the mic): Whisper transcribes offline on the GPU.
-- **Telegram.** Pair a bot (`/telegram/setup`); send files, texts or voice notes; replies continue the same agent.
-  Answers arrive formatted (Telegram's HTML subset: bold, code, links, quotes; tables as monospace blocks).
-- **Google Drive.** `@drive` uploads files of any size (your own OAuth client in `workspace/secrets/`).
-
-## Rules for working on Relie
-
-- Product code goes in Rust (server) + the UI. Keep diffs minimal.
-- New capability for agents = a pack (skill + vetted tool), not a looser permission. Personal or specialized
-  ones go in `workspace/packs/`, general ones in `packs/`.
-- Respect the layers: rules in `domain/`, use cases in `app/`, I/O in `infra/`, HTTP/Telegram in `api/`.
-- Files on disk are the source of truth; indexes (documents, cards) are rebuilt from them.
-- Wiki updates happen on ingest (filing, the Index button), never as an automatic reindex every turn.
-- Tests: `cargo test` in `server/`; UI checks via `node --experimental-strip-types ui/lib/*.check.ts`.
+MIT — see [LICENSE](LICENSE).

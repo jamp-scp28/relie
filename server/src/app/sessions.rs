@@ -119,7 +119,7 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
-    if cli::engine_cmd(&engine, "", None, &[], &cli::Grants::default(), None).is_none() {
+    if cli::engine_cmd(&engine, "", None, &[], &cli::Grants::default(), None, None).is_none() {
         return Err(Error::Bad(format!("Unknown engine \"{engine}\"")));
     }
     let (parsed_proj, clean_prompt) = crate::domain::agents::extract_project(&prompt);
@@ -271,7 +271,10 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
     };
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = packs::allowed_tools(&packs, &services);
-    let default_perm = s.settings.read().unwrap().permission_mode.clone();
+    let (default_perm, model) = {
+        let st = s.settings.read().unwrap();
+        (st.permission_mode.clone(), st.model_for(&engine).map(String::from))
+    };
     let perm = permission_mode.as_deref().unwrap_or(&default_perm);
     let (bin, args) = cli::engine_cmd(
         &engine,
@@ -280,6 +283,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         &dirs,
         &cli::Grants { mcp, tools, read: packs::read_dirs(&packs) },
         Some(perm),
+        model.as_deref(),
     )
     .ok_or_else(|| Error::Bad("Unknown engine".into()))?;
 
@@ -300,7 +304,8 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         db::set_status(&c, id, "running", &now).map_err(e500)?;
     }
     emit_session(s, id);
-    println!("[relie] {id} ({engine}) ← {prompt:?}");
+    let tag = model.as_deref().map(|m| format!("{engine}/{m}")).unwrap_or_else(|| engine.clone());
+    println!("[relie] {id} ({tag}) ← {prompt:?}");
 
     // the git tool only works in the folders this agent was given: hand it exactly those.
     let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;

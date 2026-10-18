@@ -5,8 +5,9 @@
 //! - Files are saved to downloads/telegram/ and an agent files them; texts become tasks; voice notes are
 //!   transcribed and become tasks. The agent's answer is sent back. Reply to one of the bot's answers to continue
 //!   that same agent. Work clock (/in /out /pause /clock) and study cards (/study) have buttons.
-use crate::app::{clock, sessions, study, AppState, Error};
+use crate::app::{clock, sessions, settings, study, AppState, Error};
 use crate::domain::paths::safe_name;
+use crate::domain::settings::{AGY_MODELS, CLAUDE_MODELS};
 use crate::infra::{db, telegram_bot::*};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
@@ -85,13 +86,125 @@ async fn study_reply(s: &AppState, bot: &Bot, chat: i64, action: &str, body: Val
     let _ = bot.call("sendMessage", json!({ "chat_id": chat, "text": text, "reply_markup": markup })).await;
 }
 
-/// A button press ("clock:<action>"): drops the buttons from that message, then runs it.
+/// Resolves shorthand model aliases (e.g. "argon" -> "gemini-4-argon-high", "default" -> "") for `engine`.
+fn resolve_model(engine: &str, raw: &str) -> String {
+    let m = raw.trim();
+    match (engine, m.to_ascii_lowercase().as_str()) {
+        (_, "" | "default" | "auto" | "none" | "reset") => String::new(),
+        ("agy", "argon" | "argon-high" | "gemini-4" | "gemini-4-argon") => "gemini-4-argon-high".into(),
+        ("agy", "argon-med" | "argon-medium") => "gemini-4-argon-medium".into(),
+        ("agy", "argon-low") => "gemini-4-argon-low".into(),
+        ("agy", "flash" | "flash-high" | "3.8" | "gemini-3.8") => "gemini-3.8-flash-high".into(),
+        ("agy", "flash-med" | "flash-medium") => "gemini-3.8-flash-medium".into(),
+        ("agy", "flash-low") => "gemini-3.8-flash-low".into(),
+        ("agy", "opus" | "opus-high" | "opus-5.5") => "claude-opus-5-5-high".into(),
+        ("agy", "opus-med" | "opus-medium") => "claude-opus-5-5-medium".into(),
+        ("agy", "opus-low") => "claude-opus-5-5-low".into(),
+        ("agy", "sonnet" | "sonnet-high" | "sonnet-5.5") => "claude-sonnet-5-5-high".into(),
+        ("agy", "sonnet-med" | "sonnet-medium") => "claude-sonnet-5-5-medium".into(),
+        ("agy", "sonnet-low") => "claude-sonnet-5-5-low".into(),
+        ("claude", "opus" | "opus-5.5") => "opus".into(),
+        ("claude", "sonnet" | "sonnet-5.5") => "sonnet".into(),
+        ("claude", "haiku") => "haiku".into(),
+        _ => m.to_string(),
+    }
+}
+
+/// Applies an engine and/or model change to `workspace/settings.json` (syncing Desktop via SSE) and resets
+/// the active Telegram conversation if the engine changed.
+fn apply_agent_setting(s: &AppState, new_engine: Option<&str>, new_model: Option<&str>) -> Result<Option<String>, String> {
+    let old_engine = s.settings.read().unwrap().engine.clone();
+    let target_engine = new_engine.unwrap_or(&old_engine);
+    let mut patch = serde_json::Map::new();
+    if let Some(eng) = new_engine {
+        patch.insert("engine".into(), json!(eng));
+    }
+    if let Some(raw_m) = new_model {
+        let resolved = resolve_model(target_engine, raw_m);
+        let key = if target_engine == "agy" { "agyModel" } else { "claudeModel" };
+        patch.insert(key.into(), json!(resolved));
+    }
+    settings::update(s, &Value::Object(patch)).map_err(|e| e.to_string())?;
+    if new_engine.is_some_and(|eng| eng != old_engine) {
+        let _ = std::fs::remove_file(current_file(&s.ws));
+        return Ok(Some(format!("Switched engine to {target_engine} (new conversation started; synced with Desktop).")));
+    }
+    Ok(Some("Updated agent configuration (synced with Desktop).".into()))
+}
+
+/// Builds the status text and inline keyboard for `/engine` and `/model`.
+fn agent_config_view(s: &AppState, note: Option<&str>) -> (String, Value) {
+    let st = s.settings.read().unwrap().clone();
+    let cur_model = st.model_for(&st.engine).unwrap_or("");
+    let presets = if st.engine == "claude" { CLAUDE_MODELS } else { AGY_MODELS };
+    let model_label = presets
+        .iter()
+        .find(|(id, _)| *id == cur_model)
+        .map(|(_, l)| *l)
+        .unwrap_or(if cur_model.is_empty() { "Default (CLI)" } else { cur_model });
+
+    let header = note.map(|n| format!("✅ {n}\n\n")).unwrap_or_default();
+    let text = format!(
+        "{header}🤖 Agent Config (synced with Desktop)\n• Engine: {}\n• Model: {}{}\n\nTap below to switch, or send `/engine <claude|agy>` or `/model <name>`:",
+        st.engine,
+        model_label,
+        if !cur_model.is_empty() && model_label != cur_model { format!(" ({cur_model})") } else { String::new() }
+    );
+
+    let b = |t: String, d: String| json!({ "text": t, "callback_data": d });
+    let mut rows: Vec<Vec<Value>> = vec![vec![
+        b(format!("{}Engine: claude", if st.engine == "claude" { "✓ " } else { "" }), "agent:engine:claude".into()),
+        b(format!("{}Engine: agy", if st.engine == "agy" { "✓ " } else { "" }), "agent:engine:agy".into()),
+    ]];
+    for chunk in presets.chunks(2) {
+        let row: Vec<Value> = chunk
+            .iter()
+            .map(|(id, label)| {
+                let mark = if *id == cur_model { "✓ " } else { "" };
+                let cb_id = if id.is_empty() { "default" } else { id };
+                b(format!("{mark}{label}"), format!("agent:model:{cb_id}"))
+            })
+            .collect();
+        rows.push(row);
+    }
+    (text, json!({ "inline_keyboard": rows }))
+}
+
+async fn send_agent_config(s: &AppState, bot: &Bot, chat: i64, note: Option<&str>, edit_msg: Option<i64>) {
+    let (text, markup) = agent_config_view(s, note);
+    if let Some(msg_id) = edit_msg {
+        if bot.call("editMessageText", json!({ "chat_id": chat, "message_id": msg_id, "text": text, "reply_markup": markup })).await.is_ok() {
+            return;
+        }
+    }
+    let _ = bot.call("sendMessage", json!({ "chat_id": chat, "text": text, "reply_markup": markup })).await;
+}
+
+/// A button press ("clock:<action>", "study:...", "agent:...").
 async fn on_button(s: &AppState, bot: &Bot, chat: i64, q: &Value) {
     let _ = bot.call("answerCallbackQuery", json!({ "callback_query_id": q["id"] })).await;
-    if let Some(msg) = q["message"]["message_id"].as_i64() {
+    let msg_id = q["message"]["message_id"].as_i64();
+    let data = q["data"].as_str().unwrap_or("");
+    if let Some(eng) = data.strip_prefix("agent:engine:") {
+        match apply_agent_setting(s, Some(eng), None) {
+            Ok(note) => send_agent_config(s, bot, chat, note.as_deref(), msg_id).await,
+            Err(e) => {
+                let _ = bot.say(chat, &format!("⚠️ {e}")).await;
+            }
+        }
+        return;
+    } else if let Some(mdl) = data.strip_prefix("agent:model:") {
+        match apply_agent_setting(s, None, Some(mdl)) {
+            Ok(note) => send_agent_config(s, bot, chat, note.as_deref(), msg_id).await,
+            Err(e) => {
+                let _ = bot.say(chat, &format!("⚠️ {e}")).await;
+            }
+        }
+        return;
+    }
+    if let Some(msg) = msg_id {
         let _ = bot.call("editMessageReplyMarkup", json!({ "chat_id": chat, "message_id": msg })).await;
     }
-    let data = q["data"].as_str().unwrap_or("");
     if let Some(action) = data.strip_prefix("clock:") {
         clock_reply(s, bot, chat, action, "", None).await;
     } else if let Some(g) = data.strip_prefix("study:grade:") {
@@ -170,9 +283,20 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
 /// One incoming message from the paired chat.
 async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
     let mut caption = m["caption"].as_str().or(m["text"].as_str()).unwrap_or("").trim().to_string();
-    // Replying to one of the bot's answers picks that conversation; otherwise the current one, until /new.
+    // Replying to one of the bot's answers picks that conversation; otherwise the current one (if its engine matches
+    // the active engine setting), until /new or an engine switch.
     let replied = m["reply_to_message"]["message_id"].as_i64().and_then(|r| THREADS.lock().unwrap().as_ref()?.get(&r).cloned());
-    let mut follow = replied.or_else(|| current(&s.ws));
+    let mut follow = replied.or_else(|| {
+        let cur = current(&s.ws)?;
+        let want_engine = s.settings.read().unwrap().engine.clone();
+        let cur_engine = db::get_session(&s.db.lock().unwrap(), &cur).ok().flatten().and_then(|v| v["engine"].as_str().map(String::from));
+        if cur_engine.as_deref() == Some(want_engine.as_str()) {
+            Some(cur)
+        } else {
+            let _ = std::fs::remove_file(current_file(&s.ws));
+            None
+        }
+    });
 
     // "/new" alone just resets; "/new <task>" (or a file captioned "/new ...") starts fresh with it
     if caption == "/new" || caption.starts_with("/new ") {
@@ -192,6 +316,40 @@ async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
             }
             None => {
                 bot.say(chat, "Nothing is running.").await;
+            }
+        }
+        return;
+    }
+    if caption == "/engine" || caption.starts_with("/engine ") {
+        let arg = caption["/engine".len()..].trim();
+        if arg.is_empty() {
+            send_agent_config(&s, bot, chat, None, None).await;
+        } else {
+            let (eng, mdl) = arg.split_once(' ').map(|(e, m)| (e.trim(), Some(m.trim()))).unwrap_or((arg, None));
+            match apply_agent_setting(&s, Some(eng), mdl) {
+                Ok(note) => send_agent_config(&s, bot, chat, note.as_deref(), None).await,
+                Err(e) => {
+                    bot.say(chat, &format!("⚠️ {e}")).await;
+                }
+            }
+        }
+        return;
+    }
+    if caption == "/model" || caption.starts_with("/model ") {
+        let arg = caption["/model".len()..].trim();
+        if arg.is_empty() {
+            send_agent_config(&s, bot, chat, None, None).await;
+        } else {
+            // Also allow "/model claude opus" or "/model agy argon"
+            let (eng, mdl) = match arg.split_once(' ') {
+                Some((e, m)) if matches!(e, "claude" | "agy") => (Some(e), Some(m.trim())),
+                _ => (None, Some(arg)),
+            };
+            match apply_agent_setting(&s, eng, mdl) {
+                Ok(note) => send_agent_config(&s, bot, chat, note.as_deref(), None).await,
+                Err(e) => {
+                    bot.say(chat, &format!("⚠️ {e}")).await;
+                }
             }
         }
         return;
@@ -268,8 +426,8 @@ async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
                 chat,
                 "Send me a PDF or any file and I'll file it in your Library. Send text or a voice note and an agent works on it \
                  (@drive, @gmail... work).\n\nEverything continues the same conversation, so the agent remembers what you said. \
-                 /new starts a fresh one (or \"/new <task>\"), /stop stops the agent, and replying to an older answer \
-                 goes back to that conversation.",
+                 /new starts a fresh one (or \"/new <task>\"), /stop stops the agent, /model or /engine switches between claude and agy \
+                 (synced with your Desktop app), and replying to an older answer goes back to that conversation.",
             )
             .await;
         }
@@ -323,13 +481,15 @@ pub fn start(s: AppState) {
         // the "/" menu in Telegram
         let _ = bot
             .call("setMyCommands", json!({ "commands": [
+                { "command": "model", "description": "Switch engine (claude/agy) & model (synced with Desktop)" },
+                { "command": "engine", "description": "Switch engine: /engine [claude|agy]" },
+                { "command": "new", "description": "Start a new conversation" },
+                { "command": "stop", "description": "Stop the agent that's working" },
                 { "command": "in", "description": "Clock in: /in [minutes] [what you're working on]" },
                 { "command": "out", "description": "Clock out" },
                 { "command": "pause", "description": "Take an active pause now" },
                 { "command": "clock", "description": "Work clock status" },
                 { "command": "study", "description": "Study a few cards now: /study [subject]" },
-                { "command": "new", "description": "Start a new conversation" },
-                { "command": "stop", "description": "Stop the agent that's working" },
                 { "command": "help", "description": "What I can do" },
             ]}))
             .await;

@@ -80,6 +80,8 @@ export type SessionActions = {
 function InnerCanvas() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [engine, setEngine] = useState<Engine>('claude');
+  const [claudeModel, setClaudeModel] = useState<string>('');
+  const [agyModel, setAgyModel] = useState<string>('');
   // Open sessions (the Office), keyed by id; closed ones drop out and live in History.
   const [sessions, setSessions] = useState<Record<string, Session>>({});
   // Recent progress lines per session (live only; the final answer is saved as a turn).
@@ -132,6 +134,52 @@ function InnerCanvas() {
     }
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    try {
+      const v = await fetch('/api/settings').then((r) => r.json());
+      setSetup(v.firstRun ? { workspace: v.workspace } : null);
+      if (v.settings) {
+        if (v.settings.engine === 'claude' || v.settings.engine === 'agy') {
+          setEngine(v.settings.engine);
+        }
+        setClaudeModel(v.settings.claudeModel ?? '');
+        setAgyModel(v.settings.agyModel ?? '');
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const changeEngine = useCallback((nextEngine: Engine) => {
+    setEngine(nextEngine);
+    fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: nextEngine }),
+    }).catch(() => {});
+  }, []);
+
+  const changeModel = useCallback(
+    (nextModel: string) => {
+      if (engine === 'claude') {
+        setClaudeModel(nextModel);
+        fetch('/api/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claudeModel: nextModel }),
+        }).catch(() => {});
+      } else {
+        setAgyModel(nextModel);
+        fetch('/api/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agyModel: nextModel }),
+        }).catch(() => {});
+      }
+    },
+    [engine]
+  );
+
   const loadSessions = useCallback(async () => {
     const { sessions: list = [] } = await fetch('/api/sessions').then((r) => r.json());
     for (const s of list as Session[]) statusRef.current[s.id] = s.status;
@@ -154,7 +202,7 @@ function InnerCanvas() {
       refreshHubs();
       loadSessions().catch(() => {});
       fetch('/api/clock').then((r) => r.json()).then(setClock).catch(() => {});
-      fetch('/api/settings').then((r) => r.json()).then((v) => setSetup(v.firstRun ? { workspace: v.workspace } : null)).catch(() => {});
+      loadSettings();
       fetch('/api/study').then((r) => r.json()).then((s: Study) => setStudy(s.active ? s : null)).catch(() => {});
     };
     es.onmessage = (e) => {
@@ -184,6 +232,7 @@ function InnerCanvas() {
         if (msg.event === 'pause_due') alertUser({ tone: 'reminder', title: '☕ Pause time', body: 'Stand up, drink water, look away from the screen.' });
         if (msg.event === 'pause_over') alertUser({ tone: 'done', title: '💪 Back to work', body: msg.clock.note ?? '' });
       } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts' || msg.type === 'settings' || msg.type === 'packs' || msg.type === 'projects') {
+        if (msg.type === 'settings') loadSettings();
         refreshHubs();
       } else if (msg.type === 'tasks') {
         setTasksVersion((v) => v + 1);
@@ -192,7 +241,7 @@ function InnerCanvas() {
       }
     };
     return () => es.close();
-  }, [refreshHubs, loadSessions, upsert, alertUser]);
+  }, [refreshHubs, loadSessions, loadSettings, upsert, alertUser]);
 
   const actions = useMemo<SessionActions>(
     () => ({
@@ -307,7 +356,9 @@ function InnerCanvas() {
           <Omnibar
             onRun={actions.create}
             engine={engine}
-            onEngineChange={setEngine}
+            onEngineChange={changeEngine}
+            model={engine === 'claude' ? claudeModel : agyModel}
+            onModelChange={changeModel}
             menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
           />
         </div>

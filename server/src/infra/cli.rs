@@ -38,7 +38,8 @@ pub async fn discover_mcp() -> Vec<String> {
 }
 
 /// (binary, args). `resume` continues an earlier CLI conversation; `dirs` are linked folders the agent may use;
-/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: optional override ("acceptEdits" or "bypassPermissions").
+/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: optional override ("acceptEdits" or "bypassPermissions");
+/// `model`: optional `--model` passed to the CLI.
 pub fn engine_cmd(
     engine: &str,
     prompt: &str,
@@ -46,9 +47,13 @@ pub fn engine_cmd(
     dirs: &[String],
     grants: &Grants,
     permission_mode: Option<&str>,
+    model: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let mut args: Vec<String> = vec!["-p".into(), prompt.into(), "--output-format".into(), "stream-json".into()];
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default")) {
+        args.extend(["--model".into(), m.into()]);
+    }
     // Both CLIs take --add-dir. It must come before claude's variadic --allowedTools.
     for d in dirs {
         args.extend(["--add-dir".into(), d.clone()]);
@@ -105,13 +110,15 @@ mod tests {
     #[test]
     fn resume_flags_per_engine() {
         let none = Grants::default();
-        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none, None).unwrap();
+        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none, None, Some("gemini-4-argon-high")).unwrap();
         assert!(a.windows(2).any(|w| w == ["--conversation", "c1"]));
+        assert!(a.windows(2).any(|w| w == ["--model", "gemini-4-argon-high"]));
         let grants = Grants { mcp: vec!["jira".into()], tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()], read: vec!["C:/r/packs".into()] };
-        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants, None).unwrap();
+        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants, None, Some("opus")).unwrap();
         assert!(c.contains(&"mcp__jira".to_string()));
         assert!(c.contains(&"PowerShell(python -I C:/r/packs/documents/tools/pdf_unlock.py:*)".to_string()));
         assert!(c.contains(&"Read(//c/r/packs/**)".to_string()));
+        assert!(c.windows(2).any(|w| w == ["--model", "opus"]));
         // linked dir lands before the variadic --allowedTools list, which stays last
         let add = c.iter().position(|x| x == "--add-dir").unwrap();
         let tools = c.iter().position(|x| x == "--allowedTools").unwrap();
@@ -120,9 +127,10 @@ mod tests {
         assert!(c.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
 
         // bypassPermissions passes --dangerously-skip-permissions
-        let (_, bypass) = engine_cmd("claude", "hi", None, &[], &none, Some("bypassPermissions")).unwrap();
+        let (_, bypass) = engine_cmd("claude", "hi", None, &[], &none, Some("bypassPermissions"), None).unwrap();
         assert!(bypass.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!bypass.contains(&"--model".to_string()));
 
-        assert!(engine_cmd("nope", "hi", None, &[], &none, None).is_none());
+        assert!(engine_cmd("nope", "hi", None, &[], &none, None, None).is_none());
     }
 }

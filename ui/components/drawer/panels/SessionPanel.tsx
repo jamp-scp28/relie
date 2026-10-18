@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Loader2,
   Square,
@@ -15,11 +15,12 @@ import {
   AlertTriangle,
   Check,
   Zap,
+  Maximize2,
   Minimize2,
 } from 'lucide-react';
 import { renderMarkdown } from '@/lib/markdown';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
-import { useApi, input } from '../shared';
+import { useApi } from '../shared';
 
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
 
@@ -41,8 +42,33 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
   const s = live ?? session;
   const running = s?.status === 'running';
   const [order, setOrder] = useState('');
+  const [expandedOrder, setExpandedOrder] = useState(false);
+  const [collapsedOrder, setCollapsedOrder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const orderRef = useRef<HTMLTextAreaElement>(null);
+
+  useLayoutEffect(() => {
+    const el = orderRef.current;
+    if (!el) return;
+    if (collapsedOrder) {
+      el.style.height = '38px';
+      el.style.overflowY = 'auto';
+      return;
+    }
+    if (!order && !expandedOrder) {
+      el.style.height = '38px';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    el.style.height = 'auto';
+    const minH = expandedOrder ? 120 : 38;
+    const maxH = expandedOrder ? 260 : 160;
+    const sh = el.scrollHeight;
+    const nextH = Math.max(minH, Math.min(sh, maxH));
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = sh > maxH ? 'auto' : 'hidden';
+  }, [order, expandedOrder, collapsedOrder]);
 
   // Permissions state
   const [showPermissions, setShowPermissions] = useState(false);
@@ -580,7 +606,7 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
       )}
 
       {/* Turns conversation history */}
-      <div className="flex-1 overflow-y-auto p-5 space-y-3 select-text">
+      <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3 select-text">
         {turns.map((t) => (
           <div
             key={t.id}
@@ -615,30 +641,100 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (!order.trim()) return;
+          if (running || !order.trim()) return;
           const text = order.trim();
           setOrder('');
+          setExpandedOrder(false);
+          setCollapsedOrder(false);
           act(() => actions.send(id, text));
         }}
-        className="p-4 border-t border-line space-y-1.5"
+        className="shrink-0 p-3.5 border-t border-line bg-card/40 space-y-1.5"
       >
-        <div className="flex gap-2">
-          <input
-            value={order}
-            onChange={(e) => setOrder(e.target.value)}
-            disabled={running}
-            placeholder={
-              running
-                ? 'Working… stop it or wait to give more orders'
-                : s?.status === 'closed'
-                ? 'Reopen with a new order…'
-                : 'Give more orders…'
-            }
-            className={input}
-          />
-          <button disabled={running || !order.trim()} className="px-3 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white">
+        <div className="flex items-end gap-2">
+          <div className="relative flex-1 min-w-0 flex items-end bg-card border border-line rounded-xl focus-within:border-azure transition-colors">
+            <textarea
+              ref={orderRef}
+              rows={1}
+              value={order}
+              onChange={(e) => {
+                const v = e.target.value;
+                setOrder(v);
+                if (!v.trim()) {
+                  setExpandedOrder(false);
+                  setCollapsedOrder(false);
+                } else if (collapsedOrder && v.length > order.length) {
+                  setCollapsedOrder(false);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (running || !order.trim()) return;
+                  const text = order.trim();
+                  setOrder('');
+                  setExpandedOrder(false);
+                  setCollapsedOrder(false);
+                  act(() => actions.send(id, text));
+                } else if (e.key === 'Escape' && expandedOrder && !order.trim()) {
+                  setExpandedOrder(false);
+                }
+              }}
+              disabled={running}
+              placeholder={
+                running
+                  ? 'Working… stop it or wait to give more orders'
+                  : s?.status === 'closed'
+                  ? 'Reopen with a new order… (Shift+Enter for new line)'
+                  : 'Give more orders… (Shift+Enter for new line)'
+              }
+              className="flex-1 min-w-0 bg-transparent px-3 py-2 text-xs text-ink placeholder-faint leading-5 resize-none focus:outline-none disabled:opacity-60"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const isTall = expandedOrder || (!collapsedOrder && (order.includes('\n') || order.length > 80));
+                if (isTall) {
+                  setExpandedOrder(false);
+                  setCollapsedOrder(Boolean(order.trim()));
+                } else {
+                  setExpandedOrder(true);
+                  setCollapsedOrder(false);
+                }
+                orderRef.current?.focus();
+              }}
+              disabled={running}
+              title={
+                expandedOrder || (!collapsedOrder && (order.includes('\n') || order.length > 80))
+                  ? 'Collapse reply box'
+                  : 'Expand reply box for long messages'
+              }
+              className="m-1.5 w-6 h-6 rounded-lg text-muted hover:text-ink hover:bg-paper transition flex items-center justify-center shrink-0 disabled:opacity-40"
+            >
+              {expandedOrder || (!collapsedOrder && (order.includes('\n') || order.length > 80)) ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+          <button
+            type="submit"
+            disabled={running || !order.trim()}
+            title="Send (Enter)"
+            className="h-[38px] px-3.5 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
+          >
             <CornerDownLeft className="w-4 h-4" />
           </button>
+        </div>
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[10px] font-mono text-faint">Enter to send · Shift+Enter for new line</span>
+          {order.length > 0 && (
+            <span className="text-[10px] font-mono text-faint">
+              {order.split('\n').length > 1 ? `${order.split('\n').length} lines · ` : ''}
+              {order.length} chars
+            </span>
+          )}
         </div>
         {error && <p className="text-[11px] text-red-700">{error}</p>}
       </form>

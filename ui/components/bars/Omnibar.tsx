@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash } from 'lucide-react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Maximize2, Minimize2 } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
@@ -38,13 +38,52 @@ export function focusOmnibar() {
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
 export default function Omnibar({ onRun, engine, onEngineChange, model, onModelChange, menu }: OmnibarProps) {
   const [query, setQuery] = useState('');
+  const [autoExpanded, setAutoExpanded] = useState(false);
+  const [manualExpanded, setManualExpanded] = useState(false);
+  const [userCollapsed, setUserCollapsed] = useState(false);
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   // What @ and / can complete to; reloaded each time the bar gets focus (all local, cheap).
   const [sources, setSources] = useState<Omit<Sources, 'projects'>>({ links: [], services: [], files: [], linkFiles: {}, commands: [] });
   const [pick, setPick] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
+
+  const updateQuery = (nextOrFn: string | ((prev: string) => string)) => {
+    setQuery((prev) => {
+      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn;
+      if (!next.trim()) {
+        setAutoExpanded(false);
+        setManualExpanded(false);
+        setUserCollapsed(false);
+      } else if (next.includes('\n') || next.length >= 48) {
+        setAutoExpanded(true);
+      }
+      return next;
+    });
+  };
+
+  // Stacked composer mode latches on once a prompt grows long/multiline (unless manually collapsed),
+  // preventing layout oscillation while typing or backspacing.
+  const isStacked = manualExpanded || (autoExpanded && !userCollapsed);
+
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (!isStacked) {
+      el.style.height = '28px';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    el.style.height = 'auto';
+    const minH = manualExpanded ? 104 : 52;
+    const maxH = manualExpanded ? 280 : 200;
+    const sh = el.scrollHeight;
+    const nextH = Math.max(minH, Math.min(sh, maxH));
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = sh > maxH ? 'auto' : 'hidden';
+  }, [query, isStacked, manualExpanded]);
+
   const loadSources = () =>
     Promise.all(['/api/links', '/api/services', '/api/library', '/api/shortcuts', '/api/skills'].map(getJson)).then(([l, sv, lib, sc, sk]) =>
       setSources({
@@ -77,7 +116,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   useEffect(() => {
     const add = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
-      setQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
+      updateQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
       inputRef.current?.focus();
     };
     const focus = () => inputRef.current?.focus();
@@ -186,40 +225,12 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   const choose = (i: number) => {
     const it = items[i];
     if (!it) return;
-    setQuery(applySuggestion(query, sug.start, it));
+    updateQuery(applySuggestion(query, sug.start, it));
     setPick(0);
     inputRef.current?.focus();
   };
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (!items.length) return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      setPick((p) => (p + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
-    } else if (e.key === 'Tab' || e.key === 'Enter') {
-      e.preventDefault();
-      choose(pick);
-    } else if (e.key === 'Escape') {
-      setDismissed(query);
-    }
-  };
 
-  const removeDetectedProject = () => {
-    setQuery(query.replace(TAG, '').trim() + (query.endsWith(' ') ? ' ' : ''));
-    inputRef.current?.focus();
-  };
-
-  const pickProject = (proj: string) => {
-    setShowProjectPicker(false);
-    if (detectedProject) {
-      setQuery(query.replace(TAG, ` p:${proj}`).trim() + ' ');
-    } else {
-      setQuery(`p:${proj} ${query.trim()}`.trim() + ' ');
-    }
-    inputRef.current?.focus();
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPrompt = async () => {
     if (!query.trim() || sending) return;
     setSending(true);
     setError(null);
@@ -227,7 +238,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
     try {
       const text = query.trim();
       await (/^\/(remind|recordar)\b/i.test(text) ? remind(text) : onRun(text));
-      setQuery('');
+      updateQuery('');
     } catch (err: unknown) {
       setError((err as Error).message);
     } finally {
@@ -235,141 +246,235 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
     }
   };
 
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (items.length > 0) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setPick((p) => (p + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        choose(pick);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissed(query);
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void submitPrompt();
+    } else if (e.key === 'Escape' && isStacked && !query.trim()) {
+      setManualExpanded(false);
+    }
+  };
+
+  const removeDetectedProject = () => {
+    updateQuery(query.replace(TAG, '').replace(/^\s+/, ''));
+    inputRef.current?.focus();
+  };
+
+  const pickProject = (proj: string) => {
+    setShowProjectPicker(false);
+    if (detectedProject) {
+      updateQuery(query.replace(TAG, ` p:${proj}`).replace(/^\s+/, ''));
+    } else {
+      updateQuery(`p:${proj} ${query.replace(/^\s+/, '')}`);
+    }
+    inputRef.current?.focus();
+  };
+
+  const toggleExpand = () => {
+    if (isStacked) {
+      setManualExpanded(false);
+      setUserCollapsed(true);
+    } else {
+      setManualExpanded(true);
+      setUserCollapsed(false);
+    }
+    inputRef.current?.focus();
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitPrompt();
+  };
+
   return (
     <div className="w-full mx-auto flex flex-col gap-1.5">
       <form onSubmit={handleSubmit} className="relative w-full">
-        <div className="relative flex items-center">
-          {/* the assistant you're talking to: a face, not just a bar */}
-          <div className="absolute left-2 z-10 pointer-events-none w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center" title="Relie">
-            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
+        <div
+          className={`relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md ${
+            isStacked ? 'rounded-[24px] p-2.5 flex flex-col gap-2' : 'rounded-[26px] px-2 py-1.5 flex items-center gap-2'
+          }`}
+        >
+          {/* Top/Main input zone: keeps identical DOM path in both compact and stacked modes so focus & cursor never reset */}
+          <div className={`flex gap-2.5 ${isStacked ? 'w-full items-start' : 'flex-1 min-w-0 items-center'}`}>
+            {/* the assistant you're talking to: a face, not just a bar */}
+            <div
+              className="shrink-0 w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center"
+              title="Relie"
+            >
+              {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
+            </div>
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={query}
+              onChange={(e) => {
+                updateQuery(e.target.value);
+                setPick(0);
+              }}
+              onFocus={() => {
+                loadSources();
+                loadProjects();
+              }}
+              onKeyDown={onKeyDown}
+              placeholder={
+                voice === 'recording'
+                  ? 'Listening… release Right Ctrl to stop'
+                  : voice === 'transcribing'
+                  ? 'Transcribing…'
+                  : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
+              }
+              title="Each task gets its own agent in the Office (Enter to send, Shift+Enter for new line)"
+              className={`flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base resize-none focus:outline-none ${
+                isStacked ? 'leading-6 py-1 pr-1' : 'leading-7 whitespace-nowrap overflow-x-auto'
+              }`}
+            />
           </div>
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setPick(0);
-            }}
-            onFocus={() => {
-              loadSources();
-              loadProjects();
-            }}
-            onKeyDown={onKeyDown}
-            placeholder={
-              voice === 'recording' ? 'Listening… release Right Ctrl to stop'
-              : voice === 'transcribing' ? 'Transcribing…'
-              : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
-            }
-            title="Each task gets its own agent in the Office"
-            className="w-full bg-card/80 text-ink placeholder-faint text-base pl-14 pr-[24rem] py-3 rounded-full border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus:outline-none focus:bg-card focus:border-azure-line transition backdrop-blur-md"
-          />
-          <div className="absolute right-2 flex items-center gap-1.5">
-            {detectedProject && (
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
-                <Folder className="w-3 h-3" />
-                <span>{detectedProject}</span>
+
+          {/* Controls toolbar: sits inline on the right when compact, or forms a clean footer bar when expanded/multiline */}
+          <div
+            className={`flex items-center gap-1.5 shrink-0 ${
+              isStacked ? 'w-full justify-between pt-1.5 border-t border-line/60 pl-1' : ''
+            }`}
+          >
+            <span className={isStacked ? 'text-[10px] font-mono text-faint select-none hidden sm:inline' : 'sr-only'}>
+              Enter to send · Shift+Enter for new line
+            </span>
+            <div className="flex items-center gap-1.5 ml-auto">
+              {detectedProject && (
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
+                  <Folder className="w-3 h-3" />
+                  <span>{detectedProject}</span>
+                  <button
+                    type="button"
+                    onClick={removeDetectedProject}
+                    className="hover:text-red-600 transition"
+                    title="Remove project tag"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </span>
+              )}
+              <div className="relative">
                 <button
                   type="button"
-                  onClick={removeDetectedProject}
-                  className="hover:text-red-600 transition"
-                  title="Remove project tag"
+                  onClick={() => {
+                    if (!showProjectPicker) loadProjects();
+                    setShowProjectPicker(!showProjectPicker);
+                  }}
+                  title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to a project'}
+                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                    detectedProject
+                      ? 'bg-azure-soft text-azure border-azure-line'
+                      : 'text-muted hover:bg-sun/40 border-transparent hover:border-line'
+                  }`}
                 >
-                  <X className="w-2.5 h-2.5" />
+                  <Folder className="w-4 h-4" />
                 </button>
-              </span>
-            )}
-            <div className="relative">
+                {showProjectPicker && (
+                  <div className="absolute right-0 top-full mt-2 w-48 max-h-60 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
+                    <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
+                      Projects
+                    </p>
+                    {projects.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => pickProject(p)}
+                        className="w-full text-left px-2 py-1 rounded-lg text-[11px] font-mono hover:bg-paper hover:text-azure flex items-center gap-1.5 transition"
+                      >
+                        <Folder className="w-3 h-3 text-azure shrink-0" />
+                        <span className="truncate">{p}</span>
+                      </button>
+                    ))}
+                    {projects.length === 0 && (
+                      <p className="px-2 py-1 text-[11px] text-faint">No projects yet. Type p:Name in prompt.</p>
+                    )}
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (!showProjectPicker) loadProjects();
-                  setShowProjectPicker(!showProjectPicker);
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId); // release counts even if the pointer slides off
+                  voiceStart();
                 }}
-                title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to a project'}
-                className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
-                  detectedProject
-                    ? 'bg-azure-soft text-azure border-azure-line'
-                    : 'text-muted hover:bg-sun/40 border-transparent hover:border-line'
+                onPointerUp={() => voiceEnd()}
+                onPointerCancel={() => voiceEnd(true)}
+                disabled={voice === 'transcribing'}
+                title="Hold to speak (or hold Right Ctrl). The mic is only on while held."
+                aria-label="Hold to speak"
+                aria-pressed={voice === 'recording'}
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition ${
+                  voice === 'recording' ? 'bg-red-600 text-white animate-pulse' : 'text-muted hover:bg-sun/40'
                 }`}
               >
-                <Folder className="w-4 h-4" />
+                {voice === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
               </button>
-              {showProjectPicker && (
-                <div className="absolute right-0 top-full mt-2 w-48 max-h-60 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
-                  <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
-                    Projects
-                  </p>
-                  {projects.map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => pickProject(p)}
-                      className="w-full text-left px-2 py-1 rounded-lg text-[11px] font-mono hover:bg-paper hover:text-azure flex items-center gap-1.5 transition"
-                    >
-                      <Folder className="w-3 h-3 text-azure shrink-0" />
-                      <span className="truncate">{p}</span>
-                    </button>
-                  ))}
-                  {projects.length === 0 && (
-                    <p className="px-2 py-1 text-[11px] text-faint">No projects yet. Type p:Name in prompt.</p>
-                  )}
-                </div>
-              )}
+              <select
+                value={engine}
+                onChange={(e) => onEngineChange(e.target.value as Engine)}
+                title="Engine for agents (synced with Settings & Telegram)"
+                className={`text-xs font-mono rounded-full px-2.5 py-1.5 border focus:outline-none ${
+                  engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
+                }`}
+              >
+                <option value="claude">claude</option>
+                <option value="agy">agy</option>
+              </select>
+              <select
+                value={model}
+                onChange={(e) => onModelChange(e.target.value)}
+                title={`Model for ${engine} (synced with Settings & Telegram)`}
+                className="text-[11px] font-mono rounded-full px-2 py-1.5 border border-line bg-paper text-ink max-w-[9.5rem] truncate focus:outline-none focus:border-azure-line"
+              >
+                {(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+                {model && !(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === model) && (
+                  <option value={model}>{model}</option>
+                )}
+              </select>
+              <button
+                type="button"
+                onClick={toggleExpand}
+                title={isStacked ? 'Collapse prompt bar' : 'Expand for multiline editing (Shift+Enter)'}
+                aria-label={isStacked ? 'Collapse prompt bar' : 'Expand prompt bar'}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+                  isStacked ? 'bg-paper text-ink border border-line hover:bg-sun/40' : 'text-muted hover:text-ink hover:bg-sun/40'
+                }`}
+              >
+                {isStacked ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="submit"
+                disabled={sending || !query.trim()}
+                title="Send (Enter)"
+                className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-9 h-9 rounded-full flex items-center justify-center transition"
+              >
+                <CornerDownLeft className="w-4 h-4" aria-label="Send" />
+              </button>
+              {menu}
             </div>
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId); // release counts even if the pointer slides off
-                voiceStart();
-              }}
-              onPointerUp={() => voiceEnd()}
-              onPointerCancel={() => voiceEnd(true)}
-              disabled={voice === 'transcribing'}
-              title="Hold to speak (or hold Right Ctrl). The mic is only on while held."
-              aria-label="Hold to speak"
-              aria-pressed={voice === 'recording'}
-              className={`w-9 h-9 rounded-full flex items-center justify-center transition ${
-                voice === 'recording' ? 'bg-red-600 text-white animate-pulse' : 'text-muted hover:bg-sun/40'
-              }`}
-            >
-              {voice === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
-            </button>
-            <select
-              value={engine}
-              onChange={(e) => onEngineChange(e.target.value as Engine)}
-              title="Engine for agents (synced with Settings & Telegram)"
-              className={`text-xs font-mono rounded-full px-2.5 py-1.5 border focus:outline-none ${
-                engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
-              }`}
-            >
-              <option value="claude">claude</option>
-              <option value="agy">agy</option>
-            </select>
-            <select
-              value={model}
-              onChange={(e) => onModelChange(e.target.value)}
-              title={`Model for ${engine} (synced with Settings & Telegram)`}
-              className="text-[11px] font-mono rounded-full px-2 py-1.5 border border-line bg-paper text-ink max-w-[9.5rem] truncate focus:outline-none focus:border-azure-line"
-            >
-              {(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-              {model && !(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === model) && (
-                <option value={model}>{model}</option>
-              )}
-            </select>
-            <button
-              type="submit"
-              disabled={sending || !query.trim()}
-              title="Send"
-              className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-9 h-9 rounded-full flex items-center justify-center transition"
-            >
-              <CornerDownLeft className="w-4 h-4" aria-label="Send" />
-            </button>
-            {menu}
           </div>
         </div>
       </form>

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Maximize2, Minimize2, Sparkles, Zap, Cpu, Check } from 'lucide-react';
+import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Sparkles, Zap, Cpu, Check } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
@@ -38,9 +38,6 @@ export function focusOmnibar() {
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
 export default function Omnibar({ onRun, engine, onEngineChange, model, onModelChange, menu }: OmnibarProps) {
   const [query, setQuery] = useState('');
-  const [autoExpanded, setAutoExpanded] = useState(false);
-  const [manualExpanded, setManualExpanded] = useState(false);
-  const [userCollapsed, setUserCollapsed] = useState(false);
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
@@ -52,40 +49,18 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   const [pick, setPick] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
 
-  const updateQuery = (nextOrFn: string | ((prev: string) => string)) => {
-    setQuery((prev) => {
-      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn;
-      if (!next.trim()) {
-        setAutoExpanded(false);
-        setManualExpanded(false);
-        setUserCollapsed(false);
-      } else if (next.includes('\n') || next.length >= 64) {
-        setAutoExpanded(true);
-      }
-      return next;
-    });
-  };
-
-  // Stacked composer mode latches on once a prompt grows long/multiline (unless manually collapsed),
-  // preventing layout oscillation while typing or backspacing.
-  const isStacked = manualExpanded || (autoExpanded && !userCollapsed);
-
+  // 2 lines by default (52px), grows up to 4 lines (100px), then scrolls internally for 4+ lines.
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
-    if (!isStacked) {
-      el.style.height = '28px';
-      el.style.overflowY = 'hidden';
-      return;
-    }
     el.style.height = 'auto';
-    const minH = manualExpanded ? 104 : 52;
-    const maxH = manualExpanded ? 280 : 200;
+    const minH = 52; // 2 lines (2 * 24px + 4px vertical padding)
+    const maxH = 100; // 4 lines (4 * 24px + 4px vertical padding)
     const sh = el.scrollHeight;
     const nextH = Math.max(minH, Math.min(sh, maxH));
     el.style.height = `${nextH}px`;
     el.style.overflowY = sh > maxH ? 'auto' : 'hidden';
-  }, [query, isStacked, manualExpanded]);
+  }, [query]);
 
   const loadSources = () =>
     Promise.all(['/api/links', '/api/services', '/api/library', '/api/shortcuts', '/api/skills'].map(getJson)).then(([l, sv, lib, sc, sk]) =>
@@ -119,7 +94,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   useEffect(() => {
     const add = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
-      updateQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
+      setQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
       inputRef.current?.focus();
     };
     const focus = () => inputRef.current?.focus();
@@ -228,7 +203,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   const choose = (i: number) => {
     const it = items[i];
     if (!it) return;
-    updateQuery(applySuggestion(query, sug.start, it));
+    setQuery(applySuggestion(query, sug.start, it));
     setPick(0);
     inputRef.current?.focus();
   };
@@ -238,10 +213,12 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
     setSending(true);
     setError(null);
     setShowProjectPicker(false);
+    setShowEnginePicker(false);
+    setShowModelPicker(false);
     try {
       const text = query.trim();
       await (/^\/(remind|recordar)\b/i.test(text) ? remind(text) : onRun(text));
-      updateQuery('');
+      setQuery('');
     } catch (err: unknown) {
       setError((err as Error).message);
     } finally {
@@ -271,33 +248,20 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submitPrompt();
-    } else if (e.key === 'Escape' && isStacked && !query.trim()) {
-      setManualExpanded(false);
     }
   };
 
   const removeDetectedProject = () => {
-    updateQuery(query.replace(TAG, '').replace(/^\s+/, ''));
+    setQuery(query.replace(TAG, '').replace(/^\s+/, ''));
     inputRef.current?.focus();
   };
 
   const pickProject = (proj: string) => {
     setShowProjectPicker(false);
     if (detectedProject) {
-      updateQuery(query.replace(TAG, ` p:${proj}`).replace(/^\s+/, ''));
+      setQuery(query.replace(TAG, ` p:${proj}`).replace(/^\s+/, ''));
     } else {
-      updateQuery(`p:${proj} ${query.replace(/^\s+/, '')}`);
-    }
-    inputRef.current?.focus();
-  };
-
-  const toggleExpand = () => {
-    if (isStacked) {
-      setManualExpanded(false);
-      setUserCollapsed(true);
-    } else {
-      setManualExpanded(true);
-      setUserCollapsed(false);
+      setQuery(`p:${proj} ${query.replace(/^\s+/, '')}`);
     }
     inputRef.current?.focus();
   };
@@ -325,26 +289,22 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   return (
     <div className="w-full mx-auto flex flex-col gap-1.5">
       <form ref={barRef} onSubmit={handleSubmit} className="relative w-full">
-        <div
-          className={`relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md ${
-            isStacked ? 'rounded-[24px] p-2.5 flex flex-col gap-2' : 'rounded-[26px] px-2 py-1.5 flex items-center gap-2'
-          }`}
-        >
-          {/* Top/Main input zone: keeps identical DOM path in both compact and stacked modes so focus & cursor never reset */}
-          <div className={`flex gap-2.5 ${isStacked ? 'w-full items-start' : 'flex-1 min-w-0 items-center'}`}>
+        <div className="relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md rounded-[24px] p-2.5 flex flex-col gap-1.5">
+          {/* Top input zone: 2 lines by default, grows up to 4 lines, scrolls on 4+ lines */}
+          <div className="flex gap-2.5 w-full items-start">
             {/* the assistant you're talking to: a face, not just a bar */}
             <div
-              className="shrink-0 w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center"
+              className="shrink-0 w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center mt-0.5"
               title="Relie"
             >
               {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
             </div>
             <textarea
               ref={inputRef}
-              rows={1}
+              rows={2}
               value={query}
               onChange={(e) => {
-                updateQuery(e.target.value);
+                setQuery(e.target.value);
                 setPick(0);
               }}
               onFocus={() => {
@@ -360,22 +320,16 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                   : 'Need help?'
               }
               title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Shift+Enter for new line"
-              className={`flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base resize-none focus:outline-none ${
-                isStacked ? 'leading-6 py-1 pr-1' : 'leading-7 whitespace-nowrap overflow-x-auto'
-              }`}
+              className="flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base leading-6 py-0.5 pr-1 resize-none focus:outline-none"
             />
           </div>
 
-          {/* Controls toolbar: sits inline on the right when compact, or forms a clean footer bar when expanded/multiline */}
-          <div
-            className={`flex items-center gap-1 shrink-0 ${
-              isStacked ? 'w-full justify-between pt-1.5 border-t border-line/60 pl-1' : ''
-            }`}
-          >
-            <span className={isStacked ? 'text-[10px] font-mono text-faint select-none hidden sm:inline' : 'sr-only'}>
+          {/* Controls footer bar */}
+          <div className="flex items-center justify-between gap-1.5 w-full pt-1.5 border-t border-line/60 pl-1">
+            <span className="text-[10px] font-mono text-faint select-none hidden sm:inline">
               Enter to send · Shift+Enter for new line
             </span>
-            <div className="flex items-center gap-1 ml-auto">
+            <div className="flex items-center gap-1.5 ml-auto">
               {detectedProject && (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
                   <Folder className="w-3 h-3" />
@@ -400,7 +354,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                     setShowModelPicker(false);
                   }}
                   title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to a project'}
-                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                  className={`w-8 h-8 rounded-full border transition flex items-center justify-center ${
                     detectedProject
                       ? 'bg-azure-soft text-azure border-azure-line'
                       : 'text-muted hover:bg-sun/40 border-transparent hover:border-line'
@@ -442,7 +396,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                 title="Hold to speak (or hold Right Ctrl). The mic is only on while held."
                 aria-label="Hold to speak"
                 aria-pressed={voice === 'recording'}
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition ${
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
                   voice === 'recording' ? 'bg-red-600 text-white animate-pulse' : 'text-muted hover:bg-sun/40'
                 }`}
               >
@@ -460,7 +414,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                   }}
                   title={`Engine: ${engine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch)`}
                   aria-label="Select engine"
-                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                  className={`w-8 h-8 rounded-full border transition flex items-center justify-center ${
                     engine === 'claude'
                       ? 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot-soft/80'
                       : 'bg-azure-soft text-azure border-azure-line hover:bg-azure-soft/80'
@@ -520,10 +474,10 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                   }}
                   title={`Model: ${activeModelLabel} (click to switch)`}
                   aria-label="Select model"
-                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                  className={`w-8 h-8 rounded-full border transition flex items-center justify-center ${
                     showModelPicker
-                      ? 'bg-paper text-azure border-azure-line'
-                      : 'text-muted hover:text-ink hover:bg-sun/40 border-transparent hover:border-line'
+                      ? 'bg-azure-soft text-azure border-azure-line'
+                      : 'bg-paper text-ink border-line hover:border-azure-line hover:text-azure'
                   }`}
                 >
                   <Cpu className="w-4 h-4" />
@@ -564,21 +518,10 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
               </div>
 
               <button
-                type="button"
-                onClick={toggleExpand}
-                title={isStacked ? 'Collapse prompt bar' : 'Expand for multiline editing (Shift+Enter)'}
-                aria-label={isStacked ? 'Collapse prompt bar' : 'Expand prompt bar'}
-                className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
-                  isStacked ? 'bg-paper text-ink border border-line hover:bg-sun/40' : 'text-muted hover:text-ink hover:bg-sun/40'
-                }`}
-              >
-                {isStacked ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-              </button>
-              <button
                 type="submit"
                 disabled={sending || !query.trim()}
                 title="Send (Enter)"
-                className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-9 h-9 rounded-full flex items-center justify-center transition"
+                className="bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink w-8 h-8 rounded-full flex items-center justify-center transition"
               >
                 <CornerDownLeft className="w-4 h-4" aria-label="Send" />
               </button>

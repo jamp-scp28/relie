@@ -339,9 +339,9 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                   ? 'Listening… release Right Ctrl to stop'
                   : voice === 'transcribing'
                   ? 'Transcribing…'
-                  : 'Give Relie a task…  (p:Project · @folder or file · / commands · hold Right Ctrl to speak)'
+                  : 'Need help?'
               }
-              title="Each task gets its own agent in the Office (Enter to send, Shift+Enter for new line)"
+              title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Shift+Enter for new line"
               className={`flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base resize-none focus:outline-none ${
                 isStacked ? 'leading-6 py-1 pr-1' : 'leading-7 whitespace-nowrap overflow-x-auto'
               }`}

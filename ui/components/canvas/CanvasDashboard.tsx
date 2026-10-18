@@ -637,7 +637,7 @@ function InnerCanvas() {
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-paper bg-[radial-gradient(ellipse_80%_70%_at_50%_-10%,#efe4d0,#e8dcc4)] font-sans select-none">
       <div className="absolute top-8 inset-x-0 z-40 px-6 pointer-events-none flex flex-col items-center gap-2.5">
-        <div className="pointer-events-auto w-full max-w-2xl">
+        <div className="relative z-30 pointer-events-auto w-full max-w-2xl">
           <Omnibar
             onRun={actions.create}
             engine={engine}
@@ -647,11 +647,11 @@ function InnerCanvas() {
             menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
           />
         </div>
-        <div className="pointer-events-auto">
+        <div className="relative z-10 pointer-events-auto">
           <ClockBar clock={clock} />
         </div>
         {study && (
-          <div className="pointer-events-auto">
+          <div className="relative z-10 pointer-events-auto">
             <StudyCard study={study} onClose={() => setStudy(null)} />
           </div>
         )}

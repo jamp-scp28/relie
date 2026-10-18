@@ -289,40 +289,47 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   return (
     <div className="w-full mx-auto flex flex-col gap-1.5">
       <form ref={barRef} onSubmit={handleSubmit} className="relative z-30 w-full">
-        <div className="relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md rounded-[26px] px-2.5 py-1.5 flex items-center gap-2">
-          {/* the assistant you're talking to: a face, not just a bar */}
-          <div
-            className="shrink-0 w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center"
-            title="Relie"
-          >
-            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
+        <div className="relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md rounded-[24px] p-2.5 flex flex-col gap-1.5">
+          {/* Top input zone: 1 line by default (28px), grows up to 4 lines (100px), scrolls on 4+ lines */}
+          <div className="flex gap-2.5 w-full items-center">
+            {/* the assistant you're talking to: a face, not just a bar */}
+            <div
+              className="shrink-0 w-9 h-9 rounded-full bg-apricot-soft border border-apricot-line text-apricot flex items-center justify-center self-start"
+              title="Relie"
+            >
+              {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bot className="w-5 h-5" />}
+            </div>
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPick(0);
+              }}
+              onFocus={() => {
+                loadSources();
+                loadProjects();
+              }}
+              onKeyDown={onKeyDown}
+              placeholder={
+                voice === 'recording'
+                  ? 'Listening… release Right Ctrl to stop'
+                  : voice === 'transcribing'
+                  ? 'Transcribing…'
+                  : 'Need help?'
+              }
+              title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Shift+Enter for new line"
+              className="flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base leading-6 py-0.5 pr-1 resize-none focus:outline-none"
+            />
           </div>
-          <textarea
-            ref={inputRef}
-            rows={1}
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setPick(0);
-            }}
-            onFocus={() => {
-              loadSources();
-              loadProjects();
-            }}
-            onKeyDown={onKeyDown}
-            placeholder={
-              voice === 'recording'
-                ? 'Listening… release Right Ctrl to stop'
-                : voice === 'transcribing'
-                ? 'Transcribing…'
-                : 'Need help?'
-            }
-            title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Shift+Enter for new line"
-            className="flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base leading-6 py-0.5 pr-1 resize-none focus:outline-none"
-          />
 
-          {/* Compact icon controls inline on the right */}
-          <div className="flex items-center gap-1 shrink-0">
+          {/* Controls footer bar below the input */}
+          <div className="flex items-center justify-between gap-1.5 w-full pt-1.5 border-t border-line/60 pl-1">
+            <span className="text-[10px] font-mono text-faint select-none hidden sm:inline">
+              Enter to send · Shift+Enter for new line
+            </span>
+            <div className="flex items-center gap-1.5 ml-auto">
               {detectedProject && (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
                   <Folder className="w-3 h-3" />
@@ -521,6 +528,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
               {menu}
             </div>
           </div>
+        </div>
       </form>
 
       {/* Completions for the word being typed: p:Project, @mention / file, /command. Tab or Enter picks. */}

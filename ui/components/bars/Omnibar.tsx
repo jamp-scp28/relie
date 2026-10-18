@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Maximize2, Minimize2 } from 'lucide-react';
+import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Maximize2, Minimize2, Sparkles, Zap, Cpu, Check } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
@@ -43,7 +43,10 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   const [userCollapsed, setUserCollapsed] = useState(false);
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
+  const [showEnginePicker, setShowEnginePicker] = useState(false);
+  const [showModelPicker, setShowModelPicker] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const barRef = useRef<HTMLFormElement>(null);
   // What @ and / can complete to; reloaded each time the bar gets focus (all local, cheap).
   const [sources, setSources] = useState<Omit<Sources, 'projects'>>({ links: [], services: [], files: [], linkFiles: {}, commands: [] });
   const [pick, setPick] = useState(0);
@@ -56,7 +59,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
         setAutoExpanded(false);
         setManualExpanded(false);
         setUserCollapsed(false);
-      } else if (next.includes('\n') || next.length >= 48) {
+      } else if (next.includes('\n') || next.length >= 64) {
         setAutoExpanded(true);
       }
       return next;
@@ -299,6 +302,21 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
     inputRef.current?.focus();
   };
 
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        setShowProjectPicker(false);
+        setShowEnginePicker(false);
+        setShowModelPicker(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, []);
+
+  const modelList = engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS;
+  const activeModelLabel = modelList.find((m) => m.id === model)?.label ?? model;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await submitPrompt();
@@ -306,7 +324,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
 
   return (
     <div className="w-full mx-auto flex flex-col gap-1.5">
-      <form onSubmit={handleSubmit} className="relative w-full">
+      <form ref={barRef} onSubmit={handleSubmit} className="relative w-full">
         <div
           className={`relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md ${
             isStacked ? 'rounded-[24px] p-2.5 flex flex-col gap-2' : 'rounded-[26px] px-2 py-1.5 flex items-center gap-2'
@@ -350,14 +368,14 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
 
           {/* Controls toolbar: sits inline on the right when compact, or forms a clean footer bar when expanded/multiline */}
           <div
-            className={`flex items-center gap-1.5 shrink-0 ${
+            className={`flex items-center gap-1 shrink-0 ${
               isStacked ? 'w-full justify-between pt-1.5 border-t border-line/60 pl-1' : ''
             }`}
           >
             <span className={isStacked ? 'text-[10px] font-mono text-faint select-none hidden sm:inline' : 'sr-only'}>
               Enter to send · Shift+Enter for new line
             </span>
-            <div className="flex items-center gap-1.5 ml-auto">
+            <div className="flex items-center gap-1 ml-auto">
               {detectedProject && (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line flex items-center gap-1 shrink-0 animate-fadeIn">
                   <Folder className="w-3 h-3" />
@@ -378,6 +396,8 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
                   onClick={() => {
                     if (!showProjectPicker) loadProjects();
                     setShowProjectPicker(!showProjectPicker);
+                    setShowEnginePicker(false);
+                    setShowModelPicker(false);
                   }}
                   title={detectedProject ? `Assigned to: ${detectedProject}` : 'Assign to a project'}
                   className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
@@ -428,32 +448,121 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
               >
                 {voice === 'transcribing' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
               </button>
-              <select
-                value={engine}
-                onChange={(e) => onEngineChange(e.target.value as Engine)}
-                title="Engine for agents (synced with Settings & Telegram)"
-                className={`text-xs font-mono rounded-full px-2.5 py-1.5 border focus:outline-none ${
-                  engine === 'claude' ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-azure-soft text-azure border-azure-line'
-                }`}
-              >
-                <option value="claude">claude</option>
-                <option value="agy">agy</option>
-              </select>
-              <select
-                value={model}
-                onChange={(e) => onModelChange(e.target.value)}
-                title={`Model for ${engine} (synced with Settings & Telegram)`}
-                className="text-[11px] font-mono rounded-full px-2 py-1.5 border border-line bg-paper text-ink max-w-[9.5rem] truncate focus:outline-none focus:border-azure-line"
-              >
-                {(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                {model && !(engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === model) && (
-                  <option value={model}>{model}</option>
+
+              {/* Engine icon picker */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEnginePicker(!showEnginePicker);
+                    setShowModelPicker(false);
+                    setShowProjectPicker(false);
+                  }}
+                  title={`Engine: ${engine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch)`}
+                  aria-label="Select engine"
+                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                    engine === 'claude'
+                      ? 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot-soft/80'
+                      : 'bg-azure-soft text-azure border-azure-line hover:bg-azure-soft/80'
+                  }`}
+                >
+                  {engine === 'claude' ? <Sparkles className="w-4 h-4" /> : <Zap className="w-4 h-4" />}
+                </button>
+                {showEnginePicker && (
+                  <div className="absolute right-0 top-full mt-2 w-44 bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
+                    <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
+                      Engine
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEngineChange('claude');
+                        setShowEnginePicker(false);
+                      }}
+                      className={`w-full text-left px-2 py-1.5 rounded-lg text-[11px] font-mono flex items-center justify-between gap-2 transition ${
+                        engine === 'claude' ? 'bg-apricot-soft text-apricot font-semibold' : 'hover:bg-paper text-ink'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-apricot shrink-0" />
+                        <span>Claude</span>
+                      </span>
+                      {engine === 'claude' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEngineChange('agy');
+                        setShowEnginePicker(false);
+                      }}
+                      className={`w-full text-left px-2 py-1.5 rounded-lg text-[11px] font-mono flex items-center justify-between gap-2 transition ${
+                        engine === 'agy' ? 'bg-azure-soft text-azure font-semibold' : 'hover:bg-paper text-ink'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5 text-azure shrink-0" />
+                        <span>Antigravity (agy)</span>
+                      </span>
+                      {engine === 'agy' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </button>
+                  </div>
                 )}
-              </select>
+              </div>
+
+              {/* Model icon picker */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModelPicker(!showModelPicker);
+                    setShowEnginePicker(false);
+                    setShowProjectPicker(false);
+                  }}
+                  title={`Model: ${activeModelLabel} (click to switch)`}
+                  aria-label="Select model"
+                  className={`w-9 h-9 rounded-full border transition flex items-center justify-center ${
+                    showModelPicker
+                      ? 'bg-paper text-azure border-azure-line'
+                      : 'text-muted hover:text-ink hover:bg-sun/40 border-transparent hover:border-line'
+                  }`}
+                >
+                  <Cpu className="w-4 h-4" />
+                </button>
+                {showModelPicker && (
+                  <div className="absolute right-0 top-full mt-2 w-52 max-h-64 overflow-y-auto bg-card rounded-xl border border-line p-1.5 shadow-xl space-y-1 z-50 text-xs animate-fadeIn">
+                    <p className="px-2 py-1 text-[10px] text-muted font-semibold uppercase tracking-wider">
+                      {engine === 'claude' ? 'Claude Model' : 'Antigravity Model'}
+                    </p>
+                    {modelList.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          onModelChange(m.id);
+                          setShowModelPicker(false);
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded-lg text-[11px] font-mono flex items-center justify-between gap-2 transition ${
+                          model === m.id ? 'bg-azure-soft text-azure font-semibold' : 'hover:bg-paper text-ink'
+                        }`}
+                      >
+                        <span className="truncate">{m.label}</span>
+                        {model === m.id && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    ))}
+                    {model && !modelList.some((m) => m.id === model) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowModelPicker(false)}
+                        className="w-full text-left px-2 py-1.5 rounded-lg text-[11px] font-mono bg-azure-soft text-azure font-semibold flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">{model}</span>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={toggleExpand}

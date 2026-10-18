@@ -5,6 +5,7 @@ import { X } from 'lucide-react';
 import type { Session, SessionActions } from '../canvas/CanvasDashboard';
 
 import SessionPanel from './panels/SessionPanel';
+import ProjectsPanel from './panels/ProjectsPanel';
 import PacksPanel from './panels/PacksPanel';
 import LibraryPanel from './panels/LibraryPanel';
 
@@ -46,6 +47,7 @@ export default function DetailDrawer({ selectedNode, sessionId, liveSession, log
         <SessionPanel key={sessionId} id={sessionId} live={liveSession} logs={logs} actions={actions} />
       ) : (
         <div className="flex-1 overflow-y-auto p-5">
+          {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}
           {id === 'packs' && <PacksPanel version={data.rev} onAsk={ask} />}
           {id === 'library' && <LibraryPanel version={data.rev} onTidy={actions.create} onAsk={ask} />}
           {id === 'links' && <LinksPanel version={data.rev} onAsk={ask} />}

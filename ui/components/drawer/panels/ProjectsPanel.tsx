@@ -1,0 +1,431 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  FolderKanban,
+  Link2,
+  Plus,
+  Search,
+  X,
+} from 'lucide-react';
+import {
+  CategoryBadge,
+  PROJECT_CATEGORIES,
+  updateProject,
+  useProjects,
+  type ProjectItem,
+} from '../ProjectTag';
+import { input } from '../shared';
+import { addToOmnibar } from '../../bars/Omnibar';
+import { categoryIcon } from '../../canvas/nodes/CategoryNode';
+
+type Tab = 'active' | 'archived' | 'all';
+
+export default function ProjectsPanel({
+  version,
+  onCloseDrawer,
+}: {
+  version: unknown;
+  onCloseDrawer?: () => void;
+}) {
+  const { projects, archived, meta, metaByName, items } = useProjects(version);
+  const [tab, setTab] = useState<Tab>('active');
+  const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [newName, setNewName] = useState('');
+  const [newCategory, setNewCategory] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  // Build unified list of all known projects (active + archived + any in meta or items)
+  const allProjects = useMemo(() => {
+    const map = new Map<
+      string,
+      { name: string; category: string; archived: boolean; items: ProjectItem[] }
+    >();
+    const ensure = (rawName: string) => {
+      const key = rawName.toLowerCase();
+      if (key === 'general' || !rawName.trim()) return null;
+      let entry = map.get(key);
+      if (!entry) {
+        const m = metaByName[key];
+        entry = {
+          name: m?.name ?? rawName,
+          category: m?.category ?? '',
+          archived: m?.archived ?? false,
+          items: [],
+        };
+        map.set(key, entry);
+      }
+      return entry;
+    };
+
+    for (const n of projects) ensure(n);
+    for (const n of archived) {
+      const e = ensure(n);
+      if (e) e.archived = true;
+    }
+    for (const m of meta) {
+      const e = ensure(m.name);
+      if (e) {
+        e.category = m.category || '';
+        e.archived = !!m.archived;
+      }
+    }
+    for (const it of items) {
+      const e = ensure(it.project);
+      if (e) e.items.push(it);
+    }
+
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [projects, archived, meta, metaByName, items]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of allProjects) {
+      if (p.category) set.add(p.category);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [allProjects]);
+
+  const activeCount = allProjects.filter((p) => !p.archived).length;
+  const archivedCount = allProjects.filter((p) => p.archived).length;
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allProjects.filter((p) => {
+      if (tab === 'active' && p.archived) return false;
+      if (tab === 'archived' && !p.archived) return false;
+      if (categoryFilter === '__uncategorized__' && p.category) return false;
+      if (categoryFilter && categoryFilter !== '__uncategorized__' && p.category !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.items.some((i) => i.ref.toLowerCase().includes(q))
+      );
+    });
+  }, [allProjects, tab, categoryFilter, search]);
+
+  // Group filtered projects by Category
+  const groups = useMemo(() => {
+    const byCat = new Map<string, typeof filtered>();
+    for (const p of filtered) {
+      const cat = p.category || 'Uncategorized';
+      const list = byCat.get(cat) ?? [];
+      list.push(p);
+      byCat.set(cat, list);
+    }
+    return Array.from(byCat.entries()).sort(([a], [b]) => {
+      if (a === 'Uncategorized') return 1;
+      if (b === 'Uncategorized') return -1;
+      return a.localeCompare(b);
+    });
+  }, [filtered]);
+
+  const saveProject = (name: string, patch: { category?: string; archived?: boolean }) => {
+    setError(null);
+    updateProject(name, patch).catch((e) => setError(e.message));
+  };
+
+  const handleCreate = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newName.trim().replace(/^p:/i, '');
+    if (!clean) return;
+    setError(null);
+    updateProject(clean, { category: newCategory.trim(), archived: false })
+      .then(() => {
+        setNewName('');
+        setNewCategory('');
+      })
+      .catch((err) => setError(err.message));
+  };
+
+  const toggleGroup = (cat: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [cat]: !prev[cat] }));
+  };
+
+  const allCollapsed = groups.length > 0 && groups.every(([cat]) => collapsedGroups[cat]);
+  const toggleAllGroups = () => {
+    if (allCollapsed) {
+      setCollapsedGroups({});
+    } else {
+      setCollapsedGroups(Object.fromEntries(groups.map(([cat]) => [cat, true])));
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-muted leading-relaxed">
+        Organize your projects by category (e.g. <span className="font-semibold text-ink">Software Development</span>,{' '}
+        <span className="font-semibold text-ink">Personal</span>, <span className="font-semibold text-ink">Business</span>) and
+        archive inactive projects so your workspace and canvas stay clean.
+      </p>
+
+      {/* Create / categorize a project */}
+      <form onSubmit={handleCreate} className="p-3 rounded-2xl bg-card border border-line space-y-2">
+        <div className="text-[11px] font-semibold text-ink flex items-center gap-1.5">
+          <FolderKanban className="w-3.5 h-3.5 text-azure" /> New or categorize project
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="Project name (no spaces, e.g. MyApp)"
+            className={`${input} flex-1 font-mono`}
+          />
+          <input
+            list="projects-panel-categories"
+            value={newCategory}
+            onChange={(e) => setNewCategory(e.target.value)}
+            placeholder="Category (e.g. Personal)"
+            className={`${input} flex-1`}
+          />
+          <datalist id="projects-panel-categories">
+            {PROJECT_CATEGORIES.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
+        </div>
+        <button
+          type="submit"
+          disabled={!newName.trim()}
+          className="w-full py-1.5 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white text-xs font-semibold transition cursor-pointer"
+        >
+          Save project
+        </button>
+      </form>
+
+      {error && <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">{error}</p>}
+
+      {/* Active / Archived tabs + Search */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex rounded-xl bg-paper p-0.5 border border-line">
+            <button
+              type="button"
+              onClick={() => setTab('active')}
+              className={`cursor-pointer px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                tab === 'active' ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              Active ({activeCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('archived')}
+              className={`cursor-pointer px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                tab === 'archived' ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              Archived ({archivedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('all')}
+              className={`cursor-pointer px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                tab === 'all' ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              All ({allProjects.length})
+            </button>
+          </div>
+
+          {groups.length > 1 && (
+            <button
+              type="button"
+              onClick={toggleAllGroups}
+              className="cursor-pointer text-[11px] font-mono text-azure hover:underline"
+            >
+              {allCollapsed ? 'Expand all' : 'Collapse all'}
+            </button>
+          )}
+        </div>
+
+        <div className="flex gap-2">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search projects, categories, or @links…"
+              className={`${input} pl-8 pr-7`}
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {categories.length > 0 && (
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="bg-card border border-line rounded-xl px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-azure cursor-pointer max-w-[160px]"
+            >
+              <option value="">All categories</option>
+              {categories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+              <option value="__uncategorized__">Uncategorized</option>
+            </select>
+          )}
+        </div>
+      </div>
+
+      {/* Grouped project list */}
+      <div className="space-y-3">
+        {groups.map(([cat, list]) => {
+          const isCollapsed = !!collapsedGroups[cat] && !search.trim();
+          const Icon = categoryIcon(cat);
+          return (
+            <div key={cat} className="rounded-2xl border border-line bg-card/60 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => toggleGroup(cat)}
+                className="w-full cursor-pointer px-3.5 py-2.5 bg-card hover:bg-paper/60 flex items-center justify-between gap-2 transition"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-4 h-4 text-azure shrink-0" />
+                  <span className="text-xs font-bold text-ink truncate">{cat}</span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-paper border border-line text-muted">
+                    {list.length}
+                  </span>
+                </div>
+                <span className="text-muted">
+                  {isCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </span>
+              </button>
+
+              {!isCollapsed && (
+                <ul className="divide-y divide-line/60 border-t border-line/60">
+                  {list.map((p) => {
+                    const showAllItems = !!expandedProjects[p.name];
+                    const visibleItems = showAllItems ? p.items : p.items.slice(0, 3);
+                    return (
+                      <li key={p.name} className="p-3 space-y-2 hover:bg-paper/40 transition">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`text-sm font-bold truncate ${p.archived ? 'text-muted line-through' : 'text-ink'}`}>
+                              {p.name}
+                            </span>
+                            {p.archived && (
+                              <span className="text-[9px] font-mono uppercase px-1.5 py-0.2 rounded bg-paper border border-line text-muted">
+                                Archived
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <CategoryBadge
+                              category={p.category}
+                              onSet={(c) => saveProject(p.name, { category: c })}
+                              compact
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                addToOmnibar(`p:${p.name} `);
+                                onCloseDrawer?.();
+                              }}
+                              title={`Start a new task in p:${p.name}`}
+                              className="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-apricot-soft text-apricot border border-apricot-line text-[10px] font-semibold hover:bg-sun/40 transition"
+                            >
+                              <Plus className="w-3 h-3" /> Task
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => saveProject(p.name, { archived: !p.archived })}
+                              title={p.archived ? `Unarchive ${p.name}` : `Archive ${p.name} (hide from UI)`}
+                              className={`cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-mono transition ${
+                                p.archived
+                                  ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure hover:text-white'
+                                  : 'bg-paper text-muted border-line hover:text-ink'
+                              }`}
+                            >
+                              {p.archived ? (
+                                <>
+                                  <ArchiveRestore className="w-3 h-3" /> Unarchive
+                                </>
+                              ) : (
+                                <>
+                                  <Archive className="w-3 h-3" /> Archive
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {p.items.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            {visibleItems.map((it) => {
+                              const ref =
+                                it.kind === 'link'
+                                  ? `@${it.ref}`
+                                  : /\s/.test(it.ref)
+                                    ? `"library/${it.ref}"`
+                                    : `library/${it.ref}`;
+                              const ItemIcon = it.kind === 'link' ? Link2 : FileText;
+                              return (
+                                <button
+                                  key={it.kind + it.ref}
+                                  type="button"
+                                  onClick={() => addToOmnibar(ref)}
+                                  title={`Add ${ref} to task bar`}
+                                  className="cursor-pointer inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-line text-muted hover:text-azure max-w-[180px]"
+                                >
+                                  <ItemIcon className="w-2.5 h-2.5 text-azure shrink-0" />
+                                  <span className="truncate">{it.kind === 'link' ? `@${it.ref}` : it.ref}</span>
+                                </button>
+                              );
+                            })}
+                            {p.items.length > 3 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedProjects((prev) => ({ ...prev, [p.name]: !prev[p.name] }))
+                                }
+                                className="cursor-pointer text-[10px] font-mono px-1.5 py-0.5 rounded bg-azure-soft/60 text-azure border border-azure-line"
+                              >
+                                {showAllItems ? 'Show less' : `+${p.items.length - 3} more`}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          );
+        })}
+
+        {groups.length === 0 && (
+          <div className="text-center py-8 rounded-2xl border border-dashed border-line bg-card/40">
+            <p className="text-xs text-muted">
+              {tab === 'archived'
+                ? 'No archived projects.'
+                : search || categoryFilter
+                  ? 'No projects match your filter.'
+                  : 'No projects yet. Create one above or tag a task with p:Name.'}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

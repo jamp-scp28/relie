@@ -17,9 +17,10 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import CoreMenu, { HUBS } from './nodes/CoreNode';
-import type { ProjectItem } from '../drawer/ProjectTag';
+import { updateProject, type ProjectItem, type ProjectMeta } from '../drawer/ProjectTag';
 import HomeNode from './nodes/HomeNode';
 import ProjectNode from './nodes/ProjectNode';
+import CategoryNode from './nodes/CategoryNode';
 import { type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
 import Plant from './Plant';
@@ -41,22 +42,35 @@ const TOAST_TONE = {
 export type Engine = 'claude' | 'agy';
 export type { Session };
 
-const nodeTypes = { home: HomeNode, project: ProjectNode };
+const nodeTypes = { home: HomeNode, project: ProjectNode, category: CategoryNode };
 
 const GENERAL = 'General';
 // Fit below the task bar and clock, and not up close: a few nodes would otherwise fill the screen.
 const FIT: FitViewOptions = { padding: { top: '190px', bottom: '60px', left: '80px', right: '80px' }, maxZoom: 1 };
-// Home sits at the origin; projects go around it on a ring that grows with their number.
-const HOME = { w: 250, h: 132 };
-const PROJECT = { w: 210, h: 148 };
-function ring(i: number, n: number) {
-  const r = Math.max(340, n * 70);
-  const a = (i / n) * 2 * Math.PI - Math.PI / 2;
+// Home sits at the origin; projects or categories go around it on a ring that grows with their number.
+const HOME = { w: 280, h: 176 };
+const PROJECT = { w: 210, h: 158 };
+const CATEGORY = { w: 225, h: 112 };
+
+function sidesBetween(dx: number, dy: number): [string, string] {
+  if (Math.abs(dx) > Math.abs(dy) * 1.4) {
+    return dx > 0 ? ['right', 'left'] : ['left', 'right'];
+  }
+  return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
+}
+
+function ring(i: number, n: number, nodeW = PROJECT.w, nodeH = PROJECT.h, baseR = 360) {
+  const r = Math.max(baseR, n * 75);
+  const a = (i / Math.max(1, n)) * 2 * Math.PI - Math.PI / 2;
   const x = Math.cos(a) * r;
-  const y = Math.sin(a) * r * 0.75;
-  // the edge leaves Home on the side facing the project and enters the project on the opposite side
-  const side = Math.abs(x) > Math.abs(y) * 1.4 ? (x > 0 ? ['right', 'left'] : ['left', 'right']) : y > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
-  return { position: { x: HOME.w / 2 + x - PROJECT.w / 2, y: HOME.h / 2 + y - PROJECT.h / 2 }, side };
+  const y = Math.sin(a) * r * 0.78;
+  const side = sidesBetween(x, y);
+  return {
+    angle: a,
+    center: { x: HOME.w / 2 + x, y: HOME.h / 2 + y },
+    position: { x: HOME.w / 2 + x - nodeW / 2, y: HOME.h / 2 + y - nodeH / 2 },
+    side,
+  };
 }
 
 async function post(url: string, body?: object) {
@@ -89,6 +103,16 @@ function InnerCanvas() {
   const [hubData, setHubData] = useState<Record<string, object>>({});
   // Links and library items filed under projects; each shows in its project's cubicle.
   const [projectItems, setProjectItems] = useState<ProjectItem[]>([]);
+  // Explicit project metadata (category, archived) + all discovered project names.
+  const [projectMetaList, setProjectMetaList] = useState<ProjectMeta[]>([]);
+  const [projectNames, setProjectNames] = useState<string[]>([]);
+  // Canvas project filters & grouping
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeCategory, setActiveCategory] = useState('');
+  const [groupByCategory, setGroupByCategory] = useState(true);
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [showArchivedOnCanvas, setShowArchivedOnCanvas] = useState(false);
+
   // Bumped on every "tasks" event so the Priorities board refetches.
   const [tasksVersion, setTasksVersion] = useState(0);
   // In-app toasts (agent finished / failed, reminder due). System notifications too when the tab is hidden.
@@ -115,12 +139,15 @@ function InnerCanvas() {
         fetch('/api/links').then((r) => r.json()),
         fetch('/api/shortcuts').then((r) => r.json()),
         fetch('/api/learn').then((r) => r.json()),
-        fetch('/api/projects').then((r) => r.json()).catch(() => ({ items: [] })),
+        fetch('/api/projects').then((r) => r.json()).catch(() => ({ projects: [], archived: [], meta: [], items: [] })),
       ]);
       setProjectItems(projects.items ?? []);
+      setProjectMetaList(projects.meta ?? []);
+      setProjectNames([...(projects.projects ?? []), ...(projects.archived ?? [])]);
       // rev changes on every refresh so open drawer panels refetch (renames don't change counts).
       const rev = Date.now();
       setHubData({
+        projects: { count: projects.projects?.length ?? 0, rev },
         packs: { count: packs.packs?.length ?? 0, rev },
         library: { count: stats.documents ?? 0, rev },
         links: { count: links.links?.length ?? 0, rev },
@@ -270,39 +297,147 @@ function InnerCanvas() {
     [engine, upsert]
   );
 
+  const metaByName = useMemo(() => {
+    const map: Record<string, ProjectMeta> = {};
+    for (const m of projectMetaList) {
+      map[m.name.toLowerCase()] = m;
+    }
+    return map;
+  }, [projectMetaList]);
+
   // Everything on the canvas is derived from data; nothing is dragged around.
   const { nodes, edges } = useMemo(() => {
     const open = Object.values(sessions);
     const byProject: Record<string, Session[]> = {};
+    const canonicalName: Record<string, string> = { general: GENERAL };
+
+    const ensureProject = (rawName: string) => {
+      const trimmed = rawName.trim();
+      const key = !trimmed || trimmed.toLowerCase() === 'general' ? 'general' : trimmed.toLowerCase();
+      if (!canonicalName[key]) {
+        canonicalName[key] = metaByName[key]?.name ?? trimmed;
+      }
+      const name = canonicalName[key];
+      byProject[name] ??= [];
+      return name;
+    };
+
     for (const s of open) {
-      const p = s.project?.trim();
-      (byProject[!p || p.toLowerCase() === 'general' ? GENERAL : p] ??= []).push(s);
+      const name = ensureProject(s.project ?? '');
+      byProject[name].push(s);
     }
-    // a project with filed links/files but no agents still gets its node
-    for (const i of projectItems) byProject[i.project] ??= [];
-    const names = Object.keys(byProject).sort((a, b) => (a === GENERAL ? -1 : b === GENERAL ? 1 : a.localeCompare(b)));
+    // a project with filed links/files, explicit metadata, or discovered in /api/projects gets its node
+    for (const i of projectItems) ensureProject(i.project);
+    for (const pName of projectNames) {
+      if (pName && pName.toLowerCase() !== 'general') ensureProject(pName);
+    }
+    for (const m of projectMetaList) {
+      if (m.name && m.name.toLowerCase() !== 'general') ensureProject(m.name);
+    }
+
+    const allNames = Object.keys(byProject).sort((a, b) =>
+      a === GENERAL ? -1 : b === GENERAL ? 1 : a.localeCompare(b)
+    );
+
+    const isArchived = (name: string) => name !== GENERAL && !!metaByName[name.toLowerCase()]?.archived;
+    const categoryOf = (name: string) => (name === GENERAL ? '' : metaByName[name.toLowerCase()]?.category ?? '');
+
+    // Categories across non-archived (or visible) projects
+    const categorySet = new Set<string>();
+    for (const n of allNames) {
+      if (!showArchivedOnCanvas && isArchived(n)) continue;
+      const c = categoryOf(n);
+      if (c) categorySet.add(c);
+    }
+    const categories = Array.from(categorySet).sort((a, b) => a.localeCompare(b));
+
+    const archivedProjects: ProjectMeta[] = allNames
+      .filter((n) => isArchived(n))
+      .map((n) => ({
+        name: n,
+        category: categoryOf(n),
+        archived: true,
+      }));
+
+    // Filter projects for the canvas based on archive state, category filter, and search query
+    const q = searchQuery.trim().toLowerCase();
+    const visibleNames = allNames.filter((name) => {
+      if (!showArchivedOnCanvas && isArchived(name)) return false;
+      const cat = categoryOf(name);
+      if (activeCategory === '__uncategorized__' && cat) return false;
+      if (activeCategory && activeCategory !== '__uncategorized__' && cat !== activeCategory) return false;
+      if (!q) return true;
+      const pSessions = byProject[name] ?? [];
+      const pItems = projectItems.filter((it) => it.project.toLowerCase() === name.toLowerCase());
+      return (
+        name.toLowerCase().includes(q) ||
+        cat.toLowerCase().includes(q) ||
+        pSessions.some((s) => s.title.toLowerCase().includes(q)) ||
+        pItems.some((it) => it.ref.toLowerCase().includes(q))
+      );
+    });
+
+    const activeProjectCount = allNames.filter((n) => n !== GENERAL && !isArchived(n)).length;
+    const nonGeneralUncategorizedCount = visibleNames.filter((n) => n !== GENERAL && !categoryOf(n)).length;
+    const groupUncategorized =
+      nonGeneralUncategorizedCount > 0 && (categories.length > 0 || nonGeneralUncategorizedCount > 4);
+    const groupKeys = [...categories, ...(groupUncategorized ? ['Uncategorized'] : [])];
+    const allCategoriesCollapsed =
+      groupKeys.length > 0 && groupKeys.every((c) => !!collapsedCategories[c]);
 
     const nodes: Node[] = [
       {
         id: 'home',
         type: 'home',
         position: { x: 0, y: 0 },
-        // the MiniMap only draws nodes with a size on the node itself (measured sizes stay internal here)
         initialWidth: HOME.w,
         initialHeight: HOME.h,
         data: {
-          projects: names.filter((n) => n !== GENERAL).length,
+          projects: activeProjectCount,
           sessions: open.length,
           working: open.filter((s) => s.status === 'running').length,
-          onNewProject: (name: string) => addToOmnibar(`p:${name} `),
+          categories,
+          activeCategory,
+          onCategoryChange: setActiveCategory,
+          groupByCategory,
+          onToggleGroupByCategory: () => setGroupByCategory((v) => !v),
+          allCategoriesCollapsed,
+          onToggleAllCategories: () => {
+            if (allCategoriesCollapsed) {
+              setCollapsedCategories({});
+            } else {
+              setCollapsedCategories(Object.fromEntries(groupKeys.map((c) => [c, true])));
+            }
+          },
+          searchQuery,
+          onSearchChange: setSearchQuery,
+          archivedProjects,
+          showArchivedOnCanvas,
+          onToggleShowArchived: () => setShowArchivedOnCanvas((v) => !v),
+          onUnarchiveProject: (name: string) => {
+            updateProject(name, { archived: false }).catch((e) => console.error('unarchive failed', e));
+          },
+          onNewProject: (name: string, category: string) => {
+            updateProject(name, { category, archived: false }).catch((e) => console.error('create project failed', e));
+            addToOmnibar(`p:${name} `);
+          },
+          onOpenProjectsDrawer: () => setSelectedId('projects'),
         },
       },
     ];
     const edges: Edge[] = [];
-    names.forEach((name, i) => {
-      const { position, side } = ring(i, names.length);
-      const list = byProject[name].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    const makeProjectNode = (
+      name: string,
+      position: { x: number; y: number },
+      sourceId: string,
+      sourceHandle: string,
+      targetHandle: string
+    ) => {
+      const list = (byProject[name] ?? []).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       const busy = list.some((s) => s.status === 'running');
+      const archived = isArchived(name);
+      const category = categoryOf(name);
       nodes.push({
         id: `project:${name}`,
         type: 'project',
@@ -311,8 +446,10 @@ function InnerCanvas() {
         initialHeight: PROJECT.h,
         data: {
           name,
+          category,
+          archived,
           sessions: list,
-          items: projectItems.filter((it) => it.project === name),
+          items: projectItems.filter((it) => it.project.toLowerCase() === name.toLowerCase()),
           logs,
           selectedId,
           onSelect: setSelectedId,
@@ -321,28 +458,176 @@ function InnerCanvas() {
             actions.close(id).catch((e) => console.error('close failed', e));
           },
           onNewTask: () => (name === GENERAL ? focusOmnibar() : addToOmnibar(`p:${name} `)),
+          onSetCategory:
+            name === GENERAL
+              ? undefined
+              : (nextCat: string) => {
+                  updateProject(name, { category: nextCat }).catch((e) => console.error('set category failed', e));
+                },
+          onToggleArchive:
+            name === GENERAL
+              ? undefined
+              : () => {
+                  updateProject(name, { archived: !archived }).catch((e) => console.error('archive toggle failed', e));
+                },
         },
       });
       edges.push({
-        id: `e-${name}`,
-        source: 'home',
+        id: `e-${sourceId}-${name}`,
+        source: sourceId,
         target: `project:${name}`,
-        sourceHandle: side[0],
-        targetHandle: side[1],
+        sourceHandle,
+        targetHandle,
         animated: busy,
         style: { stroke: busy ? '#d08a35' : '#5e9fd0', strokeWidth: 1.6, strokeDasharray: '4 4' },
       });
-    });
-    return { nodes: nodes.map((n) => ({ ...n, draggable: false, selectable: false })), edges };
-  }, [sessions, logs, selectedId, actions, projectItems]);
+    };
 
-  // Refit when a project appears or goes, so the ring stays in view.
+    const useCategoryGrouping = groupByCategory && groupKeys.length > 0 && !activeCategory;
+
+    if (!useCategoryGrouping) {
+      // Flat ring around Home (sorted by category then name so related projects sit together)
+      const sorted = [...visibleNames].sort((a, b) => {
+        if (a === GENERAL) return -1;
+        if (b === GENERAL) return 1;
+        return categoryOf(a).localeCompare(categoryOf(b)) || a.localeCompare(b);
+      });
+      sorted.forEach((name, i) => {
+        const { position, side } = ring(i, sorted.length);
+        makeProjectNode(name, position, 'home', side[0], side[1]);
+      });
+    } else {
+      // Grouped by Category: Category nodes + General sit on the inner ring around Home;
+      // expanded categories fan their projects out on an outer arc.
+      const byCat = new Map<string, string[]>();
+      const directProjects: string[] = [];
+      for (const name of visibleNames) {
+        if (name === GENERAL) {
+          directProjects.push(name);
+          continue;
+        }
+        const c = categoryOf(name);
+        if (!c) {
+          if (groupUncategorized) {
+            const list = byCat.get('Uncategorized') ?? [];
+            list.push(name);
+            byCat.set('Uncategorized', list);
+          } else {
+            directProjects.push(name);
+          }
+        } else {
+          const list = byCat.get(c) ?? [];
+          list.push(name);
+          byCat.set(c, list);
+        }
+      }
+
+      type InnerSlot =
+        | { kind: 'project'; name: string }
+        | { kind: 'category'; category: string; projects: string[] };
+
+      const innerSlots: InnerSlot[] = [];
+      for (const name of directProjects) {
+        innerSlots.push({ kind: 'project', name });
+      }
+      for (const [cat, projNames] of Array.from(byCat.entries()).sort(([a], [b]) =>
+        a === 'Uncategorized' ? 1 : b === 'Uncategorized' ? -1 : a.localeCompare(b)
+      )) {
+        innerSlots.push({ kind: 'category', category: cat, projects: projNames });
+      }
+
+      innerSlots.forEach((slot, i) => {
+        if (slot.kind === 'project') {
+          const { position, side } = ring(i, innerSlots.length, PROJECT.w, PROJECT.h, 360);
+          makeProjectNode(slot.name, position, 'home', side[0], side[1]);
+        } else {
+          const { angle, center, position, side } = ring(i, innerSlots.length, CATEGORY.w, CATEGORY.h, 360);
+          const catId = `category:${slot.category}`;
+          const collapsed = !!collapsedCategories[slot.category] && !q;
+          const summaries = slot.projects.map((pName) => ({
+            name: pName,
+            sessions: (byProject[pName] ?? []).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+            itemCount: projectItems.filter((it) => it.project.toLowerCase() === pName.toLowerCase()).length,
+          }));
+          const busy = summaries.some((p) => p.sessions.some((s) => s.status === 'running'));
+
+          nodes.push({
+            id: catId,
+            type: 'category',
+            position,
+            initialWidth: CATEGORY.w,
+            initialHeight: CATEGORY.h,
+            data: {
+              category: slot.category,
+              projects: summaries,
+              collapsed,
+              onToggle: () =>
+                setCollapsedCategories((prev) => ({
+                  ...prev,
+                  [slot.category]: !prev[slot.category],
+                })),
+              onSelectSession: setSelectedId,
+              onNewProjectTask: (pName: string) => addToOmnibar(`p:${pName} `),
+            },
+          });
+
+          edges.push({
+            id: `e-home-${catId}`,
+            source: 'home',
+            target: catId,
+            sourceHandle: side[0],
+            targetHandle: `in-${side[1]}`,
+            animated: busy,
+            style: { stroke: busy ? '#d08a35' : '#5e9fd0', strokeWidth: 2, strokeDasharray: collapsed ? undefined : '4 4' },
+          });
+
+          if (!collapsed) {
+            const count = slot.projects.length;
+            const spread = Math.min(Math.PI * 0.65, Math.max(0.42, (count - 1) * 0.34));
+            const outerDist = Math.max(290, count * 65);
+            slot.projects.forEach((pName, j) => {
+              const offset = count === 1 ? 0 : (j / (count - 1) - 0.5) * spread;
+              const a = angle + offset;
+              const px = center.x + Math.cos(a) * outerDist;
+              const py = center.y + Math.sin(a) * outerDist * 0.82;
+              const [outSide, inSide] = sidesBetween(px - center.x, py - center.y);
+              makeProjectNode(
+                pName,
+                { x: px - PROJECT.w / 2, y: py - PROJECT.h / 2 },
+                catId,
+                `out-${outSide}`,
+                inSide
+              );
+            });
+          }
+        }
+      });
+    }
+
+    return { nodes: nodes.map((n) => ({ ...n, draggable: false, selectable: false })), edges };
+  }, [
+    sessions,
+    logs,
+    selectedId,
+    actions,
+    projectItems,
+    projectNames,
+    projectMetaList,
+    metaByName,
+    searchQuery,
+    activeCategory,
+    groupByCategory,
+    collapsedCategories,
+    showArchivedOnCanvas,
+  ]);
+
+  // Refit when nodes appear or collapse/expand, so the layout stays in view.
   const { fitView } = useReactFlow();
-  const projectCount = nodes.length;
+  const nodeCount = nodes.length;
   useEffect(() => {
     const t = setTimeout(() => fitView({ ...FIT, duration: 400 }), 50);
     return () => clearTimeout(t);
-  }, [projectCount, fitView]);
+  }, [nodeCount, fitView]);
 
   // The drawer shows a hub (or the Core's About), else a session, at a desk or picked from History.
   const hub = selectedId === 'core-brain' ? { id: 'core-brain', label: 'Relie Core' } : HUBS.find((h) => h.id === selectedId);
@@ -384,7 +669,7 @@ function InnerCanvas() {
         nodeTypes={nodeTypes}
         fitView
         fitViewOptions={FIT}
-        minZoom={0.2}
+        minZoom={0.15}
         maxZoom={1.8}
         proOptions={{ hideAttribution: true }}
         connectionLineType={ConnectionLineType.SmoothStep}
@@ -392,9 +677,15 @@ function InnerCanvas() {
         <Background variant={BackgroundVariant.Dots} gap={24} size={1.8} color="rgba(232, 145, 45, 0.65)" />
         <Controls className="!bg-card !border !border-line !rounded-xl !overflow-hidden !shadow-[0_6px_18px_-10px_rgba(58,50,39,0.35)]" />
         <MiniMap
-          // home in orange; projects light blue, apricot while one of their sessions runs
+          // home in orange; categories in deep azure; projects light blue, apricot while one of their sessions runs
           nodeColor={(n) =>
-            n.type === 'home' ? '#e8912d' : (n.data as { sessions?: Session[] }).sessions?.some((s) => s.status === 'running') ? '#f0b46a' : '#8fbde0'
+            n.type === 'home'
+              ? '#e8912d'
+              : n.type === 'category'
+                ? '#4c89b8'
+                : (n.data as { sessions?: Session[] }).sessions?.some((s) => s.status === 'running')
+                  ? '#f0b46a'
+                  : '#8fbde0'
           }
           nodeStrokeColor="#c9b896"
           nodeStrokeWidth={2}

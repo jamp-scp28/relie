@@ -40,6 +40,17 @@ pub async fn projects(State(s): State<AppState>) -> Answer {
 }
 
 #[derive(Deserialize)]
+pub struct ProjectUpdateReq {
+    name: String,
+    category: Option<String>,
+    archived: Option<bool>,
+}
+
+pub async fn update_project(State(s): State<AppState>, Json(r): Json<ProjectUpdateReq>) -> Answer {
+    sessions::update_project(&s, &r.name, r.category.as_deref(), r.archived).map(Json)
+}
+
+#[derive(Deserialize)]
 pub struct TagReq {
     kind: String,
     #[serde(rename = "ref")]

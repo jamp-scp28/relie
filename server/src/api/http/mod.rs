@@ -89,7 +89,7 @@ fn api() -> Router<AppState> {
         .route("/sessions/{id}/permissions", get(agents::get_permissions).post(agents::update_permissions))
         .route("/skills", get(agents::skills))
         .route("/services", get(agents::services))
-        .route("/projects", get(agents::projects))
+        .route("/projects", get(agents::projects).post(agents::update_project))
         .route("/projects/tag", post(agents::tag_project))
 
         // packs hub

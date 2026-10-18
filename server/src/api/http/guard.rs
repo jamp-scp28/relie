@@ -50,14 +50,21 @@ pub fn refusal(path: &str, host: Option<&str>, origin: Option<&str>, token: Opti
 }
 
 pub async fn check(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
     let why = {
         let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let token = h(TOKEN_HEADER).or_else(|| h(header::COOKIE.as_str()).and_then(|c| cookie_token(c, s.port)));
-        refusal(req.uri().path(), h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token)
+        refusal(&path, h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token)
     };
     match why {
         Some(why) => (StatusCode::FORBIDDEN, why).into_response(),
-        None => next.run(req).await,
+        None => {
+            let mut res = next.run(req).await;
+            if !path.starts_with("/_next/static/") && !res.headers().contains_key(header::CACHE_CONTROL) {
+                res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+            }
+            res
+        }
     }
 }
 
@@ -73,7 +80,8 @@ pub async fn auth(State(s): State<AppState>, axum::extract::Query(q): axum::extr
         return (StatusCode::FORBIDDEN, "Wrong token: open the link start.ps1 or the app gives you").into_response();
     }
     let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(s.port), q.t);
-    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, "/".into())]).into_response()
+    let loc = format!("/?v={}", &q.t[..q.t.len().min(8)]);
+    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, loc)]).into_response()
 }
 
 #[cfg(test)]

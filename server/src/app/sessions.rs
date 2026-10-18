@@ -66,11 +66,13 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
 /// `items`, every link / library item filed under a project. Names: only ones a p: tag can carry (no spaces),
 /// case-insensitively unique.
 pub fn projects(s: &AppState) -> Result<Value> {
-    let mut names = {
+    let (mut names, items, meta_rows) = {
         let c = s.db.lock().unwrap();
         let mut v = db::list_projects(&c).map_err(e500)?;
         v.extend(db::list_links(&c).map_err(e500)?.iter().filter_map(|l| l["name"].as_str().map(String::from)));
-        v
+        let items = db::list_project_items(&c).map_err(e500)?;
+        let meta = db::list_project_meta(&c).map_err(e500)?;
+        (v, items, meta)
     };
     if let Ok(dir) = std::fs::read_dir(s.ws.join("library")) {
         names.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "Learn"));
@@ -78,8 +80,37 @@ pub fn projects(s: &AppState) -> Result<Value> {
     names.retain(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
     names.sort_by_key(|a| a.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let items = db::list_project_items(&s.db.lock().unwrap()).map_err(e500)?;
-    Ok(json!({ "projects": names, "items": items }))
+
+    let find_meta = |name: &str| meta_rows.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    let mut active = Vec::new();
+    let mut archived = Vec::new();
+    for n in &names {
+        if find_meta(n).and_then(|m| m["archived"].as_bool()).unwrap_or(false) {
+            archived.push(n.clone());
+        } else {
+            active.push(n.clone());
+        }
+    }
+    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items }))
+}
+
+/// Creates or updates a project's metadata (category, archived state).
+pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived: Option<bool>) -> Result<Value> {
+    let name = name.trim().trim_start_matches("p:");
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
+    }
+    if name.eq_ignore_ascii_case("general") && archived == Some(true) {
+        return Err(Error::Bad("General cannot be archived".into()));
+    }
+    let cat = category.map(str::trim);
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        db::set_project_meta(&c, name, cat, archived, &now).map_err(e500)?;
+    }
+    emit(s, json!({ "type": "projects" }));
+    projects(s)
 }
 
 /// Files a linked folder (kind "link", ref = its name), a library file/folder (kind "library", ref = its path) or
@@ -129,7 +160,18 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
     let now = chrono::Utc::now();
     let id = format!("sess-{}-{}", now.timestamp_millis(), SEQ.fetch_add(1, Ordering::Relaxed) % 1000);
     let title: String = run_prompt.trim().chars().take(120).collect();
-    db::create_session(&s.db.lock().unwrap(), &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
+    {
+        let c = s.db.lock().unwrap();
+        db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
+        if let Some(ref p) = project {
+            if !p.eq_ignore_ascii_case("general") {
+                let _ = db::set_project_meta(&c, p, None, Some(false), &now.to_rfc3339());
+            }
+        }
+    }
+    if project.is_some() {
+        emit(s, json!({ "type": "projects" }));
+    }
     start_turn(s, &id, run_prompt).await?;
     get(s, &id)
 }

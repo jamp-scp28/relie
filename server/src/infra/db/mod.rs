@@ -73,6 +73,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL, at INTEGER NOT NULL, grade INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS reviews_card ON reviews(card_id, at);
          -- No process survives a restart, so nothing can still be running.
+         CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY COLLATE NOCASE, category TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '');
          UPDATE sessions SET status = 'idle' WHERE status = 'running';",
     )?;
     // Columns that arrived after their table did.
@@ -151,6 +152,13 @@ mod tests {
         );
         tag_project_item(&c, "link", "web", None).unwrap();
         assert_eq!(list_project_items(&c).unwrap().len(), 1);
+        set_project_meta(&c, "Redhuellas", Some("Software Development"), Some(true), "now").unwrap();
+        let pmeta = list_project_meta(&c).unwrap();
+        assert_eq!(pmeta[0]["category"], "Software Development");
+        assert_eq!(pmeta[0]["archived"], true);
+        set_project_meta(&c, "redhuellas", None, Some(false), "later").unwrap();
+        let pmeta2 = list_project_meta(&c).unwrap();
+        assert_eq!((pmeta2[0]["category"].as_str(), pmeta2[0]["archived"].as_bool()), (Some("Software Development"), Some(false)));
 
         // session permissions and mode
         set_dirs(&c, "s1", &["C:/outside".into()]).unwrap();

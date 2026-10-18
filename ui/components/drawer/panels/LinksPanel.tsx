@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { Sparkles, Loader2, Link2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Sparkles, Loader2, Link2, ChevronDown, ChevronRight, Search, X, Archive } from 'lucide-react';
 import { useApi, input, postJson } from '../shared';
 import { buildTree, TreeView, type Doc, type DocOps } from '../docs';
 import { ProjectTag, useProjects, tagItem } from '../ProjectTag';
@@ -12,12 +12,50 @@ type Link = { name: string; path: string; createdAt: string };
 export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk: (prompt: string) => Promise<unknown> }) {
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
+  const [search, setSearch] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const { links } = useApi<{ links: Link[] }>('/api/links', version, { links: [] });
-  const { projects, tags } = useProjects(version);
-  // grouped by project (unfiled last), so a project's folders sit together
-  const sorted = [...links].sort((a, b) => (tags.link[a.name] ?? '￿').localeCompare(tags.link[b.name] ?? '￿') || a.name.localeCompare(b.name));
+  const { projects, metaByName, tags } = useProjects(version);
   const { services } = useApi<{ services: { server: string; alias: string }[] }>('/api/services', version, { services: [] });
+
+  const isArchivedProject = (proj?: string) => (proj ? !!metaByName[proj.toLowerCase()]?.archived : false);
+  const categoryOfProject = (proj?: string) => (proj ? metaByName[proj.toLowerCase()]?.category ?? '' : '');
+
+  const archivedLinkCount = useMemo(
+    () => links.filter((l) => isArchivedProject(tags.link[l.name])).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [links, tags.link, metaByName]
+  );
+
+  const groupedLinks = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const visible = links.filter((l) => {
+      const proj = tags.link[l.name];
+      if (!showArchived && isArchivedProject(proj)) return false;
+      if (!q) return true;
+      const cat = categoryOfProject(proj);
+      return (
+        l.name.toLowerCase().includes(q) ||
+        l.path.toLowerCase().includes(q) ||
+        (proj ?? '').toLowerCase().includes(q) ||
+        cat.toLowerCase().includes(q)
+      );
+    });
+    const sorted = [...visible].sort(
+      (a, b) => (tags.link[a.name] ?? '\uffff').localeCompare(tags.link[b.name] ?? '\uffff') || a.name.localeCompare(b.name)
+    );
+    const map = new Map<string, Link[]>();
+    for (const l of sorted) {
+      const proj = tags.link[l.name] ?? 'No project';
+      const arr = map.get(proj) ?? [];
+      arr.push(l);
+      map.set(proj, arr);
+    }
+    return Array.from(map.entries());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [links, tags.link, metaByName, search, showArchived]);
 
   const call = (p: Promise<Response>) => {
     setError(null);
@@ -52,26 +90,101 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
         </button>
       </form>
       {error && <p className="text-[11px] text-red-700">{error}</p>}
-      <ul className="space-y-2">
-        {sorted.map((l, i) => (
-          <React.Fragment key={l.name}>
-          {tags.link[l.name] !== tags.link[sorted[i - 1]?.name] && (
-            <li className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted">{tags.link[l.name] ?? 'No project'}</li>
+
+      {links.length > 0 && (
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search @links, paths, or projects…"
+              className={`${input} pl-8 pr-7`}
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {archivedLinkCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              title="Toggle links belonging to archived projects"
+              className={`cursor-pointer px-2.5 py-1.5 rounded-xl border text-xs font-mono inline-flex items-center gap-1 transition ${
+                showArchived ? 'bg-azure-soft text-azure border-azure-line' : 'bg-card text-muted border-line hover:text-ink'
+              }`}
+            >
+              <Archive className="w-3.5 h-3.5" /> {archivedLinkCount}
+            </button>
           )}
-          <LinkedFolderItem
-            link={l}
-            project={tags.link[l.name]}
-            projects={projects}
-            onTag={(p) => tagItem('link', l.name, p).catch((e) => setError(e.message))}
-            version={version}
-            onAsk={onAsk}
-            onUnlink={() => call(fetch(`/api/links/${encodeURIComponent(l.name)}`, { method: 'DELETE' }))}
-            onError={setError}
-          />
-          </React.Fragment>
-        ))}
+        </div>
+      )}
+
+      <div className="space-y-2.5">
+        {groupedLinks.map(([projName, group]) => {
+          const isCollapsed = !!collapsed[projName] && !search.trim();
+          const cat = projName !== 'No project' ? categoryOfProject(projName) : '';
+          const arch = projName !== 'No project' && isArchivedProject(projName);
+          return (
+            <div key={projName} className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setCollapsed((prev) => ({ ...prev, [projName]: !prev[projName] }))}
+                className="w-full cursor-pointer pt-1 flex items-center justify-between gap-2 text-left group/hdr"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isCollapsed ? (
+                    <ChevronRight className="w-3.5 h-3.5 text-muted" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-muted" />
+                  )}
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted group-hover/hdr:text-ink truncate">
+                    {projName}
+                  </span>
+                  {cat && (
+                    <span className="text-[9px] font-mono px-1.5 py-0.2 rounded-full bg-apricot-soft/70 text-apricot border border-apricot-line">
+                      {cat}
+                    </span>
+                  )}
+                  {arch && (
+                    <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-paper border border-line text-muted">
+                      archived
+                    </span>
+                  )}
+                  <span className="text-[10px] font-mono text-faint">({group.length})</span>
+                </div>
+              </button>
+              {!isCollapsed && (
+                <ul className="space-y-2">
+                  {group.map((l) => (
+                    <LinkedFolderItem
+                      key={l.name}
+                      link={l}
+                      project={tags.link[l.name]}
+                      projects={projects}
+                      onTag={(p) => tagItem('link', l.name, p).catch((e) => setError(e.message))}
+                      version={version}
+                      onAsk={onAsk}
+                      onUnlink={() => call(fetch(`/api/links/${encodeURIComponent(l.name)}`, { method: 'DELETE' }))}
+                      onError={setError}
+                    />
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
         {links.length === 0 && <p className="text-xs text-faint">No linked folders yet.</p>}
-      </ul>
+        {links.length > 0 && groupedLinks.length === 0 && (
+          <p className="text-xs text-faint">No linked folders match your filter.</p>
+        )}
+      </div>
 
       <div className="pt-3 border-t border-line space-y-2">
         <h4 className="text-xs font-semibold text-ink">Connected services</h4>

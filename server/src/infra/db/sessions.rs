@@ -92,10 +92,33 @@ pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 pub fn list_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare(
         "SELECT project FROM sessions WHERE project IS NOT NULL AND project != ''
-         UNION SELECT project FROM project_items ORDER BY project",
+         UNION SELECT project FROM project_items
+         UNION SELECT name FROM projects ORDER BY 1",
     )?;
     let rows = st.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
+}
+
+pub fn list_project_meta(c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT name, category, archived != 0 FROM projects ORDER BY name COLLATE NOCASE")?;
+    let rows = st.query_map([], |r| {
+        Ok(json!({ "name": r.get::<_, String>(0)?, "category": r.get::<_, String>(1)?, "archived": r.get::<_, bool>(2)? }))
+    })?;
+    rows.collect()
+}
+
+pub fn set_project_meta(c: &Connection, name: &str, category: Option<&str>, archived: Option<bool>, now: &str) -> rusqlite::Result<()> {
+    let existing: Option<(String, bool)> = c
+        .query_row("SELECT category, archived != 0 FROM projects WHERE name = ?1 COLLATE NOCASE", [name], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok();
+    let cat = category.map(str::to_string).unwrap_or_else(|| existing.as_ref().map(|e| e.0.clone()).unwrap_or_default());
+    let arch = archived.unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.1));
+    c.execute(
+        "INSERT INTO projects (name, category, archived, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET category = excluded.category, archived = excluded.archived, updated_at = excluded.updated_at",
+        params![name, cat, i32::from(arch), now],
+    )?;
+    Ok(())
 }
 
 /// Every link / library item filed under a project, as {kind, ref, project}.

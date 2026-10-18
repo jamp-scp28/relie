@@ -1,20 +1,127 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Folder } from 'lucide-react';
+import { Folder, Tag } from 'lucide-react';
 import { postJson, useApi } from './shared';
 
 export type ProjectItem = { kind: 'link' | 'library'; ref: string; project: string };
+export type ProjectMeta = { name: string; category: string; archived: boolean };
 
-// The projects and what's filed under them (GET /projects), as ref → project per kind.
+export const PROJECT_CATEGORIES = [
+  'Software Development',
+  'Personal',
+  'Business',
+  'University & Study',
+  'Research',
+  'Finance & Admin',
+  'Operations',
+] as const;
+
+// The projects, their metadata (category, archived), and what's filed under them (GET /projects).
 export function useProjects(version: unknown) {
-  const data = useApi<{ projects: string[]; items: ProjectItem[] }>('/api/projects', version, { projects: [], items: [] });
+  const data = useApi<{
+    projects: string[];
+    archived?: string[];
+    meta?: ProjectMeta[];
+    items: ProjectItem[];
+  }>('/api/projects', version, { projects: [], archived: [], meta: [], items: [] });
+
   const tags = { link: {} as Record<string, string>, library: {} as Record<string, string> };
   for (const i of data.items) tags[i.kind][i.ref] = i.project;
-  return { projects: data.projects, tags };
+
+  const metaByName: Record<string, ProjectMeta> = {};
+  for (const m of data.meta ?? []) {
+    metaByName[m.name.toLowerCase()] = m;
+  }
+
+  return {
+    projects: data.projects,
+    archived: data.archived ?? [],
+    meta: data.meta ?? [],
+    metaByName,
+    items: data.items,
+    tags,
+  };
 }
 
-export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string) => postJson('/api/projects/tag', { kind, ref, project });
+export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string) =>
+  postJson('/api/projects/tag', { kind, ref, project });
+
+export const updateProject = (name: string, patch: { category?: string; archived?: boolean }) =>
+  postJson('/api/projects', { name, ...patch });
+
+// A chip that sets or changes a project's category (with preset suggestions + custom input).
+export function CategoryBadge({
+  category,
+  onSet,
+  compact = false,
+}: {
+  category?: string;
+  onSet: (category: string) => void;
+  compact?: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const stop = (e: React.SyntheticEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  if (editing) {
+    return (
+      <span onClick={stop} className="shrink-0">
+        <input
+          autoFocus
+          list="relie-project-categories"
+          defaultValue={category ?? ''}
+          placeholder="Category (e.g. Personal)"
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onSet(e.currentTarget.value.trim());
+              setEditing(false);
+            } else if (e.key === 'Escape') {
+              setEditing(false);
+            }
+          }}
+          onBlur={(e) => {
+            if (e.currentTarget.value.trim() !== (category ?? '')) {
+              onSet(e.currentTarget.value.trim());
+            }
+            setEditing(false);
+          }}
+          className="w-36 text-[10px] font-mono px-1.5 py-0.5 rounded border border-azure bg-card text-ink focus:outline-none"
+        />
+        <datalist id="relie-project-categories">
+          {PROJECT_CATEGORIES.map((c) => (
+            <option key={c} value={c} />
+          ))}
+        </datalist>
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        stop(e);
+        setEditing(true);
+      }}
+      title={category ? `Category: ${category} (click to change; clear to remove)` : 'Set project category (e.g. Software Development, Personal, Business)'}
+      className={`shrink-0 inline-flex items-center gap-1 font-mono rounded-full border transition cursor-pointer ${
+        compact ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5'
+      } ${
+        category
+          ? 'bg-apricot-soft/80 text-apricot border-apricot-line hover:bg-apricot-soft'
+          : 'text-muted border-line hover:text-azure hover:border-azure-line bg-paper/60'
+      }`}
+    >
+      <Tag className="w-2.5 h-2.5 shrink-0" />
+      <span className="truncate max-w-[120px]">{category || '+ category'}</span>
+    </button>
+  );
+}
 
 // A chip that files a link or library item under a project: shows the project, or "+ project" on hover.
 // Click to type one (suggests existing ones); an empty name takes it out. Lives inside <summary>s, so it

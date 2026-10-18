@@ -1,10 +1,11 @@
 'use client';
 
 import React from 'react';
-import { Brain, Wrench, FolderTree, History, Link2, Rocket, GraduationCap, Settings } from 'lucide-react';
+import { Brain, Wrench, FolderKanban, FolderTree, History, Link2, Rocket, GraduationCap, Settings } from 'lucide-react';
 
 // Everything that isn't an agent: each opens its list in the drawer.
 export const HUBS = [
+  { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'launchpad', label: 'Launchpad', icon: Rocket },
   { id: 'packs', label: 'Packs', icon: Wrench },
   { id: 'library', label: 'Library', icon: FolderTree },

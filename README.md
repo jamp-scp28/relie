@@ -64,7 +64,8 @@ packs/<name>/
   (`powershell -NoProfile -File <path>` / `python <path>`) and is listed in the agent's briefing.
 - A `**Mention:** @name` line in a pack's skill gates its tools: they're allowed only when the prompt mentions
   `@name` (e.g. `@drive` for uploads).
-- Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only),
+- Built-in packs: `documents` (convert, PDF extract/unlock/organize/summary), `git` (linked folders only: commits,
+  squash/fixup/rebase, stacked branches, worktrees, force-with-lease never on main),
   `google-drive` (@drive), `jira` (@jira: pull issues to Markdown, deadlines to Priorities, transition/comment),
   `library` (project wikis), `learn` (study cards), `music`, `projects` (@projects: file things under a project).
 - **Packs hub** (canvas): every pack with its skills and allowed tools; enable/disable (kept in
@@ -101,6 +102,10 @@ packs/<name>/
 ## Features
 
 - **Agents.** Many at once, live progress over SSE, follow-up orders resume the CLI session, stop/close, History.
+  **Compact** (button, or send `/compact`) has a claude agent summarize its own conversation to free context.
+- **Handoff (`next/<name>.md`).** Every session filed under a project (or, without one, given a linked folder) gets
+  that file on its first turn and rewrites it when done: last thing done, next steps, notes. A new conversation on
+  the same project starts where the last one stopped.
 - **Projects.** `p:Name` (or `project:Name`) anywhere in a task files the agent under that project: its own node
   around Home, a tag in History, and, if `library/Name/` exists, a pointer to its README in the briefing. Linked
   folders and library files/folders can be filed under a project too ("+ project" in Links / Library, or ask an agent

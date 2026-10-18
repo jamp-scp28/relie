@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   Check,
   Zap,
+  Minimize2,
 } from 'lucide-react';
 import { renderMarkdown } from '@/lib/markdown';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
@@ -231,6 +232,15 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
         </button>
 
         <div className="ml-auto flex gap-1.5">
+          {s?.engine === 'claude' && !running && s.status !== 'closed' && turns.length > 0 && (
+            <button
+              onClick={() => act(() => actions.send(id, '/compact'))}
+              title="Summarize this conversation so it uses less context (same as sending /compact)"
+              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-line hover:border-azure text-ink"
+            >
+              <Minimize2 className="w-3 h-3" /> Compact
+            </button>
+          )}
           {running && (
             <button
               onClick={() => act(() => actions.stop(id))}

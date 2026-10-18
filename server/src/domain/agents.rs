@@ -155,6 +155,10 @@ pub fn parse_claude_event(line: &str) -> Event {
     };
     match ev["type"].as_str() {
         Some("system") if ev["subtype"] == "init" => Event { cli_id: ev["session_id"].as_str().map(String::from), ..Default::default() },
+        Some("system") if ev["subtype"] == "compact_boundary" => {
+            let m = &ev["compact_metadata"];
+            Event { log: Some(format!("Compacted: {} → {} tokens", m["pre_tokens"], m["post_tokens"])), ..Default::default() }
+        }
         Some("result") => {
             let text = ev["result"].as_str().unwrap_or("").to_string();
             if ev["is_error"].as_bool().unwrap_or(false) {
@@ -235,6 +239,8 @@ mod tests {
         assert_eq!(tool.log.unwrap(), r#"→ Read {"file_path":"a.md"}"#);
         assert_eq!(parse_claude_event(r#"{"type":"system","subtype":"init","session_id":"abc"}"#).cli_id.unwrap(), "abc");
         assert_eq!(parse_claude_event(r#"{"type":"result","result":"ok","is_error":false}"#).result.unwrap(), "ok");
+        let compact = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":32457,"post_tokens":3837}}"#;
+        assert_eq!(parse_claude_event(compact).log.unwrap(), "Compacted: 32457 → 3837 tokens");
         assert_eq!(parse_claude_event(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#).error.unwrap(), "error_max_turns");
     }
 

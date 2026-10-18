@@ -237,9 +237,34 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         }
     }
 
+    // Handoff file: where the work on this project (or the first linked folder) left off. A new session gets it on
+    // its first turn and keeps it current, so the next conversation can pick up from there.
+    let handoff_key = project.clone().or_else(|| linked.first().map(|(n, _)| n.clone()));
+    if let (Some(key), None) = (&handoff_key, &cli_id) {
+        let rel = format!("next/{key}.md");
+        note += &format!(
+            "\n\nHandoff: {rel} in the workspace says where the work on \"{key}\" left off. When you finish this task \
+             (and after each later order), rewrite it in under 20 lines: \"## Last done (YYYY-MM-DD)\" with 1-3 lines of \
+             what you did, \"## Next\" as a short checklist of the next concrete steps, optionally \"## Notes\" for \
+             decisions or blockers worth remembering. Replace, don't append: it's a snapshot, not a log."
+        );
+        if let Ok(text) = std::fs::read_to_string(s.ws.join(&rel)) {
+            let text: String = text.chars().take(4000).collect();
+            note += &format!("\nCurrent {rel}:\n{text}");
+        }
+    }
+
+    // /compact asks the CLI to summarize its own conversation: it goes through as typed, with nothing appended.
+    let compact = prompt.trim_start().starts_with("/compact");
+    if compact && (engine != "claude" || cli_id.is_none()) {
+        return Err(Error::Bad("Only a claude agent with a conversation can be compacted".into()));
+    }
+
     // First turn gets the workspace briefing; follow-ups resume the CLI conversation, which already has it.
     let packs = crate::infra::packs::scan(&s.ws);
-    let full = if cli_id.is_some() {
+    let full = if compact {
+        prompt.trim().to_string()
+    } else if cli_id.is_some() {
         format!("{prompt}{note}")
     } else {
         prompt_for(&s.ws, &packs::briefing(&packs, &services), &format!("{prompt}{note}"))
@@ -293,6 +318,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         {
             let mut c = s.db.lock().unwrap();
             let (role, text, status) = match &outcome {
+                Ok(out) if compact && out.trim().is_empty() => ("agent", "Conversation compacted.", "idle"),
                 Ok(out) => ("agent", out.as_str(), "idle"),
                 Err(e) => ("error", e.as_str(), "error"),
             };

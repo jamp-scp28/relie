@@ -39,11 +39,15 @@ pub fn agy_bin() -> String {
     candidates.into_iter().find(|c| c.is_file()).map_or_else(|| "agy.exe".into(), |c| c.display().to_string())
 }
 
+/// Claude in Chrome's MCP server name; granted by @chrome.
+pub const CHROME: &str = "claude-in-chrome";
+
 /// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).
 pub async fn discover_mcp() -> Vec<String> {
     let out = Command::new(claude_bin()).args(["mcp", "list"]).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
     match out {
-        Ok(o) => parse_mcp_list(&String::from_utf8_lossy(&o.stdout)),
+        // Claude in Chrome is built into claude (--chrome), so `mcp list` never shows it.
+        Ok(o) => parse_mcp_list(&String::from_utf8_lossy(&o.stdout)).into_iter().chain([CHROME.into()]).collect(),
         Err(e) => {
             eprintln!("[relie] couldn't list MCP servers: {e}");
             Vec::new()
@@ -88,6 +92,9 @@ pub fn engine_cmd(
             }
             if let Some(id) = resume {
                 args.extend(["--resume".into(), id.into()]);
+            }
+            if grants.mcp.iter().any(|m| m == CHROME) {
+                args.push("--chrome".into());
             }
             args.push("--allowedTools".into());
             args.extend(claude_tools(&grants.mcp, &grants.tools, &grants.read));

@@ -373,11 +373,11 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
     let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
-        let timeout = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
-        // Dropping the drive future (timeout/stop) drops the child, and kill_on_drop ends the CLI.
+        // An idle limit, not a turn limit: long turns run as long as the agent keeps working (drive).
+        let idle = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
+        // Dropping the drive future (idle/stop) drops the child, and kill_on_drop ends the CLI.
         let outcome = tokio::select! {
-            r = tokio::time::timeout(timeout, drive(&s, &id, &engine, &bin, args, &links_env)) =>
-                r.unwrap_or_else(|_| Err(format!("Timed out after {} min", timeout.as_secs() / 60))),
+            r = drive(&s, &id, &engine, &bin, args, &links_env, idle) => r,
             _ = cancel_rx => Err("Stopped".into()),
         };
 
@@ -415,7 +415,9 @@ fn ask_config(s: &AppState, id: &str) -> String {
     .to_string()
 }
 
-async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String>, links_env: &str) -> std::result::Result<String, String> {
+/// Runs one turn. `idle`: how long the CLI may go without printing anything (a stuck agent) before it's stopped;
+/// waiting on the user's answer to an approval card doesn't count.
+async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String>, links_env: &str, idle: Duration) -> std::result::Result<String, String> {
     let mut child = cli::spawn(bin, args, links_env, &s.ws, s.port, &s.token)?;
 
     let mut stderr = child.stderr.take().unwrap();
@@ -428,7 +430,21 @@ async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String
     let parse = if engine == "claude" { parse_claude_event } else { parse_agy_event };
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let (mut result, mut error) = (None, None);
-    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+    loop {
+        // next_line is cancel-safe: a timed-out wait loses nothing
+        let line = match tokio::time::timeout(idle, lines.next_line()).await {
+            Ok(r) => match r.map_err(|e| e.to_string())? {
+                Some(line) => line,
+                None => break,
+            },
+            Err(_) if crate::app::approvals::waiting(s, id) => continue,
+            Err(_) => {
+                return Err(format!(
+                    "Stopped: the agent printed nothing for {} min, so it looked stuck. (Settings → Agent idle limit)",
+                    idle.as_secs() / 60
+                ))
+            }
+        };
         let ev = parse(&line);
         if let Some(cli) = &ev.cli_id {
             // Saved right away so even a stopped/timed-out turn can be resumed.

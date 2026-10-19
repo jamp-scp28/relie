@@ -53,7 +53,7 @@ const NUMBERS: { key: keyof Settings; label: string; group: string }[] = [
   { key: 'newPerDay', label: 'New cards / day', group: 'Learn' },
   { key: 'newPerSession', label: 'New cards / session', group: 'Learn' },
   { key: 'sessionCards', label: 'Cards / session', group: 'Learn' },
-  { key: 'agentTimeoutMin', label: 'Agent timeout (min)', group: 'Agents' },
+  { key: 'agentTimeoutMin', label: 'Agent idle limit (min without output)', group: 'Agents' },
 ];
 
 const h = 'text-[11px] uppercase tracking-wider font-bold text-apricot';

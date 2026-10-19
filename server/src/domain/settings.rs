@@ -93,7 +93,7 @@ impl Settings {
         range("New cards per day", self.new_per_day, 0, 100)?;
         range("New cards per session", self.new_per_session, 0, 50)?;
         range("Cards per session", self.session_cards, 1, 100)?;
-        range("Agent timeout minutes", self.agent_timeout_min, 1, 240)?;
+        range("Agent idle limit (minutes)", self.agent_timeout_min, 1, 240)?;
         if !matches!(self.engine.as_str(), "claude" | "agy") {
             return Err("Engine must be claude or agy".into());
         }

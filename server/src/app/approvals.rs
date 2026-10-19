@@ -21,6 +21,11 @@ pub fn list(s: &AppState) -> Value {
     json!(v.into_iter().map(|(id, p)| json!({ "id": id, "session": p.session, "tool": p.tool, "input": p.input })).collect::<Vec<_>>())
 }
 
+/// Whether this session's agent is waiting on the user (its idle clock pauses meanwhile).
+pub fn waiting(s: &AppState, session: &str) -> bool {
+    s.approvals.lock().unwrap().values().any(|p| p.session == session)
+}
+
 fn changed(s: &AppState) {
     emit(s, json!({ "type": "approvals", "approvals": list(s) }));
 }
@@ -85,14 +90,15 @@ mod tests {
     async fn waits_for_the_answer() {
         let s = state();
         let s2 = s.clone();
-        let waiting = tokio::spawn(async move { ask(&s2, "sess-1", "Write", json!({ "file_path": "a.md" })).await });
+        let pending = tokio::spawn(async move { ask(&s2, "sess-1", "Write", json!({ "file_path": "a.md" })).await });
         while s.approvals.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
         let id = list(&s)[0]["id"].as_str().unwrap().to_string();
         assert_eq!(list(&s)[0]["tool"], "Write");
+        assert!(waiting(&s, "sess-1") && !waiting(&s, "sess-2"));
         answer(&s, &id, true, None, None).unwrap();
-        assert_eq!(waiting.await.unwrap(), json!({ "behavior": "allow", "updatedInput": { "file_path": "a.md" } }));
+        assert_eq!(pending.await.unwrap(), json!({ "behavior": "allow", "updatedInput": { "file_path": "a.md" } }));
         assert!(answer(&s, &id, true, None, None).is_err(), "answered once");
 
         // AskUserQuestion: the answers ride along in updatedInput; a denial carries the reason.

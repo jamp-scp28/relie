@@ -1,5 +1,5 @@
 //! Agent sessions and their turns.
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 pub fn create_session(c: &Connection, id: &str, title: &str, engine: &str, project: Option<&str>, now: &str) -> rusqlite::Result<()> {
@@ -100,9 +100,10 @@ pub fn list_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 pub fn list_project_meta(c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut st = c.prepare("SELECT name, category, archived != 0 FROM projects ORDER BY name COLLATE NOCASE")?;
+    let mut st = c.prepare("SELECT name, category, archived != 0, tools FROM projects ORDER BY name COLLATE NOCASE")?;
     let rows = st.query_map([], |r| {
-        Ok(json!({ "name": r.get::<_, String>(0)?, "category": r.get::<_, String>(1)?, "archived": r.get::<_, bool>(2)? }))
+        let tools: Value = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!([]));
+        Ok(json!({ "name": r.get::<_, String>(0)?, "category": r.get::<_, String>(1)?, "archived": r.get::<_, bool>(2)?, "tools": tools }))
     })?;
     rows.collect()
 }
@@ -117,6 +118,21 @@ pub fn set_project_meta(c: &Connection, name: &str, category: Option<&str>, arch
         "INSERT INTO projects (name, category, archived, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(name) DO UPDATE SET category = excluded.category, archived = excluded.archived, updated_at = excluded.updated_at",
         params![name, cat, i32::from(arch), now],
+    )?;
+    Ok(())
+}
+
+/// The services a project's tasks get without an @mention.
+pub fn project_tools(c: &Connection, name: &str) -> rusqlite::Result<Vec<String>> {
+    let raw: Option<String> = c.query_row("SELECT tools FROM projects WHERE name = ?1 COLLATE NOCASE", [name], |r| r.get(0)).optional()?;
+    Ok(raw.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+}
+
+pub fn set_project_tools(c: &Connection, name: &str, tools: &[String], now: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO projects (name, updated_at, tools) VALUES (?1, ?2, ?3)
+         ON CONFLICT(name) DO UPDATE SET tools = excluded.tools, updated_at = excluded.updated_at",
+        params![name, now, serde_json::to_string(tools).unwrap_or_else(|_| "[]".into())],
     )?;
     Ok(())
 }

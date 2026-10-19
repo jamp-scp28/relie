@@ -64,7 +64,7 @@ Output folder: \"{}\".
 Library (organized documents): \"{}\".
          Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill):          README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a          project, read its README.md first and follow its index. If you file, move or trash a document in a project as          part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex          a project unless the user asks (the Library's Index button does that).
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
-         Access: linked folders and services (@drive, @gmail...) are granted only by an @mention in the user's message;          a plain word like \"drive\" grants nothing. If a tool or folder is refused, tell the user to mention it, e.g.          \"say @drive and I'll upload it\". Never write your own script for what a tool does. Never send the user to          Claude Code permission settings.
+         Access: linked folders and services (@drive, @gmail...) are granted only by an @mention in the user's message;          a plain word like \"drive\" grants nothing. If a tool or folder is refused, tell the user to mention it, e.g.          \"say @drive and I'll upload it\". Never write your own script for what a tool does. Never send the user to          Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call          instead of asking for access in your reply. If it's denied, don't retry it.
 
          User instruction:
 {user}",
@@ -154,13 +154,29 @@ pub fn parse_claude_event(line: &str) -> Event {
         return Event { log: Some(line.to_string()), ..Default::default() };
     };
     match ev["type"].as_str() {
-        Some("system") if ev["subtype"] == "init" => Event { cli_id: ev["session_id"].as_str().map(String::from), ..Default::default() },
+        // What this machine's Claude Code actually runs with: when an agent misbehaves on one PC only, look here first.
+        Some("system") if ev["subtype"] == "init" => {
+            let plugins: Vec<&str> = ev["plugins"].as_array().map(|a| a.iter().filter_map(|p| p["name"].as_str()).collect()).unwrap_or_default();
+            let log = format!(
+                "Claude Code {} · {} · cwd {} · plugins: {}",
+                ev["claude_code_version"].as_str().unwrap_or("?"),
+                ev["permissionMode"].as_str().unwrap_or("?"),
+                ev["cwd"].as_str().unwrap_or("?"),
+                if plugins.is_empty() { "none".to_string() } else { plugins.join(", ") },
+            );
+            Event { cli_id: ev["session_id"].as_str().map(String::from), log: Some(log), ..Default::default() }
+        }
+        // The user's own hooks run in agents too; one that fails or blocks can stop tools Relie allowed.
+        Some("system") if ev["subtype"] == "hook_response" && ev["outcome"] != "success" => Event {
+            log: Some(format!("Hook {} → {}: {}", ev["hook_name"].as_str().unwrap_or("?"), ev["outcome"], short(&ev["output"]))),
+            ..Default::default()
+        },
         Some("system") if ev["subtype"] == "compact_boundary" => {
             let m = &ev["compact_metadata"];
             Event { log: Some(format!("Compacted: {} → {} tokens", m["pre_tokens"], m["post_tokens"])), ..Default::default() }
         }
         Some("result") => {
-            let text = ev["result"].as_str().unwrap_or("").to_string();
+            let text = ev["result"].as_str().unwrap_or("").to_string() + &denials(&ev["permission_denials"]);
             if ev["is_error"].as_bool().unwrap_or(false) {
                 let msg = if text.is_empty() { ev["subtype"].as_str().unwrap_or("error").to_string() } else { text };
                 Event { error: Some(msg), ..Default::default() }
@@ -184,6 +200,25 @@ pub fn parse_claude_event(line: &str) -> Event {
         }
         _ => Event::default(),
     }
+}
+
+/// Claude Code's own list of refused tool calls, as a footer: the agent's explanation of a refusal can be wrong.
+fn denials(list: &Value) -> String {
+    let Some(items) = list.as_array().filter(|a| !a.is_empty()) else { return String::new() };
+    let lines: Vec<String> = items
+        .iter()
+        .map(|d| {
+            let input = &d["tool_input"];
+            let what = input["file_path"].as_str().or(input["command"].as_str()).or(input["path"].as_str()).map(String::from).unwrap_or_else(|| short(input));
+            format!("- {}: {what}", d["tool_name"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    format!("
+
+---
+Claude Code refused {} tool call(s):
+{}", items.len(), lines.join("
+"))
 }
 
 /// One line of `agy --output-format stream-json`: init / step_update / result.
@@ -239,6 +274,20 @@ mod tests {
         assert_eq!(tool.log.unwrap(), r#"→ Read {"file_path":"a.md"}"#);
         assert_eq!(parse_claude_event(r#"{"type":"system","subtype":"init","session_id":"abc"}"#).cli_id.unwrap(), "abc");
         assert_eq!(parse_claude_event(r#"{"type":"result","result":"ok","is_error":false}"#).result.unwrap(), "ok");
+        let init = parse_claude_event(r#"{"type":"system","subtype":"init","session_id":"abc","claude_code_version":"2.1.303","permissionMode":"acceptEdits","cwd":"C:/ws","plugins":[{"name":"unad"}]}"#);
+        assert_eq!(init.log.unwrap(), r"Claude Code 2.1.303 · acceptEdits · cwd C:/ws · plugins: unad");
+        assert!(parse_claude_event(r#"{"type":"system","subtype":"hook_response","outcome":"success"}"#).log.is_none());
+        let hook = parse_claude_event(r#"{"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Write","outcome":"error","output":"blocked"}"#);
+        assert!(hook.log.unwrap().starts_with("Hook PreToolUse:Write"));
+        let denied = parse_claude_event(
+            r#"{"type":"result","result":"Couldn't write.","is_error":false,"permission_denials":[{"tool_name":"Write","tool_input":{"file_path":"C:/r/a.md"}},{"tool_name":"Bash","tool_input":{"command":"cargo build"}}]}"#,
+        );
+        assert_eq!(denied.result.unwrap(), "Couldn't write.
+
+---
+Claude Code refused 2 tool call(s):
+- Write: C:/r/a.md
+- Bash: cargo build");
         let compact = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":32457,"post_tokens":3837}}"#;
         assert_eq!(parse_claude_event(compact).log.unwrap(), "Compacted: 32457 → 3837 tokens");
         assert_eq!(parse_claude_event(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#).error.unwrap(), "error_max_turns");

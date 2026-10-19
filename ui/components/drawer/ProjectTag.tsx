@@ -5,7 +5,11 @@ import { Folder, Tag } from 'lucide-react';
 import { postJson, useApi } from './shared';
 
 export type ProjectItem = { kind: 'link' | 'library'; ref: string; project: string };
-export type ProjectMeta = { name: string; category: string; archived: boolean };
+export type ProjectMeta = { name: string; category: string; archived: boolean; tools?: string[] };
+export type Service = { server: string; alias: string };
+
+// The @name for a service: "claude_ai_Google_Drive" -> "google-drive" (server: agents::service_alias).
+export const serviceAlias = (s: string) => s.replace(/^claude_ai_/, '').replace(/_/g, '-').toLowerCase();
 
 export const PROJECT_CATEGORIES = [
   'Software Development',
@@ -24,7 +28,8 @@ export function useProjects(version: unknown) {
     archived?: string[];
     meta?: ProjectMeta[];
     items: ProjectItem[];
-  }>('/api/projects', version, { projects: [], archived: [], meta: [], items: [] });
+    services?: Service[];
+  }>('/api/projects', version, { projects: [], archived: [], meta: [], items: [], services: [] });
 
   const tags = { link: {} as Record<string, string>, library: {} as Record<string, string> };
   for (const i of data.items) tags[i.kind][i.ref] = i.project;
@@ -40,6 +45,7 @@ export function useProjects(version: unknown) {
     meta: data.meta ?? [],
     metaByName,
     items: data.items,
+    services: data.services ?? [],
     tags,
   };
 }
@@ -47,7 +53,7 @@ export function useProjects(version: unknown) {
 export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string) =>
   postJson('/api/projects/tag', { kind, ref, project });
 
-export const updateProject = (name: string, patch: { category?: string; archived?: boolean }) =>
+export const updateProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) =>
   postJson('/api/projects', { name, ...patch });
 
 // A chip that sets or changes a project's category (with preset suggestions + custom input).

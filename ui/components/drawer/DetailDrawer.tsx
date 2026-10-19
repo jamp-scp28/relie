@@ -14,6 +14,7 @@ import LinksPanel from './panels/LinksPanel';
 import LaunchpadPanel from './panels/LaunchpadPanel';
 import LearnPanel from './panels/LearnPanel';
 import SettingsPanel from './panels/SettingsPanel';
+import type { Approval } from './AgentQuestion';
 
 interface DetailDrawerProps {
   selectedNode: { id: string; type?: string; data?: { label?: string; rev?: unknown } } | null;
@@ -22,12 +23,13 @@ interface DetailDrawerProps {
 
   liveSession?: Session;
   logs: string[];
+  approvals: Approval[];
   actions: SessionActions;
   onOpenSession: (id: string) => void;
   onClose: () => void;
 }
 
-export default function DetailDrawer({ selectedNode, sessionId, liveSession, logs, actions, onOpenSession, onClose }: DetailDrawerProps) {
+export default function DetailDrawer({ selectedNode, sessionId, liveSession, logs, approvals, actions, onOpenSession, onClose }: DetailDrawerProps) {
   if (!selectedNode && !sessionId) return null;
   const id = selectedNode?.id;
   const data = selectedNode?.data ?? {};
@@ -44,7 +46,7 @@ export default function DetailDrawer({ selectedNode, sessionId, liveSession, log
       </div>
 
       {sessionId ? (
-        <SessionPanel key={sessionId} id={sessionId} live={liveSession} logs={logs} actions={actions} />
+        <SessionPanel key={sessionId} id={sessionId} live={liveSession} logs={logs} approvals={approvals} actions={actions} />
       ) : (
         <div className="flex-1 overflow-y-auto p-5">
           {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}

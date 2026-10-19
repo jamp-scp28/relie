@@ -1,0 +1,118 @@
+//! Questions a headless claude agent can't ask in a terminal: permission prompts (a write, a command outside the
+//! allowlist) and AskUserQuestion. The CLI hands each one to Relie's MCP tool (--permission-prompt-tool); it waits
+//! here until the user answers in the UI. A turn that ends (timeout, stop) drops the wait and its card goes away.
+use super::{emit, AppState, Error, Result};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::oneshot;
+
+pub struct Pending {
+    session: String,
+    tool: String,
+    input: Value,
+    reply: oneshot::Sender<Value>,
+}
+
+/// Every open question, oldest first, for the UI.
+pub fn list(s: &AppState) -> Value {
+    let map = s.approvals.lock().unwrap();
+    let mut v: Vec<(&String, &Pending)> = map.iter().collect();
+    v.sort_by_key(|(id, _)| id.split('-').nth(1).and_then(|n| n.parse::<u64>().ok()));
+    json!(v.into_iter().map(|(id, p)| json!({ "id": id, "session": p.session, "tool": p.tool, "input": p.input })).collect::<Vec<_>>())
+}
+
+fn changed(s: &AppState) {
+    emit(s, json!({ "type": "approvals", "approvals": list(s) }));
+}
+
+/// Removes the question when the waiting call goes away, answered or not.
+struct Open<'a>(&'a AppState, String);
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        if self.0.approvals.lock().unwrap().remove(&self.1).is_some() {
+            changed(self.0);
+        }
+    }
+}
+
+/// Waits for the user's answer to one prompt. Returns the CLI's decision:
+/// {"behavior":"allow","updatedInput":{..}} or {"behavior":"deny","message":".."}.
+pub async fn ask(s: &AppState, session: &str, tool: &str, input: Value) -> Value {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = format!("ap-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    let (tx, rx) = oneshot::channel();
+    s.approvals.lock().unwrap().insert(id.clone(), Pending { session: session.into(), tool: tool.into(), input, reply: tx });
+    let _open = Open(s, id);
+    changed(s);
+    rx.await.unwrap_or_else(|_| deny("No answer"))
+}
+
+fn deny(msg: &str) -> Value {
+    json!({ "behavior": "deny", "message": msg })
+}
+
+/// The user's answer. `answers` (question text → chosen label or typed text) is for AskUserQuestion.
+pub fn answer(s: &AppState, id: &str, allow: bool, answers: Option<Value>, message: Option<String>) -> Result<Value> {
+    let p = s.approvals.lock().unwrap().remove(id).ok_or_else(|| Error::NotFound("That question was already answered or expired".into()))?;
+    let decision = if !allow {
+        deny(message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("The user said no. Don't retry it; ask or do something else."))
+    } else {
+        let mut input = p.input;
+        if let (Some(a), Some(obj)) = (answers, input.as_object_mut()) {
+            obj.insert("answers".into(), a);
+        }
+        json!({ "behavior": "allow", "updatedInput": input })
+    };
+    let _ = p.reply.send(decision);
+    changed(s);
+    Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AppState {
+        let ws = std::env::temp_dir();
+        AppState {
+            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0,
+            token: "t".into(), settings: Default::default(), approvals: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_answer() {
+        let s = state();
+        let s2 = s.clone();
+        let waiting = tokio::spawn(async move { ask(&s2, "sess-1", "Write", json!({ "file_path": "a.md" })).await });
+        while s.approvals.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = list(&s)[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(list(&s)[0]["tool"], "Write");
+        answer(&s, &id, true, None, None).unwrap();
+        assert_eq!(waiting.await.unwrap(), json!({ "behavior": "allow", "updatedInput": { "file_path": "a.md" } }));
+        assert!(answer(&s, &id, true, None, None).is_err(), "answered once");
+
+        // AskUserQuestion: the answers ride along in updatedInput; a denial carries the reason.
+        let s3 = s.clone();
+        let q = tokio::spawn(async move { ask(&s3, "sess-1", "AskUserQuestion", json!({ "questions": [] })).await });
+        while s.approvals.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = list(&s)[0]["id"].as_str().unwrap().to_string();
+        answer(&s, &id, true, Some(json!({ "Which db?": "Postgres" })), None).unwrap();
+        assert_eq!(q.await.unwrap()["updatedInput"]["answers"]["Which db?"], "Postgres");
+
+        // a call that goes away (turn timed out / stopped) takes its card with it
+        let s4 = s.clone();
+        let gone = tokio::spawn(async move { ask(&s4, "sess-1", "Bash", json!({})).await });
+        while s.approvals.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        gone.abort();
+        let _ = gone.await;
+        assert!(s.approvals.lock().unwrap().is_empty());
+    }
+}

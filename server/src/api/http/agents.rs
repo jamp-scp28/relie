@@ -44,10 +44,11 @@ pub struct ProjectUpdateReq {
     name: String,
     category: Option<String>,
     archived: Option<bool>,
+    tools: Option<Vec<String>>,
 }
 
 pub async fn update_project(State(s): State<AppState>, Json(r): Json<ProjectUpdateReq>) -> Answer {
-    sessions::update_project(&s, &r.name, r.category.as_deref(), r.archived).map(Json)
+    sessions::update_project(&s, &r.name, r.category.as_deref(), r.archived, r.tools).map(Json)
 }
 
 #[derive(Deserialize)]

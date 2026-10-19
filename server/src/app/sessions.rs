@@ -62,14 +62,13 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
     Ok(json!({ "session": session, "turns": db::get_turns(&c, id).map_err(e500)? }))
 }
 
-/// GET /projects: names for the p:Name picker (tags already used, library project folders, linked folders) and
+/// GET /projects: names for the p:Name picker (tags already used, library project folders) and
 /// `items`, every link / library item filed under a project. Names: only ones a p: tag can carry (no spaces),
 /// case-insensitively unique.
 pub fn projects(s: &AppState) -> Result<Value> {
     let (mut names, items, meta_rows) = {
         let c = s.db.lock().unwrap();
-        let mut v = db::list_projects(&c).map_err(e500)?;
-        v.extend(db::list_links(&c).map_err(e500)?.iter().filter_map(|l| l["name"].as_str().map(String::from)));
+        let v = db::list_projects(&c).map_err(e500)?;
         let items = db::list_project_items(&c).map_err(e500)?;
         let meta = db::list_project_meta(&c).map_err(e500)?;
         (v, items, meta)
@@ -91,11 +90,15 @@ pub fn projects(s: &AppState) -> Result<Value> {
             active.push(n.clone());
         }
     }
-    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items }))
+    let services: Vec<_> = available_services(s)
+        .into_iter()
+        .map(|srv| json!({ "server": srv, "alias": crate::domain::agents::service_alias(&srv) }))
+        .collect();
+    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items, "services": services }))
 }
 
-/// Creates or updates a project's metadata (category, archived state).
-pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived: Option<bool>) -> Result<Value> {
+/// Creates or updates a project's metadata (category, archived state, tools its tasks get).
+pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived: Option<bool>, tools: Option<Vec<String>>) -> Result<Value> {
     let name = name.trim().trim_start_matches("p:");
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
         return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
@@ -103,11 +106,20 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
     if name.eq_ignore_ascii_case("general") && archived == Some(true) {
         return Err(Error::Bad("General cannot be archived".into()));
     }
+    if let Some(t) = &tools {
+        let known = available_services(s);
+        if let Some(bad) = t.iter().find(|x| !known.contains(x)) {
+            return Err(Error::Bad(format!("Unknown service: {bad}")));
+        }
+    }
     let cat = category.map(str::trim);
     let now = chrono::Utc::now().to_rfc3339();
     {
         let c = s.db.lock().unwrap();
         db::set_project_meta(&c, name, cat, archived, &now).map_err(e500)?;
+        if let Some(t) = &tools {
+            db::set_project_tools(&c, name, t, &now).map_err(e500)?;
+        }
     }
     emit(s, json!({ "type": "projects" }));
     projects(s)
@@ -235,11 +247,14 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         (meta, db::links_named(&c, &names).map_err(e500)?)
     };
     let db::SessionMeta { engine, cli_id, project, mut dirs, mcp: mut services, permission_mode } = meta;
-    // A project's linked folders come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
+    // A project's linked folders and tools come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
     let mut proj_files = Vec::new();
+    let mut proj_tools = Vec::new();
     if let Some(ref p) = project {
+        let known = available_services(s);
         let c = s.db.lock().unwrap();
         let (links, files): (Vec<_>, Vec<_>) = db::project_items_of(&c, p).map_err(e500)?.into_iter().partition(|(k, _)| k == "link");
+        proj_tools = db::project_tools(&c, p).map_err(e500)?.into_iter().filter(|t| known.contains(t)).collect();
         let names: Vec<String> = links.into_iter().map(|(_, n)| n).collect();
         for l in db::links_named(&c, &names).map_err(e500)? {
             if !dirs.contains(&l.1) && !linked.contains(&l) {
@@ -254,8 +269,13 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
             dirs.push(path.clone());
         }
     }
-    let new_services: Vec<String> =
-        services_mentioned(&names, &available_services(s)).into_iter().filter(|m| !services.contains(m)).collect();
+    let mut new_services: Vec<String> = services_mentioned(&names, &available_services(s));
+    for t in proj_tools {
+        if !new_services.contains(&t) {
+            new_services.push(t);
+        }
+    }
+    new_services.retain(|m| !services.contains(m));
     services.extend(new_services.iter().cloned());
 
     let mut note = String::new();
@@ -323,7 +343,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         &full,
         cli_id.as_deref(),
         &dirs,
-        &cli::Grants { mcp, tools, read: packs::read_dirs(&packs) },
+        &cli::Grants { mcp, tools, read: packs::read_dirs(&packs), ask: Some(ask_config(s, id)) },
         Some(perm),
         model.as_deref(),
     )
@@ -383,6 +403,16 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         emit_session(&s, &id);
     });
     Ok(())
+}
+
+/// The --mcp-config that sends this session's permission prompts to Relie (api/http/approvals.rs).
+fn ask_config(s: &AppState, id: &str) -> String {
+    json!({ "mcpServers": { "relie": {
+        "type": "http",
+        "url": format!("http://127.0.0.1:{}/api/mcp/{id}", s.port),
+        "headers": { "x-relie-token": &*s.token }, // api/http/guard.rs TOKEN_HEADER
+    }}})
+    .to_string()
 }
 
 async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String>, links_env: &str) -> std::result::Result<String, String> {
@@ -461,8 +491,8 @@ pub async fn update_permissions(
     resume_prompt: Option<String>,
 ) -> Result<Value> {
     if let Some(Some(m)) = &permission_mode {
-        if !matches!(m.as_str(), "acceptEdits" | "bypassPermissions") {
-            return Err(Error::Bad("Permission mode must be acceptEdits or bypassPermissions".into()));
+        if !matches!(m.as_str(), "acceptEdits" | "auto" | "bypassPermissions") {
+            return Err(Error::Bad("Permission mode must be acceptEdits, auto or bypassPermissions".into()));
         }
     }
     // Folders become --add-dir: whole, existing folders only. Services: only ones Relie knows (MCP or pack mentions).

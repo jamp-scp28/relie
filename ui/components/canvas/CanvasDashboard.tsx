@@ -11,6 +11,7 @@ import {
   Edge,
   ConnectionLineType,
   ReactFlowProvider,
+  type NodeChange,
   useReactFlow,
   type FitViewOptions,
 } from '@xyflow/react';
@@ -24,7 +25,9 @@ import CategoryNode from './nodes/CategoryNode';
 import { type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
 import Plant from './Plant';
+import NotesButton from './NotesButton';
 import DetailDrawer from '../drawer/DetailDrawer';
+import type { Approval } from '../drawer/AgentQuestion';
 import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
 import ClockBar, { type Clock } from '../bars/ClockBar';
 
@@ -100,6 +103,8 @@ function InnerCanvas() {
   const [sessions, setSessions] = useState<Record<string, Session>>({});
   // Recent progress lines per session (live only; the final answer is saved as a turn).
   const [logs, setLogs] = useState<Record<string, string[]>>({});
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const askedRef = useRef<Set<string>>(new Set());
   const [hubData, setHubData] = useState<Record<string, object>>({});
   // Links and library items filed under projects; each shows in its project's cubicle.
   const [projectItems, setProjectItems] = useState<ProjectItem[]>([]);
@@ -230,6 +235,7 @@ function InnerCanvas() {
       loadSessions().catch(() => {});
       fetch('/api/clock').then((r) => r.json()).then(setClock).catch(() => {});
       loadSettings();
+      fetch('/api/approvals').then((r) => r.json()).then(setApprovals).catch(() => {});
       fetch('/api/study').then((r) => r.json()).then((s: Study) => setStudy(s.active ? s : null)).catch(() => {});
     };
     es.onmessage = (e) => {
@@ -263,6 +269,20 @@ function InnerCanvas() {
         refreshHubs();
       } else if (msg.type === 'tasks') {
         setTasksVersion((v) => v + 1);
+      } else if (msg.type === 'approvals') {
+        const list: Approval[] = msg.approvals;
+        // alert once per new question: the agent is stuck until someone answers
+        for (const a of list) {
+          if (askedRef.current.has(a.id)) continue;
+          askedRef.current.add(a.id);
+          alertUser({
+            tone: 'reminder',
+            title: a.tool === 'AskUserQuestion' ? '❓ An agent is asking you' : `🔐 An agent wants to use ${a.tool}`,
+            body: 'Open the agent to answer.',
+            sessionId: a.session,
+          });
+        }
+        setApprovals(list);
       } else if (msg.type === 'log') {
         setLogs((prev) => ({ ...prev, [msg.session]: [...(prev[msg.session] ?? []).slice(-49), msg.text] }));
       }
@@ -621,6 +641,15 @@ function InnerCanvas() {
     showArchivedOnCanvas,
   ]);
 
+  // The nodes above are rebuilt on every update (logs, status). React Flow keeps a node's handle positions only
+  // while the node carries its `measured` size, so without this the edges vanish until a node happens to resize.
+  const [measured, setMeasured] = useState<Record<string, { width: number; height: number }>>({});
+  const onNodesChange = useCallback((changes: NodeChange[]) => {
+    const sized = changes.flatMap((c) => (c.type === 'dimensions' && c.dimensions ? [{ id: c.id, ...c.dimensions }] : []));
+    if (sized.length) setMeasured((m) => ({ ...m, ...Object.fromEntries(sized.map(({ id, ...d }) => [id, d])) }));
+  }, []);
+  const shownNodes = useMemo(() => nodes.map((n) => (measured[n.id] ? { ...n, measured: measured[n.id] } : n)), [nodes, measured]);
+
   // Refit when nodes appear or collapse/expand, so the layout stays in view.
   const { fitView } = useReactFlow();
   const nodeCount = nodes.length;
@@ -663,8 +692,9 @@ function InnerCanvas() {
       </div>
 
       <ReactFlow
-        nodes={nodes}
+        nodes={shownNodes}
         edges={edges}
+        onNodesChange={onNodesChange}
         onPaneClick={() => setSelectedId(null)}
         nodeTypes={nodeTypes}
         fitView
@@ -700,11 +730,14 @@ function InnerCanvas() {
         <Plant />
       </div>
 
+      <NotesButton drawerOpen={!!selectedNode || isSession} />
+
       <DetailDrawer
         selectedNode={selectedNode}
         sessionId={isSession ? selectedId : null}
         liveSession={isSession && selectedId ? sessions[selectedId] : undefined}
         logs={isSession && selectedId ? logs[selectedId] ?? [] : []}
+        approvals={isSession && selectedId ? approvals.filter((a) => a.session === selectedId) : []}
         actions={actions}
         onOpenSession={setSelectedId}
         onClose={() => setSelectedId(null)}

@@ -11,11 +11,13 @@ import {
   Link2,
   Plus,
   Search,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
   CategoryBadge,
   PROJECT_CATEGORIES,
+  serviceAlias,
   updateProject,
   useProjects,
   type ProjectItem,
@@ -33,7 +35,7 @@ export default function ProjectsPanel({
   version: unknown;
   onCloseDrawer?: () => void;
 }) {
-  const { projects, archived, meta, metaByName, items } = useProjects(version);
+  const { projects, archived, meta, metaByName, items, services } = useProjects(version);
   const [tab, setTab] = useState<Tab>('active');
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
@@ -47,7 +49,7 @@ export default function ProjectsPanel({
   const allProjects = useMemo(() => {
     const map = new Map<
       string,
-      { name: string; category: string; archived: boolean; items: ProjectItem[] }
+      { name: string; category: string; archived: boolean; tools: string[]; items: ProjectItem[] }
     >();
     const ensure = (rawName: string) => {
       const key = rawName.toLowerCase();
@@ -59,6 +61,7 @@ export default function ProjectsPanel({
           name: m?.name ?? rawName,
           category: m?.category ?? '',
           archived: m?.archived ?? false,
+          tools: m?.tools ?? [],
           items: [],
         };
         map.set(key, entry);
@@ -76,6 +79,7 @@ export default function ProjectsPanel({
       if (e) {
         e.category = m.category || '';
         e.archived = !!m.archived;
+        e.tools = m.tools ?? [];
       }
     }
     for (const it of items) {
@@ -129,7 +133,7 @@ export default function ProjectsPanel({
     });
   }, [filtered]);
 
-  const saveProject = (name: string, patch: { category?: string; archived?: boolean }) => {
+  const saveProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) => {
     setError(null);
     updateProject(name, patch).catch((e) => setError(e.message));
   };
@@ -402,6 +406,45 @@ export default function ProjectsPanel({
                               >
                                 {showAllItems ? 'Show less' : `+${p.items.length - 3} more`}
                               </button>
+                            )}
+                          </div>
+                        )}
+
+                        {(p.tools.length > 0 || services.length > 0) && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {p.tools.map((t) => (
+                              <span
+                                key={t}
+                                title={`Tasks in p:${p.name} get @${serviceAlias(t)} without mentioning it`}
+                                className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-line text-muted"
+                              >
+                                <Wrench className="w-2.5 h-2.5 text-apricot shrink-0" />@{serviceAlias(t)}
+                                <button
+                                  type="button"
+                                  onClick={() => saveProject(p.name, { tools: p.tools.filter((x) => x !== t) })}
+                                  title={`Detach @${serviceAlias(t)} from ${p.name}`}
+                                  className="cursor-pointer hover:text-ink"
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              </span>
+                            ))}
+                            {services.some((sv) => !p.tools.includes(sv.server)) && (
+                              <select
+                                value=""
+                                onChange={(e) => e.target.value && saveProject(p.name, { tools: [...p.tools, e.target.value] })}
+                                title={`Attach a tool: every task in p:${p.name} gets it without an @mention`}
+                                className="cursor-pointer text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-line text-muted hover:text-ink"
+                              >
+                                <option value="">+ tool</option>
+                                {services
+                                  .filter((sv) => !p.tools.includes(sv.server))
+                                  .map((sv) => (
+                                    <option key={sv.server} value={sv.server}>
+                                      @{sv.alias}
+                                    </option>
+                                  ))}
+                              </select>
                             )}
                           </div>
                         )}

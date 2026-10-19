@@ -1,6 +1,7 @@
 //! The local HTTP API (127.0.0.1 only): the UI and pack tools talk to Relie through it. Handlers are thin:
 //! read the request, call a use case in app/, turn its answer or Error into a response.
 mod agents;
+mod approvals;
 mod guard;
 mod integrations;
 mod library;
@@ -89,6 +90,9 @@ fn api() -> Router<AppState> {
         .route("/sessions/{id}/permissions", get(agents::get_permissions).post(agents::update_permissions))
         .route("/skills", get(agents::skills))
         .route("/services", get(agents::services))
+        .route("/mcp/{session}", post(approvals::mcp))
+        .route("/approvals", get(approvals::list))
+        .route("/approvals/{id}", post(approvals::answer))
         .route("/projects", get(agents::projects).post(agents::update_project))
         .route("/projects/tag", post(agents::tag_project))
 
@@ -122,6 +126,8 @@ fn api() -> Router<AppState> {
         .route("/shortcuts", get(planning::shortcuts).post(planning::add_shortcut))
         .route("/shortcuts/{id}", delete(planning::delete_shortcut))
         .route("/shortcuts/{id}/open", post(planning::open_shortcut))
+        .route("/notes", get(planning::list_notes).post(planning::create_note))
+        .route("/notes/{id}", axum::routing::patch(planning::edit_note).delete(planning::remove_note))
         .route("/clock", get(planning::clock))
         .route("/clock/{action}", post(planning::clock_action))
         .route("/learn", get(planning::learn))

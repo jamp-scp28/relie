@@ -17,7 +17,7 @@ export type Settings = {
   claudeModel: string;
   agyModel: string;
   agentTimeoutMin: number;
-  permissionMode: 'acceptEdits' | 'bypassPermissions';
+  permissionMode: 'acceptEdits' | 'auto' | 'bypassPermissions';
   voiceLang: string;
 };
 
@@ -173,7 +173,9 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                       <p className="text-[10px] text-muted font-normal">
                         {draft.permissionMode === 'bypassPermissions'
                           ? 'Unrestricted (--dangerously-skip-permissions) · Never stalls on external tool prompts'
-                          : 'Safe (acceptEdits) · Edits in workspace & linked folders; prompts/blocks others'}
+                          : draft.permissionMode === 'auto'
+                            ? "Auto · Claude's classifier approves or refuses each action; works where policy blocks bypass"
+                            : 'Safe (acceptEdits) · Edits in workspace & linked folders; anything else asks you in the agent'}
                       </p>
                     </div>
                     <select
@@ -182,6 +184,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                       className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink shrink-0"
                     >
                       <option value="acceptEdits">Safe (acceptEdits)</option>
+                      <option value="auto">Auto (classifier)</option>
                       <option value="bypassPermissions">Unrestricted (Bypass)</option>
                     </select>
                   </label>

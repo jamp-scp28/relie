@@ -4,12 +4,17 @@ use std::{path::Path, process::Stdio};
 use tokio::process::{Child, Command};
 
 /// What a claude session may use beyond the basics: MCP servers, pack tool commands, folders it may read.
+/// `ask`: an --mcp-config JSON for Relie's permission-prompt server; anything that would prompt goes to the user.
 #[derive(Default)]
 pub struct Grants {
     pub mcp: Vec<String>,
     pub tools: Vec<String>,
     pub read: Vec<String>,
+    pub ask: Option<String>,
 }
+
+/// Relie's permission-prompt tool: MCP server "relie", tool "approve" (api/http/approvals.rs).
+pub const ASK_TOOL: &str = "mcp__relie__approve";
 
 /// The claude binary: CLAUDE_PATH, else the native installer's (~/.local/bin), else npm's (behind the claude.cmd
 /// shim), else whatever `claude.exe` is on PATH.
@@ -56,7 +61,7 @@ pub async fn discover_mcp() -> Vec<String> {
 }
 
 /// (binary, args). `resume` continues an earlier CLI conversation; `dirs` are linked folders the agent may use;
-/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: optional override ("acceptEdits" or "bypassPermissions");
+/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: "acceptEdits" (default), "auto" or "bypassPermissions";
 /// `model`: optional `--model` passed to the CLI.
 pub fn engine_cmd(
     engine: &str,
@@ -84,11 +89,18 @@ pub fn engine_cmd(
             agy_bin()
         }
         "claude" => {
-            let perm = permission_mode.unwrap_or("acceptEdits");
+            // auto: Claude's classifier approves or refuses each action itself (works where an org policy blocks bypass).
+            let perm = match permission_mode {
+                Some(m @ ("auto" | "bypassPermissions")) => m,
+                _ => "acceptEdits",
+            };
+            args.extend(["--verbose".into(), "--permission-mode".into(), perm.into()]);
             if perm == "bypassPermissions" {
-                args.extend(["--verbose".into(), "--permission-mode".into(), "bypassPermissions".into(), "--dangerously-skip-permissions".into()]);
-            } else {
-                args.extend(["--verbose".into(), "--permission-mode".into(), "acceptEdits".into()]);
+                args.push("--dangerously-skip-permissions".into());
+            }
+            // Whatever would still prompt (an org policy can force that) is asked in Relie, not silently refused.
+            if let Some(cfg) = &grants.ask {
+                args.extend(["--mcp-config".into(), cfg.clone(), "--permission-prompt-tool".into(), ASK_TOOL.into()]);
             }
             if let Some(id) = resume {
                 args.extend(["--resume".into(), id.into()]);
@@ -136,7 +148,12 @@ mod tests {
         let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none, None, Some("gemini-4-argon-high")).unwrap();
         assert!(a.windows(2).any(|w| w == ["--conversation", "c1"]));
         assert!(a.windows(2).any(|w| w == ["--model", "gemini-4-argon-high"]));
-        let grants = Grants { mcp: vec!["jira".into()], tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()], read: vec!["C:/r/packs".into()] };
+        let grants = Grants {
+            mcp: vec!["jira".into()],
+            tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()],
+            read: vec!["C:/r/packs".into()],
+            ask: Some("{}".into()),
+        };
         let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants, None, Some("opus")).unwrap();
         assert!(c.contains(&"mcp__jira".to_string()));
         assert!(c.contains(&"PowerShell(python -I C:/r/packs/documents/tools/pdf_unlock.py:*)".to_string()));
@@ -148,6 +165,12 @@ mod tests {
         assert!(add < tools && c[add + 1] == "C:/repo");
         assert!(c.windows(2).any(|w| w == ["--resume", "s1"]));
         assert!(c.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(c.windows(4).any(|w| w == ["--mcp-config", "{}", "--permission-prompt-tool", ASK_TOOL]));
+        assert!(c.iter().position(|x| x == "--mcp-config").unwrap() < tools);
+        let (_, auto) = engine_cmd("claude", "hi", None, &[], &none, Some("auto"), None).unwrap();
+        assert!(auto.windows(2).any(|w| w == ["--permission-mode", "auto"]) && !auto.contains(&"--mcp-config".to_string()));
+        let (_, odd) = engine_cmd("claude", "hi", None, &[], &none, Some("plan"), None).unwrap();
+        assert!(odd.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
 
         // bypassPermissions passes --dangerously-skip-permissions
         let (_, bypass) = engine_cmd("claude", "hi", None, &[], &none, Some("bypassPermissions"), None).unwrap();

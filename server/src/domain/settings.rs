@@ -103,8 +103,8 @@ impl Settings {
         if !valid_model(&self.agy_model) {
             return Err("Invalid agy model name".into());
         }
-        if !matches!(self.permission_mode.as_str(), "acceptEdits" | "bypassPermissions") {
-            return Err("Permission mode must be acceptEdits or bypassPermissions".into());
+        if !matches!(self.permission_mode.as_str(), "acceptEdits" | "auto" | "bypassPermissions") {
+            return Err("Permission mode must be acceptEdits, auto or bypassPermissions".into());
         }
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());

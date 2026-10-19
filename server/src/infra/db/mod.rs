@@ -5,6 +5,7 @@ mod clock;
 mod documents;
 mod links;
 mod sessions;
+mod notes;
 mod shortcuts;
 mod tasks;
 
@@ -13,6 +14,7 @@ pub use clock::*;
 pub use documents::*;
 pub use links::*;
 pub use sessions::*;
+pub use notes::*;
 pub use shortcuts::*;
 pub use tasks::*;
 
@@ -47,6 +49,9 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          CREATE TABLE IF NOT EXISTS shortcuts (
            id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
            created_at TEXT NOT NULL);
+         -- Notes: the floating notepad. Plain text; the first line reads as its title.
+         CREATE TABLE IF NOT EXISTS notes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
          -- Outside folders (repos...) agents can be given access to by mentioning @name.
          CREATE TABLE IF NOT EXISTS links (name TEXT PRIMARY KEY, path TEXT NOT NULL, created_at TEXT NOT NULL);
          -- What's filed under a project besides its agents: kind 'link' (ref = link name) or 'library' (ref = a
@@ -84,7 +89,8 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires
 
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
-    add_column(&c, "tasks", "source", "TEXT")?; // where an imported task came from (e.g. a course activity URL); re-imports update it
+    add_column(&c, "tasks", "source", "TEXT")?;
+    add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / pack mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
     Ok(c)
 }
 
@@ -159,6 +165,14 @@ mod tests {
         set_project_meta(&c, "redhuellas", None, Some(false), "later").unwrap();
         let pmeta2 = list_project_meta(&c).unwrap();
         assert_eq!((pmeta2[0]["category"].as_str(), pmeta2[0]["archived"].as_bool()), (Some("Software Development"), Some(false)));
+        // tools: many projects may carry the same one; meta updates leave them alone
+        set_project_tools(&c, "Redhuellas", &["jira".into()], "now").unwrap();
+        set_project_tools(&c, "Taxes", &["jira".into(), "drive".into()], "now").unwrap();
+        set_project_meta(&c, "redhuellas", Some("Software Development"), None, "later").unwrap();
+        assert_eq!(project_tools(&c, "redhuellas").unwrap(), vec!["jira".to_string()]);
+        assert_eq!(project_tools(&c, "Taxes").unwrap(), vec!["jira".to_string(), "drive".into()]);
+        assert_eq!(list_project_meta(&c).unwrap()[0]["tools"], json!(["jira"]));
+        assert!(project_tools(&c, "nope").unwrap().is_empty());
 
         // session permissions and mode
         set_dirs(&c, "s1", &["C:/outside".into()]).unwrap();
@@ -187,6 +201,14 @@ mod tests {
         let sc = add_shortcut(&c, "Airbnb", "url", "https://www.airbnb.com/s/{city}/homes", "now").unwrap();
         assert_eq!(get_shortcut(&c, sc).unwrap().unwrap().0, "url");
         assert_eq!(list_shortcuts(&c).unwrap().len(), 1);
+
+        // notes: newest edit first
+        let n1 = add_note(&c, "wifi: hunter2", "2026-01-01").unwrap();
+        let n2 = add_note(&c, "call the bank", "2026-01-02").unwrap();
+        assert!(update_note(&c, n1, "wifi: hunter3", "2026-01-03").unwrap());
+        let notes = list_notes(&c).unwrap();
+        assert_eq!((notes[0]["id"].as_i64(), notes[0]["text"].as_str()), (Some(n1), Some("wifi: hunter3")));
+        assert!(delete_note(&c, n2).unwrap() && !delete_note(&c, n2).unwrap() && !update_note(&c, n2, "x", "now").unwrap());
         assert!(delete_shortcut(&c, sc).unwrap() && get_shortcut(&c, sc).unwrap().is_none());
 
         let t = add_task(&c, "Entregar Fase 3", Some("2026-10-18"), None, 1, "now").unwrap();

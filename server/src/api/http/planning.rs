@@ -1,6 +1,6 @@
 //! Planning: Priorities, the Launchpad, the work clock and study cards.
 use super::{done, Answer};
-use crate::app::{clock, launchpad, study, tasks, AppState};
+use crate::app::{clock, launchpad, notes, study, tasks, AppState};
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -55,6 +55,27 @@ pub struct OpenReq {
 
 pub async fn open_shortcut(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<OpenReq>) -> Answer {
     launchpad::open(&s, id, &r.values).map(Json)
+}
+
+pub async fn list_notes(State(s): State<AppState>) -> Answer {
+    notes::list(&s).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct NoteReq {
+    text: String,
+}
+
+pub async fn create_note(State(s): State<AppState>, Json(r): Json<NoteReq>) -> Answer {
+    notes::add(&s, &r.text).map(Json)
+}
+
+pub async fn edit_note(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<NoteReq>) -> Answer {
+    notes::update(&s, id, &r.text).map(Json)
+}
+
+pub async fn remove_note(State(s): State<AppState>, Path(id): Path<i64>) -> StatusCode {
+    done(notes::delete(&s, id))
 }
 
 pub async fn clock(State(s): State<AppState>) -> Answer {

@@ -21,22 +21,36 @@ import {
 import { renderMarkdown } from '@/lib/markdown';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi } from '../shared';
+import AgentQuestion, { type Approval } from '../AgentQuestion';
 
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
 
+type Mode = 'acceptEdits' | 'auto' | 'bypassPermissions';
 type PermissionsData = {
   sessionId: string;
   engine: string;
   dirs: string[];
   mcp: string[];
-  permissionMode: 'acceptEdits' | 'bypassPermissions' | null;
-  defaultPermissionMode: 'acceptEdits' | 'bypassPermissions';
+  permissionMode: Mode | null;
+  defaultPermissionMode: Mode;
   availableLinks: { name: string; path: string }[];
   availableServices: { server: string; alias: string }[];
 };
 
 // One agent's conversation: its turns, live progress while working, permissions manager, and a box for more orders.
-export default function SessionPanel({ id, live, logs, actions }: { id: string; live?: Session; logs: string[]; actions: SessionActions }) {
+export default function SessionPanel({
+  id,
+  live,
+  logs,
+  approvals,
+  actions,
+}: {
+  id: string;
+  live?: Session;
+  logs: string[];
+  approvals: Approval[];
+  actions: SessionActions;
+}) {
   // Refetch whenever the live session changes (new turn / status); History items load once.
   const { session, turns } = useApi<{ session?: Session; turns: Turn[] }>(`/api/sessions/${id}`, live?.updatedAt, { turns: [] });
   const s = live ?? session;
@@ -77,7 +91,7 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
   const [savingPerms, setSavingPerms] = useState(false);
   const [draftDirs, setDraftDirs] = useState<string[]>([]);
   const [draftMcp, setDraftMcp] = useState<string[]>([]);
-  const [draftMode, setDraftMode] = useState<'acceptEdits' | 'bypassPermissions' | null>(null);
+  const [draftMode, setDraftMode] = useState<Mode | null>(null);
   const [customPath, setCustomPath] = useState('');
   const [selectedLink, setSelectedLink] = useState('');
   const [selectedService, setSelectedService] = useState('');
@@ -527,6 +541,28 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
 
                     <label
                       className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                        effectiveMode === 'auto'
+                          ? 'border-azure bg-azure-soft text-azure'
+                          : 'border-line bg-paper text-muted hover:border-azure-line'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 font-semibold text-ink">
+                        <input
+                          type="radio"
+                          name="permMode"
+                          checked={effectiveMode === 'auto'}
+                          onChange={() => setDraftMode('auto')}
+                          className="text-azure"
+                        />
+                        <span>Auto</span>
+                      </div>
+                      <span className="text-[10px] text-muted leading-tight">
+                        Claude&apos;s classifier approves or refuses each action. Works where policy blocks bypass.
+                      </span>
+                    </label>
+
+                    <label
+                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
                         effectiveMode === 'bypassPermissions'
                           ? 'border-amber-400 bg-amber-50 text-amber-900'
                           : 'border-line bg-paper text-muted hover:border-amber-300'
@@ -635,6 +671,9 @@ export default function SessionPanel({ id, live, logs, actions }: { id: string; 
             <Loader2 className="w-3 h-3 mt-1 animate-spin text-apricot" />
           </div>
         )}
+        {approvals.map((a) => (
+          <AgentQuestion key={a.id} a={a} />
+        ))}
         <div ref={bottom} />
       </div>
 

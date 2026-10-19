@@ -54,6 +54,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
         port,
         token: token.clone().into(),
         settings: Arc::new(std::sync::RwLock::new(settings)),
+        approvals: Default::default(),
     };
     app::sessions::watch_mcp(state.clone());
     app::tasks::start_reminder_clock(state.clone());

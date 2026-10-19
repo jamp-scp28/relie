@@ -1,10 +1,12 @@
 //! Use cases: what Relie does. Calls domain rules and infra adapters; knows nothing about HTTP or Telegram.
+pub mod approvals;
 pub mod clock;
 pub mod connections;
 pub mod files;
 pub mod launchpad;
 pub mod library;
 pub mod links;
+pub mod notes;
 pub mod packs;
 pub mod settings;
 pub mod sessions;
@@ -36,6 +38,8 @@ pub struct AppState {
     pub token: Arc<str>,
     /// workspace/settings.json, kept in memory (app::settings saves changes).
     pub settings: Arc<RwLock<crate::domain::settings::Settings>>,
+    /// Agents' open questions (permission prompts, AskUserQuestion), waiting for the user (app::approvals).
+    pub approvals: Arc<Mutex<HashMap<String, approvals::Pending>>>,
 }
 
 /// Broadcasts an event to the UI. No listeners is fine.

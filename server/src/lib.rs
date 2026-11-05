@@ -20,6 +20,10 @@ use std::{
 
 /// Opens the workspace, binds the port and starts the background jobs. Returns the port it listens on, the launch
 /// token and the server future (await or spawn it). RELIE_PORT must be free if set; otherwise 7777, else any free port.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    infra::os::open_url(url)
+}
+
 pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     // RELIE_WORKSPACE, else the folder chosen in Settings, else ../workspace (running from source)
     let ws = std::env::var("RELIE_WORKSPACE").map(PathBuf::from).ok().or_else(infra::settings::chosen_workspace).unwrap_or_else(|| PathBuf::from("../workspace"));
@@ -55,10 +59,12 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
         token: token.clone().into(),
         settings: Arc::new(std::sync::RwLock::new(settings)),
         approvals: Default::default(),
+        queues: Default::default(),
     };
     app::sessions::watch_mcp(state.clone());
     app::tasks::start_reminder_clock(state.clone());
     app::clock::start_clock(state.clone());
+    app::jobs::start_jobs(state.clone());
     api::telegram::start(state.clone());
 
     let packs: Vec<String> = infra::packs::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();

@@ -64,13 +64,35 @@ pub async fn tag_project(State(s): State<AppState>, Json(r): Json<TagReq>) -> An
 }
 
 #[derive(Deserialize)]
-pub struct Order {
-    pub prompt: String,
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContextReq {
+    pub toggle_index: Option<usize>,
+    pub add_step: Option<String>,
+    pub raw: Option<String>,
 }
 
-/// More orders for an existing session (also reopens a closed one).
+pub async fn update_project_context(State(s): State<AppState>, Path(name): Path<String>, Json(r): Json<ProjectContextReq>) -> Answer {
+    sessions::update_project_context(&s, &name, r.toggle_index, r.add_step.as_deref(), r.raw.as_deref()).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct Order {
+    pub prompt: String,
+    pub redirect: Option<bool>,
+    pub queue: Option<bool>,
+}
+
+/// More orders for an existing session (also reopens a closed one, redirects a running one, or queues).
 pub async fn send(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<Order>) -> Answer {
-    sessions::send(&s, &id, r.prompt).await.map(Json)
+    sessions::send(&s, &id, r.prompt, r.redirect, r.queue).await.map(Json)
+}
+
+pub async fn get_queue(State(s): State<AppState>, Path(id): Path<String>) -> Answer {
+    Ok(Json(json!({ "session": id, "queue": sessions::get_queue(&s, &id) })))
+}
+
+pub async fn remove_queue_item(State(s): State<AppState>, Path((id, idx)): Path<(String, usize)>) -> Answer {
+    Ok(Json(json!({ "session": id, "queue": sessions::remove_from_queue(&s, &id, idx) })))
 }
 
 /// Cancel the current turn; the session stays open for more orders.

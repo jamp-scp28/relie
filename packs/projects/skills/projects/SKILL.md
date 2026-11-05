@@ -1,5 +1,4 @@
 # Skill: Projects
-**Mention:** @projects
 **Description:** Files linked folders, library files/folders and agent sessions under a project (its cubicle in the Office), when the user asks.
 
 A project groups everything about one piece of work: its agents (sessions), linked folders (`@name`) and library

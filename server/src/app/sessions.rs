@@ -66,35 +66,122 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
 /// `items`, every link / library item filed under a project. Names: only ones a p: tag can carry (no spaces),
 /// case-insensitively unique.
 pub fn projects(s: &AppState) -> Result<Value> {
-    let (mut names, items, meta_rows) = {
+    let (mut names, items, meta_rows, mut db_activity) = {
         let c = s.db.lock().unwrap();
         let v = db::list_projects(&c).map_err(e500)?;
         let items = db::list_project_items(&c).map_err(e500)?;
         let meta = db::list_project_meta(&c).map_err(e500)?;
-        (v, items, meta)
+        let act = db::project_activity(&c).unwrap_or_default();
+        (v, items, meta, act)
     };
     if let Ok(dir) = std::fs::read_dir(s.ws.join("library")) {
         names.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "Learn"));
+    }
+    if let Ok(dir) = std::fs::read_dir(s.ws.join("next")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
+                    names.push(stem);
+                }
+            }
+        }
     }
     names.retain(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
     names.sort_by_key(|a| a.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
+    let file_mtime_iso = |p: &std::path::Path| -> Option<String> {
+        let mtime = std::fs::metadata(p).ok()?.modified().ok()?;
+        Some(chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339())
+    };
+
     let find_meta = |name: &str| meta_rows.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
     let mut active = Vec::new();
     let mut archived = Vec::new();
+    let mut contexts = serde_json::Map::new();
+    let mut activity = serde_json::Map::new();
     for n in &names {
         if find_meta(n).and_then(|m| m["archived"].as_bool()).unwrap_or(false) {
             archived.push(n.clone());
         } else {
             active.push(n.clone());
         }
+        let mut latest = db_activity.remove(&n.to_lowercase()).unwrap_or_default();
+        if let Some(ts) = file_mtime_iso(&s.ws.join("library").join(n).join("log.md")) {
+            if ts > latest {
+                latest = ts;
+            }
+        }
+        if let Some(ts) = file_mtime_iso(&s.ws.join("library").join(n).join("README.md")) {
+            if ts > latest {
+                latest = ts;
+            }
+        }
+        if let Some(path) = handoff_path(&s.ws, n) {
+            if let Some(ts) = file_mtime_iso(&path) {
+                if ts > latest {
+                    latest = ts;
+                }
+            }
+            if let Ok(md) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::to_value(crate::domain::agents::parse_handoff(&md)) {
+                    contexts.insert(n.clone(), val);
+                }
+            }
+        }
+        if !latest.is_empty() {
+            activity.insert(n.clone(), Value::String(latest));
+        }
     }
     let services: Vec<_> = available_services(s)
         .into_iter()
         .map(|srv| json!({ "server": srv, "alias": crate::domain::agents::service_alias(&srv) }))
         .collect();
-    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items, "services": services }))
+    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items, "services": services, "contexts": contexts, "activity": activity }))
+}
+
+fn handoff_path(ws: &std::path::Path, project_name: &str) -> Option<std::path::PathBuf> {
+    let next_dir = ws.join("next");
+    if let Ok(dir) = std::fs::read_dir(&next_dir) {
+        for entry in dir.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|ext| ext == "md") {
+                if p.file_stem().is_some_and(|st| st.to_string_lossy().eq_ignore_ascii_case(project_name)) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let fallback = next_dir.join(format!("{project_name}.md"));
+    if fallback.is_file() { Some(fallback) } else { None }
+}
+
+/// Updates a project's Living Context in `workspace/next/<Project>.md` (toggle a step, add a step, or save raw markdown).
+pub fn update_project_context(s: &AppState, name: &str, toggle_index: Option<usize>, add_step: Option<&str>, raw: Option<&str>) -> Result<Value> {
+    let name = name.trim().trim_start_matches("p:");
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err(Error::Bad("Project: letters, digits, - or _".into()));
+    }
+    let next_dir = s.ws.join("next");
+    std::fs::create_dir_all(&next_dir).map_err(e500)?;
+    let path = handoff_path(&s.ws, name).unwrap_or_else(|| next_dir.join(format!("{name}.md")));
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+
+    let updated = if let Some(raw_md) = raw {
+        raw_md.to_string()
+    } else if let Some(idx) = toggle_index {
+        crate::domain::agents::toggle_handoff_step(&current, idx)
+    } else if let Some(step) = add_step {
+        crate::domain::agents::add_handoff_step(&current, step)
+    } else {
+        current
+    };
+
+    std::fs::write(&path, &updated).map_err(e500)?;
+    emit(s, json!({ "type": "projects" }));
+    let ctx = crate::domain::agents::parse_handoff(&updated);
+    Ok(json!({ "name": name, "context": ctx }))
 }
 
 /// Creates or updates a project's metadata (category, archived state, tools its tasks get).
@@ -114,19 +201,28 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
     }
     let cat = category.map(str::trim);
     let now = chrono::Utc::now().to_rfc3339();
+    let was_archived = archived.is_some();
     {
         let c = s.db.lock().unwrap();
         db::set_project_meta(&c, name, cat, archived, &now).map_err(e500)?;
         if let Some(t) = &tools {
             db::set_project_tools(&c, name, t, &now).map_err(e500)?;
         }
+        if let Some(arch) = archived {
+            db::set_project_tasks_archived(&c, name, arch).map_err(e500)?;
+        }
     }
     emit(s, json!({ "type": "projects" }));
+    if was_archived {
+        emit(s, json!({ "type": "tasks" }));
+        emit(s, json!({ "type": "approvals", "approvals": crate::app::approvals::list(s) }));
+    }
     projects(s)
 }
 
-/// Files a linked folder (kind "link", ref = its name), a library file/folder (kind "library", ref = its path) or
-/// a session (kind "session", ref = its id) under `project`; an empty project takes it out.
+/// Files a linked folder (kind "link", ref = its name), a library file/folder (kind "library", ref = its path),
+/// another project as reference (kind "project", ref = target project name), or a session (kind "session", ref = its id)
+/// under `project`; an empty project takes it out.
 pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
     let project = project.trim().trim_start_matches("p:");
     if !project.is_empty() && !project.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
@@ -146,8 +242,23 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
     match kind {
         "link" if db::get_link(&c, rf).map_err(e500)?.is_some() => {}
         "library" if crate::domain::paths::inside(&s.ws.join("library"), rf).map_err(Error::Bad)?.exists() => {}
+        "project" => {
+            let all = db::list_projects(&c).map_err(e500)?;
+            let meta = db::list_project_meta(&c).map_err(e500)?;
+            let exists = all.iter().any(|p| p.eq_ignore_ascii_case(rf))
+                || meta.iter().any(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(rf)))
+                || s.ws.join("next").join(format!("{rf}.md")).exists();
+            if !exists {
+                return Err(Error::NotFound(format!("No project \"{rf}\"")));
+            }
+            if let Some(p) = project_opt {
+                if p.eq_ignore_ascii_case(rf) {
+                    return Err(Error::Bad("Cannot link a project to itself".into()));
+                }
+            }
+        }
         "link" | "library" => return Err(Error::NotFound(format!("No {kind} \"{rf}\""))),
-        _ => return Err(Error::Bad("kind must be link, library or session".into())),
+        _ => return Err(Error::Bad("kind must be link, library, project or session".into())),
     }
     db::tag_project_item(&c, kind, rf, project_opt).map_err(e500)?;
     drop(c);
@@ -177,44 +288,102 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
         if let Some(ref p) = project {
             if !p.eq_ignore_ascii_case("general") {
-                let _ = db::set_project_meta(&c, p, None, Some(false), &now.to_rfc3339());
+                let exists: bool = c.query_row("SELECT 1 FROM projects WHERE name = ?1 COLLATE NOCASE", [p], |_| Ok(true)).unwrap_or(false);
+                if !exists {
+                    let _ = db::set_project_meta(&c, p, None, Some(false), &now.to_rfc3339());
+                }
             }
         }
     }
     if project.is_some() {
         emit(s, json!({ "type": "projects" }));
     }
-    start_turn(s, &id, run_prompt).await?;
+    start_turn(s.clone(), id.clone(), run_prompt).await?;
     get(s, &id)
 }
 
 
 /// More orders for an existing session (also reopens a closed one).
-pub async fn send(s: &AppState, id: &str, prompt: String) -> Result<Value> {
+/// If `queue` is true, queues the message to run when the current turn finishes.
+/// If the agent is currently working and not queued, it stops the current turn and immediately
+/// resumes the session with this new prompt (midway redirection like Claude Code).
+pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>, queue: Option<bool>) -> Result<Value> {
+    let _ = redirect;
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
-    start_turn(s, id, prompt).await?;
+    if queue.unwrap_or(false) {
+        let mut q = s.queues.lock().unwrap();
+        q.entry(id.to_string()).or_default().push_back(prompt.clone());
+        let list: Vec<String> = q.get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default();
+        drop(q);
+        emit(s, json!({ "type": "queue", "session": id, "queue": list }));
+        return Ok(json!({ "ok": true, "queued": true, "prompt": prompt, "queue": list }));
+    }
+
+    let is_running = s.procs.lock().unwrap().contains_key(id);
+    if is_running {
+        // Midway redirection!
+        println!("[relie] midway redirection for session {id}...");
+        signal_stop(s, id, crate::app::StopReason::Redirect);
+        let mut waited_ms = 0;
+        while s.procs.lock().unwrap().contains_key(id) && waited_ms < 3000 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited_ms += 50;
+        }
+        if s.procs.lock().unwrap().contains_key(id) {
+            return Err(Error::Conflict("Agent process is still winding down; please retry in a second".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    start_turn(s.clone(), id.to_string(), prompt).await?;
     get(s, id)
 }
 
 /// Cancel the current turn; the session stays open for more orders.
 pub fn stop(s: &AppState, id: &str) {
-    signal_stop(s, id);
+    signal_stop(s, id, crate::app::StopReason::UserStop);
+    let mut q = s.queues.lock().unwrap();
+    if let Some(list) = q.get_mut(id) {
+        list.clear();
+        emit(s, json!({ "type": "queue", "session": id, "queue": Vec::<String>::new() }));
+    }
 }
 
 /// Terminate: cancel any running turn and archive the session (moves to History).
 pub fn close(s: &AppState, id: &str) {
-    signal_stop(s, id);
+    signal_stop(s, id, crate::app::StopReason::UserStop);
+    let mut q = s.queues.lock().unwrap();
+    if let Some(list) = q.get_mut(id) {
+        list.clear();
+    }
     let _ = db::set_status(&s.db.lock().unwrap(), id, "closed", &chrono::Utc::now().to_rfc3339());
     emit_session(s, id);
 }
 
-fn signal_stop(s: &AppState, id: &str) {
+fn signal_stop(s: &AppState, id: &str, reason: crate::app::StopReason) {
     // The entry stays until the turn's task finishes, so no new turn can start mid-teardown.
     if let Some(tx) = s.procs.lock().unwrap().get_mut(id).and_then(Option::take) {
-        let _ = tx.send(());
+        let _ = tx.send(reason);
     }
+}
+
+pub fn get_queue(s: &AppState, id: &str) -> Vec<String> {
+    s.queues.lock().unwrap().get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default()
+}
+
+pub fn remove_from_queue(s: &AppState, id: &str, index: usize) -> Vec<String> {
+    let mut q = s.queues.lock().unwrap();
+    if let Some(list) = q.get_mut(id) {
+        if index < list.len() {
+            list.remove(index);
+        }
+    }
+    let remaining: Vec<String> = q.get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default();
+    drop(q);
+    emit(s, json!({ "type": "queue", "session": id, "queue": remaining }));
+    remaining
 }
 
 // ---------- running a turn ----------
@@ -238,32 +407,111 @@ async fn refresh_mcp_for(s: &AppState, names: &[String]) {
     }
 }
 
-async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
+async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
+    let s = &s;
+    let id = id.as_str();
     let names = mentions(&prompt);
     refresh_mcp_for(s, &names).await;
-    let (meta, mut linked) = {
+    let (all_links, meta, mut linked) = {
         let c = s.db.lock().unwrap();
+        let all = db::list_links(&c).unwrap_or_default();
         let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
-        (meta, db::links_named(&c, &names).map_err(e500)?)
+        let lk = db::links_named(&c, &names).map_err(e500)?;
+        (all, meta, lk)
     };
+    // Also detect any known linked folder referenced in the prompt in plain text (without needing @)
+    let prompt_lower = prompt.to_ascii_lowercase();
+    for l in all_links {
+        if let (Some(name), Some(path)) = (l["name"].as_str(), l["path"].as_str()) {
+            let n_lower = name.to_ascii_lowercase();
+            let is_mentioned = prompt_lower
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .any(|word| word == n_lower);
+            if is_mentioned && !linked.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                linked.push((name.to_string(), path.to_string()));
+            }
+        }
+    }
     let db::SessionMeta { engine, cli_id, project, mut dirs, mcp: mut services, permission_mode } = meta;
     // A project's linked folders and tools come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
     let mut proj_files = Vec::new();
     let mut proj_tools = Vec::new();
+    let mut ref_projects: Vec<(String, bool, Option<String>)> = Vec::new();
     if let Some(ref p) = project {
         let known = available_services(s);
         let c = s.db.lock().unwrap();
-        let (links, files): (Vec<_>, Vec<_>) = db::project_items_of(&c, p).map_err(e500)?.into_iter().partition(|(k, _)| k == "link");
+        let items = db::project_items_of(&c, p).map_err(e500)?;
+        let links: Vec<_> = items.iter().filter(|(k, _)| k == "link").map(|(_, r)| r.clone()).collect();
+        let files: Vec<_> = items.iter().filter(|(k, _)| k == "library").map(|(_, r)| r.clone()).collect();
+        let linked_projs: Vec<_> = items.iter().filter(|(k, _)| k == "project").map(|(_, r)| r.clone()).collect();
+
         proj_tools = db::project_tools(&c, p).map_err(e500)?.into_iter().filter(|t| known.contains(t)).collect();
-        let names: Vec<String> = links.into_iter().map(|(_, n)| n).collect();
+        let mut names: Vec<String> = links;
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(p)) {
+            names.push(p.clone());
+        }
         for l in db::links_named(&c, &names).map_err(e500)? {
             if !dirs.contains(&l.1) && !linked.contains(&l) {
                 linked.push(l);
             }
         }
-        proj_files = files.into_iter().map(|(_, f)| format!("library/{f}")).collect();
+        proj_files = files.into_iter().map(|f| format!("library/{f}")).collect();
+
+        let meta_list = db::list_project_meta(&c).unwrap_or_default();
+        for ref_p in linked_projs {
+            let is_arch = meta_list.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&ref_p)))
+                .and_then(|m| m["archived"].as_bool()).unwrap_or(false);
+
+            // Also grant access to linked repositories of the referenced project
+            let ref_items = db::project_items_of(&c, &ref_p).unwrap_or_default();
+            let mut ref_links: Vec<String> = ref_items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r).collect();
+            if !ref_links.iter().any(|n| n.eq_ignore_ascii_case(&ref_p)) {
+                ref_links.push(ref_p.clone());
+            }
+            for l in db::links_named(&c, &ref_links).unwrap_or_default() {
+                if !dirs.contains(&l.1) && !linked.contains(&l) {
+                    linked.push(l);
+                }
+            }
+
+            let handoff_text = handoff_path(&s.ws, &ref_p)
+                .and_then(|hp| std::fs::read_to_string(hp).ok())
+                .map(|t| t.chars().take(2000).collect::<String>());
+
+            ref_projects.push((ref_p, is_arch, handoff_text));
+        }
     }
-    // @mentioned folders and services join this session for good (follow-ups keep access); nothing else is allowed.
+
+    // Check if the prompt references additional projects via ref:ProjectName
+    for word in prompt.split_whitespace() {
+        if let Some(clean_word) = word.strip_prefix("ref:") {
+            let ref_clean = clean_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            if !ref_clean.is_empty() && !ref_projects.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(ref_clean)) {
+                let c = s.db.lock().unwrap();
+                let meta_list = db::list_project_meta(&c).unwrap_or_default();
+                let is_arch = meta_list.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(ref_clean)))
+                    .and_then(|m| m["archived"].as_bool()).unwrap_or(false);
+
+                let ref_items = db::project_items_of(&c, ref_clean).unwrap_or_default();
+                let mut ref_links: Vec<String> = ref_items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r).collect();
+                if !ref_links.iter().any(|n| n.eq_ignore_ascii_case(ref_clean)) {
+                    ref_links.push(ref_clean.to_string());
+                }
+                for l in db::links_named(&c, &ref_links).unwrap_or_default() {
+                    if !dirs.contains(&l.1) && !linked.contains(&l) {
+                        linked.push(l);
+                    }
+                }
+
+                let handoff_text = handoff_path(&s.ws, ref_clean)
+                    .and_then(|hp| std::fs::read_to_string(hp).ok())
+                    .map(|t| t.chars().take(2000).collect::<String>());
+
+                ref_projects.push((ref_clean.to_string(), is_arch, handoff_text));
+            }
+        }
+    }
+    // Linked folders and services join this session for good (follow-ups keep access).
     for (_, path) in &linked {
         if !dirs.contains(path) {
             dirs.push(path.clone());
@@ -280,8 +528,11 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
 
     let mut note = String::new();
     if !linked.is_empty() {
-        let list: Vec<String> = linked.iter().map(|(n, p)| format!("- @{n}: {p}")).collect();
-        note += &format!("\n\nLinked folders for this task (you may read and edit them):\n{}", list.join("\n"));
+        let list: Vec<String> = linked.iter().map(|(n, p)| format!("- \"{n}\" (path: {p})")).collect();
+        note += &format!(
+            "\n\nApproved project folders & repositories (granted via --add-dir; you have full read/write access; do NOT ask the user to @mention them):\n{}",
+            list.join("\n")
+        );
     }
     if !new_services.is_empty() {
         let list: Vec<String> = new_services.iter().map(|m| format!("@{}", service_alias(m))).collect();
@@ -296,6 +547,19 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
             // ponytail: the first 50; a project with more should get a library folder + wiki instead
             let more = if proj_files.len() > 50 { format!(" (and {} more)", proj_files.len() - 50) } else { String::new() };
             note += &format!(" Files and folders filed under it: {}{more}.", proj_files[..proj_files.len().min(50)].join(", "));
+        }
+    }
+    if !ref_projects.is_empty() {
+        note += "\n\nReferenced / linked projects attached to this task:";
+        for (ref_name, is_arch, handoff_text) in &ref_projects {
+            let arch_badge = if *is_arch { " [ARCHIVED REFERENCE]" } else { "" };
+            note += &format!("\n- \"{ref_name}\"{arch_badge}:");
+            if s.ws.join("library").join(ref_name).is_dir() {
+                note += &format!(" documentation at library/{ref_name}/;");
+            }
+            if let Some(handoff) = handoff_text {
+                note += &format!("\n  Snapshot from next/{ref_name}.md:\n```markdown\n{handoff}\n```");
+            }
         }
     }
 
@@ -322,29 +586,40 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         return Err(Error::Bad("Only a claude agent with a conversation can be compacted".into()));
     }
 
+    // Offload large pasted prompts (> 6,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` so Windows
+    // CreateProcessW never hits its 32,767-char command-line limit and the CLI context window stays lean.
+    let (cli_user_prompt, saved_context_path) = if compact {
+        (prompt.trim().to_string(), None)
+    } else {
+        prepare_prompt_payload(&s.ws, id, &prompt)
+    };
+
     // First turn gets the workspace briefing; follow-ups resume the CLI conversation, which already has it.
     let packs = crate::infra::packs::scan(&s.ws);
+    let briefing_str = packs::briefing(&packs, &services);
     let full = if compact {
-        prompt.trim().to_string()
+        cli_user_prompt.clone()
     } else if cli_id.is_some() {
-        format!("{prompt}{note}")
+        format!("{cli_user_prompt}{note}")
     } else {
-        prompt_for(&s.ws, &packs::briefing(&packs, &services), &format!("{prompt}{note}"))
+        prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"))
     };
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = packs::allowed_tools(&packs, &services);
+    let read_dirs = packs::read_dirs(&packs);
+    let ask_cfg = ask_config(s, id);
     let (default_perm, model) = {
         let st = s.settings.read().unwrap();
         (st.permission_mode.clone(), st.model_for(&engine).map(String::from))
     };
-    let perm = permission_mode.as_deref().unwrap_or(&default_perm);
+    let perm = permission_mode.as_deref().unwrap_or(&default_perm).to_string();
     let (bin, args) = cli::engine_cmd(
         &engine,
         &full,
         cli_id.as_deref(),
         &dirs,
-        &cli::Grants { mcp, tools, read: packs::read_dirs(&packs), ask: Some(ask_config(s, id)) },
-        Some(perm),
+        &cli::Grants { mcp: mcp.clone(), tools: tools.clone(), read: read_dirs.clone(), ask: Some(ask_cfg.clone()) },
+        Some(&perm),
         model.as_deref(),
     )
     .ok_or_else(|| Error::Bad("Unknown engine".into()))?;
@@ -366,8 +641,18 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         db::set_status(&c, id, "running", &now).map_err(e500)?;
     }
     emit_session(s, id);
+    if let Some(ref rel_file) = saved_context_path {
+        emit(
+            s,
+            json!({
+                "type": "log",
+                "session": id,
+                "text": format!("📎 Saved large pasted context ({} chars) to {rel_file}", prompt.chars().count())
+            }),
+        );
+    }
     let tag = model.as_deref().map(|m| format!("{engine}/{m}")).unwrap_or_else(|| engine.clone());
-    println!("[relie] {id} ({tag}) ← {prompt:?}");
+    println!("[relie] {id} ({tag}) ← {} chars", prompt.len());
 
     // the git tool only works in the folders this agent was given: hand it exactly those.
     let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;
@@ -377,8 +662,55 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         let idle = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
         // Dropping the drive future (idle/stop) drops the child, and kill_on_drop ends the CLI.
         let outcome = tokio::select! {
-            r = drive(&s, &id, &engine, &bin, args, &links_env, idle) => r,
-            _ = cancel_rx => Err("Stopped".into()),
+            r = async {
+                let first = drive(&s, &id, &engine, &bin, args, &links_env, idle).await;
+                // If a resumed conversation hits the LLM context-window limit ("Prompt is too long"), archive prior
+                // turns to a workspace file and seamlessly retry in a fresh CLI conversation pointing to that file.
+                if let Err(ref err_msg) = first {
+                    let low = err_msg.to_ascii_lowercase();
+                    let is_ctx_overflow = cli_id.is_some()
+                        && (low.contains("prompt is too long")
+                            || low.contains("context_length")
+                            || low.contains("too many tokens")
+                            || low.contains("os error 206"));
+                    if is_ctx_overflow {
+                        let hist_rel = archive_turns_for_rollover(&s, &id);
+                        emit(
+                            &s,
+                            json!({
+                                "type": "log",
+                                "session": id,
+                                "text": format!("↻ Conversation context full — archived history to {hist_rel} and continuing seamlessly…")
+                            }),
+                        );
+                        let rollover_user = format!(
+                            "[CONVERSATION CONTEXT ROLLOVER]\n\
+                             The prior CLI session reached its context limit. The previous turns of this conversation have been saved in your workspace at:\n\
+                             \"{hist_rel}\"\n\
+                             Consult \"{hist_rel}\" if you need details from earlier messages.\n\n\
+                             Latest user instruction:\n\
+                             {cli_user_prompt}{note}"
+                        );
+                        let rollover_full = prompt_for(&s.ws, &briefing_str, &rollover_user);
+                        if let Some((r_bin, r_args)) = cli::engine_cmd(
+                            &engine,
+                            &rollover_full,
+                            None,
+                            &dirs,
+                            &cli::Grants { mcp, tools, read: read_dirs, ask: Some(ask_cfg) },
+                            Some(&perm),
+                            model.as_deref(),
+                        ) {
+                            return drive(&s, &id, &engine, &r_bin, r_args, &links_env, idle).await;
+                        }
+                    }
+                }
+                first
+            } => r,
+            reason = cancel_rx => match reason {
+                Ok(crate::app::StopReason::Redirect) => Err("Redirected by user".into()),
+                _ => Err("Stopped".into()),
+            },
         };
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -387,6 +719,7 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
             let (role, text, status) = match &outcome {
                 Ok(out) if compact && out.trim().is_empty() => ("agent", "Conversation compacted.", "idle"),
                 Ok(out) => ("agent", out.as_str(), "idle"),
+                Err(e) if e == "Redirected by user" => ("agent", "↷ Redirected by user mid-turn.", "idle"),
                 Err(e) => ("error", e.as_str(), "error"),
             };
             let saved = db::add_turn(&c, &id, role, text, &now).and_then(|_| db::set_status(&c, &id, status, &now));
@@ -401,8 +734,89 @@ async fn start_turn(s: &AppState, id: &str, prompt: String) -> Result<()> {
         s.procs.lock().unwrap().remove(&id);
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);
+        emit(&s, json!({ "type": "projects" }));
+
+        // Check if there is a queued follow-up prompt to run next
+        let next_queued = s.queues.lock().unwrap().get_mut(&id).and_then(|q| q.pop_front());
+        if let Some(next_p) = next_queued {
+            let remaining: Vec<String> = s.queues.lock().unwrap().get(&id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
+            emit(&s, json!({ "type": "queue", "session": id, "queue": remaining }));
+            spawn_queued_turn(s.clone(), id.clone(), next_p);
+        }
     });
     Ok(())
+}
+
+fn spawn_queued_turn(s: AppState, id: String, prompt: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Err(e) = start_turn(s, id, prompt).await {
+            eprintln!("[relie] queued turn failed: {e}");
+        }
+    });
+}
+
+const INLINE_PROMPT_LIMIT: usize = 6000;
+
+/// Offloads large pasted prompts (> 6,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` and returns
+/// `(cli_prompt, Some(rel_path))`. Keeps the CLI `-p` argument well below Windows CreateProcessW's 32,767-char limit
+/// and avoids stuffing massive raw pastes directly into the conversation context window.
+fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) -> (String, Option<String>) {
+    let char_count = prompt.chars().count();
+    if char_count <= INLINE_PROMPT_LIMIT {
+        return (prompt.to_string(), None);
+    }
+    let dir = ws.join("downloads").join("prompts");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let file_name = format!("{session_id}-{ts}.md");
+    let rel_path = format!("downloads/prompts/{file_name}");
+    let full_path = dir.join(&file_name);
+    if std::fs::write(&full_path, prompt).is_err() {
+        return (prompt.chars().take(12000).collect(), None);
+    }
+    let line_count = prompt.lines().count();
+    let head: String = prompt.chars().take(2000).collect();
+    let tail: String = prompt
+        .chars()
+        .rev()
+        .take(800)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let wrapped = format!(
+        "[LARGE CONTEXT SAVED TO FILE]\n\
+         The user pasted a long prompt/context ({char_count} characters, {line_count} lines).\n\
+         To avoid command-line and context-window limits, the complete untruncated text has been saved in your workspace at:\n\
+         \"{rel_path}\"\n\n\
+         IMPORTANT: Read \"{rel_path}\" right away (use Read, or Grep / head / tail if very large) so you have the full details before acting.\n\n\
+         --- Beginning of user prompt (first 2,000 chars) ---\n\
+         {head}\n\n\
+         ... [middle saved in {rel_path}] ...\n\n\
+         --- End of user prompt (last 800 chars) ---\n\
+         {tail}"
+    );
+    (wrapped, Some(rel_path))
+}
+
+/// Dumps a session's prior turns from SQLite to `workspace/downloads/prompts/<id>-history.md` when a resumed CLI
+/// session hits its context limit ("Prompt is too long"), so a fresh CLI turn can continue with full history access.
+fn archive_turns_for_rollover(s: &AppState, session_id: &str) -> String {
+    let dir = s.ws.join("downloads").join("prompts");
+    let _ = std::fs::create_dir_all(&dir);
+    let file_name = format!("{session_id}-history.md");
+    let rel_path = format!("downloads/prompts/{file_name}");
+    let turns = db::get_turns(&s.db.lock().unwrap(), session_id).unwrap_or_default();
+    let mut md = format!("# Archived Conversation History ({session_id})\n\n");
+    for t in turns {
+        let role = t["role"].as_str().unwrap_or("turn").to_uppercase();
+        let created = t["createdAt"].as_str().unwrap_or("");
+        let text = t["text"].as_str().unwrap_or("");
+        md.push_str(&format!("## {role} ({created})\n\n{text}\n\n---\n\n"));
+    }
+    let _ = std::fs::write(dir.join(&file_name), md);
+    rel_path
 }
 
 /// The --mcp-config that sends this session's permission prompts to Relie (api/http/approvals.rs).
@@ -538,8 +952,72 @@ pub async fn update_permissions(
     if let Some(prompt) = resume_prompt {
         let is_running = s.procs.lock().unwrap().contains_key(id);
         if !is_running && !prompt.trim().is_empty() {
-            start_turn(s, id, prompt).await?;
+            start_turn(s.clone(), id.to_string(), prompt).await?;
         }
     }
     get_permissions(s, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app_state() -> (AppState, std::path::PathBuf) {
+        let ws = std::env::temp_dir().join(format!("relie-sess-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("next")).unwrap();
+        std::fs::create_dir_all(ws.join("library/Alpha")).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            mcp: Default::default(),
+            port: 0,
+            token: "t".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+        };
+        (s, ws)
+    }
+
+    #[test]
+    fn project_archival_and_linking() {
+        let (s, ws) = test_app_state();
+
+        // 1. Create project Alpha and add a task for it
+        update_project(&s, "Alpha", Some("Software"), Some(false), None).unwrap();
+        crate::app::tasks::add(&s, &json!({ "title": "Alpha Task 1", "project": "Alpha" })).unwrap();
+        let tasks = crate::app::tasks::list(&s, false).unwrap();
+        assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+
+        // 2. Archive Alpha -> tasks are archived
+        update_project(&s, "Alpha", None, Some(true), None).unwrap();
+        let active_tasks = crate::app::tasks::list(&s, false).unwrap();
+        assert_eq!(active_tasks["tasks"].as_array().unwrap().len(), 0);
+        let all_tasks = crate::app::tasks::list(&s, true).unwrap();
+        assert_eq!(all_tasks["tasks"].as_array().unwrap().len(), 1);
+
+        // 3. Unarchive Alpha -> tasks reopen
+        update_project(&s, "Alpha", None, Some(false), None).unwrap();
+        let reopened_tasks = crate::app::tasks::list(&s, false).unwrap();
+        assert_eq!(reopened_tasks["tasks"].as_array().unwrap().len(), 1);
+
+        // 4. Create an archived project Legacy and link it to Alpha
+        update_project(&s, "Legacy", Some("Software"), Some(true), None).unwrap();
+        let tag_res = tag(&s, "project", "Legacy", "Alpha").unwrap();
+        assert_eq!(tag_res["kind"], "project");
+        assert_eq!(tag_res["ref"], "Legacy");
+        assert_eq!(tag_res["project"], "Alpha");
+
+        // Verify it shows in project_items
+        let c = s.db.lock().unwrap();
+        let items = db::project_items_of(&c, "Alpha").unwrap();
+        assert!(items.iter().any(|(k, r)| k == "project" && r == "Legacy"));
+
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

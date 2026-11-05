@@ -3,6 +3,7 @@
 mod cards;
 mod clock;
 mod documents;
+mod jobs;
 mod links;
 mod sessions;
 mod notes;
@@ -12,6 +13,7 @@ mod tasks;
 pub use cards::*;
 pub use clock::*;
 pub use documents::*;
+pub use jobs::*;
 pub use links::*;
 pub use sessions::*;
 pub use notes::*;
@@ -54,10 +56,10 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
          -- Outside folders (repos...) agents can be given access to by mentioning @name.
          CREATE TABLE IF NOT EXISTS links (name TEXT PRIMARY KEY, path TEXT NOT NULL, created_at TEXT NOT NULL);
-         -- What's filed under a project besides its agents: kind 'link' (ref = link name) or 'library' (ref = a
-         -- file or folder path inside library/). One project per item.
+         -- What's filed under a project besides its agents: kind 'link' (ref = link name), 'library' (ref = a
+         -- file or folder path inside library/), or 'project' (ref = linked/referenced project name).
          CREATE TABLE IF NOT EXISTS project_items (
-           kind TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (kind, ref));
+           kind TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (kind, ref, project));
          -- Work clock (clock.rs): alternating 'work' / 'pause' blocks while clocked in; the open one has ended_at NULL.
          -- Times are unix seconds. base_min = the shift's work length (carried to each new block; planned_min grows on +10).
          -- outcome: done | skipped | missed | out. prompted_at: when the pause prompt went out for a work block.
@@ -79,6 +81,16 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          CREATE INDEX IF NOT EXISTS reviews_card ON reviews(card_id, at);
          -- No process survives a restart, so nothing can still be running.
          CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY COLLATE NOCASE, category TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '');
+         -- Background jobs (app/jobs.rs): kind 'tool' runs a pack tool with args, kind 'agent' hires an agent with a
+         -- prompt, every `every_min` minutes. out_dir: where a tool job writes (inside library/), filed under project.
+         -- approved: jobs an agent created wait for the user's OK before they ever run. next_run_at: unix seconds.
+         CREATE TABLE IF NOT EXISTS jobs (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, project TEXT,
+           kind TEXT NOT NULL, tool TEXT, args TEXT NOT NULL DEFAULT '[]', prompt TEXT, every_min INTEGER NOT NULL,
+           out_dir TEXT, enabled INTEGER NOT NULL DEFAULT 1, approved INTEGER NOT NULL DEFAULT 0,
+           created_by TEXT NOT NULL DEFAULT 'user', last_run_at TEXT, next_run_at INTEGER, last_status TEXT,
+           last_output TEXT, last_session TEXT, created_at TEXT NOT NULL);
+         UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
          UPDATE sessions SET status = 'idle' WHERE status = 'running';",
     )?;
     // Columns that arrived after their table did.
@@ -90,7 +102,20 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
 
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
     add_column(&c, "tasks", "source", "TEXT")?;
+    add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Redhuellas)
+    add_column(&c, "tasks", "archived", "INTEGER NOT NULL DEFAULT 0")?; // whether task is archived alongside project
     add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / pack mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
+
+    // Migrate project_items to 3-column primary key (kind, ref, project) if it was created with (kind, ref)
+    let pk_count: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('project_items') WHERE pk > 0", [], |r| r.get(0)).unwrap_or(0);
+    if pk_count == 2 {
+        c.execute_batch(
+            "CREATE TABLE project_items_new (kind TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (kind, ref, project));
+             INSERT OR IGNORE INTO project_items_new SELECT kind, ref, project FROM project_items;
+             DROP TABLE project_items;
+             ALTER TABLE project_items_new RENAME TO project_items;"
+        )?;
+    }
     Ok(c)
 }
 
@@ -188,7 +213,7 @@ mod tests {
 
         // priorities: add, patch (done / clear due / link agent), delete
         // reminders fire once, when date+time arrives, and re-arm when the time moves
-        let r = add_task(&c, "Call the bank", Some("2026-10-14"), Some("09:00"), 2, "now").unwrap();
+        let r = add_task(&c, "Call the bank", Some("2026-10-14"), Some("09:00"), 2, None, "now").unwrap();
         assert!(take_due_reminders(&c, "2026-10-14 08:59").unwrap().is_empty());
         assert_eq!(take_due_reminders(&c, "2026-10-14 09:00").unwrap()[0]["id"], r);
         assert!(take_due_reminders(&c, "2026-10-14 09:05").unwrap().is_empty());
@@ -211,20 +236,21 @@ mod tests {
         assert!(delete_note(&c, n2).unwrap() && !delete_note(&c, n2).unwrap() && !update_note(&c, n2, "x", "now").unwrap());
         assert!(delete_shortcut(&c, sc).unwrap() && get_shortcut(&c, sc).unwrap().is_none());
 
-        let t = add_task(&c, "Entregar Fase 3", Some("2026-10-18"), None, 1, "now").unwrap();
+        let t = add_task(&c, "Entregar Fase 3", Some("2026-10-18"), None, 1, None, "now").unwrap();
         assert!(update_task(&c, t, &json!({ "done": true, "due": null, "sessionId": "s1" }), "later").unwrap());
-        let task = &list_tasks(&c).unwrap()[0];
+        let task = &list_tasks(&c, false).unwrap()[0];
         assert_eq!((task["doneAt"].as_str(), task["due"].is_null(), task["sessionId"].as_str()), (Some("later"), true, Some("s1")));
         assert!(update_task(&c, t, &json!({ "done": false }), "x").unwrap());
-        assert!(list_tasks(&c).unwrap()[0]["doneAt"].is_null());
+        assert!(list_tasks(&c, false).unwrap()[0]["doneAt"].is_null());
         assert!(!update_task(&c, 999, &json!({ "title": "x" }), "x").unwrap());
         assert!(delete_task(&c, t).unwrap());
-        assert!(list_tasks(&c).unwrap().is_empty());
+        assert!(list_tasks(&c, false).unwrap().is_empty());
 
         // links + per-session dirs
         assert!(add_link(&c, "repo", "C:/code/repo", "now").unwrap());
         assert!(!add_link(&c, "repo", "C:/other", "now").unwrap());
         assert_eq!(links_named(&c, &["repo".into(), "ghost".into()]).unwrap(), vec![("repo".to_string(), "C:/code/repo".to_string())]);
+        assert_eq!(links_named(&c, &["REPO".into()]).unwrap(), vec![("repo".to_string(), "C:/code/repo".to_string())]);
         set_dirs(&c, "s1", &["C:/code/repo".into()]).unwrap();
         set_mcp(&c, "s1", &["jira".into()]).unwrap();
         let meta = session_meta(&c, "s1").unwrap();
@@ -232,6 +258,25 @@ mod tests {
         assert_eq!(links_json_for(&c, &["C:/code/repo".into()]).unwrap(), r#"{"repo":"C:/code/repo"}"#);
         assert_eq!(links_json_for(&c, &[]).unwrap(), "{}");
         assert!(delete_link(&c, "repo").unwrap());
+
+        // project tasks archiving and reopening
+        let t_proj = add_task(&c, "Fix bug in Redhuellas", None, None, 1, Some("Redhuellas"), "now").unwrap();
+        assert_eq!(list_tasks(&c, false).unwrap().len(), 1);
+        set_project_tasks_archived(&c, "Redhuellas", true).unwrap();
+        assert_eq!(list_tasks(&c, false).unwrap().len(), 0);
+        assert_eq!(list_tasks(&c, true).unwrap().len(), 1);
+        assert_eq!(list_tasks(&c, true).unwrap()[0]["archived"], true);
+        set_project_tasks_archived(&c, "Redhuellas", false).unwrap();
+        assert_eq!(list_tasks(&c, false).unwrap().len(), 1);
+        assert_eq!(list_tasks(&c, false).unwrap()[0]["archived"], false);
+        assert!(delete_task(&c, t_proj).unwrap());
+
+        // linking a project to another project
+        set_project_meta(&c, "BetaProj", None, Some(true), "now").unwrap();
+        tag_project_item(&c, "project", "BetaProj", Some("Redhuellas")).unwrap();
+        let items = project_items_of(&c, "Redhuellas").unwrap();
+        assert!(items.iter().any(|(k, r)| k == "project" && r == "BetaProj"));
+
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

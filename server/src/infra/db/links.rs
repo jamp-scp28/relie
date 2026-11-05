@@ -39,7 +39,7 @@ pub fn links_json_for(c: &Connection, paths: &[String]) -> rusqlite::Result<Stri
 
 /// (name, path) for the given names that are registered links; unknown names are skipped.
 pub fn links_named(c: &Connection, names: &[String]) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut st = c.prepare("SELECT name, path FROM links WHERE name = ?1")?;
+    let mut st = c.prepare("SELECT name, path FROM links WHERE name = ?1 COLLATE NOCASE")?;
     let mut out = Vec::new();
     for n in names {
         if let Some(row) = st.query_map([n], |r| Ok((r.get(0)?, r.get(1)?)))?.next() {

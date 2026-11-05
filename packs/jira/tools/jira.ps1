@@ -103,13 +103,13 @@ function Invoke-JiraApi {
 # Upserts a Priorities task for an issue's due date. `source` (the issue URL) is the key, so re-pulls update it
 # instead of adding a copy; the reminder fires at 08:00 on the due day.
 function Push-RelieTask {
-  param([string]$Title, [string]$Due, [string]$Source)
+  param([string]$Title, [string]$Due, [string]$Source, [string]$Project)
   $api = Join-Path $secretsDir "api.json"
   $saved = if (Test-Path $api) { Get-Content -Raw $api | ConvertFrom-Json } else { $null }
   $port = if ($env:RELIE_PORT) { $env:RELIE_PORT } elseif ($saved) { $saved.port } else { 7777 }
   $relieToken = if ($env:RELIE_TOKEN) { $env:RELIE_TOKEN } elseif ($saved) { $saved.token } else { "" }
   if (-not $relieToken) { return $false }
-  $body = @{ title = $Title; due = $Due; dueTime = "08:00"; priority = 1; source = $Source }
+  $body = @{ title = $Title; due = $Due; dueTime = "08:00"; priority = 1; source = $Source; project = $Project }
   try {
     Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/tasks" -Method Post `
       -Headers @{ "x-relie-token" = $relieToken } -ContentType "application/json; charset=utf-8" `
@@ -253,8 +253,14 @@ try {
         }
       }
 
-      $folderName = if ($OutDir) { $OutDir } elseif ($Project) { "jira/$Project" } elseif ($Board) { "jira/board-$Board" } else { "jira/my-tasks" }
-      $destDir = Join-Path $targetBase $folderName
+      $destDir = if ($env:RELIE_JOB_OUT) {
+        $env:RELIE_JOB_OUT
+      } elseif ($OutDir -and [System.IO.Path]::IsPathRooted($OutDir)) {
+        $OutDir
+      } else {
+        $folderName = if ($OutDir) { $OutDir } elseif ($Project) { "jira/$Project" } elseif ($Board) { "jira/board-$Board" } else { "jira/my-tasks" }
+        Join-Path $targetBase $folderName
+      }
       $issuesDir = Join-Path $destDir "issues"
 
       if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
@@ -304,7 +310,8 @@ try {
 
         # Push to Relie priorities if it has a due date
         if ($due) {
-          if (Push-RelieTask -Title "[$k] $summary" -Due $due -Source $linkUrl) { $deadlinesPushed++ }
+          $targetProject = if ($Project) { $Project } elseif ($env:RELIE_PROJECT) { $env:RELIE_PROJECT } else { $null }
+          if (Push-RelieTask -Title "[$k] $summary" -Due $due -Source $linkUrl -Project $targetProject) { $deadlinesPushed++ }
         }
 
         # Write individual issue file

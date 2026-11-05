@@ -3,7 +3,7 @@
 import { Marked, type Tokens } from 'marked';
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const safe = (href: string) => /^(https?:|mailto:|#|\/(?!\/))/i.test(href.trim());
+const safe = (href: string) => /^(https?:|mailto:|file:|#|\/(?!\/)|[a-zA-Z]:[/\\]|[.\w_-]+[/\\])/i.test(href.trim());
 
 const md = new Marked({ gfm: true, breaks: true, async: false });
 md.use({
@@ -12,10 +12,10 @@ md.use({
     link(this: { parser: { parseInline: (t: Tokens.Generic[]) => string } }, { href, title, tokens }: Tokens.Link) {
       const text = this.parser.parseInline(tokens);
       if (!safe(href)) return text;
-      return `<a href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''} target="_blank" rel="noopener noreferrer">${text}</a>`;
+      return `<a href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''} target="_blank" rel="noopener noreferrer" class="cursor-pointer hover:underline text-azure">${text}</a>`;
     },
     image: ({ href, text }: Tokens.Image) =>
-      safe(href) ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text || href)}</a>` : esc(text),
+      safe(href) ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="cursor-pointer hover:underline text-azure">${esc(text || href)}</a>` : esc(text),
   },
 });
 

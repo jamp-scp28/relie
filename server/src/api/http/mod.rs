@@ -4,6 +4,7 @@ mod agents;
 mod approvals;
 mod guard;
 mod integrations;
+mod jobs;
 mod library;
 mod packs;
 mod planning;
@@ -87,6 +88,8 @@ fn api() -> Router<AppState> {
         .route("/sessions/{id}/messages", post(agents::send))
         .route("/sessions/{id}/stop", post(agents::stop))
         .route("/sessions/{id}/close", post(agents::close))
+        .route("/sessions/{id}/queue", get(agents::get_queue))
+        .route("/sessions/{id}/queue/{index}", delete(agents::remove_queue_item))
         .route("/sessions/{id}/permissions", get(agents::get_permissions).post(agents::update_permissions))
         .route("/skills", get(agents::skills))
         .route("/services", get(agents::services))
@@ -94,6 +97,7 @@ fn api() -> Router<AppState> {
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))
         .route("/projects", get(agents::projects).post(agents::update_project))
+        .route("/projects/{name}/context", post(agents::update_project_context))
         .route("/projects/tag", post(agents::tag_project))
 
         // packs hub
@@ -102,6 +106,11 @@ fn api() -> Router<AppState> {
         .route("/packs/install", post(packs::install))
         .route("/packs/{name}", axum::routing::patch(packs::toggle).delete(packs::delete_pack))
         .route("/packs/{name}/config", get(packs::get_config).post(packs::save_config).delete(packs::delete_config))
+
+        // background jobs
+        .route("/jobs", get(jobs::list).post(jobs::create))
+        .route("/jobs/{key}", axum::routing::patch(jobs::update).delete(jobs::delete_job))
+        .route("/jobs/{key}/run", post(jobs::run_now))
 
         // library and linked folders
         .route("/library", get(library::documents))
@@ -126,6 +135,7 @@ fn api() -> Router<AppState> {
         .route("/shortcuts", get(planning::shortcuts).post(planning::add_shortcut))
         .route("/shortcuts/{id}", delete(planning::delete_shortcut))
         .route("/shortcuts/{id}/open", post(planning::open_shortcut))
+        .route("/open", post(planning::open_target))
         .route("/notes", get(planning::list_notes).post(planning::create_note))
         .route("/notes/{id}", axum::routing::patch(planning::edit_note).delete(planning::remove_note))
         .route("/clock", get(planning::clock))

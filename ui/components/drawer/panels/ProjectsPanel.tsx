@@ -18,6 +18,7 @@ import {
   CategoryBadge,
   PROJECT_CATEGORIES,
   serviceAlias,
+  tagItem,
   updateProject,
   useProjects,
   type ProjectItem,
@@ -370,12 +371,63 @@ export default function ProjectsPanel({
                                 </>
                               )}
                             </button>
+                            {p.archived && (
+                              <select
+                                value=""
+                                onChange={(e) => {
+                                  if (e.target.value) {
+                                    tagItem('project', p.name, e.target.value);
+                                  }
+                                }}
+                                title={`Link archived project ${p.name} as a reference to an active project`}
+                                className="cursor-pointer text-[10px] font-mono px-1.5 py-0.5 rounded-lg bg-azure-soft text-azure border border-azure-line hover:text-ink"
+                              >
+                                <option value="">Link to project…</option>
+                                {allProjects
+                                  .filter((act) => !act.archived && act.name.toLowerCase() !== p.name.toLowerCase())
+                                  .map((act) => (
+                                    <option key={act.name} value={act.name}>
+                                      → {act.name}
+                                    </option>
+                                  ))}
+                              </select>
+                            )}
                           </div>
                         </div>
 
                         {p.items.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1 pt-0.5">
                             {visibleItems.map((it) => {
+                              if (it.kind === 'project') {
+                                const refProj = allProjects.find((ap) => ap.name.toLowerCase() === it.ref.toLowerCase());
+                                const isArch = refProj?.archived;
+                                return (
+                                  <span
+                                    key={it.kind + it.ref}
+                                    className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-azure-soft border border-azure-line text-azure max-w-[200px]"
+                                    title={`Referenced project: ${it.ref}${isArch ? ' (archived)' : ''}`}
+                                  >
+                                    <FolderKanban className="w-2.5 h-2.5 text-azure shrink-0" />
+                                    <button
+                                      type="button"
+                                      onClick={() => addToOmnibar(`ref:${it.ref} `)}
+                                      className="truncate hover:underline cursor-pointer"
+                                      title={`Add ref:${it.ref} to omnibar`}
+                                    >
+                                      {it.ref}
+                                    </button>
+                                    {isArch && <span className="text-[8px] font-bold text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
+                                    <button
+                                      type="button"
+                                      onClick={() => tagItem('project', it.ref, '')}
+                                      title={`Unlink ${it.ref} from ${p.name}`}
+                                      className="cursor-pointer hover:text-red-700 ml-0.5"
+                                    >
+                                      <X className="w-2.5 h-2.5" />
+                                    </button>
+                                  </span>
+                                );
+                              }
                               const ref =
                                 it.kind === 'link'
                                   ? `@${it.ref}`
@@ -409,6 +461,34 @@ export default function ProjectsPanel({
                             )}
                           </div>
                         )}
+
+                        <div className="flex flex-wrap items-center gap-1">
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                tagItem('project', e.target.value, p.name);
+                              }
+                            }}
+                            title={`Link another project (active or archived) as reference to ${p.name}`}
+                            className="cursor-pointer text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-line text-muted hover:text-ink"
+                          >
+                            <option value="">+ link project</option>
+                            {allProjects
+                              .filter(
+                                (other) =>
+                                  other.name.toLowerCase() !== p.name.toLowerCase() &&
+                                  !p.items.some(
+                                    (it) => it.kind === 'project' && it.ref.toLowerCase() === other.name.toLowerCase()
+                                  )
+                              )
+                              .map((other) => (
+                                <option key={other.name} value={other.name}>
+                                  📁 {other.name} {other.archived ? '(archived)' : ''}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
 
                         {(p.tools.length > 0 || services.length > 0) && (
                           <div className="flex flex-wrap items-center gap-1">

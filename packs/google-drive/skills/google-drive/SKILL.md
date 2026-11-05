@@ -1,5 +1,4 @@
-# Skill: Google Drive uploads (@drive)
-**Mention:** @drive
+# Skill: Google Drive uploads
 **Description:** Uploads a local file (any size: decks, PDFs, videos) to the user's Google Drive, into a folder path that is created if missing. Re-uploading the same file name updates it in place (same link).
 
 ## Instructions

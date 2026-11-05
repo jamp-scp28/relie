@@ -1,16 +1,24 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose } from 'lucide-react';
 import { dueLabel, sortTasks, today, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
+import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
+import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
 type Data = {
-  version: number; // bumped by the canvas on every "tasks" SSE event
+  version: number; // bumped by the workspace on every "tasks" SSE event
   sessions: Record<string, Session>;
+  approvals?: (Approval & { archived?: boolean; project?: string })[];
+  archivedProjects?: string[];
+  projectContexts?: Record<string, ProjectContext>;
   hire: (prompt: string) => Promise<string>; // starts an agent, returns its session id
   openSession: (id: string) => void;
+  onFocusProject?: (projectName: string) => void;
+  onRefreshProjects?: () => void;
+  onCollapse?: () => void;
 };
 
 const PRIORITY = {
@@ -35,22 +43,53 @@ async function call(method: string, url: string, body?: object) {
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
 }
 
-// Floating board of what's pending: the top task shows; hovering (or focusing) slides open the rest and the add form.
+// 90%-height right-side scrollable window with instant tabs between Decisions and Priorities.
 export default function PriorityNode({ data }: { data: Data }) {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
   const [dueTime, setDueTime] = useState('');
   const [priority, setPriority] = useState<1 | 2 | 3>(2);
   const [showDone, setShowDone] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const archivedSet = useMemo(
+    () => new Set((data.archivedProjects ?? []).map((p) => p.toLowerCase())),
+    [data.archivedProjects]
+  );
+
+  const allApprovals = data.approvals ?? [];
+  const visibleApprovals = useMemo(() => {
+    return allApprovals.filter((a) => {
+      const isArchived = a.archived || (a.project && archivedSet.has(a.project.toLowerCase()));
+      return showArchived ? true : !isArchived;
+    });
+  }, [allApprovals, archivedSet, showArchived]);
+
+  const activeApprovalsCount = useMemo(() => {
+    return allApprovals.filter((a) => !a.archived && (!a.project || !archivedSet.has(a.project.toLowerCase()))).length;
+  }, [allApprovals, archivedSet]);
+
+  const archivedApprovalsCount = allApprovals.length - activeApprovalsCount;
+  const prevApprovalsCount = useRef(0);
+
+  // Automatically surface the Decisions tab when a new agent question arrives,
+  // while keeping Priorities 1 click away at all times.
   useEffect(() => {
-    fetch('/api/tasks')
+    if (activeApprovalsCount > prevApprovalsCount.current) {
+      setTab('decisions');
+    }
+    prevApprovalsCount.current = activeApprovalsCount;
+  }, [activeApprovalsCount]);
+
+  useEffect(() => {
+    fetch(`/api/tasks${showArchived ? '?all=true' : ''}`)
       .then((r) => r.json())
       .then((d) => setTasks(d.tasks ?? []))
       .catch(() => {});
-  }, [data.version]);
+  }, [data.version, showArchived]);
 
   const now = today();
   const sorted = useMemo(() => sortTasks(tasks, now), [tasks, now]);
@@ -58,7 +97,32 @@ export default function PriorityNode({ data }: { data: Data }) {
   const done = sorted.filter((t) => t.doneAt);
   const overdue = pending.filter((t) => t.due && t.due < now).length;
 
-  // Every change refetches via the server's "tasks" event; errors show inline.
+  // Gather uncompleted next steps from workspace/next/<Project>.md across projects (filtering out archived projects)
+  const projectNextSteps = useMemo(() => {
+    const out: { project: string; index: number; text: string; archived?: boolean }[] = [];
+    for (const [proj, ctx] of Object.entries(data.projectContexts ?? {})) {
+      const isArch = archivedSet.has(proj.toLowerCase());
+      if (isArch && !showArchived) continue;
+      for (const step of ctx.next ?? []) {
+        if (!step.done) {
+          out.push({ project: proj, index: step.index, text: step.text, archived: isArch });
+        }
+      }
+    }
+    return out;
+  }, [data.projectContexts, archivedSet, showArchived]);
+
+  const archivedNextStepsCount = useMemo(() => {
+    let c = 0;
+    for (const [proj, ctx] of Object.entries(data.projectContexts ?? {})) {
+      if (!archivedSet.has(proj.toLowerCase())) continue;
+      for (const step of ctx.next ?? []) {
+        if (!step.done) c++;
+      }
+    }
+    return c;
+  }, [data.projectContexts, archivedSet]);
+
   const run = (p: Promise<unknown>) => {
     setError(null);
     p.catch((e) => setError(e.message));
@@ -67,8 +131,7 @@ export default function PriorityNode({ data }: { data: Data }) {
   const add = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
-    if (dueTime) askNotifyPermission(); // so the reminder can pop up
-    // A time needs a day; picking only a time means today.
+    if (dueTime) askNotifyPermission();
     const day = due || (dueTime ? today() : '');
     run(call('POST', '/api/tasks', { title: title.trim(), due: day || null, dueTime: dueTime || null, priority }));
     setTitle('');
@@ -80,82 +143,322 @@ export default function PriorityNode({ data }: { data: Data }) {
     run(
       data
         .hire(`Work on this pending priority: "${t.title}"${t.due ? ` (due ${t.due})` : ''}. Use the workspace skills if they help.`)
-        .then((sessionId) => call('PATCH', `/api/tasks/${t.id}`, { sessionId }))
+        .then((sessionId) => {
+          data.openSession(sessionId);
+          return call('PATCH', `/api/tasks/${t.id}`, { sessionId });
+        })
     );
 
-  const [top, ...rest] = pending;
-  const row = (t: Task) => <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />;
+  const handProjectStep = (project: string, stepText: string) =>
+    run(
+      data
+        .hire(`p:${project} Work on this next step from next/${project}.md: "${stepText}"`)
+        .then((sessionId) => data.openSession(sessionId))
+    );
+
+  const toggleProjectStep = (project: string, index: number) =>
+    run(
+      updateProjectContext(project, { toggleIndex: index }).then(() => {
+        data.onRefreshProjects?.();
+      })
+    );
+
+  const isDecisions = tab === 'decisions';
+  const totalPriorities = pending.length + projectNextSteps.length;
 
   return (
-    <div className="group w-[280px] rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_8px_24px_-14px_rgba(58,50,39,0.45)] transition-shadow duration-300 hover:shadow-[0_16px_36px_-16px_rgba(58,50,39,0.55)]">
-      <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
-        <Flag className="w-4 h-4 text-apricot" />
-        <h3 className="text-sm font-bold text-ink">Priorities</h3>
-        <span className="text-[11px] font-mono text-muted">{pending.length} pending</span>
-        {overdue > 0 && (
-          <span className="ml-auto text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200">
-            {overdue} overdue
-          </span>
+    <aside className="h-[calc(100vh-92px)] w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_rgba(58,50,39,0.45)] overflow-hidden">
+      {/* Segmented Tab Header: Instant switch between Decisions and Priorities + Minimize Button */}
+      <div className="p-2.5 bg-paper/65 border-b border-line shrink-0 flex items-center gap-1.5">
+        <div className="flex-1 grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-paper/90 border border-line/80">
+          <button
+            type="button"
+            onClick={() => setTab('decisions')}
+            className={`cursor-pointer py-1.5 px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+              isDecisions ? 'bg-card text-ink shadow-xs border border-line' : 'text-muted hover:text-ink'
+            }`}
+          >
+            <HelpCircle className={`w-3.5 h-3.5 shrink-0 ${visibleApprovals.length > 0 ? 'text-sun' : 'text-muted'}`} />
+            <span>Decisions</span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
+                visibleApprovals.length > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
+              }`}
+            >
+              {visibleApprovals.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTab('priorities')}
+            className={`cursor-pointer py-1.5 px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+              !isDecisions ? 'bg-card text-ink shadow-xs border border-line' : 'text-muted hover:text-ink'
+            }`}
+          >
+            <Flag className="w-3.5 h-3.5 shrink-0 text-apricot" />
+            <span>Priorities</span>
+            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-apricot-soft text-apricot border border-apricot-line">
+              {totalPriorities}
+            </span>
+          </button>
+        </div>
+
+        {data.onCollapse && (
+          <button
+            type="button"
+            onClick={data.onCollapse}
+            title="Minimize Decisions & Priorities panel to expand cards and conversation"
+            className="p-2 rounded-xl bg-paper/90 hover:bg-card border border-line/80 text-muted hover:text-ink transition cursor-pointer shrink-0"
+          >
+            <PanelRightClose className="w-4 h-4" />
+          </button>
         )}
       </div>
 
-      <ul className="px-2 pb-1.5">
-        {top ? row(top) : <li className="px-2 py-1.5 text-[11px] text-faint">Nothing pending. Hover to add what matters.</li>}
-      </ul>
-      {error && <p className="px-4 pb-1 text-[11px] text-red-700">{error}</p>}
+      {/* Scrollable 90% Window Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
+        {error && <p className="px-2 py-1 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700">{error}</p>}
 
-      {/* grid rows 0fr → 1fr animates to the content's real height */}
-      <div className="grid grid-rows-[0fr] group-hover:grid-rows-[1fr] group-focus-within:grid-rows-[1fr] transition-[grid-template-rows] duration-300 ease-out">
-        <div className="min-h-0 overflow-hidden opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300">
-          {(rest.length > 0 || showDone) && (
-            <ul className="max-h-[320px] overflow-y-auto px-2 pb-2 space-y-1 border-t border-line/60 pt-1.5">
-              {rest.map(row)}
-              {showDone && done.map(row)}
-            </ul>
-          )}
-
-          <form onSubmit={add} className="mx-3 mb-2 flex items-center gap-1.5 rounded-xl bg-paper/60 border border-line px-2 py-1.5">
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Add something important…"
-              className="flex-1 min-w-0 bg-transparent text-xs text-ink placeholder-faint focus:outline-none"
-            />
-            <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={due ? `Due ${due}` : 'Due date'}>
-              <CalendarDays className={`w-3.5 h-3.5 ${due ? 'text-azure' : ''}`} />
-              <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-            </label>
-            <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={dueTime ? `Remind at ${dueTime}` : 'Reminder time'}>
-              <Clock className={`w-3.5 h-3.5 ${dueTime ? 'text-azure' : ''}`} />
-              <input type="time" value={dueTime} onChange={(e) => setDueTime(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-            </label>
-            {(due || dueTime) && (
-              <span className="text-[10px] font-mono text-azure whitespace-nowrap">
-                {due && due.slice(5)}
-                {dueTime && ` ${dueTime}`}
+        {isDecisions ? (
+          /* ==================== DECISIONS TAB ==================== */
+          <>
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-mono text-muted">
+                {visibleApprovals.length === 0 ? 'All agents unblocked' : `${visibleApprovals.length} waiting on your input`}
               </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setPriority(((priority % 3) + 1) as 1 | 2 | 3)}
-              title="Priority (click to change)"
-              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${PRIORITY[priority].chip}`}
-            >
-              {PRIORITY[priority].label}
-            </button>
-            <button disabled={!title.trim()} className="w-6 h-6 rounded-lg bg-sun text-ink flex items-center justify-center disabled:opacity-40" title="Add">
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-          </form>
+              <button
+                type="button"
+                onClick={() => setTab('priorities')}
+                className="text-[11px] font-mono text-azure hover:underline cursor-pointer"
+              >
+                Jump to Priorities →
+              </button>
+            </div>
 
-          {done.length > 0 && (
-            <button onClick={() => setShowDone(!showDone)} className="w-full px-4 py-2 border-t border-line text-[11px] text-muted hover:text-azure text-left">
+            {visibleApprovals.length === 0 ? (
+              <div className="rounded-2xl bg-paper/55 border border-line p-5 text-center space-y-2">
+                <p className="text-xs font-semibold text-ink">No pending decisions</p>
+                <p className="text-[11px] text-muted leading-relaxed">
+                  Whenever an agent hits an A/B/C decision gate or needs tool approval, it appears here and on Telegram.
+                </p>
+                {archivedApprovalsCount > 0 && !showArchived && (
+                  <div className="pt-2">
+                    <p className="text-[11px] text-muted font-mono">
+                      {archivedApprovalsCount} decision{archivedApprovalsCount === 1 ? '' : 's'} archived with projects.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setShowArchived(true)}
+                      className="mt-1 text-xs text-azure font-semibold hover:underline cursor-pointer"
+                    >
+                      Show {archivedApprovalsCount} archived decision{archivedApprovalsCount === 1 ? '' : 's'}
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTab('priorities')}
+                  className="mt-1 px-3 py-1.5 rounded-xl bg-azure-soft text-azure border border-azure-line text-xs font-semibold cursor-pointer"
+                >
+                  View {totalPriorities} Priorities
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {visibleApprovals.map((a) => {
+                  const sess = data.sessions[a.session];
+                  const projName = sess?.project || 'General';
+                  return (
+                    <div key={a.id} className="rounded-2xl bg-paper/60 border-2 border-apricot-line p-3 space-y-2 shadow-2xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (sess?.project && data.onFocusProject) {
+                              data.onFocusProject(sess.project);
+                            } else {
+                              data.openSession(a.session);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-apricot hover:underline truncate cursor-pointer"
+                        >
+                          <span className="w-2 h-2 rounded-full bg-sun animate-pulse shrink-0" />
+                          <span className="truncate">{projName}</span>
+                          {sess?.title && <span className="text-[10px] font-normal text-muted truncate">· {sess.title}</span>}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => data.openSession(a.session)}
+                          className="text-[10px] font-mono text-azure hover:underline shrink-0 cursor-pointer"
+                        >
+                          Session ↗
+                        </button>
+                      </div>
+                      <div className="[&>div]:!mr-0">
+                        <AgentQuestion a={a} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        ) : (
+          /* ==================== PRIORITIES TAB ==================== */
+          <>
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-muted">{pending.length} priorities</span>
+                {overdue > 0 && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200">
+                    {overdue} overdue
+                  </span>
+                )}
+              </div>
+              {visibleApprovals.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTab('decisions')}
+                  className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-sun text-ink font-semibold cursor-pointer"
+                >
+                  {visibleApprovals.length} waiting decision{visibleApprovals.length === 1 ? '' : 's'}
+                </button>
+              )}
+            </div>
+
+            {pending.length === 0 && projectNextSteps.length === 0 ? (
+              <p className="px-2 py-3 text-xs text-faint text-center">Nothing pending. Add what matters below.</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {pending.map((t) => (
+                  <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />
+                ))}
+              </ul>
+            )}
+
+            {/* Project Next Steps synced directly with workspace/next/<Project>.md */}
+            {projectNextSteps.length > 0 && (
+              <div className="pt-2 border-t border-line/70 space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-muted font-semibold">
+                    Project Next Steps (next/*.md)
+                  </span>
+                  <span className="text-[10px] font-mono text-faint">{projectNextSteps.length} steps</span>
+                </div>
+                <ul className="space-y-1.5">
+                  {projectNextSteps.slice(0, 12).map((item) => (
+                    <li
+                      key={`${item.project}-${item.index}`}
+                      className="group flex items-start gap-2 rounded-2xl bg-paper/55 hover:bg-paper/90 border border-line/80 px-2.5 py-2 transition"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleProjectStep(item.project, item.index)}
+                        title={`Mark done in next/${item.project}.md`}
+                        className="mt-0.5 w-4 h-4 shrink-0 rounded-full border border-faint hover:border-azure flex items-center justify-center cursor-pointer"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs leading-snug text-ink">{item.text}</p>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => data.onFocusProject?.(item.project)}
+                            className="text-[10px] font-mono px-1.5 py-0.2 rounded-md bg-azure-soft text-azure border border-azure-line hover:underline cursor-pointer"
+                          >
+                            {item.project}
+                          </button>
+                          {item.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
+                          <span className="text-[9px] font-mono text-faint">next/{item.project}.md</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handProjectStep(item.project, item.text)}
+                        title="Hand this step to an agent"
+                        className="p-1 rounded-lg text-muted hover:text-apricot hover:bg-apricot-soft opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
+                      >
+                        <Bot className="w-3.5 h-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {showDone && done.length > 0 && (
+              <ul className="pt-2 border-t border-line/60 space-y-1">
+                {done.map((t) => (
+                  <Row key={t.id} t={t} now={now} data={data} onRun={run} onHand={handToAgent} />
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Bottom Footer: Add Priority Form */}
+      <div className="p-3 bg-paper/65 border-t border-line shrink-0 space-y-1.5">
+        <form onSubmit={add} className="flex items-center gap-1.5 rounded-xl bg-card border border-line px-2.5 py-1.5">
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Add something important…"
+            className="flex-1 min-w-0 bg-transparent text-xs text-ink placeholder-faint focus:outline-none"
+          />
+          <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={due ? `Due ${due}` : 'Due date'}>
+            <CalendarDays className={`w-3.5 h-3.5 ${due ? 'text-azure' : ''}`} />
+            <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+          </label>
+          <label className="relative flex items-center text-muted hover:text-azure cursor-pointer" title={dueTime ? `Remind at ${dueTime}` : 'Reminder time'}>
+            <Clock className={`w-3.5 h-3.5 ${dueTime ? 'text-azure' : ''}`} />
+            <input type="time" value={dueTime} onChange={(e) => setDueTime(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+          </label>
+          {(due || dueTime) && (
+            <span className="text-[10px] font-mono text-azure whitespace-nowrap">
+              {due && due.slice(5)}
+              {dueTime && ` ${dueTime}`}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setPriority(((priority % 3) + 1) as 1 | 2 | 3)}
+            title="Priority (click to change)"
+            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${PRIORITY[priority].chip}`}
+          >
+            {PRIORITY[priority].label}
+          </button>
+          <button
+            disabled={!title.trim()}
+            className="w-6 h-6 rounded-lg bg-sun text-ink flex items-center justify-center disabled:opacity-40"
+            title="Add"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </form>
+
+        <div className="flex items-center justify-between px-1">
+          {done.length > 0 ? (
+            <button onClick={() => setShowDone(!showDone)} className="text-[11px] text-muted hover:text-azure text-left cursor-pointer">
               {showDone ? 'Hide' : 'Show'} {done.length} done
             </button>
+          ) : <span />}
+          {(archivedNextStepsCount > 0 || archivedApprovalsCount > 0) && (
+            <button
+              type="button"
+              onClick={() => setShowArchived(!showArchived)}
+              className="text-[11px] text-muted hover:text-azure text-right cursor-pointer"
+              title="Toggle items belonging to archived projects"
+            >
+              {showArchived ? 'Hide' : 'Show'} archived ({archivedNextStepsCount + archivedApprovalsCount})
+            </button>
+          )}
+          {done.length === 0 && archivedNextStepsCount === 0 && archivedApprovalsCount === 0 && (
+            <span className="text-[10px] font-mono text-faint ml-auto">synced with relie.db & next/*.md</span>
           )}
         </div>
       </div>
-    </div>
+    </aside>
   );
 }
 
@@ -178,11 +481,11 @@ function Row({
   const agent = t.sessionId ? data.sessions[t.sessionId] : undefined;
 
   return (
-    <li className={`group flex items-stretch gap-2 rounded-xl px-2 py-1.5 hover:bg-paper/50 ${isDone ? 'opacity-55' : ''}`}>
+    <li className={`group flex items-stretch gap-2 rounded-2xl bg-paper/55 hover:bg-paper/90 border border-line/80 px-2.5 py-2 transition ${isDone ? 'opacity-55' : ''}`}>
       <button
         onClick={() => onRun(call('PATCH', `/api/tasks/${t.id}`, { priority: (t.priority % 3) + 1 }))}
         title={`${p.label} priority (click to change)`}
-        className={`w-1 shrink-0 rounded-full ${p.bar}`}
+        className={`w-1.5 shrink-0 rounded-full ${p.bar}`}
       />
       <button
         onClick={() => onRun(call('PATCH', `/api/tasks/${t.id}`, { done: !isDone }))}
@@ -195,9 +498,13 @@ function Row({
       </button>
 
       <div className="min-w-0 flex-1">
-        <p className={`text-xs leading-snug text-ink ${isDone ? 'line-through' : ''}`}>{t.title}</p>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <p className={`text-xs font-medium leading-snug text-ink ${isDone ? 'line-through' : ''}`}>{t.title}</p>
+          {t.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
+          {t.project && <span className="text-[9px] font-mono text-azure bg-azure-soft px-1 rounded">{t.project}</span>}
+        </div>
         {(label || t.sessionId) && (
-          <div className="mt-1 flex items-center gap-1.5">
+          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
             {label && <span className={`text-[10px] font-medium px-1.5 rounded-md border ${DUE_TONE[label.tone]}`}>{label.text}</span>}
             {t.sessionId && (
               <button onClick={() => data.openSession(t.sessionId!)} className="flex items-center gap-1 text-[10px] text-muted hover:text-azure" title="Open the agent">

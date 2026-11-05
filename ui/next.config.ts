@@ -7,6 +7,9 @@ const dev = process.env.NODE_ENV === 'development';
 
 const nextConfig: NextConfig = {
   output: dev ? undefined : 'export',
+  experimental: {
+    agentUpgrade: "security",
+  },
   ...(dev && {
     async rewrites() {
       return [{ source: '/api/:path*', destination: `${process.env.RELIE_API || 'http://127.0.0.1:7777'}/api/:path*` }];

@@ -2,38 +2,49 @@
 
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
-  ReactFlow,
-  Background,
-  Controls,
-  MiniMap,
-  BackgroundVariant,
-  Node,
-  Edge,
-  ConnectionLineType,
-  ReactFlowProvider,
-  type NodeChange,
-  useReactFlow,
-  type FitViewOptions,
-} from '@xyflow/react';
-import '@xyflow/react/dist/style.css';
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  ArrowUpDown,
+  Edit3,
+  FileText,
+  Flag,
+  HelpCircle,
+  Home,
+  Link2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Search,
+  X,
+} from 'lucide-react';
 
 import CoreMenu, { HUBS } from './nodes/CoreNode';
-import { updateProject, type ProjectItem, type ProjectMeta } from '../drawer/ProjectTag';
-import HomeNode from './nodes/HomeNode';
-import ProjectNode from './nodes/ProjectNode';
-import CategoryNode from './nodes/CategoryNode';
-import { type Session } from './nodes/DeskNode';
+import {
+  CategoryBadge,
+  PROJECT_CATEGORIES,
+  updateProject,
+  updateProjectContext,
+  type ProjectContext,
+  type ProjectItem,
+  type ProjectMeta,
+} from '../drawer/ProjectTag';
+import { Scene, deskStatus, BULB, type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
+import HoldButton from './HoldButton';
 import Plant from './Plant';
 import NotesButton from './NotesButton';
 import DetailDrawer from '../drawer/DetailDrawer';
-import type { Approval } from '../drawer/AgentQuestion';
+import SessionPanel from '../drawer/panels/SessionPanel';
+import { type Approval } from '../drawer/AgentQuestion';
 import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
 import ClockBar, { type Clock } from '../bars/ClockBar';
-
 import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
+import { plain } from '@/lib/markdown';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
 const TOAST_TONE = {
@@ -45,35 +56,24 @@ const TOAST_TONE = {
 export type Engine = 'claude' | 'agy';
 export type { Session };
 
-const nodeTypes = { home: HomeNode, project: ProjectNode, category: CategoryNode };
-
 const GENERAL = 'General';
-// Fit below the task bar and clock, and not up close: a few nodes would otherwise fill the screen.
-const FIT: FitViewOptions = { padding: { top: '190px', bottom: '60px', left: '80px', right: '80px' }, maxZoom: 1 };
-// Home sits at the origin; projects or categories go around it on a ring that grows with their number.
-const HOME = { w: 280, h: 176 };
-const PROJECT = { w: 210, h: 158 };
-const CATEGORY = { w: 225, h: 112 };
+type SortMode = 'recent' | 'alpha' | 'tasks';
 
-function sidesBetween(dx: number, dy: number): [string, string] {
-  if (Math.abs(dx) > Math.abs(dy) * 1.4) {
-    return dx > 0 ? ['right', 'left'] : ['left', 'right'];
-  }
-  return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
-}
-
-function ring(i: number, n: number, nodeW = PROJECT.w, nodeH = PROJECT.h, baseR = 360) {
-  const r = Math.max(baseR, n * 75);
-  const a = (i / Math.max(1, n)) * 2 * Math.PI - Math.PI / 2;
-  const x = Math.cos(a) * r;
-  const y = Math.sin(a) * r * 0.78;
-  const side = sidesBetween(x, y);
-  return {
-    angle: a,
-    center: { x: HOME.w / 2 + x, y: HOME.h / 2 + y },
-    position: { x: HOME.w / 2 + x - nodeW / 2, y: HOME.h / 2 + y - nodeH / 2 },
-    side,
-  };
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return 'yesterday';
+  if (days < 30) return `${days}d ago`;
+  const months = Math.floor(days / 30);
+  return `${months}mo ago`;
 }
 
 async function post(url: string, body?: object) {
@@ -89,44 +89,97 @@ async function post(url: string, body?: object) {
 export type SessionActions = {
   /** Hires a new agent; resolves to its session id. */
   create: (prompt: string) => Promise<string>;
-  send: (id: string, prompt: string) => Promise<void>;
+  send: (id: string, prompt: string, options?: { redirect?: boolean; queue?: boolean }) => Promise<void>;
   stop: (id: string) => Promise<unknown>;
   close: (id: string) => Promise<void>;
 };
 
-function InnerCanvas() {
+export default function CanvasDashboard() {
+  // Drawer selection: either a Brain Hub id ('projects', 'packs', etc.) or a session id when opened in slide-over
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Focused Project View (Layer 2 Deep-Dive inside the Bento workspace)
+  const [focusedProject, setFocusedProject] = useState<string | null>(null);
+  const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
+  const [newStepText, setNewStepText] = useState('');
+  const [editingRawHandoff, setEditingRawHandoff] = useState(false);
+  const [rawHandoffDraft, setRawHandoffDraft] = useState('');
+
+  // Collapsible panels: Right tab (Decisions/Priorities) and Left sub-column (Living Context inside Focused Project)
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [contextCollapsed, setContextCollapsed] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('relie_right_collapsed') === '1') {
+        setRightCollapsed(true);
+      }
+      if (localStorage.getItem('relie_context_collapsed') === '1') {
+        setContextCollapsed(true);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleRightPanel = useCallback((next?: boolean) => {
+    setRightCollapsed((prev) => {
+      const val = next !== undefined ? next : !prev;
+      try {
+        localStorage.setItem('relie_right_collapsed', val ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return val;
+    });
+  }, []);
+
+  const toggleContextPanel = useCallback((next?: boolean) => {
+    setContextCollapsed((prev) => {
+      const val = next !== undefined ? next : !prev;
+      try {
+        localStorage.setItem('relie_context_collapsed', val ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return val;
+    });
+  }, []);
+
   const [engine, setEngine] = useState<Engine>('claude');
   const [claudeModel, setClaudeModel] = useState<string>('');
   const [agyModel, setAgyModel] = useState<string>('');
+
   // Open sessions (the Office), keyed by id; closed ones drop out and live in History.
   const [sessions, setSessions] = useState<Record<string, Session>>({});
-  // Recent progress lines per session (live only; the final answer is saved as a turn).
+  // Recent progress lines per session
   const [logs, setLogs] = useState<Record<string, string[]>>({});
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const askedRef = useRef<Set<string>>(new Set());
-  const [hubData, setHubData] = useState<Record<string, object>>({});
-  // Links and library items filed under projects; each shows in its project's cubicle.
+  const [hubData, setHubData] = useState<Record<string, { count?: number; rev?: number }>>({});
+
+  // Projects metadata, items, Living Contexts (`workspace/next/<Project>.md`), and last activity timestamps
   const [projectItems, setProjectItems] = useState<ProjectItem[]>([]);
-  // Explicit project metadata (category, archived) + all discovered project names.
   const [projectMetaList, setProjectMetaList] = useState<ProjectMeta[]>([]);
   const [projectNames, setProjectNames] = useState<string[]>([]);
-  // Canvas project filters & grouping
-  const [searchQuery, setSearchQuery] = useState('');
-  const [activeCategory, setActiveCategory] = useState('');
-  const [groupByCategory, setGroupByCategory] = useState(true);
-  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
-  const [showArchivedOnCanvas, setShowArchivedOnCanvas] = useState(false);
+  const [archivedProjectNames, setArchivedProjectNames] = useState<string[]>([]);
+  const [projectContexts, setProjectContexts] = useState<Record<string, ProjectContext>>({});
+  const [projectActivity, setProjectActivity] = useState<Record<string, string>>({});
 
-  // Bumped on every "tasks" event so the Priorities board refetches.
+  // Bento filters, sorting & new project creation
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeCategory, setActiveCategory] = useState('All');
+  const [sortBy, setSortBy] = useState<SortMode>('recent');
+  const [showArchived, setShowArchived] = useState(false);
+  const [addingProject, setAddingProject] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [newProjCat, setNewProjCat] = useState('');
+
+  // Bumped on every "tasks" event so the Priorities tab refetches
   const [tasksVersion, setTasksVersion] = useState(0);
-  // In-app toasts (agent finished / failed, reminder due). System notifications too when the tab is hidden.
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [clock, setClock] = useState<Clock | null>(null);
   const [study, setStudy] = useState<Study | null>(null);
-  // first run (no settings.json yet): the setup wizard, over everything
   const [setup, setSetup] = useState<{ workspace: string } | null>(null);
-  // Last known status per session, to spot running → done/error transitions.
   const statusRef = useRef<Record<string, string>>({});
 
   const alertUser = useCallback((t: Omit<Toast, 'key'>) => {
@@ -144,12 +197,16 @@ function InnerCanvas() {
         fetch('/api/links').then((r) => r.json()),
         fetch('/api/shortcuts').then((r) => r.json()),
         fetch('/api/learn').then((r) => r.json()),
-        fetch('/api/projects').then((r) => r.json()).catch(() => ({ projects: [], archived: [], meta: [], items: [] })),
+        fetch('/api/projects')
+          .then((r) => r.json())
+          .catch(() => ({ projects: [], archived: [], meta: [], items: [], contexts: {}, activity: {} })),
       ]);
       setProjectItems(projects.items ?? []);
       setProjectMetaList(projects.meta ?? []);
       setProjectNames([...(projects.projects ?? []), ...(projects.archived ?? [])]);
-      // rev changes on every refresh so open drawer panels refetch (renames don't change counts).
+      setArchivedProjectNames(projects.archived ?? []);
+      setProjectContexts(projects.contexts ?? {});
+      setProjectActivity(projects.activity ?? {});
       const rev = Date.now();
       setHubData({
         projects: { count: projects.projects?.length ?? 0, rev },
@@ -162,7 +219,7 @@ function InnerCanvas() {
         settings: { rev },
       });
     } catch (e) {
-      console.error('Relie server unreachable (is relie/server running?):', e);
+      console.error('Relie server unreachable:', e);
     }
   }, []);
 
@@ -227,7 +284,7 @@ function InnerCanvas() {
     });
   }, []);
 
-  // Live updates for every agent from the Rust server (SSE). On (re)connect, reload to catch anything missed.
+  // Live SSE updates from the Rust server
   useEffect(() => {
     const es = new EventSource('/api/events');
     es.onopen = () => {
@@ -259,26 +316,32 @@ function InnerCanvas() {
         alertUser({ tone: 'reminder', title: `⏰ ${t.title}`, body: `Reminder · ${t.due}${t.dueTime ? ` ${t.dueTime}` : ''}` });
       } else if (msg.type === 'study') {
         setStudy(msg.study);
-        if (!msg.study.active) refreshHubs(); // counts changed
+        if (!msg.study.active) refreshHubs();
       } else if (msg.type === 'clock') {
         setClock(msg.clock);
         if (msg.event === 'pause_due') alertUser({ tone: 'reminder', title: '☕ Pause time', body: 'Stand up, drink water, look away from the screen.' });
         if (msg.event === 'pause_over') alertUser({ tone: 'done', title: '💪 Back to work', body: msg.clock.note ?? '' });
-      } else if (msg.type === 'library' || msg.type === 'links' || msg.type === 'shortcuts' || msg.type === 'settings' || msg.type === 'packs' || msg.type === 'projects') {
+      } else if (
+        msg.type === 'library' ||
+        msg.type === 'links' ||
+        msg.type === 'shortcuts' ||
+        msg.type === 'settings' ||
+        msg.type === 'packs' ||
+        msg.type === 'projects'
+      ) {
         if (msg.type === 'settings') loadSettings();
         refreshHubs();
       } else if (msg.type === 'tasks') {
         setTasksVersion((v) => v + 1);
       } else if (msg.type === 'approvals') {
         const list: Approval[] = msg.approvals;
-        // alert once per new question: the agent is stuck until someone answers
         for (const a of list) {
           if (askedRef.current.has(a.id)) continue;
           askedRef.current.add(a.id);
           alertUser({
             tone: 'reminder',
             title: a.tool === 'AskUserQuestion' ? '❓ An agent is asking you' : `🔐 An agent wants to use ${a.tool}`,
-            body: 'Open the agent to answer.',
+            body: 'Answer in the Decisions tab.',
             sessionId: a.session,
           });
         }
@@ -290,468 +353,1152 @@ function InnerCanvas() {
     return () => es.close();
   }, [refreshHubs, loadSessions, loadSettings, upsert, alertUser]);
 
+  const resolveCanonicalProject = useCallback(
+    (rawProj?: string | null): string => {
+      const trimmed = rawProj?.trim();
+      if (!trimmed || trimmed.toLowerCase() === 'general') return GENERAL;
+      const lower = trimmed.toLowerCase();
+      const matchMeta = projectMetaList.find((m) => m.name.toLowerCase() === lower);
+      if (matchMeta) return matchMeta.name;
+      const matchName = projectNames.find((n) => n.toLowerCase() === lower);
+      if (matchName) return matchName;
+      return trimmed;
+    },
+    [projectMetaList, projectNames]
+  );
+
+  const focusSession = useCallback(
+    (s: Session) => {
+      const proj = resolveCanonicalProject(s.project);
+      setSelectedId(null);
+      setFocusedProject(proj);
+      setFocusedSessionId(s.id);
+      setEditingRawHandoff(false);
+    },
+    [resolveCanonicalProject]
+  );
+
+  const openSessionById = useCallback(
+    (id: string) => {
+      const s = sessions[id];
+      if (s) {
+        focusSession(s);
+      } else {
+        setSelectedId(id);
+      }
+    },
+    [sessions, focusSession]
+  );
+
   const actions = useMemo<SessionActions>(
     () => ({
       create: async (prompt) => {
-        askNotifyPermission(); // first launch asks, so "done" can notify later
+        askNotifyPermission();
         const { session } = await post('/api/sessions', { prompt, engine });
         upsert(session);
+        focusSession(session);
         return session.id;
       },
-      send: async (id, prompt) => {
-        setLogs((prev) => ({ ...prev, [id]: [] }));
-        upsert((await post(`/api/sessions/${id}/messages`, { prompt })).session);
-      },
+      send: (id, prompt, options) =>
+        post(`/api/sessions/${id}/messages`, { prompt, redirect: options?.redirect, queue: options?.queue }).then((res) => {
+          if (res?.session) {
+            upsert(res.session);
+            focusSession(res.session);
+          }
+        }),
       stop: (id) => post(`/api/sessions/${id}/stop`),
       close: async (id) => {
         await post(`/api/sessions/${id}/close`);
-        // Leave the Office right away; the SSE event confirms it (and refreshes the History count).
         setSessions((prev) => {
           const next = { ...prev };
           delete next[id];
           return next;
         });
-        setSelectedId(null);
+        refreshHubs();
       },
     }),
-    [engine, upsert]
+    [engine, upsert, focusSession, refreshHubs]
   );
 
-  const metaByName = useMemo(() => {
-    const map: Record<string, ProjectMeta> = {};
-    for (const m of projectMetaList) {
-      map[m.name.toLowerCase()] = m;
-    }
-    return map;
-  }, [projectMetaList]);
+  // Escape closes the Brain drawer first, then returns from Focused Project View to the Bento Grid
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (e.key === 'Escape') {
+        if (selectedId) {
+          setSelectedId(null);
+        } else if (focusedProject) {
+          setFocusedProject(null);
+          setFocusedSessionId(null);
+          setEditingRawHandoff(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId, focusedProject]);
 
-  // Everything on the canvas is derived from data; nothing is dragged around.
-  const { nodes, edges } = useMemo(() => {
-    const open = Object.values(sessions);
-    const byProject: Record<string, Session[]> = {};
+  // Active approvals: decisions waiting on user input, excluding those belonging to archived projects
+  const activeApprovals = useMemo(() => {
+    const archSet = new Set((archivedProjectNames ?? []).map((p) => p.toLowerCase()));
+    return approvals.filter((a) => {
+      if ((a as Approval & { archived?: boolean }).archived) return false;
+      const sess = sessions[a.session];
+      if (sess?.project && archSet.has(sess.project.toLowerCase())) return false;
+      return true;
+    });
+  }, [approvals, archivedProjectNames, sessions]);
+
+  // Organize projects, sessions, metadata, Living Contexts (`next/<Project>.md`), and last activity
+  const { allProjectsList, byProject, metaByName, contextOf, lastActiveOf } = useMemo(() => {
+    const metaMap: Record<string, ProjectMeta & { updatedAt?: string }> = {};
+    for (const m of projectMetaList as (ProjectMeta & { updatedAt?: string })[]) {
+      metaMap[m.name.toLowerCase()] = m;
+    }
+
+    const ctxLookup = (name: string): ProjectContext | undefined => {
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(projectContexts)) {
+        if (k.toLowerCase() === lower) return v;
+      }
+      return undefined;
+    };
+
+    const actMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(projectActivity)) {
+      if (v) actMap[k.toLowerCase()] = v;
+    }
+
+    const grouped: Record<string, Session[]> = {};
     const canonicalName: Record<string, string> = { general: GENERAL };
 
-    const ensureProject = (rawName: string) => {
-      const trimmed = rawName.trim();
-      const key = !trimmed || trimmed.toLowerCase() === 'general' ? 'general' : trimmed.toLowerCase();
+    const registerName = (raw: string) => {
+      const key = raw.trim().toLowerCase();
+      if (!key) return GENERAL;
       if (!canonicalName[key]) {
-        canonicalName[key] = metaByName[key]?.name ?? trimmed;
+        canonicalName[key] = metaMap[key]?.name ?? raw.trim();
       }
       const name = canonicalName[key];
-      byProject[name] ??= [];
+      grouped[name] ??= [];
       return name;
     };
 
-    for (const s of open) {
-      const name = ensureProject(s.project ?? '');
-      byProject[name].push(s);
-    }
-    // a project with filed links/files, explicit metadata, or discovered in /api/projects gets its node
-    for (const i of projectItems) ensureProject(i.project);
-    for (const pName of projectNames) {
-      if (pName && pName.toLowerCase() !== 'general') ensureProject(pName);
-    }
-    for (const m of projectMetaList) {
-      if (m.name && m.name.toLowerCase() !== 'general') ensureProject(m.name);
+    for (const n of projectNames) registerName(n);
+    for (const m of projectMetaList) registerName(m.name);
+    for (const it of projectItems) registerName(it.project);
+    for (const k of Object.keys(projectContexts)) registerName(k);
+    for (const s of Object.values(sessions)) {
+      const name = registerName(s.project || GENERAL);
+      grouped[name].push(s);
     }
 
-    const allNames = Object.keys(byProject).sort((a, b) =>
-      a === GENERAL ? -1 : b === GENERAL ? 1 : a.localeCompare(b)
-    );
-
-    const isArchived = (name: string) => name !== GENERAL && !!metaByName[name.toLowerCase()]?.archived;
-    const categoryOf = (name: string) => (name === GENERAL ? '' : metaByName[name.toLowerCase()]?.category ?? '');
-
-    // Categories across non-archived (or visible) projects
-    const categorySet = new Set<string>();
-    for (const n of allNames) {
-      if (!showArchivedOnCanvas && isArchived(n)) continue;
-      const c = categoryOf(n);
-      if (c) categorySet.add(c);
-    }
-    const categories = Array.from(categorySet).sort((a, b) => a.localeCompare(b));
-
-    const archivedProjects: ProjectMeta[] = allNames
-      .filter((n) => isArchived(n))
-      .map((n) => ({
-        name: n,
-        category: categoryOf(n),
-        archived: true,
-      }));
-
-    // Filter projects for the canvas based on archive state, category filter, and search query
-    const q = searchQuery.trim().toLowerCase();
-    const visibleNames = allNames.filter((name) => {
-      if (!showArchivedOnCanvas && isArchived(name)) return false;
-      const cat = categoryOf(name);
-      if (activeCategory === '__uncategorized__' && cat) return false;
-      if (activeCategory && activeCategory !== '__uncategorized__' && cat !== activeCategory) return false;
-      if (!q) return true;
-      const pSessions = byProject[name] ?? [];
-      const pItems = projectItems.filter((it) => it.project.toLowerCase() === name.toLowerCase());
-      return (
-        name.toLowerCase().includes(q) ||
-        cat.toLowerCase().includes(q) ||
-        pSessions.some((s) => s.title.toLowerCase().includes(q)) ||
-        pItems.some((it) => it.ref.toLowerCase().includes(q))
-      );
-    });
-
-    const activeProjectCount = allNames.filter((n) => n !== GENERAL && !isArchived(n)).length;
-    const nonGeneralUncategorizedCount = visibleNames.filter((n) => n !== GENERAL && !categoryOf(n)).length;
-    const groupUncategorized =
-      nonGeneralUncategorizedCount > 0 && (categories.length > 0 || nonGeneralUncategorizedCount > 4);
-    const groupKeys = [...categories, ...(groupUncategorized ? ['Uncategorized'] : [])];
-    const allCategoriesCollapsed =
-      groupKeys.length > 0 && groupKeys.every((c) => !!collapsedCategories[c]);
-
-    const nodes: Node[] = [
-      {
-        id: 'home',
-        type: 'home',
-        position: { x: 0, y: 0 },
-        initialWidth: HOME.w,
-        initialHeight: HOME.h,
-        data: {
-          projects: activeProjectCount,
-          sessions: open.length,
-          working: open.filter((s) => s.status === 'running').length,
-          categories,
-          activeCategory,
-          onCategoryChange: setActiveCategory,
-          groupByCategory,
-          onToggleGroupByCategory: () => setGroupByCategory((v) => !v),
-          allCategoriesCollapsed,
-          onToggleAllCategories: () => {
-            if (allCategoriesCollapsed) {
-              setCollapsedCategories({});
-            } else {
-              setCollapsedCategories(Object.fromEntries(groupKeys.map((c) => [c, true])));
-            }
-          },
-          searchQuery,
-          onSearchChange: setSearchQuery,
-          archivedProjects,
-          showArchivedOnCanvas,
-          onToggleShowArchived: () => setShowArchivedOnCanvas((v) => !v),
-          onUnarchiveProject: (name: string) => {
-            updateProject(name, { archived: false }).catch((e) => console.error('unarchive failed', e));
-          },
-          onNewProject: (name: string, category: string) => {
-            updateProject(name, { category, archived: false }).catch((e) => console.error('create project failed', e));
-            addToOmnibar(`p:${name} `);
-          },
-          onOpenProjectsDrawer: () => setSelectedId('projects'),
-        },
-      },
-    ];
-    const edges: Edge[] = [];
-
-    const makeProjectNode = (
-      name: string,
-      position: { x: number; y: number },
-      sourceId: string,
-      sourceHandle: string,
-      targetHandle: string
-    ) => {
-      const list = (byProject[name] ?? []).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      const busy = list.some((s) => s.status === 'running');
-      const archived = isArchived(name);
-      const category = categoryOf(name);
-      nodes.push({
-        id: `project:${name}`,
-        type: 'project',
-        position,
-        initialWidth: PROJECT.w,
-        initialHeight: PROJECT.h,
-        data: {
-          name,
-          category,
-          archived,
-          sessions: list,
-          items: projectItems.filter((it) => it.project.toLowerCase() === name.toLowerCase()),
-          logs,
-          selectedId,
-          onSelect: setSelectedId,
-          onClose: (id: string) => {
-            if (id === selectedId) setSelectedId(null);
-            actions.close(id).catch((e) => console.error('close failed', e));
-          },
-          onNewTask: () => (name === GENERAL ? focusOmnibar() : addToOmnibar(`p:${name} `)),
-          onSetCategory:
-            name === GENERAL
-              ? undefined
-              : (nextCat: string) => {
-                  updateProject(name, { category: nextCat }).catch((e) => console.error('set category failed', e));
-                },
-          onToggleArchive:
-            name === GENERAL
-              ? undefined
-              : () => {
-                  updateProject(name, { archived: !archived }).catch((e) => console.error('archive toggle failed', e));
-                },
-        },
+    // Sort each project's sessions: running first, then newest updatedAt first
+    for (const list of Object.values(grouped)) {
+      list.sort((a, b) => {
+        const aRun = a.status === 'running' ? 0 : 1;
+        const bRun = b.status === 'running' ? 0 : 1;
+        if (aRun !== bRun) return aRun - bRun;
+        return (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt);
       });
-      edges.push({
-        id: `e-${sourceId}-${name}`,
-        source: sourceId,
-        target: `project:${name}`,
-        sourceHandle,
-        targetHandle,
-        animated: busy,
-        style: { stroke: busy ? '#d08a35' : '#5e9fd0', strokeWidth: 1.6, strokeDasharray: '4 4' },
-      });
+    }
+
+    const getLastActive = (name: string): string => {
+      const lower = name.toLowerCase();
+      let best = actMap[lower] || metaMap[lower]?.updatedAt || '';
+      for (const s of grouped[name] ?? []) {
+        const ts = s.updatedAt || s.createdAt || '';
+        if (ts > best) best = ts;
+      }
+      return best;
     };
 
-    const useCategoryGrouping = groupByCategory && groupKeys.length > 0 && !activeCategory;
+    const names = Object.keys(grouped).sort((a, b) => {
+      // Running agents and pending decisions always float to the very top
+      const aRunning = grouped[a].some((s) => s.status === 'running') ? 1 : 0;
+      const bRunning = grouped[b].some((s) => s.status === 'running') ? 1 : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
 
-    if (!useCategoryGrouping) {
-      // Flat ring around Home (sorted by category then name so related projects sit together)
-      const sorted = [...visibleNames].sort((a, b) => {
-        if (a === GENERAL) return -1;
-        if (b === GENERAL) return 1;
-        return categoryOf(a).localeCompare(categoryOf(b)) || a.localeCompare(b);
-      });
-      sorted.forEach((name, i) => {
-        const { position, side } = ring(i, sorted.length);
-        makeProjectNode(name, position, 'home', side[0], side[1]);
-      });
-    } else {
-      // Grouped by Category: Category nodes + General sit on the inner ring around Home;
-      // expanded categories fan their projects out on an outer arc.
-      const byCat = new Map<string, string[]>();
-      const directProjects: string[] = [];
-      for (const name of visibleNames) {
-        if (name === GENERAL) {
-          directProjects.push(name);
-          continue;
-        }
-        const c = categoryOf(name);
-        if (!c) {
-          if (groupUncategorized) {
-            const list = byCat.get('Uncategorized') ?? [];
-            list.push(name);
-            byCat.set('Uncategorized', list);
-          } else {
-            directProjects.push(name);
-          }
-        } else {
-          const list = byCat.get(c) ?? [];
-          list.push(name);
-          byCat.set(c, list);
-        }
+      const aHasApproval = grouped[a].some((s) => activeApprovals.some((ap) => ap.session === s.id)) ? 1 : 0;
+      const bHasApproval = grouped[b].some((s) => activeApprovals.some((ap) => ap.session === s.id)) ? 1 : 0;
+      if (aHasApproval !== bHasApproval) return bHasApproval - aHasApproval;
+
+      if (a === GENERAL) return 1;
+      if (b === GENERAL) return -1;
+
+      if (sortBy === 'alpha') {
+        return a.localeCompare(b);
       }
 
-      type InnerSlot =
-        | { kind: 'project'; name: string }
-        | { kind: 'category'; category: string; projects: string[] };
-
-      const innerSlots: InnerSlot[] = [];
-      for (const name of directProjects) {
-        innerSlots.push({ kind: 'project', name });
-      }
-      for (const [cat, projNames] of Array.from(byCat.entries()).sort(([a], [b]) =>
-        a === 'Uncategorized' ? 1 : b === 'Uncategorized' ? -1 : a.localeCompare(b)
-      )) {
-        innerSlots.push({ kind: 'category', category: cat, projects: projNames });
+      if (sortBy === 'tasks') {
+        const aTasks = (ctxLookup(a)?.next?.filter((st) => !st.done).length ?? 0) + grouped[a].length;
+        const bTasks = (ctxLookup(b)?.next?.filter((st) => !st.done).length ?? 0) + grouped[b].length;
+        if (aTasks !== bTasks) return bTasks - aTasks;
       }
 
-      innerSlots.forEach((slot, i) => {
-        if (slot.kind === 'project') {
-          const { position, side } = ring(i, innerSlots.length, PROJECT.w, PROJECT.h, 360);
-          makeProjectNode(slot.name, position, 'home', side[0], side[1]);
-        } else {
-          const { angle, center, position, side } = ring(i, innerSlots.length, CATEGORY.w, CATEGORY.h, 360);
-          const catId = `category:${slot.category}`;
-          const collapsed = !!collapsedCategories[slot.category] && !q;
-          const summaries = slot.projects.map((pName) => ({
-            name: pName,
-            sessions: (byProject[pName] ?? []).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-            itemCount: projectItems.filter((it) => it.project.toLowerCase() === pName.toLowerCase()).length,
-          }));
-          const busy = summaries.some((p) => p.sessions.some((s) => s.status === 'running'));
+      // Default ('recent'): sort by latest activity timestamp (sessions, handoff next/*.md, log.md, db)
+      const aTime = getLastActive(a);
+      const bTime = getLastActive(b);
+      if (aTime !== bTime) return bTime.localeCompare(aTime);
 
-          nodes.push({
-            id: catId,
-            type: 'category',
-            position,
-            initialWidth: CATEGORY.w,
-            initialHeight: CATEGORY.h,
-            data: {
-              category: slot.category,
-              projects: summaries,
-              collapsed,
-              onToggle: () =>
-                setCollapsedCategories((prev) => ({
-                  ...prev,
-                  [slot.category]: !prev[slot.category],
-                })),
-              onSelectSession: setSelectedId,
-              onNewProjectTask: (pName: string) => addToOmnibar(`p:${pName} `),
-            },
-          });
+      // Tie-breaker: number of open sessions, then pending steps, then alphabetical
+      if (grouped[a].length !== grouped[b].length) return grouped[b].length - grouped[a].length;
+      const aSteps = ctxLookup(a)?.next?.filter((st) => !st.done).length ?? 0;
+      const bSteps = ctxLookup(b)?.next?.filter((st) => !st.done).length ?? 0;
+      if (aSteps !== bSteps) return bSteps - aSteps;
 
-          edges.push({
-            id: `e-home-${catId}`,
-            source: 'home',
-            target: catId,
-            sourceHandle: side[0],
-            targetHandle: `in-${side[1]}`,
-            animated: busy,
-            style: { stroke: busy ? '#d08a35' : '#5e9fd0', strokeWidth: 2, strokeDasharray: collapsed ? undefined : '4 4' },
-          });
+      return a.localeCompare(b);
+    });
 
-          if (!collapsed) {
-            const count = slot.projects.length;
-            const spread = Math.min(Math.PI * 0.65, Math.max(0.42, (count - 1) * 0.34));
-            const outerDist = Math.max(290, count * 65);
-            slot.projects.forEach((pName, j) => {
-              const offset = count === 1 ? 0 : (j / (count - 1) - 0.5) * spread;
-              const a = angle + offset;
-              const px = center.x + Math.cos(a) * outerDist;
-              const py = center.y + Math.sin(a) * outerDist * 0.82;
-              const [outSide, inSide] = sidesBetween(px - center.x, py - center.y);
-              makeProjectNode(
-                pName,
-                { x: px - PROJECT.w / 2, y: py - PROJECT.h / 2 },
-                catId,
-                `out-${outSide}`,
-                inSide
-              );
-            });
-          }
+    return {
+      allProjectsList: names,
+      byProject: grouped,
+      metaByName: metaMap,
+      contextOf: ctxLookup,
+      lastActiveOf: getLastActive,
+    };
+  }, [projectNames, projectMetaList, projectItems, projectContexts, projectActivity, sessions, activeApprovals, sortBy]);
+
+  const categoryOf = useCallback(
+    (name: string) => metaByName[name.toLowerCase()]?.category?.trim() || '',
+    [metaByName]
+  );
+  const isArchived = useCallback(
+    (name: string) => name !== GENERAL && !!metaByName[name.toLowerCase()]?.archived,
+    [metaByName]
+  );
+
+  // Filter projects for the Macro Bento Grid
+  const visibleProjects = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allProjectsList.filter((name) => {
+      const arch = isArchived(name);
+      if (arch && !showArchived && !q) return false;
+      // Only show General if it has active sessions or items
+      if (name === GENERAL && (byProject[GENERAL]?.length ?? 0) === 0) return false;
+      const cat = categoryOf(name);
+      if (activeCategory !== 'All') {
+        if (activeCategory === 'Uncategorized' ? !!cat : cat.toLowerCase() !== activeCategory.toLowerCase()) {
+          return false;
         }
-      });
+      }
+      if (q) {
+        const ctx = contextOf(name);
+        const matchesName = name.toLowerCase().includes(q);
+        const matchesCat = cat.toLowerCase().includes(q);
+        const matchesSess = (byProject[name] ?? []).some((s) => s.title.toLowerCase().includes(q));
+        const matchesNext = (ctx?.next ?? []).some((st) => st.text.toLowerCase().includes(q));
+        return matchesName || matchesCat || matchesSess || matchesNext;
+      }
+      return true;
+    });
+  }, [allProjectsList, isArchived, showArchived, byProject, categoryOf, activeCategory, searchQuery, contextOf]);
+
+  const allCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of allProjectsList) {
+      const c = categoryOf(n);
+      if (c) set.add(c);
     }
+    return ['All', ...Array.from(set).sort()];
+  }, [allProjectsList, categoryOf]);
 
-    return { nodes: nodes.map((n) => ({ ...n, draggable: false, selectable: false })), edges };
-  }, [
-    sessions,
-    logs,
-    selectedId,
-    actions,
-    projectItems,
-    projectNames,
-    projectMetaList,
-    metaByName,
-    searchQuery,
-    activeCategory,
-    groupByCategory,
-    collapsedCategories,
-    showArchivedOnCanvas,
-  ]);
+  const openProjectDesk = useCallback(
+    (name: string) => {
+      setFocusedProject(name);
+      const projSessions = byProject[name] ?? [];
+      const runningSess = projSessions.find((s) => s.status === 'running') ?? projSessions[0];
+      setFocusedSessionId(runningSess?.id ?? null);
+      setEditingRawHandoff(false);
+    },
+    [byProject]
+  );
 
-  // The nodes above are rebuilt on every update (logs, status). React Flow keeps a node's handle positions only
-  // while the node carries its `measured` size, so without this the edges vanish until a node happens to resize.
-  const [measured, setMeasured] = useState<Record<string, { width: number; height: number }>>({});
-  const onNodesChange = useCallback((changes: NodeChange[]) => {
-    const sized = changes.flatMap((c) => (c.type === 'dimensions' && c.dimensions ? [{ id: c.id, ...c.dimensions }] : []));
-    if (sized.length) setMeasured((m) => ({ ...m, ...Object.fromEntries(sized.map(({ id, ...d }) => [id, d])) }));
-  }, []);
-  const shownNodes = useMemo(() => nodes.map((n) => (measured[n.id] ? { ...n, measured: measured[n.id] } : n)), [nodes, measured]);
-
-  // Refit when nodes appear or collapse/expand, so the layout stays in view.
-  const { fitView } = useReactFlow();
-  const nodeCount = nodes.length;
+  // Keep focusedSessionId valid when sessions update
   useEffect(() => {
-    const t = setTimeout(() => fitView({ ...FIT, duration: 400 }), 50);
-    return () => clearTimeout(t);
-  }, [nodeCount, fitView]);
+    if (!focusedProject) return;
+    const list = byProject[focusedProject] ?? [];
+    if (list.length > 0 && (!focusedSessionId || !list.some((s) => s.id === focusedSessionId))) {
+      const running = list.find((s) => s.status === 'running') ?? list[0];
+      setFocusedSessionId(running.id);
+    }
+  }, [focusedProject, byProject, focusedSessionId]);
 
-  // The drawer shows a hub (or the Core's About), else a session, at a desk or picked from History.
-  const hub = selectedId === 'core-brain' ? { id: 'core-brain', label: 'Relie Core' } : HUBS.find((h) => h.id === selectedId);
-  const selectedNode = hub ? { id: hub.id, data: { label: hub.label, ...hubData[hub.id] } } : null;
-  const isSession = !!selectedId && !selectedNode;
+  const isSessionDrawer = selectedId?.startsWith('sess-') ?? false;
+  const hubEntry = HUBS.find((h) => h.id === selectedId);
+  const selectedNode =
+    selectedId && !isSessionDrawer
+      ? {
+          id: selectedId,
+          data: {
+            label: hubEntry?.label ?? 'Relie Core',
+            ...(hubData[selectedId] ?? {}),
+          },
+        }
+      : null;
+
+  const workingTotal = Object.values(sessions).filter((s) => s.status === 'running').length;
+  const archivedCount = allProjectsList.filter((n) => isArchived(n)).length;
+  const totalNextStepsCount = useMemo(() => {
+    let count = 0;
+    for (const ctx of Object.values(projectContexts)) {
+      count += ctx.next?.filter((s) => !s.done).length ?? 0;
+    }
+    return count;
+  }, [projectContexts]);
+
+  const focusedCtx = focusedProject ? contextOf(focusedProject) : undefined;
+  const focusedSessions = useMemo(() => {
+    if (!focusedProject) return [];
+    if (byProject[focusedProject]) return byProject[focusedProject];
+    const lower = focusedProject.toLowerCase();
+    for (const [k, list] of Object.entries(byProject)) {
+      if (k.toLowerCase() === lower) return list;
+    }
+    return [];
+  }, [focusedProject, byProject]);
+  const activeFocusedSession =
+    focusedSessions.find((s) => s.id === focusedSessionId) ??
+    (focusedSessionId ? sessions[focusedSessionId] : undefined) ??
+    focusedSessions[0];
+  const sessionTabs = useMemo(() => {
+    if (activeFocusedSession && !focusedSessions.some((s) => s.id === activeFocusedSession.id)) {
+      return [activeFocusedSession, ...focusedSessions];
+    }
+    return focusedSessions;
+  }, [focusedSessions, activeFocusedSession]);
+  const focusedItems = focusedProject
+    ? projectItems.filter((it) => it.project.toLowerCase() === focusedProject.toLowerCase())
+    : [];
+  const focusedRemainingSteps = focusedCtx?.next?.filter((s) => !s.done).length ?? 0;
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-paper bg-[radial-gradient(ellipse_80%_70%_at_50%_-10%,#efe4d0,#e8dcc4)] font-sans select-none">
-      <div className="absolute top-8 inset-x-0 z-40 px-6 pointer-events-none flex flex-col items-center gap-2.5">
-        <div className="relative z-30 pointer-events-auto w-full max-w-2xl">
-          <Omnibar
-            onRun={actions.create}
-            engine={engine}
-            onEngineChange={changeEngine}
-            model={engine === 'claude' ? claudeModel : agyModel}
-            onModelChange={changeModel}
-            menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
-          />
-        </div>
-        <div className="relative z-10 pointer-events-auto">
-          <ClockBar clock={clock} />
-        </div>
-        {study && (
-          <div className="relative z-10 pointer-events-auto">
-            <StudyCard study={study} onClose={() => setStudy(null)} />
+    <div className="w-full h-full relie-dots-bg flex flex-col relative overflow-hidden">
+      {/* ================================================================= */}
+      {/* TOP HEADER BAR: Back/ClockBar + Omnibar (with Brain Menu) + Right */}
+      {/* ================================================================= */}
+      <header className="pt-3 pb-2.5 px-6 shrink-0 relative z-30">
+        <div className="max-w-[1600px] mx-auto flex items-center justify-between gap-4">
+          {/* Left: Back to All Projects (when focused) + ClockBar */}
+          <div className="flex items-center gap-2.5 min-w-[220px]">
+            {focusedProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFocusedProject(null);
+                  setFocusedSessionId(null);
+                  setEditingRawHandoff(false);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-card border border-line hover:border-azure-line text-xs font-semibold text-ink transition cursor-pointer shadow-2xs"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>All projects</span>
+                <kbd className="text-[10px] font-mono text-faint ml-1">Esc</kbd>
+              </button>
+            )}
+            <ClockBar clock={clock} />
           </div>
-        )}
-      </div>
 
-      {/* Priorities float top-right like the task bar: the top one shows, hover for the rest */}
-      <div className="absolute top-4 right-4 z-40">
-        <PriorityNode data={{ version: tasksVersion, sessions, hire: actions.create, openSession: setSelectedId }} />
-      </div>
+          {/* Center: Authentic Relie Omnibar + Brain Menu (CoreMenu) */}
+          <div className="flex-1 max-w-2xl">
+            <Omnibar
+              onRun={(prompt) => {
+                const scopedPrompt =
+                  focusedProject && !/(?:^|\s)(?:p|project):/i.test(prompt) ? `p:${focusedProject} ${prompt}` : prompt;
+                return actions.create(scopedPrompt);
+              }}
+              engine={engine}
+              onEngineChange={changeEngine}
+              model={engine === 'claude' ? claudeModel : agyModel}
+              onModelChange={changeModel}
+              menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
+            />
+          </div>
 
-      <ReactFlow
-        nodes={shownNodes}
-        edges={edges}
-        onNodesChange={onNodesChange}
-        onPaneClick={() => setSelectedId(null)}
-        nodeTypes={nodeTypes}
-        fitView
-        fitViewOptions={FIT}
-        minZoom={0.15}
-        maxZoom={1.8}
-        proOptions={{ hideAttribution: true }}
-        connectionLineType={ConnectionLineType.SmoothStep}
-      >
-        <Background variant={BackgroundVariant.Dots} gap={24} size={1.8} color="rgba(232, 145, 45, 0.65)" />
-        <Controls className="!bg-card !border !border-line !rounded-xl !overflow-hidden !shadow-[0_6px_18px_-10px_rgba(58,50,39,0.35)]" />
-        <MiniMap
-          // home in orange; categories in deep azure; projects light blue, apricot while one of their sessions runs
-          nodeColor={(n) =>
-            n.type === 'home'
-              ? '#e8912d'
-              : n.type === 'category'
-                ? '#4c89b8'
-                : (n.data as { sessions?: Session[] }).sessions?.some((s) => s.status === 'running')
-                  ? '#f0b46a'
-                  : '#8fbde0'
-          }
-          nodeStrokeColor="#c9b896"
-          nodeStrokeWidth={2}
-          nodeBorderRadius={12}
-          className="!rounded-2xl"
-          maskColor="rgba(232, 220, 196, 0.7)"
-        />
-      </ReactFlow>
+          {/* Right: Toggle Decisions & Priorities Right Panel */}
+          <div className="flex items-center justify-end gap-2 min-w-[220px]">
+            <button
+              type="button"
+              onClick={() => toggleRightPanel()}
+              title={
+                rightCollapsed
+                  ? 'Expand Decisions & Priorities panel'
+                  : 'Minimize Decisions & Priorities panel so cards and conversation take full width'
+              }
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-medium transition shadow-2xs cursor-pointer ${
+                rightCollapsed
+                  ? activeApprovals.length > 0
+                    ? 'bg-sun text-ink border-apricot font-bold'
+                    : 'bg-card/95 text-ink border-line hover:border-azure-line'
+                  : 'bg-card/85 text-muted hover:text-ink border-line hover:border-apricot-line'
+              }`}
+            >
+              {rightCollapsed ? (
+                <>
+                  <PanelRightOpen className="w-3.5 h-3.5 text-apricot" />
+                  <span>Decisions & Priorities</span>
+                  {activeApprovals.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-ink text-card font-mono text-[10px] font-bold">
+                      {activeApprovals.length}
+                    </span>
+                  )}
+                  {activeApprovals.length === 0 && totalNextStepsCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-apricot-soft text-apricot border border-apricot-line font-mono text-[10px] font-semibold">
+                      {totalNextStepsCount}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>Hide right panel</span>
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
 
-      {/* a plant on the desk, right of the zoom controls (they sit at left 15px, 26px wide) */}
-      <div className="absolute left-16 bottom-3 z-10 pointer-events-none">
+      {/* Active Spaced Repetition Study Card Overlay */}
+      {study && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40">
+          <StudyCard study={study} onClose={() => setStudy(null)} />
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MAIN WORKSPACE GRID: Expands to 12 Cols when Right Panel Minimized*/}
+      {/* ================================================================= */}
+      <main className="flex-1 min-h-0 px-6 pb-4 pt-1 overflow-hidden">
+        <div className="max-w-[1600px] mx-auto h-full grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* LEFT WORKSPACE: Full 12 cols when rightCollapsed, else 8 cols */}
+          <div
+            className={`${rightCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'} h-[calc(100vh-92px)] ${
+              focusedProject ? 'overflow-hidden' : 'overflow-y-auto pr-1 pb-16 space-y-4'
+            } transition-all`}
+          >
+            {!focusedProject ? (
+              /* =========================================================== */
+              /* LAYER 1: MACRO BENTO GRID                                   */
+              /* =========================================================== */
+              <>
+                {/* Warm Office Desks Header Bar */}
+                <div className="rounded-2xl bg-card/95 backdrop-blur border-2 border-apricot-line shadow-[0_8px_24px_-14px_rgba(58,50,39,0.35)] px-4 py-2.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2.5">
+                      <div className="p-1.5 bg-gradient-to-tr from-sun to-amber-300 text-ink rounded-xl shrink-0">
+                        <Home className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h1 className="text-sm font-bold text-ink">Office Desks</h1>
+                          <span className="text-[11px] font-mono text-muted">
+                            {visibleProjects.length} projects
+                            {workingTotal > 0 && <span className="text-apricot font-semibold"> · {workingTotal} working</span>}
+                            {activeApprovals.length > 0 && (
+                              <span className="text-amber-800 font-semibold"> · {activeApprovals.length} waiting</span>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Sort Toggle + Search + New Project + Archive Toggle */}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {/* Sort Selector: Most Active/Recent vs A-Z vs Most Tasks */}
+                      <div className="inline-flex items-center rounded-xl bg-paper/75 border border-line p-0.5 text-[11px] font-mono">
+                        <span className="px-1.5 text-faint inline-flex items-center gap-1" title="Sort project cards">
+                          <ArrowUpDown className="w-3 h-3" />
+                        </span>
+                        {(
+                          [
+                            { id: 'recent', label: '⚡ Active & Recent' },
+                            { id: 'alpha', label: 'A–Z' },
+                            { id: 'tasks', label: 'Most Tasks' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSortBy(opt.id)}
+                            className={`px-2 py-0.5 rounded-lg transition cursor-pointer ${
+                              sortBy === opt.id ? 'bg-card text-ink font-semibold shadow-2xs border border-line/80' : 'text-muted hover:text-ink'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="relative w-44 sm:w-52">
+                        <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Search projects, tasks…"
+                          className="w-full pl-7 pr-6 py-1 bg-paper/70 border border-line rounded-xl text-xs text-ink placeholder:text-faint focus:outline-none focus:border-azure"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setAddingProject((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-apricot-soft border border-apricot-line text-xs font-semibold text-apricot hover:bg-sun/40 transition cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> New project
+                      </button>
+
+                      {archivedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowArchived((v) => !v)}
+                          title="Show or hide archived projects"
+                          className={`px-2.5 py-1 rounded-xl border text-xs font-mono inline-flex items-center gap-1 transition cursor-pointer ${
+                            showArchived
+                              ? 'bg-azure-soft text-azure border-azure-line font-semibold'
+                              : 'bg-paper/70 text-muted border-line hover:text-ink'
+                          }`}
+                        >
+                          <Archive className="w-3.5 h-3.5" /> {archivedCount}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Category Filter Pills */}
+                  <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                    {allCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setActiveCategory(cat)}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono transition cursor-pointer ${
+                          activeCategory === cat
+                            ? 'bg-ink text-card font-semibold'
+                            : 'bg-paper/70 text-muted hover:text-ink border border-line'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Inline New Project Form */}
+                  {addingProject && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const clean = newProjName.trim().replace(/^p:/i, '');
+                        if (!clean) return;
+                        updateProject(clean, { category: newProjCat.trim(), archived: false })
+                          .then(() => {
+                            setNewProjName('');
+                            setNewProjCat('');
+                            setAddingProject(false);
+                            refreshHubs();
+                          })
+                          .catch((err) => console.error(err));
+                      }}
+                      className="pt-2 border-t border-line/60 flex items-center gap-2 flex-wrap"
+                    >
+                      <input
+                        autoFocus
+                        value={newProjName}
+                        onChange={(e) => setNewProjName(e.target.value)}
+                        placeholder="Project name (e.g. RedHuellas)"
+                        className="bg-paper/80 border border-line rounded-xl px-2.5 py-1 text-xs text-ink font-mono focus:outline-none focus:border-azure"
+                      />
+                      <input
+                        list="bento-project-categories"
+                        value={newProjCat}
+                        onChange={(e) => setNewProjCat(e.target.value)}
+                        placeholder="Category (optional)"
+                        className="bg-paper/80 border border-line rounded-xl px-2.5 py-1 text-xs text-ink focus:outline-none focus:border-azure"
+                      />
+                      <datalist id="bento-project-categories">
+                        {PROJECT_CATEGORIES.map((c) => (
+                          <option key={c} value={c} />
+                        ))}
+                      </datalist>
+                      <button
+                        type="submit"
+                        className="px-3 py-1 rounded-xl bg-azure text-white text-xs font-semibold hover:bg-azure/90 cursor-pointer"
+                      >
+                        Create
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddingProject(false)}
+                        className="px-2 py-1 text-xs text-muted hover:text-ink cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  )}
+                </div>
+
+                {/* Crafted Bento Grid of Project Cards — Expands to 4 cols when right panel is minimized */}
+                <div
+                  className={`grid grid-cols-1 md:grid-cols-2 ${
+                    rightCollapsed ? 'lg:grid-cols-3 xl:grid-cols-4' : 'xl:grid-cols-3'
+                  } gap-4`}
+                >
+                  {visibleProjects.map((name) => {
+                    const list = byProject[name] ?? [];
+                    // Always prefer the running session so the robot animates whenever any session is working!
+                    const activeSess = list.find((s) => s.status === 'running') ?? list[0];
+                    const workingCount = list.filter((s) => s.status === 'running').length;
+                    const status = activeSess ? deskStatus(activeSess, logs[activeSess.id]?.at(-1)) : null;
+                    const hasApproval = list.some((s) => activeApprovals.some((a) => a.session === s.id));
+                    const ctx = contextOf(name);
+                    const nextStep = ctx?.next?.find((st) => !st.done);
+                    const remainingSteps = ctx?.next?.filter((st) => !st.done).length ?? 0;
+                    const archived = isArchived(name);
+                    const cat = categoryOf(name);
+                    const isGeneral = name === GENERAL;
+                    const relTime = formatRelativeTime(lastActiveOf(name));
+
+                    const sceneState = hasApproval ? 'error' : workingCount > 0 ? 'working' : status?.state ?? 'done';
+                    const sceneEngine = activeSess?.engine ?? engine;
+
+                    const borderClass = hasApproval
+                      ? 'border-2 border-sun ring-2 ring-apricot-soft'
+                      : workingCount > 0
+                        ? 'border-2 border-sun shadow-[0_10px_28px_-10px_rgba(232,145,45,0.45)]'
+                        : 'border-2 border-line hover:border-azure-line';
+
+                    return (
+                      <article
+                        key={name}
+                        onClick={() => openProjectDesk(name)}
+                        className={`relie-project-card cursor-pointer rounded-2xl ${borderClass} p-3 flex flex-col justify-between gap-2.5 ${
+                          archived ? 'opacity-70 border-dashed' : ''
+                        }`}
+                      >
+                        {/* 1. Header: Project Name + Status/Session Badges + Archive Button + Category Tag */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-sm font-bold text-ink truncate flex-1">{name}</span>
+                            {hasApproval && (
+                              <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-sun text-ink shrink-0 animate-pulse">
+                                A/B/C
+                              </span>
+                            )}
+                            {workingCount > 0 && !hasApproval && (
+                              <span className="inline-flex items-center gap-1 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-sun text-ink shrink-0">
+                                <span>WORKING</span>
+                                <span className="inline-flex gap-0.5">
+                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing" />
+                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing [animation-delay:0.2s]" />
+                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing [animation-delay:0.4s]" />
+                                </span>
+                              </span>
+                            )}
+                            <span
+                              className="text-[10px] font-mono px-1.5 rounded-full bg-paper border border-line text-muted shrink-0"
+                              title={`${list.length} open session(s)`}
+                            >
+                              {list.length}
+                            </span>
+                            {!isGeneral && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  updateProject(name, { archived: !archived }).catch((err) => console.error(err));
+                                }}
+                                title={archived ? `Unarchive ${name}` : `Archive ${name}`}
+                                className="p-1 rounded-lg bg-paper/80 text-muted border border-line hover:text-apricot hover:border-apricot-line transition shrink-0"
+                              >
+                                {archived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-1" onClick={(e) => e.stopPropagation()}>
+                            {!isGeneral ? (
+                              <CategoryBadge
+                                category={cat}
+                                onSet={(nextCat) => updateProject(name, { category: nextCat }).catch(() => {})}
+                                compact
+                              />
+                            ) : (
+                              <span className="text-[9px] font-mono text-faint">Workspace general</span>
+                            )}
+                            <div className="flex items-center gap-1.5 text-[9px] font-mono text-faint">
+                              {remainingSteps > 0 && <span className="text-apricot font-semibold">{remainingSteps} next</span>}
+                              {relTime && <span>{relTime}</span>}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 2. Illustrated Desk Robot Stage (with subtle office-floor tiles & active glow when working) */}
+                        <div
+                          className={`office-floor rounded-xl border py-1.5 flex justify-center items-center transition ${
+                            workingCount > 0
+                              ? 'border-apricot-line bg-apricot-soft/45'
+                              : list.length === 0 && !nextStep
+                                ? 'border-line/60 opacity-65'
+                                : 'border-line/60'
+                          }`}
+                        >
+                          <Scene id={activeSess?.id ?? `proj-${name}`} engine={sceneEngine} state={sceneState} />
+                        </div>
+
+                        {/* 3. Inset Speech / Next Step Bar */}
+                        <div
+                          className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 min-w-0 ${
+                            workingCount > 0 ? 'bg-apricot-soft/55 border-apricot-line' : 'bg-paper/70 border-line/80'
+                          }`}
+                        >
+                          {status ? (
+                            <>
+                              <status.Icon className="w-3.5 h-3.5 shrink-0" style={{ color: BULB[status.state] }} />
+                              <span className="text-[11px] text-ink/90 font-medium truncate">
+                                {status.state === 'working'
+                                  ? plain(status.text)
+                                  : nextStep
+                                    ? nextStep.text
+                                    : plain(status.text)}
+                              </span>
+                            </>
+                          ) : nextStep ? (
+                            <>
+                              <span className="w-2 h-2 rounded-full bg-apricot shrink-0" />
+                              <span className="text-[11px] text-ink/90 font-medium truncate">{nextStep.text}</span>
+                            </>
+                          ) : (
+                            <span className="text-[11px] text-faint truncate">Click to open project desk</span>
+                          )}
+                          {workingCount > 1 && (
+                            <span className="ml-auto text-[9px] font-mono text-apricot font-bold shrink-0">
+                              {workingCount} working
+                            </span>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
+            ) : (
+              /* =========================================================== */
+              /* LAYER 2: FOCUSED PROJECT DESK (Full-Height Conversation)    */
+              /* =========================================================== */
+              <div className="h-[calc(100vh-108px)] flex flex-col gap-3">
+                {/* Project Header Bar */}
+                <div className="rounded-2xl bg-card/95 border-2 border-line px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shadow-2xs shrink-0">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h1 className="text-base font-bold text-ink tracking-tight">{focusedProject}</h1>
+                    {focusedProject !== GENERAL && (
+                      <CategoryBadge
+                        category={categoryOf(focusedProject)}
+                        onSet={(nextCat) => updateProject(focusedProject, { category: nextCat }).catch(() => {})}
+                      />
+                    )}
+                    {/* Toggle Living Context (Next Steps) column so Conversation can take 100% space */}
+                    <button
+                      type="button"
+                      onClick={() => toggleContextPanel()}
+                      title={
+                        contextCollapsed
+                          ? `Show Living Context (next/${focusedProject}.md)`
+                          : 'Minimize Living Context so the conversation takes full width'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-mono transition cursor-pointer ${
+                        contextCollapsed
+                          ? 'bg-apricot-soft text-apricot border-apricot-line font-semibold'
+                          : 'bg-paper/80 text-muted hover:text-ink border-line'
+                      }`}
+                    >
+                      {contextCollapsed ? (
+                        <>
+                          <PanelLeftOpen className="w-3.5 h-3.5" />
+                          <span>Show Next Steps ({focusedRemainingSteps})</span>
+                        </>
+                      ) : (
+                        <>
+                          <PanelLeftClose className="w-3.5 h-3.5" />
+                          <span>Hide Next Steps</span>
+                        </>
+                      )}
+                    </button>
+
+                    {focusedItems.map((it) => {
+                      const ref = it.kind === 'link' ? `@${it.ref}` : `library/${it.ref}`;
+                      const Icon = it.kind === 'link' ? Link2 : FileText;
+                      return (
+                        <button
+                          key={it.kind + it.ref}
+                          type="button"
+                          onClick={() => addToOmnibar(ref)}
+                          title={`Add ${ref} to the Omnibar`}
+                          className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-md bg-paper border border-line text-azure hover:bg-azure-soft cursor-pointer"
+                        >
+                          <Icon className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate max-w-[160px]">{ref}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Quick Jump to Other Projects */}
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {allProjectsList
+                      .filter((p) => p !== focusedProject && !isArchived(p) && p !== GENERAL)
+                      .slice(0, 6)
+                      .map((op) => {
+                        const opBusy = (byProject[op] ?? []).some((s) => s.status === 'running');
+                        return (
+                          <button
+                            key={op}
+                            type="button"
+                            onClick={() => openProjectDesk(op)}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-medium text-muted hover:text-ink hover:bg-paper border border-transparent hover:border-line flex items-center gap-1.5 transition cursor-pointer"
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${opBusy ? 'bg-sun animate-pulse' : 'bg-emerald-700/60'}`} />
+                            <span>{op}</span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* Deep-Dive Body: Left = Collapsible Living Context, Right = Full-Height Conversation Stream */}
+                <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+                  {/* LEFT SUB-COLUMN: Living Context (`workspace/next/<Project>.md`) */}
+                  {!contextCollapsed && (
+                    <div className="lg:col-span-4 rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs">
+                      <div className="flex items-center justify-between border-b border-line/60 pb-2 shrink-0">
+                        <div>
+                          <span className="text-xs font-bold text-ink">Living Context</span>
+                          <span className="block text-[10px] font-mono text-faint">next/{focusedProject}.md</span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!editingRawHandoff) {
+                                setRawHandoffDraft(
+                                  focusedCtx?.raw ||
+                                    `## Last done\n- \n\n## Next\n- [ ] \n\n## Notes\n- \n`
+                                );
+                              }
+                              setEditingRawHandoff((v) => !v);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-paper border border-line text-[10px] font-mono text-muted hover:text-ink cursor-pointer"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            <span>{editingRawHandoff ? 'Cancel' : 'Edit MD'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleContextPanel(true)}
+                            title="Minimize Living Context"
+                            className="p-1 rounded-lg bg-paper border border-line text-muted hover:text-ink cursor-pointer"
+                          >
+                            <PanelLeftClose className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {editingRawHandoff ? (
+                        <div className="space-y-2 flex-1 flex flex-col">
+                          <textarea
+                            rows={14}
+                            value={rawHandoffDraft}
+                            onChange={(e) => setRawHandoffDraft(e.target.value)}
+                            className="w-full flex-1 bg-paper/70 border border-line rounded-xl p-2.5 text-xs font-mono text-ink focus:outline-none focus:border-azure"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateProjectContext(focusedProject, { raw: rawHandoffDraft })
+                                  .then(() => {
+                                    setEditingRawHandoff(false);
+                                    refreshHubs();
+                                  })
+                                  .catch((err) => console.error(err));
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-sun text-ink text-xs font-semibold cursor-pointer"
+                            >
+                              Save next/{focusedProject}.md
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {/* Next Steps Checklist */}
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[10px] font-mono uppercase tracking-wider text-faint">Next steps</span>
+                              <span className="text-[10px] font-mono text-faint">{focusedRemainingSteps} remaining</span>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              {(focusedCtx?.next ?? []).map((step) => (
+                                <div
+                                  key={step.index}
+                                  className={`group flex items-start gap-2 p-2 rounded-xl bg-paper/45 border border-line/60 ${
+                                    step.done ? 'opacity-55' : ''
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={step.done}
+                                    onChange={() => {
+                                      updateProjectContext(focusedProject, { toggleIndex: step.index })
+                                        .then(() => refreshHubs())
+                                        .catch((err) => console.error(err));
+                                    }}
+                                    className="mt-0.5 cursor-pointer accent-[#1e6aa3]"
+                                  />
+                                  <span className={`text-xs text-ink flex-1 leading-snug ${step.done ? 'line-through' : ''}`}>
+                                    {step.text}
+                                  </span>
+                                  {!step.done && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        actions
+                                          .create(`p:${focusedProject} ${step.text}`)
+                                          .then((id) => setFocusedSessionId(id))
+                                          .catch((err) => console.error(err));
+                                      }}
+                                      title="Assign an agent to this step"
+                                      className="opacity-0 group-hover:opacity-100 text-[10px] font-mono text-apricot hover:underline shrink-0 cursor-pointer"
+                                    >
+                                      run →
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* Add Step to next/<Project>.md */}
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                if (!newStepText.trim()) return;
+                                updateProjectContext(focusedProject, { addStep: newStepText.trim() })
+                                  .then(() => {
+                                    setNewStepText('');
+                                    refreshHubs();
+                                  })
+                                  .catch((err) => console.error(err));
+                              }}
+                              className="flex items-center gap-1.5 pt-1"
+                            >
+                              <input
+                                value={newStepText}
+                                onChange={(e) => setNewStepText(e.target.value)}
+                                placeholder={`Add step to next/${focusedProject}.md…`}
+                                className="flex-1 bg-paper/60 border border-line rounded-xl px-2.5 py-1.5 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure"
+                              />
+                              <button
+                                type="submit"
+                                disabled={!newStepText.trim()}
+                                className="px-2.5 py-1.5 rounded-xl bg-paper border border-line hover:border-azure text-xs font-mono text-ink disabled:opacity-40 cursor-pointer"
+                              >
+                                + Add
+                              </button>
+                            </form>
+                          </div>
+
+                          {/* Last Done */}
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Last done</div>
+                            <p className="text-xs text-ink leading-relaxed bg-paper/55 rounded-xl p-2.5 border border-line/60 whitespace-pre-line">
+                              {focusedCtx?.lastDone ||
+                                'No handoff recorded yet. Agents update this automatically after completing tasks.'}
+                            </p>
+                          </div>
+
+                          {/* Notes & Rules */}
+                          {focusedCtx?.notes && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Project rules & notes</div>
+                              <p className="text-[11px] text-muted font-mono bg-paper/40 rounded-xl p-2.5 border border-line/60 whitespace-pre-line">
+                                {focusedCtx.notes}
+                              </p>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* RIGHT SUB-COLUMN: Active Project Sessions & Conversation Stream (Expands to 12 cols when contextCollapsed) */}
+                  <div
+                    className={`${
+                      contextCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'
+                    } rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
+                  >
+                    {/* Session Switcher Bar + Mini Working Robot */}
+                    <div className="px-3.5 py-2 bg-paper/65 border-b border-line flex items-center justify-between gap-2 flex-wrap shrink-0">
+                      <div className="flex items-center gap-1.5 overflow-x-auto max-w-full py-0.5">
+                        {sessionTabs.map((s) => {
+                          const st = deskStatus(s, logs[s.id]?.at(-1));
+                          const on = s.id === activeFocusedSession?.id;
+                          return (
+                            <div
+                              key={s.id}
+                              onClick={() => setFocusedSessionId(s.id)}
+                              className={`group/tab pl-2.5 pr-1.5 py-1 rounded-xl text-xs flex items-center gap-1.5 transition shrink-0 cursor-pointer ${
+                                on
+                                  ? 'bg-ink text-card font-semibold'
+                                  : 'bg-card text-muted hover:text-ink border border-line'
+                              }`}
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${st.state === 'working' ? 'animate-pulse' : ''}`}
+                                style={{ background: BULB[st.state] }}
+                              />
+                              <span className="truncate max-w-[180px]">{s.title}</span>
+                              <span className="opacity-60 group-hover/tab:opacity-100">
+                                <HoldButton label="Close session" ms={1200} onConfirm={() => actions.close(s.id)} />
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {activeFocusedSession && activeFocusedSession.status === 'running' && (
+                          <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft/70 border border-apricot-line">
+                            <div className="scale-[0.42] -my-5 -mx-7">
+                              <Scene id={`focus-${activeFocusedSession.id}`} engine={activeFocusedSession.engine} state="working" />
+                            </div>
+                            <span className="text-[10px] font-mono font-bold text-apricot pr-1">Working…</span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            addToOmnibar(`p:${focusedProject} `);
+                            focusOmnibar();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-apricot-soft border border-apricot-line text-[11px] font-semibold text-apricot hover:bg-sun/40 shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" /> New task
+                        </button>
+                      </div>
+                    </div>
+
+                    {activeFocusedSession ? (
+                      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                        <SessionPanel
+                          key={activeFocusedSession.id}
+                          id={activeFocusedSession.id}
+                          live={activeFocusedSession}
+                          logs={logs[activeFocusedSession.id] ?? []}
+                          approvals={approvals.filter((a) => a.session === activeFocusedSession.id)}
+                          actions={actions}
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
+                        <div className="office-floor rounded-2xl border border-line/70 px-6 py-3">
+                          <Scene id={`empty-${focusedProject}`} engine={engine} state="done" />
+                        </div>
+                        <p className="text-xs font-semibold text-ink">No active agent session for {focusedProject}</p>
+                        <p className="text-[11px] text-muted max-w-sm">
+                          Click &quot;run →&quot; next to any step in <code className="font-mono">next/{focusedProject}.md</code> or
+                          send a prompt in the Omnibar above to hire an agent at this desk.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* RIGHT 4 COLUMNS: 90% Height Scrollable Window with Decisions / Priorities Tabs (Hidden when Minimized) */}
+          {!rightCollapsed && (
+            <div className="lg:col-span-4">
+              <PriorityNode
+                data={{
+                  version: tasksVersion,
+                  sessions,
+                  approvals,
+                  archivedProjects: archivedProjectNames,
+                  projectContexts,
+                  hire: actions.create,
+                  openSession: openSessionById,
+                  onFocusProject: openProjectDesk,
+                  onRefreshProjects: refreshHubs,
+                  onCollapse: () => toggleRightPanel(true),
+                }}
+              />
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Docked Right-Edge Quick-Restore Handle when Right Panel is Minimized */}
+      {rightCollapsed && (
+        <button
+          type="button"
+          onClick={() => toggleRightPanel(false)}
+          title="Expand Decisions & Priorities panel"
+          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-2xl bg-card/95 hover:bg-card border-2 border-r-0 border-apricot-line px-2 py-3 shadow-[0_8px_24px_rgba(58,50,39,0.35)] flex flex-col items-center gap-2 transition cursor-pointer"
+        >
+          <PanelRightOpen className="w-4 h-4 text-apricot" />
+          {activeApprovals.length > 0 && (
+            <span className="w-5 h-5 rounded-full bg-sun text-ink font-mono text-[10px] font-bold flex items-center justify-center animate-pulse">
+              {activeApprovals.length}
+            </span>
+          )}
+          <div className="flex flex-col items-center gap-1 text-[10px] font-mono text-muted">
+            <HelpCircle className="w-3.5 h-3.5" />
+            <Flag className="w-3.5 h-3.5 text-apricot" />
+          </div>
+        </button>
+      )}
+
+      {/* ================================================================= */}
+      {/* POTTED OFFICE PLANT (Bottom-Left — Hover to water!)               */}
+      {/* ================================================================= */}
+      <div className="fixed left-5 bottom-2 z-20 pointer-events-none" title="Hover to water the office plant">
         <Plant />
       </div>
 
-      <NotesButton drawerOpen={!!selectedNode || isSession} />
+      {/* Floating Quick Notes Button (Bottom-Right) */}
+      <NotesButton drawerOpen={!!selectedNode || isSessionDrawer} />
 
+      {/* Slide-Over Detail Drawer (Brain Hubs or Standalone Session) */}
       <DetailDrawer
         selectedNode={selectedNode}
-        sessionId={isSession ? selectedId : null}
-        liveSession={isSession && selectedId ? sessions[selectedId] : undefined}
-        logs={isSession && selectedId ? logs[selectedId] ?? [] : []}
-        approvals={isSession && selectedId ? approvals.filter((a) => a.session === selectedId) : []}
+        sessionId={isSessionDrawer ? selectedId : null}
+        liveSession={isSessionDrawer && selectedId ? sessions[selectedId] : undefined}
+        logs={isSessionDrawer && selectedId ? logs[selectedId] ?? [] : []}
+        approvals={isSessionDrawer && selectedId ? approvals.filter((a) => a.session === selectedId) : []}
         actions={actions}
-        onOpenSession={setSelectedId}
+        onOpenSession={openSessionById}
+        onSelectHub={setSelectedId}
         onClose={() => setSelectedId(null)}
       />
 
       {setup && <SetupWizard workspace={setup.workspace} onDone={() => setSetup(null)} />}
 
-      {/* Toasts: newest at the bottom; click an agent's toast to open it */}
-      <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 w-[300px] pointer-events-none">
+      {/* Toasts */}
+      <div className="fixed bottom-4 left-36 z-50 flex flex-col gap-2 w-[300px] pointer-events-none">
         {toasts.map((t) => (
           <button
             key={t.key}
             onClick={() => {
-              if (t.sessionId) setSelectedId(t.sessionId);
+              if (t.sessionId) openSessionById(t.sessionId);
               setToasts((prev) => prev.filter((x) => x.key !== t.key));
             }}
             className={`animate-pop pointer-events-auto text-left rounded-xl border px-3 py-2 shadow-[0_8px_24px_-12px_rgba(58,50,39,0.5)] ${TOAST_TONE[t.tone]}`}
@@ -762,13 +1509,5 @@ function InnerCanvas() {
         ))}
       </div>
     </div>
-  );
-}
-
-export default function CanvasDashboard() {
-  return (
-    <ReactFlowProvider>
-      <InnerCanvas />
-    </ReactFlowProvider>
   );
 }

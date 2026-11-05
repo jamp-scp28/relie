@@ -1,6 +1,4 @@
-# Skill: Jira Integration (@jira)
-
-**Mention:** @jira
+# Skill: Jira Integration
 **Description:** Connects to Jira: inspect projects and boards, pull and organize tickets locally into Markdown, push deadlines to Priorities, and update ticket statuses.
 
 ## Instructions

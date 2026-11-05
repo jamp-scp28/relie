@@ -240,7 +240,7 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
     };
 
     let started = match session {
-        Some(id) => match sessions::send(&s, &id, prompt.clone()).await {
+        Some(id) => match sessions::send(&s, &id, prompt.clone(), None, None).await {
             Ok(_) => Ok(id),
             // the conversation was deleted in the Office: start a new one
             Err(Error::NotFound(_)) => create(prompt).await,

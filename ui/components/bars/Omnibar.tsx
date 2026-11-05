@@ -327,7 +327,13 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
           {/* Controls footer bar below the input */}
           <div className="flex items-center justify-between gap-1.5 w-full pt-1.5 border-t border-line/60 pl-1">
             <span className="text-[10px] font-mono text-faint select-none hidden sm:inline">
-              Enter to send · Shift+Enter for new line
+              {query.length > 6000 ? (
+                <span className="text-azure font-semibold">
+                  📎 Long context ({query.length.toLocaleString()} chars) · auto-saved to workspace file
+                </span>
+              ) : (
+                'Enter to send · Shift+Enter for new line'
+              )}
             </span>
             <div className="flex items-center gap-1.5 ml-auto">
               {detectedProject && (

@@ -100,12 +100,43 @@ pub fn list_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 pub fn list_project_meta(c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut st = c.prepare("SELECT name, category, archived != 0, tools FROM projects ORDER BY name COLLATE NOCASE")?;
+    let mut st = c.prepare("SELECT name, category, archived != 0, tools, updated_at FROM projects ORDER BY name COLLATE NOCASE")?;
     let rows = st.query_map([], |r| {
         let tools: Value = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!([]));
-        Ok(json!({ "name": r.get::<_, String>(0)?, "category": r.get::<_, String>(1)?, "archived": r.get::<_, bool>(2)?, "tools": tools }))
+        Ok(json!({
+            "name": r.get::<_, String>(0)?,
+            "category": r.get::<_, String>(1)?,
+            "archived": r.get::<_, bool>(2)?,
+            "tools": tools,
+            "updatedAt": r.get::<_, Option<String>>(4)?.unwrap_or_default()
+        }))
     })?;
     rows.collect()
+}
+
+/// Latest activity timestamp (ISO-8601) per lowercase project name across all sessions (open & closed) and project metadata.
+pub fn project_activity(c: &Connection) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    let mut st = c.prepare(
+        "SELECT lower(project), MAX(updated_at) FROM sessions WHERE project IS NOT NULL AND project != '' GROUP BY lower(project)",
+    )?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        if let Ok((proj, ts)) = row {
+            if !ts.is_empty() {
+                out.insert(proj, ts);
+            }
+        }
+    }
+    let mut st2 = c.prepare("SELECT lower(name), updated_at FROM projects WHERE updated_at IS NOT NULL AND updated_at != ''")?;
+    for row in st2.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        if let Ok((proj, ts)) = row {
+            let entry = out.entry(proj).or_default();
+            if ts > *entry {
+                *entry = ts;
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn set_project_meta(c: &Connection, name: &str, category: Option<&str>, archived: Option<bool>, now: &str) -> rusqlite::Result<()> {
@@ -156,14 +187,26 @@ pub fn project_items_of(c: &Connection, project: &str) -> rusqlite::Result<Vec<(
 /// Files an item under `project`, or takes it out with None.
 pub fn tag_project_item(c: &Connection, kind: &str, rf: &str, project: Option<&str>) -> rusqlite::Result<()> {
     match project {
-        Some(p) => c.execute(
-            "INSERT INTO project_items (kind, ref, project) VALUES (?1, ?2, ?3)
-             ON CONFLICT (kind, ref) DO UPDATE SET project = excluded.project",
-            params![kind, rf, p],
-        ),
-        None => c.execute("DELETE FROM project_items WHERE kind = ?1 AND ref = ?2", params![kind, rf]),
+        Some(p) => {
+            if kind != "project" {
+                c.execute("DELETE FROM project_items WHERE kind = ?1 AND ref = ?2", params![kind, rf])?;
+            }
+            c.execute(
+                "INSERT OR REPLACE INTO project_items (kind, ref, project) VALUES (?1, ?2, ?3)",
+                params![kind, rf, p],
+            )?;
+        }
+        None => {
+            c.execute("DELETE FROM project_items WHERE kind = ?1 AND ref = ?2", params![kind, rf])?;
+        }
     }
-    .map(|_| ())
+    Ok(())
+}
+
+/// Takes an item out from a specific project.
+#[allow(dead_code)]
+pub fn untag_project_item(c: &Connection, kind: &str, rf: &str, project: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM project_items WHERE kind = ?1 AND ref = ?2 AND project = ?3 COLLATE NOCASE", params![kind, rf, project]).map(|_| ())
 }
 
 /// Moves a session to another project cubicle (None = General). False when there's no such session.

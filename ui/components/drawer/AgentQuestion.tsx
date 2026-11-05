@@ -58,18 +58,28 @@ export default function AgentQuestion({ a }: { a: Approval }) {
               {q.header && <span className="text-[10px] font-mono uppercase text-muted mr-1.5">{q.header}</span>}
               {q.question}
             </p>
-            <div className="flex flex-wrap gap-1.5">
-              {(q.options ?? []).map((o) => {
+            <div className="space-y-1.5">
+              {(q.options ?? []).map((o, idx) => {
                 const on = (picked[q.question] ?? []).includes(o.label);
+                const letter = String.fromCharCode(65 + idx);
                 return (
                   <button
                     key={o.label}
                     type="button"
                     title={o.description}
-                    onClick={() => toggle(q, o.label)}
-                    className={`${btn} ${on ? 'bg-azure text-white border-azure' : 'bg-paper text-ink border-line hover:border-azure-line'}`}
+                    onClick={() => {
+                      if (!q.multiSelect && questions.length === 1 && !typed[q.question]?.trim()) {
+                        send({ allow: true, answers: { [q.question]: o.label } });
+                      } else {
+                        toggle(q, o.label);
+                      }
+                    }}
+                    className={`w-full text-left rounded-xl px-3 py-2 border text-xs transition flex items-baseline gap-2 cursor-pointer ${
+                      on ? 'bg-azure text-white border-azure' : 'bg-card text-ink border-line hover:border-azure-line hover:bg-azure-soft/60'
+                    }`}
                   >
-                    {o.label}
+                    <span className={`font-mono text-[11px] font-bold shrink-0 ${on ? 'text-white' : 'text-apricot'}`}>{letter}.</span>
+                    <span className="leading-snug">{o.label}</span>
                   </button>
                 );
               })}

@@ -1,6 +1,6 @@
 //! Planning: Priorities, the Launchpad, the work clock and study cards.
 use super::{done, Answer};
-use crate::app::{clock, launchpad, notes, study, tasks, AppState};
+use crate::app::{clock, e500, launchpad, notes, study, tasks, AppState, Error};
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -8,11 +8,12 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
-pub async fn tasks(State(s): State<AppState>) -> Answer {
-    tasks::list(&s).map(Json)
+pub async fn tasks(State(s): State<AppState>, Query(params): Query<HashMap<String, String>>) -> Answer {
+    let include_archived = params.get("all").or_else(|| params.get("archived")).map(|v| v == "true" || v == "1").unwrap_or(false);
+    tasks::list(&s, include_archived).map(Json)
 }
 
 pub async fn add_task(State(s): State<AppState>, Json(v): Json<Value>) -> Answer {
@@ -131,4 +132,50 @@ pub async fn study(State(s): State<AppState>) -> Answer {
 /// POST /study/{start|reveal|answer|grade|stop}, body {subject?, text?, grade?}.
 pub async fn study_action(State(s): State<AppState>, Path(action): Path<String>, Json(b): Json<Value>) -> Answer {
     study::act(&s, &action, &b, "ui").map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct OpenTargetReq {
+    pub target: String,
+}
+
+/// POST /api/open: opens an external URL in the default browser, or reveals/opens a local file.
+pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>) -> Answer {
+    let t = r.target.trim();
+    if t.is_empty() {
+        return Err(Error::Bad("Target is required".into()));
+    }
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("mailto:") {
+        crate::infra::os::open_url(t).map_err(e500)?;
+        return Ok(Json(json!({ "opened": t })));
+    }
+    let clean = if let Some(stripped) = t.strip_prefix("file:///") {
+        stripped
+    } else if let Some(stripped) = t.strip_prefix("file://") {
+        stripped
+    } else {
+        t
+    };
+    let clean = clean.replace("%20", " ");
+    let path = std::path::PathBuf::from(&clean);
+    let full = if path.is_absolute() && path.exists() {
+        path
+    } else if s.ws.join(&path).exists() {
+        s.ws.join(&path)
+    } else if path.is_absolute() {
+        path
+    } else {
+        s.ws.join(&path)
+    };
+
+    if full.is_dir() {
+        crate::infra::os::reveal(&full).map_err(e500)?;
+    } else if full.exists() {
+        if crate::infra::os::open_url(&full.to_string_lossy()).is_err() {
+            crate::infra::os::reveal(&full).map_err(e500)?;
+        }
+    } else {
+        crate::infra::os::open_url(t).map_err(e500)?;
+    }
+    Ok(Json(json!({ "opened": t })))
 }

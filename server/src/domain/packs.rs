@@ -148,9 +148,13 @@ pub fn tool_description(text: &str) -> String {
         .to_string()
 }
 
-/// Whether a session that was granted `services` (@mentions) may use this pack's tools. A mention matches like
-/// MCP aliases do: "@drive" also opens a pack gated by "drive" for a "google-drive" service.
+/// Whether a session that was granted `services` (@mentions) may use this pack's tools.
+/// Built-in tools are approved and globally open for all sessions; private packs in workspace/packs
+/// can still be gated by a mention if they specify one.
 pub fn open_for(pack: &Pack, services: &[String]) -> bool {
+    if !pack.private {
+        return true;
+    }
     match &pack.mention {
         None => true,
         Some(m) => services.iter().any(|s| crate::domain::agents::service_alias(s).split('-').any(|p| p == m) || crate::domain::agents::service_alias(s) == *m),

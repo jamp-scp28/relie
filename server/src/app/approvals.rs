@@ -18,7 +18,40 @@ pub fn list(s: &AppState) -> Value {
     let map = s.approvals.lock().unwrap();
     let mut v: Vec<(&String, &Pending)> = map.iter().collect();
     v.sort_by_key(|(id, _)| id.split('-').nth(1).and_then(|n| n.parse::<u64>().ok()));
-    json!(v.into_iter().map(|(id, p)| json!({ "id": id, "session": p.session, "tool": p.tool, "input": p.input })).collect::<Vec<_>>())
+
+    let (sess_projects, archived_projects) = {
+        let c = s.db.lock().unwrap();
+        let mut sp = std::collections::HashMap::new();
+        if let Ok(mut st) = c.prepare("SELECT id, project FROM sessions WHERE project IS NOT NULL AND project != ''") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for r in rows.flatten() {
+                    sp.insert(r.0, r.1);
+                }
+            }
+        }
+        let mut ap = std::collections::HashSet::new();
+        if let Ok(mut st) = c.prepare("SELECT name FROM projects WHERE archived != 0") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    ap.insert(r.to_lowercase());
+                }
+            }
+        }
+        (sp, ap)
+    };
+
+    json!(v.into_iter().map(|(id, p)| {
+        let project = sess_projects.get(&p.session).cloned();
+        let is_archived = project.as_ref().map(|proj| archived_projects.contains(&proj.to_lowercase())).unwrap_or(false);
+        json!({
+            "id": id,
+            "session": p.session,
+            "tool": p.tool,
+            "input": p.input,
+            "project": project,
+            "archived": is_archived
+        })
+    }).collect::<Vec<_>>())
 }
 
 /// Whether this session's agent is waiting on the user (its idle clock pauses meanwhile).
@@ -82,7 +115,7 @@ mod tests {
         AppState {
             ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0,
-            token: "t".into(), settings: Default::default(), approvals: Default::default(),
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
         }
     }
 
@@ -120,5 +153,45 @@ mod tests {
         gone.abort();
         let _ = gone.await;
         assert!(s.approvals.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approvals_reflect_archived_projects() {
+        let ws = std::env::temp_dir().join(format!("relie-appr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0,
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+        };
+
+        {
+            let c = s.db.lock().unwrap();
+            crate::infra::db::create_session(&c, "sess-arch", "Arch Sess", "claude", Some("OldProject"), "now").unwrap();
+            crate::infra::db::set_project_meta(&c, "OldProject", None, Some(true), "now").unwrap();
+        }
+
+        let s2 = s.clone();
+        let _p = tokio::spawn(async move { ask(&s2, "sess-arch", "Bash", json!({})).await });
+        while s.approvals.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        let list_val = list(&s);
+        assert_eq!(list_val[0]["session"], "sess-arch");
+        assert_eq!(list_val[0]["project"], "OldProject");
+        assert_eq!(list_val[0]["archived"], true);
+
+        // Unarchiving the project flips approval archived flag back to false
+        {
+            let c = s.db.lock().unwrap();
+            crate::infra::db::set_project_meta(&c, "OldProject", None, Some(false), "now").unwrap();
+        }
+        let list_val2 = list(&s);
+        assert_eq!(list_val2[0]["archived"], false);
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

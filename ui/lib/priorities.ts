@@ -9,6 +9,8 @@ export type Task = {
   doneAt: string | null;
   sessionId: string | null;
   createdAt: string;
+  project?: string | null;
+  archived?: boolean;
 };
 
 export type DueTone = 'overdue' | 'soon' | 'week' | 'later';

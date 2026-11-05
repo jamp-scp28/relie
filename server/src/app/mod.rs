@@ -3,6 +3,7 @@ pub mod approvals;
 pub mod clock;
 pub mod connections;
 pub mod files;
+pub mod jobs;
 pub mod launchpad;
 pub mod library;
 pub mod links;
@@ -16,11 +17,17 @@ pub mod voice;
 
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
 };
 use tokio::sync::{broadcast, oneshot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    UserStop,
+    Redirect,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,7 +35,9 @@ pub struct AppState {
     // ponytail: one connection behind a mutex; fine for a single local user, pool it if it ever serves many.
     pub db: Arc<Mutex<rusqlite::Connection>>,
     /// Sessions with a live CLI process → stop signal (taken once a stop was sent).
-    pub procs: Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>,
+    pub procs: Arc<Mutex<HashMap<String, Option<oneshot::Sender<StopReason>>>>>,
+    /// Queued follow-up prompts per session (run in order when a turn finishes).
+    pub queues: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     /// JSON lines fanned out to every event listener (the UI's SSE stream).
     pub events: broadcast::Sender<String>,
     /// MCP servers (Jira, Gmail, ...) claude agents may use; discovered at startup.

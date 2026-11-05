@@ -64,7 +64,8 @@ Output folder: \"{}\".
 Library (organized documents): \"{}\".
          Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill):          README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a          project, read its README.md first and follow its index. If you file, move or trash a document in a project as          part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex          a project unless the user asks (the Library's Index button does that).
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
-         Access: linked folders and services (@drive, @gmail...) are granted only by an @mention in the user's message;          a plain word like \"drive\" grants nothing. If a tool or folder is refused, tell the user to mention it, e.g.          \"say @drive and I'll upload it\". Never write your own script for what a tool does. Never send the user to          Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call          instead of asking for access in your reply. If it's denied, don't retry it.
+         Tools & Access: all installed pack tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
+         Decisions: when you hit ambiguity or a decision gate and call AskUserQuestion, provide 2-3 concise, concrete options (A, B, C) so the user can pick with a single tap in Relie's Decisions panel or Telegram.
 
          User instruction:
 {user}",
@@ -264,6 +265,175 @@ pub fn parse_agy_event(line: &str) -> Event {
     }
 }
 
+/// One checklist item parsed from the `## Next` section of `workspace/next/<Project>.md`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NextStep {
+    pub index: usize,
+    pub text: String,
+    pub done: bool,
+}
+
+/// Structured Living Context parsed from `workspace/next/<Project>.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContext {
+    pub last_done: String,
+    pub next: Vec<NextStep>,
+    pub notes: String,
+    pub raw: String,
+}
+
+/// Parses `workspace/next/<Project>.md` into `last_done`, `next` checklist items, and `notes`.
+pub fn parse_handoff(md: &str) -> ProjectContext {
+    let mut section = "";
+    let mut last_done_lines: Vec<String> = Vec::new();
+    let mut next: Vec<NextStep> = Vec::new();
+    let mut notes_lines: Vec<String> = Vec::new();
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            let lower = heading.trim().to_ascii_lowercase();
+            if lower.starts_with("last done") {
+                section = "last_done";
+            } else if lower.starts_with("next") {
+                section = "next";
+            } else if lower.starts_with("notes") || lower.starts_with("rules") {
+                section = "notes";
+            } else {
+                section = "other";
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        match section {
+            "last_done" => {
+                let clean = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+                if !clean.is_empty() {
+                    last_done_lines.push(clean.to_string());
+                }
+            }
+            "next" => {
+                let (done, text) = if let Some(rest) = trimmed.strip_prefix("- [x]").or_else(|| trimmed.strip_prefix("- [X]")) {
+                    (true, rest.trim())
+                } else if let Some(rest) = trimmed.strip_prefix("- [ ]") {
+                    (false, rest.trim())
+                } else if let Some(rest) = trimmed.strip_prefix("- ") {
+                    (false, rest.trim())
+                } else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    let index = next.len();
+                    next.push(NextStep { index, text: text.to_string(), done });
+                }
+            }
+            "notes" => {
+                let clean = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+                if !clean.is_empty() {
+                    notes_lines.push(clean.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ProjectContext {
+        last_done: last_done_lines.join("\n"),
+        next,
+        notes: notes_lines.join("\n"),
+        raw: md.to_string(),
+    }
+}
+
+/// Toggles the `target_index`-th item in the `## Next` section of `md` between `- [ ]` and `- [x]`.
+pub fn toggle_handoff_step(md: &str, target_index: usize) -> String {
+    let mut section = "";
+    let mut cur_index = 0usize;
+    let mut out: Vec<String> = Vec::new();
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            let lower = heading.trim().to_ascii_lowercase();
+            section = if lower.starts_with("next") { "next" } else { "other" };
+            out.push(line.to_string());
+            continue;
+        }
+        if section == "next" {
+            let parsed = if let Some(rest) = trimmed.strip_prefix("- [x]").or_else(|| trimmed.strip_prefix("- [X]")) {
+                Some((true, rest.trim()))
+            } else if let Some(rest) = trimmed.strip_prefix("- [ ]") {
+                Some((false, rest.trim()))
+            } else if let Some(rest) = trimmed.strip_prefix("- ") {
+                Some((false, rest.trim()))
+            } else {
+                None
+            };
+            if let Some((done, text)) = parsed {
+                if !text.is_empty() {
+                    if cur_index == target_index {
+                        let mark = if done { " " } else { "x" };
+                        out.push(format!("- [{mark}] {text}"));
+                    } else {
+                        out.push(line.to_string());
+                    }
+                    cur_index += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    let mut joined = out.join("\n");
+    if md.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Appends a new `- [ ] {step_text}` item under `## Next` in `md` (or creates a fresh handoff structure if missing).
+pub fn add_handoff_step(md: &str, step_text: &str) -> String {
+    let clean = step_text.trim();
+    if clean.is_empty() {
+        return md.to_string();
+    }
+    if md.trim().is_empty() {
+        return format!("## Last done\n- Initialized project handoff.\n\n## Next\n- [ ] {clean}\n\n## Notes\n");
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut in_next = false;
+    let mut inserted = false;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            if in_next && !inserted {
+                out.push(format!("- [ ] {clean}"));
+                out.push(String::new());
+                inserted = true;
+            }
+            in_next = heading.trim().to_ascii_lowercase().starts_with("next");
+        }
+        out.push(line.to_string());
+    }
+    if in_next && !inserted {
+        out.push(format!("- [ ] {clean}"));
+        inserted = true;
+    }
+    if !inserted {
+        if !out.last().is_some_and(|l| l.is_empty()) {
+            out.push(String::new());
+        }
+        out.push("## Next".to_string());
+        out.push(format!("- [ ] {clean}"));
+    }
+    out.join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +529,27 @@ Claude Code refused 2 tool call(s):
         assert_eq!(extract_project("line one\n\nline  two").1, "line one\n\nline  two");
         assert_eq!(extract_project("open P:\\docs\\a.txt").0, None);
         assert_eq!(extract_project("p:Solo"), (Some("Solo".into()), "p:Solo".into()));
+    }
+
+    #[test]
+    fn parses_toggles_and_adds_handoff_steps() {
+        let md = "## Last done (2026-11-05)\n- Deployed M1 allowlist\n\n## Next\n- [ ] Apply R2 rule\n- [x] Verify /health\n\n## Notes\n- Use PowerShell\n";
+        let ctx = parse_handoff(md);
+        assert_eq!(ctx.last_done, "Deployed M1 allowlist");
+        assert_eq!(ctx.next.len(), 2);
+        assert_eq!(ctx.next[0], NextStep { index: 0, text: "Apply R2 rule".into(), done: false });
+        assert_eq!(ctx.next[1], NextStep { index: 1, text: "Verify /health".into(), done: true });
+        assert_eq!(ctx.notes, "Use PowerShell");
+
+        let toggled = toggle_handoff_step(md, 0);
+        let ctx2 = parse_handoff(&toggled);
+        assert!(ctx2.next[0].done);
+
+        let added = add_handoff_step(&toggled, "Configure Helpets env");
+        let ctx3 = parse_handoff(&added);
+        assert_eq!(ctx3.next.len(), 3);
+        assert_eq!(ctx3.next[2].text, "Configure Helpets env");
+        assert!(!ctx3.next[2].done);
     }
 }
 

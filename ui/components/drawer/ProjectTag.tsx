@@ -4,9 +4,11 @@ import React, { useState } from 'react';
 import { Folder, Tag } from 'lucide-react';
 import { postJson, useApi } from './shared';
 
-export type ProjectItem = { kind: 'link' | 'library'; ref: string; project: string };
+export type ProjectItem = { kind: 'link' | 'library' | 'project'; ref: string; project: string };
 export type ProjectMeta = { name: string; category: string; archived: boolean; tools?: string[] };
 export type Service = { server: string; alias: string };
+export type NextStep = { index: number; text: string; done: boolean };
+export type ProjectContext = { lastDone: string; next: NextStep[]; notes: string; raw: string };
 
 // The @name for a service: "claude_ai_Google_Drive" -> "google-drive" (server: agents::service_alias).
 export const serviceAlias = (s: string) => s.replace(/^claude_ai_/, '').replace(/_/g, '-').toLowerCase();
@@ -29,10 +31,17 @@ export function useProjects(version: unknown) {
     meta?: ProjectMeta[];
     items: ProjectItem[];
     services?: Service[];
-  }>('/api/projects', version, { projects: [], archived: [], meta: [], items: [], services: [] });
+    contexts?: Record<string, ProjectContext>;
+  }>('/api/projects', version, { projects: [], archived: [], meta: [], items: [], services: [], contexts: {} });
 
-  const tags = { link: {} as Record<string, string>, library: {} as Record<string, string> };
-  for (const i of data.items) tags[i.kind][i.ref] = i.project;
+  const tags = {
+    link: {} as Record<string, string>,
+    library: {} as Record<string, string>,
+    project: {} as Record<string, string>,
+  };
+  for (const i of data.items) {
+    if (tags[i.kind]) tags[i.kind][i.ref] = i.project;
+  }
 
   const metaByName: Record<string, ProjectMeta> = {};
   for (const m of data.meta ?? []) {
@@ -46,6 +55,7 @@ export function useProjects(version: unknown) {
     metaByName,
     items: data.items,
     services: data.services ?? [],
+    contexts: data.contexts ?? {},
     tags,
   };
 }
@@ -55,6 +65,11 @@ export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string)
 
 export const updateProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) =>
   postJson('/api/projects', { name, ...patch });
+
+export const updateProjectContext = (
+  name: string,
+  patch: { toggleIndex?: number; addStep?: string; raw?: string }
+) => postJson(`/api/projects/${encodeURIComponent(name)}/context`, patch);
 
 // A chip that sets or changes a project's category (with preset suggestions + custom input).
 export function CategoryBadge({

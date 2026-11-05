@@ -17,8 +17,13 @@ import {
   Zap,
   Maximize2,
   Minimize2,
+  ListOrdered,
+  AtSign,
+  FileText,
+  Slash,
 } from 'lucide-react';
 import { renderMarkdown } from '@/lib/markdown';
+import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi } from '../shared';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
@@ -58,9 +63,185 @@ export default function SessionPanel({
   const [order, setOrder] = useState('');
   const [expandedOrder, setExpandedOrder] = useState(false);
   const [collapsedOrder, setCollapsedOrder] = useState(false);
+  const [queue, setQueue] = useState<string[]>([]);
+  const [isRedirecting, setIsRedirecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const bottom = useRef<HTMLDivElement>(null);
+  const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>({});
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const logsBoxRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
   const orderRef = useRef<HTMLTextAreaElement>(null);
+
+  const loadQueue = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/sessions/${id}/queue`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.queue)) {
+          setQueue(data.queue);
+        }
+      }
+    } catch {}
+  }, [id]);
+
+  useEffect(() => {
+    loadQueue();
+  }, [loadQueue]);
+
+  useEffect(() => {
+    const es = new EventSource('/api/events');
+    es.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'queue' && msg.session === id) {
+          setQueue(msg.queue ?? []);
+        }
+      } catch {}
+    };
+    return () => es.close();
+  }, [id]);
+
+  useEffect(() => {
+    if (!running) {
+      setIsRedirecting(false);
+    }
+  }, [running]);
+
+  const removeQueueItem = async (index: number) => {
+    try {
+      const res = await fetch(`/api/sessions/${id}/queue/${index}`, { method: 'DELETE' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.queue)) {
+          setQueue(data.queue);
+        }
+      }
+    } catch {}
+  };
+
+  const handleSend = (text: string, options?: { redirect?: boolean; queue?: boolean }) => {
+    if (!text.trim()) return;
+    setOrder('');
+    setExpandedOrder(false);
+    setCollapsedOrder(false);
+    scrollToBottom(true);
+    if (running && options?.redirect) {
+      setIsRedirecting(true);
+    }
+    act(() => actions.send(id, text, options));
+  };
+
+  // Mentions (@ / p: / /) autocomplete
+  const [sources, setSources] = useState<Omit<Sources, 'projects'>>({
+    links: [],
+    services: [],
+    files: [],
+    linkFiles: {},
+    commands: [{ label: '/compact', hint: 'compact conversation', insert: '/compact' }],
+  });
+  const [projects, setProjects] = useState<string[]>([]);
+  const [pick, setPick] = useState(0);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+
+  const loadSources = useCallback(() => {
+    Promise.all([
+      fetch('/api/links').then((r) => r.json()).catch(() => ({})),
+      fetch('/api/services').then((r) => r.json()).catch(() => ({})),
+      fetch('/api/library').then((r) => r.json()).catch(() => ({})),
+    ]).then(([l, sv, lib]) => {
+      setSources((prev) => ({
+        ...prev,
+        links: (l.links ?? []).map((x: { name: string }) => x.name),
+        services: (sv.services ?? []).map((x: { alias: string }) => x.alias),
+        files: (lib.documents ?? []).map((d: { path: string }) => d.path),
+      }));
+    });
+  }, []);
+
+  const loadProjects = useCallback(() => {
+    fetch('/api/projects')
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d.projects)) setProjects(d.projects);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadSources();
+    loadProjects();
+  }, [loadSources, loadProjects]);
+
+  const sug = suggest(order, { ...sources, projects });
+  const items = dismissed === order ? [] : sug.items;
+
+  useEffect(() => {
+    const link = sug.need;
+    if (!link) return;
+    fetch(`/api/links/${encodeURIComponent(link)}/files`)
+      .then((r) => r.json())
+      .then((d) => {
+        setSources((s) => ({
+          ...s,
+          linkFiles: { ...s.linkFiles, [link]: (d.files ?? []).map((f: { path: string }) => f.path) },
+        }));
+      })
+      .catch(() => {});
+  }, [sug.need]);
+
+  const chooseSuggestion = (i: number) => {
+    const it = items[i];
+    if (!it) return;
+    setOrder(applySuggestion(order, sug.start, it));
+    setPick(0);
+    orderRef.current?.focus();
+  };
+
+  const handleTurnClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    const a = (e.target as HTMLElement).closest('a');
+    if (!a) return;
+    const href = a.getAttribute('href');
+    if (!href) return;
+    e.preventDefault();
+    try {
+      await fetch('/api/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: href }),
+      });
+    } catch {
+      window.open(href, '_blank');
+    }
+  };
+
+  const scrollToBottom = useCallback((force = false) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (force) {
+      stickToBottomRef.current = true;
+      setShowJumpToBottom(false);
+    }
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleChatScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distanceFromBottom <= 12;
+    stickToBottomRef.current = atBottom;
+    setShowJumpToBottom(!atBottom);
+  }, []);
+
+  const handleChatWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      stickToBottomRef.current = false;
+      setShowJumpToBottom(true);
+    }
+  }, []);
 
   useLayoutEffect(() => {
     const el = orderRef.current;
@@ -145,10 +326,23 @@ export default function SessionPanel({
     void loadPermissions();
   };
 
-  // Braces matter: scrollIntoView returns a Promise in newer browsers, and an effect may only return a cleanup fn.
+  // Reset stick-to-bottom when switching to a different session
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'end' });
-  }, [turns.length, logs.length]);
+    stickToBottomRef.current = true;
+    setShowJumpToBottom(false);
+  }, [id]);
+
+  // Only auto-scroll the conversation container if the user hasn't scrolled up to read earlier messages
+  useEffect(() => {
+    scrollToBottom(false);
+  }, [turns.length, approvals.length, running, scrollToBottom]);
+
+  // Keep the inner live-progress log box scrolled to its own bottom without moving the outer chat scroll
+  useEffect(() => {
+    if (logsBoxRef.current) {
+      logsBoxRef.current.scrollTop = logsBoxRef.current.scrollHeight;
+    }
+  }, [logs.length]);
 
   const act = async (fn: () => Promise<unknown>) => {
     setError(null);
@@ -642,23 +836,58 @@ export default function SessionPanel({
       )}
 
       {/* Turns conversation history */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3 select-text">
-        {turns.map((t) => (
-          <div
-            key={t.id}
-            className={`p-3 rounded-xl border text-xs ${
-              t.role === 'user'
-                ? 'ml-10 bg-azure-soft border-azure-line text-ink whitespace-pre-wrap'
-                : t.role === 'error'
-                ? 'mr-6 bg-red-50 border-red-200 text-red-700 whitespace-pre-wrap'
-                : 'mr-6 bg-card border-line text-ink md'
-            }`}
-            // agent replies are Markdown; renderMarkdown escapes raw HTML and drops unsafe links
-            {...(t.role === 'user' || t.role === 'error' ? { children: t.text } : { dangerouslySetInnerHTML: { __html: renderMarkdown(t.text) } })}
-          />
-        ))}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleChatScroll}
+        onWheel={handleChatWheel}
+        onClick={handleTurnClick}
+        className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3 select-text relative"
+      >
+        {turns.map((t) => {
+          const isLongUser = t.role === 'user' && t.text.length > 1400;
+          const isExpanded = !!expandedTurns[t.id];
+          const displayUserText = isLongUser && !isExpanded ? `${t.text.slice(0, 700)}…` : t.text;
+          return (
+            <div
+              key={t.id}
+              className={`p-3 rounded-xl border text-xs ${
+                t.role === 'user'
+                  ? 'ml-10 bg-azure-soft border-azure-line text-ink whitespace-pre-wrap'
+                  : t.role === 'error'
+                  ? 'mr-6 bg-red-50 border-red-200 text-red-700 whitespace-pre-wrap'
+                  : 'mr-6 bg-card border-line text-ink md'
+              }`}
+            >
+              {t.role === 'user' || t.role === 'error' ? (
+                <>
+                  <div>{displayUserText}</div>
+                  {isLongUser && (
+                    <div className="mt-2 pt-1.5 border-t border-azure-line/60 flex items-center justify-between gap-2 text-[10px] font-mono">
+                      <span className="text-azure/80">
+                        📎 Long pasted context ({t.text.length.toLocaleString()} chars · {t.text.split('\n').length} lines)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedTurns((prev) => ({ ...prev, [t.id]: !prev[t.id] }))}
+                        className="px-2 py-0.5 rounded bg-card border border-azure-line text-azure font-semibold hover:bg-white cursor-pointer"
+                      >
+                        {isExpanded ? 'Show less' : 'Show full text'}
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                // agent replies are Markdown; renderMarkdown escapes raw HTML and drops unsafe links
+                <div dangerouslySetInnerHTML={{ __html: renderMarkdown(t.text) }} />
+              )}
+            </div>
+          );
+        })}
         {running && (
-          <div className="mr-6 px-3 py-2 rounded-xl border border-line text-[10px] leading-4 font-mono text-faint max-h-32 overflow-y-auto">
+          <div
+            ref={logsBoxRef}
+            className="mr-6 px-3 py-2 rounded-xl border border-line text-[10px] leading-4 font-mono text-faint max-h-32 overflow-y-auto"
+          >
             {logs.length ? (
               logs.map((l, i) => (
                 <div key={i} className="truncate" title={l}>
@@ -674,21 +903,95 @@ export default function SessionPanel({
         {approvals.map((a) => (
           <AgentQuestion key={a.id} a={a} />
         ))}
-        <div ref={bottom} />
+
+        {showJumpToBottom && (
+          <div className="sticky bottom-1 flex justify-center pointer-events-none pt-1">
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              className="pointer-events-auto px-3 py-1 rounded-full bg-ink/90 hover:bg-ink text-card text-[11px] font-mono shadow-md border border-line transition cursor-pointer"
+            >
+              ↓ Jump to latest{running ? ' (agent working…)' : ''}
+            </button>
+          </div>
+        )}
       </div>
 
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (running || !order.trim()) return;
+          if (!order.trim()) return;
           const text = order.trim();
-          setOrder('');
-          setExpandedOrder(false);
-          setCollapsedOrder(false);
-          act(() => actions.send(id, text));
+          if (running) {
+            handleSend(text, { redirect: true });
+          } else {
+            handleSend(text);
+          }
         }}
-        className="shrink-0 p-3.5 border-t border-line bg-card/40 space-y-1.5"
+        className="shrink-0 p-3.5 border-t border-line bg-card/40 space-y-2"
       >
+        {isRedirecting && (
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-900 text-xs animate-pulse">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 shrink-0" />
+            <span>Redirecting agent midway — interrupting current task and resuming with your redirection…</span>
+          </div>
+        )}
+
+        {queue.length > 0 && (
+          <div className="p-2.5 rounded-xl bg-card border border-line space-y-1.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-semibold text-ink px-1">
+              <span className="flex items-center gap-1.5">
+                <ListOrdered className="w-3.5 h-3.5 text-azure" />
+                Queued follow-ups ({queue.length})
+              </span>
+              <span className="text-[10px] font-mono text-faint">Runs automatically in order</span>
+            </div>
+            <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+              {queue.map((item, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-paper/70 border border-line/60 text-xs text-ink">
+                  <span className="truncate flex-1 font-mono text-[11px] text-muted">
+                    <span className="font-semibold text-azure mr-1.5">#{idx + 1}</span>
+                    {item}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeQueueItem(idx)}
+                    title="Cancel queued order"
+                    className="w-4 h-4 rounded text-muted hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center shrink-0 transition cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Completions for the word being typed: @mention / file, p:Project, /command. Tab or Enter picks. */}
+        {items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-card/95 border border-line rounded-xl shadow-lg backdrop-blur-md animate-fadeIn text-xs max-h-36 overflow-y-auto">
+            {items.map((it, i) => {
+              const Icon = it.hint === 'project' ? Folder : it.label.startsWith('/') ? Slash : it.label.startsWith('@') ? AtSign : FileText;
+              return (
+                <button
+                  key={it.label + it.hint}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()} // keep the input focused
+                  onClick={() => chooseSuggestion(i)}
+                  title={it.insert}
+                  className={`flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md border transition max-w-[22rem] cursor-pointer ${
+                    i === pick ? 'border-azure bg-azure-soft text-azure' : 'bg-paper border-line hover:border-azure hover:text-azure'
+                  }`}
+                >
+                  <Icon className="w-2.5 h-2.5 text-azure shrink-0" />
+                  <span className="truncate">{it.label}</span>
+                  <span className="text-[9px] text-faint shrink-0">{it.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="flex items-end gap-2">
           <div className="relative flex-1 min-w-0 flex items-end bg-card border border-line rounded-xl focus-within:border-azure transition-colors">
             <textarea
@@ -707,27 +1010,44 @@ export default function SessionPanel({
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
+                if (items.length > 0) {
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setPick((p) => (p + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
+                    return;
+                  }
+                  if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                    e.preventDefault();
+                    chooseSuggestion(pick);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setDismissed(order);
+                    return;
+                  }
+                }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  if (running || !order.trim()) return;
+                  if (!order.trim()) return;
                   const text = order.trim();
-                  setOrder('');
-                  setExpandedOrder(false);
-                  setCollapsedOrder(false);
-                  act(() => actions.send(id, text));
+                  if (running) {
+                    handleSend(text, { redirect: true });
+                  } else {
+                    handleSend(text);
+                  }
                 } else if (e.key === 'Escape' && expandedOrder && !order.trim()) {
                   setExpandedOrder(false);
                 }
               }}
-              disabled={running}
               placeholder={
                 running
-                  ? 'Working… stop it or wait to give more orders'
+                  ? 'Redirect agent midway… (Enter) or click Queue'
                   : s?.status === 'closed'
                   ? 'Reopen with a new order… (Shift+Enter for new line)'
                   : 'Give more orders… (Shift+Enter for new line)'
               }
-              className="flex-1 min-w-0 bg-transparent px-3 py-2 text-xs text-ink placeholder-faint leading-5 resize-none focus:outline-none disabled:opacity-60"
+              className="flex-1 min-w-0 bg-transparent px-3 py-2 text-xs text-ink placeholder-faint leading-5 resize-none focus:outline-none"
             />
             <button
               type="button"
@@ -742,13 +1062,12 @@ export default function SessionPanel({
                 }
                 orderRef.current?.focus();
               }}
-              disabled={running}
               title={
                 expandedOrder || (!collapsedOrder && (order.includes('\n') || order.length > 80))
                   ? 'Collapse reply box'
                   : 'Expand reply box for long messages'
               }
-              className="m-1.5 w-6 h-6 rounded-lg text-muted hover:text-ink hover:bg-paper transition flex items-center justify-center shrink-0 disabled:opacity-40"
+              className="m-1.5 w-6 h-6 rounded-lg text-muted hover:text-ink hover:bg-paper transition flex items-center justify-center shrink-0 cursor-pointer"
             >
               {expandedOrder || (!collapsedOrder && (order.includes('\n') || order.length > 80)) ? (
                 <Minimize2 className="w-3.5 h-3.5" />
@@ -757,21 +1076,49 @@ export default function SessionPanel({
               )}
             </button>
           </div>
-          <button
-            type="submit"
-            disabled={running || !order.trim()}
-            title="Send (Enter)"
-            className="h-[38px] px-3.5 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
-          >
-            <CornerDownLeft className="w-4 h-4" />
-          </button>
+
+          {running ? (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSend(order.trim(), { queue: true })}
+                disabled={!order.trim()}
+                title="Queue next (runs automatically when agent finishes current turn)"
+                className="h-[38px] px-2.5 rounded-xl border border-line bg-card hover:bg-paper text-ink disabled:opacity-40 flex items-center gap-1 shrink-0 text-xs font-medium transition shadow-xs cursor-pointer disabled:cursor-not-allowed"
+              >
+                <ListOrdered className="w-3.5 h-3.5 text-azure" />
+                Queue
+              </button>
+              <button
+                type="submit"
+                disabled={!order.trim()}
+                title="Redirect agent midway (Enter)"
+                className="h-[38px] px-3 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white flex items-center gap-1 shrink-0 text-xs font-semibold shadow-xs transition cursor-pointer disabled:cursor-not-allowed"
+              >
+                <span>Redirect</span>
+                <CornerDownLeft className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="submit"
+              disabled={!order.trim()}
+              title="Send (Enter)"
+              className="h-[38px] px-3.5 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition cursor-pointer disabled:cursor-not-allowed"
+            >
+              <CornerDownLeft className="w-4 h-4" />
+            </button>
+          )}
         </div>
-        <div className="flex items-center justify-between px-1">
-          <span className="text-[10px] font-mono text-faint">Enter to send · Shift+Enter for new line</span>
+        <div className="flex items-center justify-between px-1 gap-2 flex-wrap">
+          <span className="text-[10px] font-mono text-faint">
+            {running ? 'Enter to redirect mid-turn · Queue to run next' : 'Enter to send · Shift+Enter for new line'}
+          </span>
           {order.length > 0 && (
-            <span className="text-[10px] font-mono text-faint">
+            <span className={`text-[10px] font-mono ${order.length > 6000 ? 'text-azure font-semibold' : 'text-faint'}`}>
               {order.split('\n').length > 1 ? `${order.split('\n').length} lines · ` : ''}
-              {order.length} chars
+              {order.length.toLocaleString()} chars
+              {order.length > 6000 ? ' · 📎 auto-saved as workspace file for agent' : ''}
             </span>
           )}
         </div>

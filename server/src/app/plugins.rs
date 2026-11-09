@@ -1,0 +1,191 @@
+//! Plugins as agents and the Plugins hub see them: which tools a session may run, what its briefing lists,
+//! and installing / enabling / disabling plugins.
+use super::{emit, AppState, Error, Result};
+use crate::domain::plugins::{open_for, slash, Plugin};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// Plugin tool commands a session with these @mention grants may run.
+pub fn allowed_tools(plugins: &[Plugin], services: &[String]) -> Vec<String> {
+    plugins.iter().filter(|p| open_for(p, services)).flat_map(|p| p.tools.iter().map(|t| t.command.clone())).collect()
+}
+
+/// Built-in plugins live outside the workspace: agents may read them (skills), not edit them.
+pub fn read_dirs(plugins: &[Plugin]) -> Vec<String> {
+    let mut dirs: Vec<String> = plugins.iter().filter(|p| !p.private).filter_map(|p| p.dir.parent().map(slash)).collect();
+    dirs.dedup();
+    dirs
+}
+
+/// The skills + tools part of an agent's first-turn briefing. Gated tools the session wasn't given are listed
+/// with the mention they need, so the agent can tell the user what to say.
+pub fn briefing(plugins: &[Plugin], services: &[String]) -> String {
+    let mut skills = String::new();
+    let mut tools = String::new();
+    for p in plugins {
+        for s in &p.skills {
+            skills += &format!("- {} ({}): {}\n", s.name, slash(&s.file), s.description);
+        }
+        for t in &p.tools {
+            match (&p.mention, open_for(p, services)) {
+                (Some(m), false) => tools += &format!("- {}: only when the user mentions @{m}. {}\n", t.name, t.description),
+                _ => tools += &format!("- {}: `{}` {}\n", t.name, t.command, t.description),
+            }
+        }
+    }
+    format!(
+        "Skills (read the matching SKILL.md before acting; it may call a tool by its file name):\n{skills}\
+         Tools: the only scripts you may run, with exactly these commands plus arguments:\n{tools}"
+    )
+}
+
+/// @mentions that open a plugin's tools (e.g. "drive"), for the services list. Active plugins only.
+pub fn mentions(s: &AppState) -> Vec<String> {
+    let mut m: Vec<String> = crate::infra::plugins::scan(&s.ws).into_iter().filter_map(|p| p.mention).collect();
+    m.dedup();
+    m
+}
+
+/// Every skill a message can ask for with /name: active Relie plugins' first, then Claude's own (personal skills and
+/// installed plugins, including ones only the user may call). (skill, plugin name), first name wins.
+pub fn invocable_skills(ws: &Path) -> Vec<(crate::domain::plugins::Skill, String)> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let mut plugins = crate::infra::plugins::scan(ws);
+    plugins.push(crate::infra::plugins::claude_skills(Path::new(&home)));
+    let mut out: Vec<(crate::domain::plugins::Skill, String)> = Vec::new();
+    for p in plugins {
+        for sk in p.skills {
+            if !out.iter().any(|(o, _)| o.name.eq_ignore_ascii_case(&sk.name)) {
+                out.push((sk, p.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// GET /skills: what /name can call (chat autocomplete, Plugins hub). `userOnly`: disable-model-invocation, so the
+/// agent can't load it by itself; /name in a message still does.
+pub fn skills(s: &AppState) -> Value {
+    let out: Vec<Value> = invocable_skills(&s.ws)
+        .into_iter()
+        .map(|(sk, plugin)| {
+            let md = std::fs::read_to_string(&sk.file).unwrap_or_default();
+            let user_only = crate::domain::plugins::frontmatter(&md, "disable-model-invocation").is_some_and(|v| v == "true");
+            json!({ "id": format!("skill-{}", sk.name), "name": sk.name, "description": sk.description, "plugin": plugin,
+                    "private": plugin != "claude" && sk.file.starts_with(&s.ws), "userOnly": user_only })
+        })
+        .collect();
+    json!({ "skills": out })
+}
+
+/// The skills a message asks for with /name, as text to add to the agent's turn (this message only).
+/// An unknown name is refused before any agent runs, with the closest real one.
+pub fn skill_note(ws: &Path, msg: &str) -> Result<String> {
+    use crate::domain::agents::{closest, skill_body, skill_refs};
+    let refs = skill_refs(msg);
+    if refs.is_empty() {
+        return Ok(String::new());
+    }
+    let all = invocable_skills(ws);
+    let mut note = String::from(
+        "
+
+Skills the user invoked for this message with /name: follow each one for this request, even ones marked          user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.",
+    );
+    for r in refs {
+        // "plugin:skill" (Claude Code's form) → the skill's own name
+        let name = r.rsplit(':').next().unwrap_or(&r);
+        let Some((sk, _)) = all.iter().find(|(sk, _)| sk.name.eq_ignore_ascii_case(name)) else {
+            let hint = closest(name, all.iter().map(|(sk, _)| sk.name.as_str()))
+                .map(|c| format!(" Did you mean /{c}?"))
+                .unwrap_or_default();
+            return Err(Error::Bad(format!("No skill /{r}.{hint} (Write it without the leading / if it isn't a skill.)")));
+        };
+        let md = std::fs::read_to_string(&sk.file).map_err(|e| Error::Bad(format!("Can't read skill /{name}: {e}")))?;
+        let dir = sk.file.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        // ponytail: $ARGUMENTS = the whole message; `!command` preprocessing and allowed-tools aren't applied
+        let body = skill_body(&md).replace("$ARGUMENTS", msg.trim());
+        note += &format!("
+
+### Skill /{} (folder: {dir})
+{}", sk.name, body.trim());
+    }
+    Ok(note)
+}
+
+/// GET /plugins: all plugins (enabled and disabled) with their skills, tools, and metadata.
+pub fn list(s: &AppState) -> Value {
+    let plugins = crate::infra::plugins::scan_all(&s.ws);
+    json!({ "plugins": plugins })
+}
+
+/// Enables or disables a plugin.
+pub fn set_enabled(s: &AppState, name: &str, enabled: bool) -> Result<Value> {
+    let plugin = crate::infra::plugins::set_enabled(&s.ws, name, enabled).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "plugins" }));
+    Ok(json!({ "plugin": plugin }))
+}
+
+/// Inspects a plugin from git or a folder to preview its skills and tools before installing.
+pub async fn inspect(_s: &AppState, source: &str, target: &str) -> Result<Value> {
+    let plugin = crate::infra::plugins::inspect(source, target).await.map_err(Error::Bad)?;
+    Ok(json!({ "plugin": plugin }))
+}
+
+/// Installs a plugin from a git repo URL or a local folder.
+pub async fn install(s: &AppState, source: &str, target: &str, name: Option<&str>) -> Result<Value> {
+    let plugin = match source {
+        "git" => crate::infra::plugins::install_git(&s.ws, target, name).await.map_err(Error::Bad)?,
+        "folder" => crate::infra::plugins::install_folder(&s.ws, Path::new(target), name).map_err(Error::Bad)?,
+        _ => return Err(Error::Bad("Invalid source: must be 'git' or 'folder'".into())),
+    };
+    emit(s, json!({ "type": "plugins" }));
+    Ok(json!({ "plugin": plugin }))
+}
+
+/// Deletes a private plugin from the workspace.
+pub fn delete(s: &AppState, name: &str) -> Result<Value> {
+    crate::infra::plugins::delete_plugin(&s.ws, name).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "plugins" }));
+    Ok(json!({ "deleted": name }))
+}
+
+/// Returns the configuration schema and connection status for a plugin.
+pub fn get_config(s: &AppState, name: &str) -> Result<Value> {
+    let plugin = crate::infra::plugins::scan_all(&s.ws).into_iter().find(|p| p.name == name).ok_or_else(|| Error::NotFound(format!("Plugin '{name}' not found")))?;
+    let cfg = plugin.config.ok_or_else(|| Error::Bad(format!("Plugin '{name}' does not require configuration")))?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+/// Saves credentials / configuration for a plugin (validating credentials live if supported).
+pub async fn save_config(s: &AppState, name: &str, body: &Value) -> Result<Value> {
+    let res = crate::infra::plugins::save_plugin_config(&s.ws, name, body).await.map_err(Error::Bad)?;
+    emit(s, json!({ "type": "plugins" }));
+    Ok(res)
+}
+
+/// Disconnects / removes credentials for a plugin.
+pub fn delete_config(s: &AppState, name: &str) -> Result<Value> {
+    crate::infra::plugins::delete_plugin_config(&s.ws, name).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "plugins" }));
+    Ok(json!({ "disconnected": name }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::plugins::Tool;
+
+    #[test]
+    fn gated_tools_need_their_mention() {
+        let tool = |n: &str| Tool { name: n.into(), description: "does it".into(), command: format!("powershell -NoProfile -File C:/p/{n}") };
+        let open = Plugin { name: "git".into(), dir: "C:/r/plugins/git".into(), private: false, mention: None, skills: vec![], tools: vec![tool("git.ps1")], ..Default::default() };
+        let gated = Plugin { name: "campus".into(), dir: "C:/ws/plugins/campus".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![tool("campus.ps1")], ..Default::default() };
+        let plugins = [open, gated];
+        assert_eq!(allowed_tools(&plugins, &[]).len(), 1);
+        assert_eq!(allowed_tools(&plugins, &["campus".into()]).len(), 2);
+        let b = briefing(&plugins, &[]);
+        assert!(b.contains("`powershell -NoProfile -File C:/p/git.ps1`") && b.contains("campus.ps1: only when the user mentions @campus"));
+        assert_eq!(read_dirs(&plugins), vec!["C:/r/plugins"]);
+    }
+}

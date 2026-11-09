@@ -1,14 +1,15 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, Wrench, FolderKanban, FolderTree, History, Link2, Rocket, GraduationCap, Settings, Clock } from 'lucide-react';
+import { Brain, ChevronDown, Puzzle, Network, FolderKanban, FolderTree, History, Link2, Rocket, GraduationCap, Settings, Clock } from 'lucide-react';
 
 // Everything that isn't an agent: each opens its list in the drawer.
 export const HUBS = [
   { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'jobs', label: 'Jobs', icon: Clock },
   { id: 'launchpad', label: 'Launchpad', icon: Rocket },
-  { id: 'packs', label: 'Packs', icon: Wrench },
+  { id: 'plugins', label: 'Plugins', icon: Puzzle },
+  { id: 'mcps', label: 'MCPs', icon: Network },
   { id: 'library', label: 'Library', icon: FolderTree },
   { id: 'links', label: 'Links', icon: Link2 },
   { id: 'history', label: 'History', icon: History },
@@ -48,7 +49,7 @@ export default function CoreMenu({
           setPinnedOpen(false);
           onOpen('core-brain');
         }}
-        title="Relie Brain: Projects, Launchpad, Packs, Library, Links, History, Learn, Settings"
+        title="Relie Brain: Projects, Launchpad, Plugins, MCPs, Library, Links, History, Learn, Settings"
         className="h-9 px-2.5 cursor-pointer rounded-full flex items-center gap-1 bg-gradient-to-tr from-sun to-amber-300 text-ink hover:brightness-105 transition border border-apricot-line/60 shadow-2xs"
       >
         <Brain className="w-4 h-4 shrink-0" />

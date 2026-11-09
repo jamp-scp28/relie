@@ -27,7 +27,7 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 - **Multi-session canvas:** Spawn parallel agent sessions, inspect live tool/activity streams, and review full conversation histories from an interactive 2D desk view or side drawer.
 - **Two-way Engine & Model Sync:** Pick your engine (**Claude Code** or **Antigravity**) and model (`claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5`, `gemini-3.1-pro-high`, `claude-opus-4-6-thinking`, or any custom model ID) from the Desktop Omnibar, the Settings panel, or Telegram (`/model`, `/engine`). Everything writes to `workspace/settings.json` and syncs in real time over Server-Sent Events (SSE).
 - **Project Wikis:** Tag any session with a project (`library/Projects/<Project>/`); the agent automatically reads the project's `README.md` and `log.md` before acting and logs what it accomplished when done.
-- **Granular Permissions:** Sessions run in a sandboxed allowlist mode by default (workspace read/write + active pack tools), or can be toggled to `bypass` mode per session or in Settings when full system access is needed.
+- **Granular Permissions:** Sessions run in a sandboxed allowlist mode by default (workspace read/write + active plugin tools), or can be toggled to `bypass` mode per session or in Settings when full system access is needed.
 
 ### 2. Library, Linked Folders & Full-Text Search
 - **Built-in Library (`workspace/library/`):** Drag-and-drop uploads, folder management, and instant full-text search powered by SQLite FTS5 (`.md`, `.txt`, `.pdf`, `.docx`, `.csv`, code files, and more).
@@ -35,7 +35,7 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 - **Sandboxed File Viewer:** Preview PDFs, Markdown, code, images, audio/video, and Office/EPUB documents (rendered via Pandoc) directly inside the app under strict `Content-Security-Policy: sandbox` headers.
 
 ### 3. Priorities, Work Clock & Spaced Repetition (Learn)
-- **Priorities:** Manage tasks with priority levels (`P1`–`P3`), due dates, and automated reminders. Agents and packs (like `@jira`) can create and update tasks directly.
+- **Priorities:** Manage tasks with priority levels (`P1`–`P3`), due dates, and automated reminders. Agents and plugins (like `@jira`) can create and update tasks directly.
 - **Work Clock:** Built-in focus timer with configurable work/break intervals, snooze, water reminders, and Telegram notifications.
 - **Learn Hub (FSRS):** Organize study subjects, drop in lecture PDFs or notes, ask an agent to generate flashcards, and review them on an FSRS spaced-repetition schedule (`Again / Hard / Good / Easy`).
 
@@ -44,10 +44,10 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 - Send text prompts, documents, photos, or voice notes (transcribed locally via `ffmpeg` + `whisper.cpp`) from your phone.
 - Reply to any bot message to continue that specific agent session, or use `/engine`, `/model`, `/new`, `/status`, `/tasks`, `/study`, and `/clock` on the go.
 
-### 5. Packs Hub (`skills/` + `tools/`)
-Capabilities in Relie aren't hardcoded into the server—they live as modular **Packs**. Each pack is a folder containing Markdown `skills/` and executable `tools/` (`.ps1` or `.py`), optionally gated behind an `@mention` so sensitive integrations only run when you explicitly invoke them:
+### 5. Plugins Hub (`skills/` + `tools/`)
+Capabilities in Relie aren't hardcoded into the server—they live as modular **Plugins**. Each plugin is a folder containing Markdown `skills/` and executable `tools/` (`.ps1` or `.py`), optionally gated behind an `@mention` so sensitive integrations only run when you explicitly invoke them:
 
-| Built-in Pack | Gate | What it gives the agent |
+| Built-in Plugin | Gate | What it gives the agent |
 | :--- | :--- | :--- |
 | **`documents`** | *(always available)* | Read, unlock, split, and organize PDFs; convert Markdown/Typst/Office documents to PDF, Word, or HTML |
 | **`git`** | *(always available)* | Inspect status/diffs, switch branches, commit (with automatic secret-file blocking), push, and open PRs |
@@ -55,7 +55,7 @@ Capabilities in Relie aren't hardcoded into the server—they live as modular **
 | **`google-drive`** | `@drive` | Upload files of any size to Google Drive using your own OAuth client (`workspace/secrets/google-oauth.json`) |
 | **`jira`** | `@jira` | Pull Jira boards and issues into local Markdown, sync due dates to Priorities, and transition/comment on tickets |
 
-You can enable/disable packs, configure pack credentials, or install new packs from a local folder or Git repository URL directly from the **Packs** hub in the UI.
+You can enable/disable plugins, configure plugin credentials, or install new plugins from a local folder or Git repository URL directly from the **Plugins** hub in the UI.
 
 ---
 
@@ -122,14 +122,14 @@ relie/
 │       ├── app/         Use cases orchestrating domain + infra + SSE events
 │       └── api/         HTTP handlers (127.0.0.1) and Telegram long-polling bot
 ├── ui/                  Next.js + Tailwind CSS visual canvas & drawer panels
-├── packs/               Built-in skill & tool packs (documents, git, google-drive, jira, study)
+├── plugins/               Built-in skill & tool plugins (documents, git, google-drive, jira, study)
 └── workspace.example/   Template copied to create a fresh user workspace on first run
 ```
 
 ### Security Model
 Because Relie runs locally and can spawn agent CLIs and manage files, it enforces several layers of defense-in-depth:
 - **Loopback-only & DNS Rebinding Protection:** The HTTP server binds strictly to `127.0.0.1` and verifies both the `Host` header (`127.0.0.1:<port>` / `localhost:<port>`) and the `Origin` header on every request, blocking cross-origin browser attacks and DNS rebinding.
-- **Per-Start CSPRNG Launch Token:** Every server start generates a fresh 192-bit random token (`ring::rand::SystemRandom`) saved to `workspace/secrets/api.json`. Every `/api/*` call requires this token via the `x-relie-token` header (used by pack scripts) or an `HttpOnly; SameSite=Strict` port-scoped cookie (used by the desktop window and browser).
+- **Per-Start CSPRNG Launch Token:** Every server start generates a fresh 192-bit random token (`ring::rand::SystemRandom`) saved to `workspace/secrets/api.json`. Every `/api/*` call requires this token via the `x-relie-token` header (used by plugin scripts) or an `HttpOnly; SameSite=Strict` port-scoped cookie (used by the desktop window and browser).
 - **DPAPI Credential Encryption:** Your Telegram bot token (`telegram.token.dpapi`) and Google OAuth tokens (`google-token.dpapi`) are encrypted at rest using Windows DPAPI tied to your Windows user account. Plaintext token files are immediately deleted after encryption, and secret values are never returned to the UI.
 - **Path Traversal & Symlink Containment:** File operations in `domain::paths` reject `..` and root/prefix components and canonicalize the deepest existing ancestor on disk so symlinks or Windows junctions cannot escape `library/` or linked directories.
 - **Viewer Sandboxing:** Uploaded or library files served to the browser carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and active text formats (`.html`, `.svg`) are served strictly as `text/plain`.

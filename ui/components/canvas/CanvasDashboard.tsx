@@ -97,7 +97,7 @@ export type SessionActions = {
 };
 
 export default function CanvasDashboard() {
-  // Drawer selection: either a Brain Hub id ('projects', 'packs', etc.) or a session id when opened in slide-over
+  // Drawer selection: either a Brain Hub id ('projects', 'plugins', etc.) or a session id when opened in slide-over
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Focused Project View (Layer 2 Deep-Dive inside the Bento workspace)
   const [focusedProject, setFocusedProject] = useState<string | null>(null);
@@ -196,8 +196,9 @@ export default function CanvasDashboard() {
 
   const refreshHubs = useCallback(async () => {
     try {
-      const [packs, stats, links, shortcuts, learn, projects] = await Promise.all([
-        fetch('/api/packs').then((r) => r.json()).catch(() => ({ packs: [] })),
+      const [plugins, mcps, stats, links, shortcuts, learn, projects] = await Promise.all([
+        fetch('/api/plugins').then((r) => r.json()).catch(() => ({ plugins: [] })),
+        fetch('/api/mcps').then((r) => r.json()).catch(() => ({ servers: [] })),
         fetch('/api/stats').then((r) => r.json()),
         fetch('/api/links').then((r) => r.json()),
         fetch('/api/shortcuts').then((r) => r.json()),
@@ -215,7 +216,8 @@ export default function CanvasDashboard() {
       const rev = Date.now();
       setHubData({
         projects: { count: projects.projects?.length ?? 0, rev },
-        packs: { count: packs.packs?.length ?? 0, rev },
+        plugins: { count: plugins.plugins?.length ?? 0, rev },
+        mcps: { count: mcps.servers?.length ?? 0, rev },
         library: { count: stats.documents ?? 0, rev },
         links: { count: links.links?.length ?? 0, rev },
         history: { count: stats.closed ?? 0, rev },
@@ -331,7 +333,8 @@ export default function CanvasDashboard() {
         msg.type === 'links' ||
         msg.type === 'shortcuts' ||
         msg.type === 'settings' ||
-        msg.type === 'packs' ||
+        msg.type === 'plugins' ||
+        msg.type === 'mcps' ||
         msg.type === 'projects'
       ) {
         if (msg.type === 'settings') loadSettings();

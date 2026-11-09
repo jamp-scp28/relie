@@ -9,7 +9,7 @@ import { parseReminder } from '@/lib/remind';
 import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
 import { startRecording, transcribe } from '@/lib/voice';
-import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
+import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 
 const getJson = (url: string) => fetch(url).then((r) => r.json()).catch(() => ({}));
 
@@ -75,8 +75,8 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
           ...(sc.shortcuts ?? [])
             .filter((x: { kind: string }) => x.kind === 'prompt')
             .map((x: { label: string; value: string }) => ({ label: `/${x.label}`, hint: 'launchpad', insert: x.value })),
-          ...(sk.skills ?? []).map((x: { name: string; pack: string }) => ({ label: `/${x.name}`, hint: `skill · ${x.pack}`, insert: `Use the ${x.name} skill:` })),
         ],
+        skills: skillSuggestions(sk.skills),
       })
     );
 

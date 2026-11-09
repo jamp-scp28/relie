@@ -8,11 +8,22 @@ use std::path::Path;
 // any --add-dir links), and it can't touch anything else.
 // Claude on Windows may use either its Bash or PowerShell tool, so both spellings are allowed.
 /// `mcp`: MCP servers this session may call (from `claude mcp list`); each gets a server-wide allow rule
-/// ("mcp__<server>"), claude rejects a global "mcp__*" wildcard. `tools`: pack tool commands this session may run.
-/// `read`: folders outside the workspace the agent may read (built-in packs' skills).
+/// ("mcp__<server>"), claude rejects a global "mcp__*" wildcard. `tools`: plugin tool commands this session may run.
+/// `read`: folders outside the workspace the agent may read (built-in plugins' skills).
 pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<String> {
-    // Web research and claude's own file tools for searching.
-    let mut t: Vec<String> = ["WebSearch", "WebFetch", "Glob", "Grep", "TodoWrite", "Skill"].map(String::from).to_vec();
+    // Web research, Claude in Chrome (--chrome), and claude's own file/skill tools.
+    let mut t: Vec<String> = [
+        "WebSearch",
+        "WebFetch",
+        "Glob",
+        "Grep",
+        "TodoWrite",
+        "Skill",
+        "ToolSearch",
+        "mcp__claude-in-chrome",
+    ]
+    .map(String::from)
+    .to_vec();
     // your Claude skills live outside the workspace: readable, not editable
     t.push("Read(~/.claude/skills/**)".into());
     t.push("Read(~/.claude/plugins/**)".into());
@@ -24,7 +35,12 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
         };
         t.push(format!("Read({}/**)", posix.trim_end_matches('/')));
     }
-    t.extend(mcp.iter().map(|m| format!("mcp__{m}")));
+    for m in mcp {
+        let entry = format!("mcp__{m}");
+        if !t.contains(&entry) {
+            t.push(entry);
+        }
+    }
     let mut commands: Vec<String> = Vec::new();
     for c in tools {
         commands.push(c.clone());
@@ -52,19 +68,19 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
     t
 }
 
-/// The briefing an agent gets on its first turn. `packs`: the skills and tools list (app::packs::briefing).
-pub fn prompt_for(ws: &Path, packs: &str, user: &str) -> String {
+/// The briefing an agent gets on its first turn. `plugins`: the skills and tools list (app::plugins::briefing).
+pub fn prompt_for(ws: &Path, plugins: &str, user: &str) -> String {
     let d = |p: &str| ws.join(p).display().to_string();
     format!(
         "You are the Relie Autonomous Engine.
          Workspace: \"{}\" (your working folder; run tools from here).
-         {packs}
+         {plugins}
          Downloads: \"{}\".
 Output folder: \"{}\".
 Library (organized documents): \"{}\".
          Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill):          README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a          project, read its README.md first and follow its index. If you file, move or trash a document in a project as          part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex          a project unless the user asks (the Library's Index button does that).
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
-         Tools & Access: all installed pack tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
+         Tools & Access: all installed plugin tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
          Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…);          open it with Read to see it before acting on it.
          Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3          concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.
 
@@ -433,3 +449,85 @@ mod tests {
     }
 }
 
+
+// ---------- skills the user asks for with /name ----------
+/// Slash words Relie handles itself, never skills.
+const RESERVED: [&str; 3] = ["compact", "remind", "recordar"];
+
+/// The `/name` words in a message that ask for a skill, in order, without repeats:
+/// "fix it /ponytail then /unad:plan." → ["ponytail", "unad:plan"]. Paths like /api/x or C:/x don't count.
+pub fn skill_refs(msg: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in msg.split_whitespace() {
+        let w = w.trim_end_matches(['.', ',', ';', '!', '?', ')', ':']);
+        let Some(name) = w.strip_prefix('/') else { continue };
+        let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c));
+        if ok && !RESERVED.contains(&name.to_ascii_lowercase().as_str()) && !out.iter().any(|o| o == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Edit distance, for "did you mean".
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != b[j])).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// The closest name, if it's plausibly a typo (at most a third of the letters off) or starts the same way.
+pub fn closest<'a>(name: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let name = name.to_ascii_lowercase();
+    names
+        .into_iter()
+        .map(|n| (n, if n.to_ascii_lowercase().starts_with(&name) { 0 } else { distance(&name, &n.to_ascii_lowercase()) }))
+        .filter(|(_, d)| *d <= name.len().max(3) / 3 + 1)
+        .min_by_key(|(_, d)| *d)
+        .map(|(n, _)| n)
+}
+
+/// A SKILL.md without its YAML frontmatter.
+pub fn skill_body(md: &str) -> &str {
+    md.strip_prefix("---")
+        .and_then(|rest| rest.find("\n---").map(|i| rest[i + 4..].trim_start_matches(['-', '\r', '\n'])))
+        .unwrap_or(md)
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn finds_slash_words_not_paths() {
+        assert_eq!(skill_refs("/ponytail fix it, then /unad:plan. and /ponytail again"), ["ponytail", "unad:plan"]);
+        assert!(skill_refs("see /api/sessions and C:/Users and a/b").is_empty());
+        assert!(skill_refs("/compact").is_empty());
+        assert!(skill_refs("/remind tomorrow").is_empty());
+        assert!(skill_refs("a / b").is_empty());
+    }
+
+    #[test]
+    fn suggests_typos_only() {
+        let names = ["ponytail", "ponytail-review", "frontend-design", "apa"];
+        assert_eq!(closest("ponytial", names), Some("ponytail"));
+        assert_eq!(closest("frontend", names), Some("frontend-design"));
+        assert_eq!(closest("xyzzyqq", names), None);
+    }
+
+    #[test]
+    fn strips_frontmatter() {
+        assert_eq!(skill_body("---\nname: x\n---\n# Body\ntext"), "# Body\ntext");
+        assert_eq!(skill_body("# No frontmatter"), "# No frontmatter");
+    }
+}

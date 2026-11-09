@@ -7,6 +7,7 @@ export type Sources = {
   files: string[]; // library paths
   linkFiles: Record<string, string[]>; // loaded on demand, per link
   commands: Suggestion[]; // only offered as the first word
+  skills?: Suggestion[]; // /name anywhere in the message: the skill is used for this message
 };
 
 const MAX = 8;
@@ -19,8 +20,10 @@ export function suggest(query: string, src: Sources): { start: number; items: Su
   const has = (s: string, needle: string) => s.toLowerCase().includes(needle.toLowerCase());
   const p = word.match(/^(?:p|project):(.*)$/i);
   if (p) return { start, items: src.projects.filter((x) => has(x, p[1])).slice(0, MAX).map((x) => ({ label: x, hint: 'project', insert: `p:${x}` })) };
-  if (word.startsWith('/') && !query.slice(0, start).trim()) {
-    return { start, items: src.commands.filter((c) => has(c.label, word.slice(1))).slice(0, MAX) };
+  if (word.startsWith('/') && !word.slice(1).includes('/')) {
+    const first = !query.slice(0, start).trim();
+    const pool = [...(first ? src.commands : []), ...(src.skills ?? [])];
+    return { start, items: pool.filter((c) => has(c.label, word.slice(1))).slice(0, MAX) };
   }
   if (!word.startsWith('@')) return { start, items: [] };
   const q = word.slice(1);
@@ -42,6 +45,10 @@ export function suggest(query: string, src: Sources): { start: number; items: Su
   ];
   return { start, items: items.slice(0, MAX) };
 }
+
+/** GET /api/skills → /name suggestions ("only you" marks skills the agent can't load by itself). */
+export const skillSuggestions = (skills?: { name: string; plugin: string; userOnly?: boolean }[]): Suggestion[] =>
+  (skills ?? []).map((x) => ({ label: `/${x.name}`, hint: `skill · ${x.plugin}${x.userOnly ? ' · only you' : ''}`, insert: `/${x.name}` }));
 
 /** The query with the word being typed replaced by the pick. */
 export const applySuggestion = (query: string, start: number, s: Suggestion) => `${query.slice(0, start)}${s.insert} `;

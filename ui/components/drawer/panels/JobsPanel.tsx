@@ -44,7 +44,7 @@ export type Job = {
 
 export type AvailableTool = {
   name: string;
-  pack: string;
+  plugin: string;
   description: string;
 };
 
@@ -244,7 +244,7 @@ export default function JobsPanel({
           {kind === 'tool' ? (
             <div className="space-y-2">
               <div>
-                <label className="text-[10px] font-mono text-faint mb-1 block">Pack Tool</label>
+                <label className="text-[10px] font-mono text-faint mb-1 block">Plugin Tool</label>
                 <select
                   value={tool}
                   onChange={(e) => setTool(e.target.value)}
@@ -252,7 +252,7 @@ export default function JobsPanel({
                 >
                   {tools.map((t) => (
                     <option key={t.name} value={t.name}>
-                      {t.name} ({t.pack})
+                      {t.name} ({t.plugin})
                     </option>
                   ))}
                   <option value="jira.ps1">jira.ps1 (jira)</option>

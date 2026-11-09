@@ -1,6 +1,6 @@
 //! Agent sessions: many can run at once, each starts a fresh ACP session per turn with compact local context
 //! (`next/<Project>.md` + recent chat turns), and every status change / progress line is broadcast for the Office view.
-use super::{e500, emit, packs, AppState, Error, Result};
+use super::{e500, emit, plugins, AppState, Error, Result};
 use crate::domain::agents::{mentions, prompt_for, service_alias, services_mentioned};
 use crate::infra::{
     acp::{self, AcpTurnConfig},
@@ -21,10 +21,15 @@ pub fn watch_mcp(s: AppState) {
             let found = cli::discover_mcp().await;
             {
                 let mut all = s.mcp.write().unwrap();
-                let new: Vec<String> = found.into_iter().filter(|f| !all.contains(f)).collect();
+                let mut new: Vec<String> = found.into_iter().filter(|f| !all.contains(f)).collect();
+                for srv in crate::infra::mcp::scan_all(&s.ws) {
+                    if !all.contains(&srv.name) && !new.contains(&srv.name) {
+                        new.push(srv.name);
+                    }
+                }
                 if !new.is_empty() {
                     all.extend(new);
-                    println!("[relie] MCP servers for claude agents: {}", all.join(", "));
+                    println!("[relie] MCP servers for agents: {}", all.join(", "));
                 }
             }
             tokio::time::sleep(Duration::from_secs(600)).await;
@@ -35,7 +40,7 @@ pub fn watch_mcp(s: AppState) {
 /// MCP servers plus Relie's own services, everything an @mention can grant.
 pub fn available_services(s: &AppState) -> Vec<String> {
     let mut v = s.mcp.read().unwrap().clone();
-    for b in packs::mentions(s) {
+    for b in plugins::mentions(s) {
         if !v.contains(&b) {
             v.push(b);
         }
@@ -268,6 +273,7 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
 
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
 pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explicit_proj: Option<String>) -> Result<Value> {
+    plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, before a session exists
     create_with(s, prompt, engine, explicit_proj, &[], &[]).await
 }
 
@@ -368,6 +374,7 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
+    plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, also before it's queued
     if queue.unwrap_or(false) {
         let mut q = s.queues.lock().unwrap();
         q.entry(id.to_string()).or_default().push_back(prompt.clone());
@@ -656,6 +663,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             note += &format!("\nCurrent {rel}:\n{text}");
         }
     }
+    // Skills this message asks for with /name (this message only; checked in create/send already).
+    note += &plugins::skill_note(&s.ws, &prompt).unwrap_or_default();
     // Every turn: end-of-turn continuation steps ("Next up"), kept apart from mid-task AskUserQuestion.
     note += crate::domain::agents::NEXT_STEPS_RULE;
     if let Some(proj) = &project {
@@ -705,16 +714,16 @@ The user declined these next steps for \"{proj}\"; don't propose them (or reword
     // context window stays lean.
     let (cli_user_prompt, saved_context_path) = prepare_prompt_payload(&s.ws, id, &prompt);
 
-    let mut packs = crate::infra::packs::scan(&s.ws);
+    let mut plugins = crate::infra::plugins::scan(&s.ws);
     // claude already lists your Claude skills itself; agy only learns of them from the briefing.
     if engine == "agy" {
-        packs.push(crate::infra::packs::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
+        plugins.push(crate::infra::plugins::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
     }
-    let briefing_str = packs::briefing(&packs, &services);
+    let briefing_str = plugins::briefing(&plugins, &services);
     let full = prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"));
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
-    let tools = packs::allowed_tools(&packs, &services);
-    let read_dirs = packs::read_dirs(&packs);
+    let tools = plugins::allowed_tools(&plugins, &services);
+    let read_dirs = plugins::read_dirs(&plugins);
     let (default_perm, model) = {
         let st = s.settings.read().unwrap();
         (st.permission_mode.clone(), st.model_for(&engine).map(String::from))
@@ -765,6 +774,7 @@ The user declined these next steps for \"{proj}\"; don't propose them (or reword
             tools,
             read: read_dirs,
         };
+        let acp_mcp_servers = crate::app::mcp::get_acp_servers(&s, &services);
         // Dropping the run_turn future (idle/stop) drops the child, and kill_on_drop ends the ACP process.
         let outcome = tokio::select! {
             r = acp::run_turn(
@@ -779,6 +789,7 @@ The user declined these next steps for \"{proj}\"; don't propose them (or reword
                     model: model.as_deref(),
                     links_env: &links_env,
                     idle,
+                    mcp_servers: &acp_mcp_servers,
                 },
             ) => r,
             reason = cancel_rx => match reason {
@@ -1007,7 +1018,7 @@ pub async fn update_permissions(
             return Err(Error::Bad("Permission mode must be acceptEdits, auto or bypassPermissions".into()));
         }
     }
-    // Folders become --add-dir: whole, existing folders only. Services: only ones Relie knows (MCP or pack mentions).
+    // Folders become --add-dir: whole, existing folders only. Services: only ones Relie knows (MCP or plugin mentions).
     if let Some(bad) = dirs.iter().flatten().find(|d| !std::path::Path::new(d.as_str()).is_absolute() || !std::path::Path::new(d.as_str()).is_dir()) {
         return Err(Error::Bad(format!("Not an existing folder (full path needed): {bad}")));
     }

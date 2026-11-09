@@ -3,9 +3,9 @@
 import React, { useState } from 'react';
 import { Brain } from 'lucide-react';
 import Checks from './Checks';
-import Connections from './Connections';
+import Integrations from './Integrations';
 
-const STEPS = ['Welcome', 'Programs', 'Connections'] as const;
+const STEPS = ['Welcome', 'Programs', 'Integrations'] as const;
 
 /** First run (no settings.json yet): where things live, the programs Relie needs, optional connections. */
 export default function SetupWizard({ workspace, onDone }: { workspace: string; onDone: () => void }) {
@@ -47,15 +47,15 @@ export default function SetupWizard({ workspace, onDone }: { workspace: string; 
         {step === 1 && (
           <div className="space-y-2">
             <p className="text-xs text-ink">
-              Relie needs the <b>claude</b> CLI (your own Claude account) to run agents. The rest is optional: install it now or whenever a pack needs it.
+              Relie needs the <b>claude</b> CLI (your own Claude account) to run agents. The rest is optional: install it now or whenever a plugin needs it.
             </p>
             <Checks onClaudeOk={setClaudeOk} />
           </div>
         )}
         {step === 2 && (
           <div className="space-y-2">
-            <p className="text-xs text-ink">Both are optional, and you can set them up later in Settings.</p>
-            <Connections />
+            <p className="text-xs text-ink">Connect your phone via Telegram to interact with agents on the go (optional, can be done later in Settings).</p>
+            <Integrations />
           </div>
         )}
 

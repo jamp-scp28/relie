@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
-import Connections from '../../settings/Connections';
+import Integrations from '../../settings/Integrations';
 
 export type Settings = {
   workMin: number;
@@ -90,7 +90,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
       <section className="space-y-1.5">
         <h3 className={h}>Workspace</h3>
         <p className="text-[11px] text-muted">
-          Your documents, study material, database, secrets and private packs live in <code className="text-ink">{info.workspace}</code>
+          Your documents, study material, database, secrets and private plugins live in <code className="text-ink">{info.workspace}</code>
           {info.nextWorkspace && info.nextWorkspace !== info.workspace && (
             <>
               {' '}
@@ -218,8 +218,8 @@ export default function SettingsPanel({ version }: { version: unknown }) {
       </section>
 
       <section className="space-y-1.5">
-        <h3 className={h}>Connections</h3>
-        <Connections version={version} />
+        <h3 className={h}>Integrations</h3>
+        <Integrations version={version} />
       </section>
     </div>
   );

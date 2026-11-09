@@ -9,6 +9,7 @@ const src: Sources = {
   files: ['taxes/bank 2025.pdf', 'notes/web.md'],
   linkFiles: { web: ['src/app.ts', 'docs/my notes.md'] },
   commands: [{ label: '/remind', hint: 'reminder', insert: '/remind' }],
+  skills: [{ label: '/ponytail', hint: 'skill', insert: '/ponytail' }, { label: '/apa', hint: 'skill', insert: '/apa' }],
 };
 const labels = (q: string) => suggest(q, src).items.map((i) => i.label);
 
@@ -23,6 +24,9 @@ assert.equal(suggest('@school/x', src).need, 'school');
 assert.deepEqual(labels('@nope/x'), []);
 assert.deepEqual(labels('/re'), ['/remind']);
 assert.deepEqual(labels('do /re'), []); // commands only as the first word
+assert.deepEqual(labels('/pony'), ['/ponytail']);
+assert.deepEqual(labels('fix it /pony'), ['/ponytail']); // skills anywhere
+assert.deepEqual(labels('see /api/x'), []); // a path isn't a skill
 assert.deepEqual(labels('plain words '), []);
 assert.deepEqual(labels('ana@mail'), []); // mid-word @ isn't a mention
 

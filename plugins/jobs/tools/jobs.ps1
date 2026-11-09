@@ -1,4 +1,4 @@
-# Background jobs: schedule recurring pack tools or agent prompts filed under projects.
+# Background jobs: schedule recurring plugin tools or agent prompts filed under projects.
 # Usage:
 #   jobs.ps1 list
 #   jobs.ps1 add -Name <name> -EveryMin <min> [-Project <project>] [-Kind <tool|agent>] [-Tool <tool>] [-Args <a1,a2...>] [-Prompt <text>] [-OutDir <dir>] [-Approved]

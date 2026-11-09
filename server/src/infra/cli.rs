@@ -3,7 +3,7 @@ use crate::domain::agents::parse_mcp_list;
 use std::{path::Path, process::Stdio};
 use tokio::process::Command;
 
-/// What a claude session may use beyond the basics: MCP servers, pack tool commands, folders it may read.
+/// What a claude session may use beyond the basics: MCP servers, plugin tool commands, folders it may read.
 #[derive(Default)]
 pub struct Grants {
     pub mcp: Vec<String>,
@@ -74,7 +74,8 @@ pub fn acp_command(engine: &str, dirs: &[String], permission_mode: Option<&str>)
     match engine {
         "agy" => {
             let mut args = vec!["acp".to_string()];
-            if permission_mode == Some("bypassPermissions") {
+            // agy has no --allowedTools list or auto-classifier mode, so it runs unrestricted unless explicitly set to "default" (manual).
+            if permission_mode != Some("default") {
                 args.push("--dangerously-skip-permissions".into());
             }
             for d in dirs {
@@ -115,8 +116,11 @@ mod tests {
         assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(agy_args.windows(2).any(|w| w == ["--add-dir", "C:/repo"]));
 
-        let (_, agy_safe) = acp_command("agy", &[], Some("acceptEdits")).unwrap();
-        assert_eq!(agy_safe, vec!["acp".to_string()]);
+        let (_, agy_accept) = acp_command("agy", &[], Some("acceptEdits")).unwrap();
+        assert!(agy_accept.contains(&"--dangerously-skip-permissions".to_string()));
+
+        let (_, agy_manual) = acp_command("agy", &[], Some("default")).unwrap();
+        assert_eq!(agy_manual, vec!["acp".to_string()]);
 
         let (claude_exe, _) = acp_command("claude", &["C:/repo".into()], Some("acceptEdits")).unwrap();
         assert!(!claude_exe.is_empty());

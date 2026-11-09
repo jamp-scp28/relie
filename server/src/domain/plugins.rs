@@ -1,8 +1,8 @@
-//! Packs: folders Relie loads as it finds them, no manifest. A pack is any folder with
+//! Plugins: folders Relie loads as it finds them, no manifest. A plugin is any folder with
 //!   skills/<name>/SKILL.md   instructions agents read ("**Description:**" line = what the Skills hub shows)
 //!   tools/<file>.ps1 | .py    the only scripts agents may run (the first comment line describes the tool)
-//! Built-in packs live in relie/packs (public); your own in workspace/packs (private).
-//! A "**Mention:** @name" line in any of a pack's skills gates its tools: they're allowed only in sessions whose
+//! Built-in plugins live in relie/plugins (public); your own in workspace/plugins (private).
+//! A "**Mention:** @name" line in any of a plugin's skills gates its tools: they're allowed only in sessions whose
 //! prompt mentioned @name (e.g. @drive).
 use std::path::{Path, PathBuf};
 
@@ -46,7 +46,7 @@ fn default_text() -> String {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackConfigSchema {
+pub struct PluginConfigSchema {
     pub secret: String,
     #[serde(default)]
     pub title: String,
@@ -61,10 +61,10 @@ pub struct PackConfigSchema {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Pack {
+pub struct Plugin {
     pub name: String,
     pub dir: PathBuf,
-    /// From workspace/packs: personal, never in the public repo.
+    /// From workspace/plugins: personal, never in the public repo.
     pub private: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -80,7 +80,7 @@ pub struct Pack {
     pub version: Option<String>,
     pub mention: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<PackConfigSchema>,
+    pub config: Option<PluginConfigSchema>,
     pub skills: Vec<Skill>,
     pub tools: Vec<Tool>,
 }
@@ -93,7 +93,7 @@ fn default_builtin() -> String {
     "builtin".into()
 }
 
-impl Default for Pack {
+impl Default for Plugin {
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -119,7 +119,7 @@ pub fn slash(p: &Path) -> String {
 }
 
 /// The command for a tool file; None for files that aren't tools.
-/// ponytail: unquoted path, so pack folders can't contain spaces.
+/// ponytail: unquoted path, so plugin folders can't contain spaces.
 pub fn command_for(file: &Path) -> Option<String> {
     match file.extension()?.to_str()? {
         "ps1" => Some(format!("powershell -NoProfile -File {}", slash(file))),
@@ -164,14 +164,14 @@ pub fn tool_description(text: &str) -> String {
         .to_string()
 }
 
-/// Whether a session that was granted `services` (@mentions) may use this pack's tools.
-/// Built-in tools are approved and globally open for all sessions; private packs in workspace/packs
+/// Whether a session that was granted `services` (@mentions) may use this plugin's tools.
+/// Built-in tools are approved and globally open for all sessions; private plugins in workspace/plugins
 /// can still be gated by a mention if they specify one.
-pub fn open_for(pack: &Pack, services: &[String]) -> bool {
-    if !pack.private {
+pub fn open_for(plugin: &Plugin, services: &[String]) -> bool {
+    if !plugin.private {
         return true;
     }
-    match &pack.mention {
+    match &plugin.mention {
         None => true,
         Some(m) => services.iter().any(|s| crate::domain::agents::service_alias(s).split('-').any(|p| p == m) || crate::domain::agents::service_alias(s) == *m),
     }
@@ -187,10 +187,10 @@ mod tests {
         assert_eq!((mention(md).as_deref(), field(md, "Description").as_deref()), (Some("drive"), Some("Uploads files.")));
         assert_eq!(tool_description("# Safe git for agents.\n# Usage: ..."), "Safe git for agents.");
         assert_eq!(tool_description("\"\"\"Removes PDF passwords.\n\nUsage\"\"\"\nimport os"), "Removes PDF passwords.");
-        assert_eq!(command_for(Path::new(r"C:\r\packs\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/packs/git/tools/git.ps1");
+        assert_eq!(command_for(Path::new(r"C:\r\plugins\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/plugins/git/tools/git.ps1");
         assert!(command_for(Path::new("notes.md")).is_none());
 
-        let mut p = Pack { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![], ..Default::default() };
+        let mut p = Plugin { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![], ..Default::default() };
         assert!(!open_for(&p, &[]) && open_for(&p, &["campus".into()]));
         p.mention = Some("drive".into());
         assert!(open_for(&p, &["claude_ai_Google_Drive".into()]) && !open_for(&p, &["jira".into()]));

@@ -19,9 +19,9 @@ Jira runs **only** through the `jira.ps1` tool (its exact command is in your Too
 | "create a task in PROJ: implement OAuth" | `create -Project PROJ -Summary "implement OAuth" -Type Task -Description "..."` |
 
 ## Authentication Setup
-If `status` reports unconfigured or unauthorized, tell the user to connect Jira in Relie: **Packs hub → jira → Setup**
+If `status` reports unconfigured or unauthorized, tell the user to connect Jira in Relie: **Plugins hub → jira → Setup**
 (domain, Atlassian email, and an API token from `https://id.atlassian.com/manage-profile/security/api-tokens`).
-Relie checks the token and saves it in `workspace/secrets/packs/jira.json`.
+Relie checks the token and saves it in `workspace/secrets/plugins/jira.json`.
 
 Only if the user pastes the three values into the task themselves, run `jira.ps1 auth -Domain <domain> -Email <email> -Token <token>`.
 Never echo the token back in your reply.

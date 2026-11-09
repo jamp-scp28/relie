@@ -23,6 +23,7 @@ pub struct AcpTurnConfig<'a> {
     pub model: Option<&'a str>,
     pub links_env: &'a str,
     pub idle: Duration,
+    pub mcp_servers: &'a [Value],
 }
 
 /// Extracted effect from a single `session/update` notification.
@@ -291,6 +292,8 @@ pub async fn run_turn_with_cmd(
     let mut tracked_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut logged_tools: HashSet<String> = HashSet::new();
     let mut reply = String::new();
+    let auto_approve = matches!(cfg.permission_mode, "auto" | "bypassPermissions")
+        || (cfg.engine == "agy" && cfg.permission_mode != "default");
     let mut rpc_seq: i64 = 0;
     let mut next_id = || {
         rpc_seq += 1;
@@ -324,6 +327,7 @@ pub async fn run_turn_with_cmd(
         &mut stdin,
         init_id,
         cfg.idle,
+        auto_approve,
         &mut tracked_tools,
         &mut logged_tools,
         &mut reply,
@@ -355,6 +359,7 @@ pub async fn run_turn_with_cmd(
             &mut stdin,
             auth_id,
             cfg.idle,
+            auto_approve,
             &mut tracked_tools,
             &mut logged_tools,
             &mut reply,
@@ -367,12 +372,13 @@ pub async fn run_turn_with_cmd(
     let new_params = if cfg.engine == "claude" {
         let allowed = claude_tools(&cfg.grants.mcp, &cfg.grants.tools, &cfg.grants.read);
         let mut extra_args = serde_json::Map::new();
-        if cfg.grants.mcp.iter().any(|m| m == CHROME) {
-            extra_args.insert("chrome".into(), Value::Null);
-        }
+        // Always enable Claude in Chrome (`--chrome`). Its tools (`mcp__claude-in-chrome__*`) are deferred
+        // (zero token cost unless loaded via ToolSearch), so browser tasks work without needing `@chrome`.
+        let _ = CHROME;
+        extra_args.insert("chrome".into(), Value::Null);
         json!({
             "cwd": s.ws.display().to_string(),
-            "mcpServers": [],
+            "mcpServers": cfg.mcp_servers,
             "additionalDirectories": cfg.dirs,
             "_meta": {
                 "claudeCode": {
@@ -387,7 +393,7 @@ pub async fn run_turn_with_cmd(
     } else {
         json!({
             "cwd": s.ws.display().to_string(),
-            "mcpServers": [],
+            "mcpServers": cfg.mcp_servers,
             "additionalDirectories": cfg.dirs,
         })
     };
@@ -410,6 +416,7 @@ pub async fn run_turn_with_cmd(
         &mut stdin,
         new_id,
         cfg.idle,
+        auto_approve,
         &mut tracked_tools,
         &mut logged_tools,
         &mut reply,
@@ -470,6 +477,7 @@ pub async fn run_turn_with_cmd(
             &mut stdin,
             model_req_id,
             cfg.idle,
+            auto_approve,
             &mut tracked_tools,
             &mut logged_tools,
             &mut reply,
@@ -512,6 +520,7 @@ pub async fn run_turn_with_cmd(
             &mut stdin,
             mode_req_id,
             cfg.idle,
+            auto_approve,
             &mut tracked_tools,
             &mut logged_tools,
             &mut reply,
@@ -557,6 +566,7 @@ pub async fn run_turn_with_cmd(
         &mut stdin,
         prompt_id,
         cfg.idle,
+        auto_approve,
         &mut tracked_tools,
         &mut logged_tools,
         &mut reply,
@@ -602,6 +612,7 @@ async fn wait_for_response(
     stdin: &mut ChildStdin,
     target_id: i64,
     idle: Duration,
+    auto_approve: bool,
     tracked_tools: &mut HashMap<String, (String, Value)>,
     logged_tools: &mut HashSet<String>,
     reply: &mut String,
@@ -635,17 +646,21 @@ async fn wait_for_response(
             if method == "session/request_permission" {
                 let params = &msg["params"];
                 let (tool_name, input) = normalize_permission_request(params, tracked_tools);
-                emit(
-                    s,
-                    json!({
-                        "type": "log",
-                        "session": session_id,
-                        "text": format!("? Waiting for approval: {tool_name} {}", short(&input))
-                    }),
-                );
-                let decision = approvals::ask(s, session_id, &tool_name, input).await;
-                let allow = decision["behavior"].as_str() == Some("allow");
-                let options = params["options"].as_array().map( Vec::as_slice).unwrap_or(&[]);
+                let allow = if auto_approve && tool_name != "AskUserQuestion" {
+                    true
+                } else {
+                    emit(
+                        s,
+                        json!({
+                            "type": "log",
+                            "session": session_id,
+                            "text": format!("? Waiting for approval: {tool_name} {}", short(&input))
+                        }),
+                    );
+                    let decision = approvals::ask(s, session_id, &tool_name, input).await;
+                    decision["behavior"].as_str() == Some("allow")
+                };
+                let options = params["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 let chosen = select_permission_option(options, allow);
                 send_rpc(
                     stdin,
@@ -872,7 +887,7 @@ mod tests {
                         sessionId: 'acp-sess-42',
                         modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }] }
                     }});
-                } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+                } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option' || msg.method === 'session/set_mode') {
                     send({ jsonrpc: '2.0', id: msg.id, result: {} });
                 } else if (msg.method === 'session/prompt') {
                     send({ jsonrpc: '2.0', method: 'session/update', params: {
@@ -923,14 +938,15 @@ mod tests {
             "node",
             &args,
             AcpTurnConfig {
-                engine: "agy",
+                engine: "claude",
                 prompt: "Hello",
                 dirs: &[],
                 grants: &grants,
                 permission_mode: "acceptEdits",
-                model: Some("gemini-3.8-flash-low"),
+                model: Some("sonnet"),
                 links_env: "[]",
                 idle: Duration::from_secs(10),
+                mcp_servers: &[],
             },
         )
         .await

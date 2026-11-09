@@ -1,4 +1,4 @@
-//! Background jobs: every N minutes, run a pack tool (e.g. `jira.ps1 pull ...`) or hire an agent with a saved
+//! Background jobs: every N minutes, run a plugin tool (e.g. `jira.ps1 pull ...`) or hire an agent with a saved
 //! prompt. A tool job writes into a folder inside library/ that is filed under its project, so the project's agents
 //! see the results (and the user can @reference them). Jobs an agent creates wait for the user's approval.
 use super::{e500, emit, AppState, Error, Result};
@@ -62,14 +62,14 @@ fn out_dir_for(ws: &Path, req_out: Option<&str>, project: Option<&str>, name: &s
 
 pub fn list(s: &AppState) -> Result<Value> {
     let jobs = db::list_jobs(&s.db.lock().unwrap()).map_err(e500)?;
-    let tools: Vec<Value> = crate::infra::packs::scan(&s.ws)
+    let tools: Vec<Value> = crate::infra::plugins::scan(&s.ws)
         .iter()
-        .flat_map(|p| p.tools.iter().map(move |t| json!({ "name": t.name, "pack": p.name, "description": t.description })))
+        .flat_map(|p| p.tools.iter().map(move |t| json!({ "name": t.name, "plugin": p.name, "description": t.description })))
         .collect();
     Ok(json!({ "jobs": jobs, "tools": tools }))
 }
 
-/// Creates a job. `from_agent`: it came from a pack tool (an agent), so it waits for the user's approval.
+/// Creates a job. `from_agent`: it came from a plugin tool (an agent), so it waits for the user's approval.
 pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
     let name = r.name.trim();
     if !valid_name(name) {
@@ -86,9 +86,9 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
     let (tool, out_dir, prompt) = match kind {
         "tool" => {
             let wanted = r.tool.as_deref().map(str::trim).unwrap_or_default();
-            let found = crate::infra::packs::scan(&s.ws).into_iter().flat_map(|p| p.tools).find(|t| t.name.eq_ignore_ascii_case(wanted) || t.name.trim_end_matches(".ps1").trim_end_matches(".py").eq_ignore_ascii_case(wanted));
+            let found = crate::infra::plugins::scan(&s.ws).into_iter().flat_map(|p| p.tools).find(|t| t.name.eq_ignore_ascii_case(wanted) || t.name.trim_end_matches(".ps1").trim_end_matches(".py").eq_ignore_ascii_case(wanted));
             let Some(t) = found else {
-                return Err(Error::Bad(format!("Unknown tool \"{wanted}\": a job runs one of the pack tools (e.g. jira.ps1)")));
+                return Err(Error::Bad(format!("Unknown tool \"{wanted}\": a job runs one of the plugin tools (e.g. jira.ps1)")));
             };
             if r.args.len() > 40 || r.args.iter().any(|a| a.len() > 2000) {
                 return Err(Error::Bad("Too many or too long arguments".into()));
@@ -256,11 +256,11 @@ async fn execute(s: &AppState, job: Value) {
 async fn run_tool(s: &AppState, job: &Value) -> std::result::Result<(String, Option<String>), String> {
     let name = job["name"].as_str().unwrap_or("job");
     let tool_name = job["tool"].as_str().unwrap_or_default();
-    let tool = crate::infra::packs::scan(&s.ws)
+    let tool = crate::infra::plugins::scan(&s.ws)
         .into_iter()
         .flat_map(|p| p.tools)
         .find(|t| t.name.eq_ignore_ascii_case(tool_name) || t.name.trim_end_matches(".ps1").trim_end_matches(".py").eq_ignore_ascii_case(tool_name))
-        .ok_or_else(|| format!("Tool {tool_name} is no longer installed or its pack is disabled"))?;
+        .ok_or_else(|| format!("Tool {tool_name} is no longer installed or its plugin is disabled"))?;
     let out_rel = job["outDir"].as_str().unwrap_or(name).to_string();
     let out_abs = s.ws.join("library").join(&out_rel);
     std::fs::create_dir_all(&out_abs).map_err(|e| format!("Couldn't create {out_rel}: {e}"))?;

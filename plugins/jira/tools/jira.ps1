@@ -38,8 +38,8 @@ $ErrorActionPreference = 'Stop'
 # Workspace & Secrets resolution
 $ws = if ($env:RELIE_WORKSPACE) { $env:RELIE_WORKSPACE } else { (Get-Location).Path }
 $secretsDir = Join-Path $ws "secrets"
-# Pack credentials live apart from Relie's own secrets (the Packs hub saves them here too).
-$configFile = Join-Path $secretsDir "packs/jira.json"
+# Plugin credentials live apart from Relie's own secrets (the Plugins hub saves them here too).
+$configFile = Join-Path $secretsDir "plugins/jira.json"
 
 function Fail($msg) {
   @{ ok = $false; error = $msg } | ConvertTo-Json -Compress
@@ -166,7 +166,7 @@ try {
 
     'logout' {
       if (Test-Path $configFile) { Remove-Item -Path $configFile -Force }
-      @{ ok = $true; message = "Logged out from Jira (removed secrets/packs/jira.json)." } | ConvertTo-Json -Compress
+      @{ ok = $true; message = "Logged out from Jira (removed secrets/plugins/jira.json)." } | ConvertTo-Json -Compress
     }
 
     'projects' {

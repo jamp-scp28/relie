@@ -8,7 +8,8 @@ import { HUBS } from '../canvas/nodes/CoreNode';
 import SessionPanel from './panels/SessionPanel';
 import ProjectsPanel from './panels/ProjectsPanel';
 import JobsPanel from './panels/JobsPanel';
-import PacksPanel from './panels/PacksPanel';
+import PluginsPanel from './panels/PluginsPanel';
+import McpsPanel from './panels/McpsPanel';
 import LibraryPanel from './panels/LibraryPanel';
 
 import HistoryPanel from './panels/HistoryPanel';
@@ -104,7 +105,8 @@ export default function DetailDrawer({
         <div className="flex-1 overflow-y-auto p-5">
           {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}
           {id === 'jobs' && <JobsPanel version={data.rev} onAsk={ask} />}
-          {id === 'packs' && <PacksPanel version={data.rev} onAsk={ask} />}
+          {id === 'plugins' && <PluginsPanel version={data.rev} onAsk={ask} />}
+          {id === 'mcps' && <McpsPanel version={data.rev} onAsk={ask} />}
           {id === 'library' && <LibraryPanel version={data.rev} onTidy={actions.create} onAsk={ask} />}
           {id === 'links' && <LinksPanel version={data.rev} onAsk={ask} />}
           {id === 'launchpad' && <LaunchpadPanel version={data.rev} onPrompt={actions.create} />}

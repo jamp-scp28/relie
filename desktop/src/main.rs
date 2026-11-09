@@ -12,7 +12,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 const WHISPER_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 
-/// Point the server at what the installer ships (packs, the workspace template, the built UI) and at a workspace
+/// Point the server at what the installer ships (plugins, the workspace template, the built UI) and at a workspace
 /// in Documents until one is chosen in Settings. Anything already set in the environment wins.
 fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
     let set = |var: &str, value: &Path| {
@@ -23,7 +23,7 @@ fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
         }
     };
     let res = app.path().resource_dir()?;
-    for (var, dir) in [("RELIE_PACKS", "packs"), ("RELIE_TEMPLATE", "workspace.example"), ("RELIE_UI", "ui")] {
+    for (var, dir) in [("RELIE_PLUGINS", "plugins"), ("RELIE_TEMPLATE", "workspace.example"), ("RELIE_UI", "ui")] {
         if res.join(dir).is_dir() {
             set(var, &res.join(dir));
         }

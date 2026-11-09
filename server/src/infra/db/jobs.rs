@@ -1,4 +1,4 @@
-//! Background jobs (app::jobs): scheduled pack-tool runs or agent prompts, filed under a project.
+//! Background jobs (app::jobs): scheduled plugin-tool runs or agent prompts, filed under a project.
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { renderMarkdown, localFile } from '@/lib/markdown';
 import FileViewer, { canView } from '../../viewer/FileViewer';
-import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
+import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, pasteImages, withPiece } from '../shared';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
@@ -169,12 +169,14 @@ export default function SessionPanel({
       fetch('/api/links').then((r) => r.json()).catch(() => ({})),
       fetch('/api/services').then((r) => r.json()).catch(() => ({})),
       fetch('/api/library').then((r) => r.json()).catch(() => ({})),
-    ]).then(([l, sv, lib]) => {
+      fetch('/api/skills').then((r) => r.json()).catch(() => ({})),
+    ]).then(([l, sv, lib, sk]) => {
       setSources((prev) => ({
         ...prev,
         links: (l.links ?? []).map((x: { name: string }) => x.name),
         services: (sv.services ?? []).map((x: { alias: string }) => x.alias),
         files: (lib.documents ?? []).map((d: { path: string }) => d.path),
+        skills: skillSuggestions(sk.skills),
       }));
     });
   }, []);
@@ -686,7 +688,7 @@ export default function SessionPanel({
                   <span className="font-semibold text-ink text-[11px] flex items-center gap-1">
                     <Plug className="w-3.5 h-3.5 text-azure" /> Connected Services & MCP ({draftMcp.length})
                   </span>
-                  <span className="text-[10px] text-faint">MCP servers and pack integrations</span>
+                  <span className="text-[10px] text-faint">MCP servers and plugin integrations</span>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 min-h-[26px]">

@@ -1,4 +1,4 @@
-//! The local HTTP API (127.0.0.1 only): the UI and pack tools talk to Relie through it. Handlers are thin:
+//! The local HTTP API (127.0.0.1 only): the UI and plugin tools talk to Relie through it. Handlers are thin:
 //! read the request, call a use case in app/, turn its answer or Error into a response.
 mod agents;
 mod approvals;
@@ -6,7 +6,8 @@ mod guard;
 mod integrations;
 mod jobs;
 mod library;
-mod packs;
+mod mcp;
+mod plugins;
 mod planning;
 mod settings;
 mod telegram_setup;
@@ -103,12 +104,16 @@ fn api() -> Router<AppState> {
         .route("/projects/{name}/context", post(agents::update_project_context))
         .route("/projects/tag", post(agents::tag_project))
 
-        // packs hub
-        .route("/packs", get(packs::list))
-        .route("/packs/inspect", post(packs::inspect))
-        .route("/packs/install", post(packs::install))
-        .route("/packs/{name}", axum::routing::patch(packs::toggle).delete(packs::delete_pack))
-        .route("/packs/{name}/config", get(packs::get_config).post(packs::save_config).delete(packs::delete_config))
+        // plugins hub
+        .route("/plugins", get(plugins::list))
+        .route("/plugins/inspect", post(plugins::inspect))
+        .route("/plugins/install", post(plugins::install))
+        .route("/plugins/{name}", axum::routing::patch(plugins::toggle).delete(plugins::delete_plugin))
+        .route("/plugins/{name}/config", get(plugins::get_config).post(plugins::save_config).delete(plugins::delete_config))
+
+        // mcps hub
+        .route("/mcps", get(mcp::list).post(mcp::add))
+        .route("/mcps/{name}", delete(mcp::delete_mcp))
 
         // background jobs
         .route("/jobs", get(jobs::list).post(jobs::create))

@@ -1,11 +1,11 @@
 //! Relie server. Onion layout, dependencies point inward:
-//!   api/     ways in: the local HTTP API (UI, pack tools) and the Telegram bot
+//!   api/     ways in: the local HTTP API (UI, plugin tools) and the Telegram bot
 //!   app/     use cases: what Relie does (sessions, library, clock, study, ...)
-//!   infra/   the outside world: SQLite, agent CLIs, Whisper, pandoc, Google Drive, Telegram, packs on disk
+//!   infra/   the outside world: SQLite, agent CLIs, Whisper, pandoc, Google Drive, Telegram, plugins on disk
 //!   domain/  rules: pure logic, no I/O
 //!
 //! A library so the dev binary (main.rs, run by start.ps1) and the desktop app run the same server.
-//! Paths that default to this source tree are overridable by env: RELIE_PACKS, RELIE_TEMPLATE, RELIE_WHISPER_MODEL.
+//! Paths that default to this source tree are overridable by env: RELIE_PLUGINS, RELIE_TEMPLATE, RELIE_WHISPER_MODEL.
 mod api;
 mod app;
 mod domain;
@@ -33,6 +33,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
         infra::settings::copy_tree(&infra::settings::template_dir(), &ws).expect("create the workspace from workspace.example");
         println!("[relie] created a new workspace at {}", ws.display());
     }
+    infra::plugins::migrate_from_packs(&ws);
     let (settings, _) = infra::settings::load(&ws);
 
     let listener = match std::env::var("RELIE_PORT").ok().and_then(|p| p.parse::<u16>().ok()) {
@@ -67,7 +68,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     app::jobs::start_jobs(state.clone());
     api::telegram::start(state.clone());
 
-    let packs: Vec<String> = infra::packs::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();
-    println!("[relie] http://127.0.0.1:{port} · workspace {} · {docs} documents · packs: {}", ws.display(), packs.join(", "));
+    let plugins: Vec<String> = infra::plugins::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();
+    println!("[relie] http://127.0.0.1:{port} · workspace {} · {docs} documents · plugins: {}", ws.display(), plugins.join(", "));
     (port, token, async move { axum::serve(listener, api::http::router(state)).await.unwrap() })
 }

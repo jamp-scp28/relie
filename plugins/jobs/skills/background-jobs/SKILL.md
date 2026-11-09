@@ -1,15 +1,15 @@
 # Skill: Background Jobs
-**Description:** Schedules recurring background jobs (running pack tools like Jira sync or hiring agents on a schedule), files their output under projects, and performs follow-up actions on generated tickets or documents.
+**Description:** Schedules recurring background jobs (running plugin tools like Jira sync or hiring agents on a schedule), files their output under projects, and performs follow-up actions on generated tickets or documents.
 
 Background jobs allow Relie to automatically run tasks on a schedule (e.g. every 5 minutes, every hour, once a day) without requiring manual interaction:
-1. **Tool Jobs (Recommended for data pulling)**: Runs a pack tool (like `jira.ps1 pull ...`) on an interval. Zero AI token cost, fast, predictable.
+1. **Tool Jobs (Recommended for data pulling)**: Runs a plugin tool (like `jira.ps1 pull ...`) on an interval. Zero AI token cost, fast, predictable.
 2. **Agent Jobs**: Spawns an autonomous agent session with a saved prompt and @mentions on an interval to perform recurring reasoning, triage, or analysis.
 
 All outputs written by a job are automatically organized inside `library/<Project>/<job-name>/`, tagged to the project, and indexed in Relie's Library and Project Desk.
 
 ## Tool Commands
 Use `jobs.ps1`:
-- `jobs.ps1 list`: List all active jobs, their schedules, last run statuses, and available pack tools.
+- `jobs.ps1 list`: List all active jobs, their schedules, last run statuses, and available plugin tools.
 - `jobs.ps1 add -Name <name> -EveryMin <min> [-Project <project>] [-Kind <tool|agent>] [-Tool <tool>] [-Args <args...>] [-Prompt <text>] [-OutDir <dir>] [-Approved]`:
   Creates a new scheduled background job.
 - `jobs.ps1 run -Name <name>`: Triggers an immediate run of the job.

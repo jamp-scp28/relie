@@ -89,7 +89,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          CREATE INDEX IF NOT EXISTS reviews_card ON reviews(card_id, at);
          -- No process survives a restart, so nothing can still be running.
          CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY COLLATE NOCASE, category TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '');
-         -- Background jobs (app/jobs.rs): kind 'tool' runs a pack tool with args, kind 'agent' hires an agent with a
+         -- Background jobs (app/jobs.rs): kind 'tool' runs a plugin tool with args, kind 'agent' hires an agent with a
          -- prompt, every `every_min` minutes. out_dir: where a tool job writes (inside library/), filed under project.
          -- approved: jobs an agent created wait for the user's OK before they ever run. next_run_at: unix seconds.
          CREATE TABLE IF NOT EXISTS jobs (
@@ -112,7 +112,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "tasks", "source", "TEXT")?;
     add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Redhuellas)
     add_column(&c, "tasks", "archived", "INTEGER NOT NULL DEFAULT 0")?; // whether task is archived alongside project
-    add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / pack mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
+    add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / plugin mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
 
     // Migrate project_items to 3-column primary key (kind, ref, project) if it was created with (kind, ref)
     let pk_count: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('project_items') WHERE pk > 0", [], |r| r.get(0)).unwrap_or(0);

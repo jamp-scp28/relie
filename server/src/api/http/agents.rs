@@ -1,6 +1,6 @@
 //! Agents: sessions (the Office and History), the Skills hub, the services an @mention can grant.
 use super::{done, Answer};
-use crate::app::{packs, sessions, AppState};
+use crate::app::{plugins, sessions, AppState};
 use crate::domain::agents::service_alias;
 use axum::{
     extract::{Path, Query, State},
@@ -107,12 +107,12 @@ pub async fn close(State(s): State<AppState>, Path(id): Path<String>) -> StatusC
     done(true)
 }
 
-/// Every pack's skills.
+/// Every plugin's skills.
 pub async fn skills(State(s): State<AppState>) -> Answer {
-    Ok(Json(packs::skills(&s)))
+    Ok(Json(plugins::skills(&s)))
 }
 
-/// MCP servers and pack mentions an agent can be given with @alias.
+/// MCP servers and plugin mentions an agent can be given with @alias.
 pub async fn services(State(s): State<AppState>) -> Answer {
     let list: Vec<_> = sessions::available_services(&s).iter().map(|m| json!({ "server": m, "alias": service_alias(m) })).collect();
     Ok(Json(json!({ "services": list })))

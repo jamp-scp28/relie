@@ -242,6 +242,7 @@ function ThemeSelect() {
       <select value={theme} onChange={(e) => pick(e.target.value)} className="bg-paper border border-line rounded px-1 text-xs text-ink">
         <option value="">Beige (default)</option>
         <option value="navy">Midnight Navy</option>
+        <option value="soft-blue">Midnight Day (Soft Blue)</option>
       </select>
     </label>
   );

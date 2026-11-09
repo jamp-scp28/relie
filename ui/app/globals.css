@@ -301,3 +301,141 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 [data-theme="navy"] :is(.text-amber-600, .text-amber-700, .text-amber-800, .text-amber-900) { color: #FCD34D; }
 [data-theme="navy"] :is(.bg-amber-50, .bg-amber-100, .hover\:bg-amber-100:hover) { background-color: rgba(251, 191, 36, 0.14); }
 [data-theme="navy"] :is(.border-amber-200, .border-amber-300, .border-amber-400, .hover\:border-amber-300:hover, .hover\:border-amber-400:hover) { border-color: rgba(251, 191, 36, 0.45); }
+
+/* ===================================================================================================
+   Theme "soft-blue" (Midnight Day): Soft Blue light base (60%), Midnight Navy text & structure (30%),
+   Coral Orange accent (10%), Stark White cards.
+   Colors only. Settings → Theme sets <html data-theme="soft-blue">.
+   =================================================================================================== */
+[data-theme="soft-blue"],
+[data-theme="midnight-day"] {
+  color-scheme: light;
+  --color-paper: #D8EFF7;       /* Soft Blue lighter tint: root canvas base */
+  --color-sheet: #EDF7FA;       /* Drawers, dialogs, slide-overs */
+  --color-card: #FFFFFF;        /* Stark White: crisp card surfaces */
+  --color-line: #8ABFD3;        /* Muted Mid-Tone: borders/dividers on light surfaces */
+  --color-ink: #002941;         /* Midnight Navy: primary dark text & icons on light surfaces */
+  --color-muted: #0A3D5C;       /* Midnight Navy lighter tint: secondary text & subheadings */
+  --color-faint: #5A839B;       /* Faint navy: placeholders & tertiary captions */
+  --color-azure: #0A3D5C;       /* Midnight Navy elevated tint: structural links & active indicators */
+  --color-azure-soft: #B6DFED;  /* Soft Blue: badge fills & subtle selections */
+  --color-azure-line: #8ABFD3;  /* Muted Mid-Tone: borders on soft blue */
+  --color-apricot: #D94E4E;     /* Coral Orange deep tone: readable accent text on light base */
+  --color-apricot-soft: rgba(253, 110, 110, 0.12); /* Coral Orange soft fill */
+  --color-apricot-line: rgba(253, 110, 110, 0.35); /* Coral Orange soft border */
+  --color-sun: #FD6E6E;         /* Coral Orange: primary CTA button backgrounds & solid accent */
+  --color-shadow: #001B2B;      /* Midnight Navy darker shade: subtle crisp shadows */
+  --color-ok-soft: rgba(16, 185, 129, 0.12);
+  --color-ok-line: rgba(16, 185, 129, 0.35);
+}
+[data-theme="soft-blue"] .relie-dots-bg,
+[data-theme="midnight-day"] .relie-dots-bg {
+  background-color: #D8EFF7;
+  background-image:
+    radial-gradient(rgba(253, 110, 110, 0.35) 1.55px, transparent 1.55px),
+    radial-gradient(ellipse 80% 60% at 50% -10%, #FFFFFF, #D8EFF7);
+}
+[data-theme="soft-blue"] .relie-project-card,
+[data-theme="midnight-day"] .relie-project-card {
+  background: #FFFFFF;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 8px 22px -12px rgba(0, 41, 65, 0.15);
+}
+[data-theme="soft-blue"] .relie-project-card:hover,
+[data-theme="midnight-day"] .relie-project-card:hover {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 1) inset,
+    0 16px 32px -14px rgba(0, 41, 65, 0.22);
+}
+[data-theme="soft-blue"] *,
+[data-theme="midnight-day"] * {
+  scrollbar-color: rgba(0, 41, 65, 0.2) transparent;
+}
+[data-theme="soft-blue"] *:hover,
+[data-theme="midnight-day"] *:hover {
+  scrollbar-color: rgba(0, 41, 65, 0.4) transparent;
+}
+[data-theme="soft-blue"] ::-webkit-scrollbar-thumb,
+[data-theme="midnight-day"] ::-webkit-scrollbar-thumb {
+  background: rgba(0, 41, 65, 0.2);
+}
+[data-theme="soft-blue"] :hover::-webkit-scrollbar-thumb,
+[data-theme="midnight-day"] :hover::-webkit-scrollbar-thumb {
+  background: rgba(0, 41, 65, 0.4);
+}
+[data-theme="soft-blue"] .react-flow__minimap,
+[data-theme="midnight-day"] .react-flow__minimap {
+  box-shadow: 0 10px 25px -10px rgba(0, 41, 65, 0.18) !important;
+  background: #FFFFFF !important;
+  border: 1px solid #8ABFD3 !important;
+}
+[data-theme="soft-blue"] .md pre,
+[data-theme="midnight-day"] .md pre {
+  background: #001B2B;
+  color: #FFFFFF;
+}
+[data-theme="soft-blue"] .md a:hover,
+[data-theme="midnight-day"] .md a:hover {
+  color: #FD6E6E;
+}
+[data-theme="soft-blue"] .office-floor,
+[data-theme="midnight-day"] .office-floor {
+  background-color: rgba(182, 223, 237, 0.35);
+  background-image:
+    linear-gradient(rgba(10, 61, 92, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(10, 61, 92, 0.08) 1px, transparent 1px);
+}
+/* Accent gradient: coral → lighter coral */
+[data-theme="soft-blue"] .to-amber-300,
+[data-theme="midnight-day"] .to-amber-300 {
+  --tw-gradient-to: #FE8585;
+}
+/* Primary CTA button text & icons: Stark White on Coral Orange (bg-sun) */
+[data-theme="soft-blue"] .bg-sun,
+[data-theme="midnight-day"] .bg-sun {
+  color: #FFFFFF;
+}
+[data-theme="soft-blue"] .bg-sun svg,
+[data-theme="midnight-day"] .bg-sun svg {
+  color: #FFFFFF;
+  stroke: #FFFFFF;
+}
+[data-theme="soft-blue"] .hover\:bg-sun\/85:hover,
+[data-theme="midnight-day"] .hover\:bg-sun\/85:hover {
+  background-color: #FE8585;
+}
+[data-theme="soft-blue"] :focus-visible,
+[data-theme="midnight-day"] :focus-visible {
+  outline-color: #FD6E6E;
+}
+/* Red / status colors mapped to Coral Orange palette */
+[data-theme="soft-blue"] :is(.text-red-500, .text-red-600, .text-red-700, .text-red-800, .hover\:text-red-600:hover, .hover\:text-red-700:hover),
+[data-theme="midnight-day"] :is(.text-red-500, .text-red-600, .text-red-700, .text-red-800, .hover\:text-red-600:hover, .hover\:text-red-700:hover) {
+  color: #D94E4E;
+}
+[data-theme="soft-blue"] :is(.bg-red-50, .hover\:bg-red-50:hover),
+[data-theme="midnight-day"] :is(.bg-red-50, .hover\:bg-red-50:hover) {
+  background-color: rgba(253, 110, 110, 0.1);
+}
+[data-theme="soft-blue"] :is(.bg-red-100, .hover\:bg-red-100:hover),
+[data-theme="midnight-day"] :is(.bg-red-100, .hover\:bg-red-100:hover) {
+  background-color: rgba(253, 110, 110, 0.18);
+}
+[data-theme="soft-blue"] :is(.border-red-200, .border-red-300, .hover\:border-red-200:hover, .hover\:border-red-400:hover),
+[data-theme="midnight-day"] :is(.border-red-200, .border-red-300, .hover\:border-red-200:hover, .hover\:border-red-400:hover) {
+  border-color: rgba(253, 110, 110, 0.35);
+}
+[data-theme="soft-blue"] .bg-red-600,
+[data-theme="midnight-day"] .bg-red-600 {
+  background-color: #FD6E6E;
+  color: #FFFFFF;
+}
+[data-theme="soft-blue"] .hover\:bg-red-700:hover,
+[data-theme="midnight-day"] .hover\:bg-red-700:hover {
+  background-color: #E05252;
+}
+[data-theme="soft-blue"] .stroke-red-600,
+[data-theme="midnight-day"] .stroke-red-600 {
+  stroke: #FD6E6E;
+}

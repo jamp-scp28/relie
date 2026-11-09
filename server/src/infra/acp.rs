@@ -1,0 +1,944 @@
+//! Agent Client Protocol (ACP) JSON-RPC 2.0 stdio transport for `agy acp` and `claude-agent-acp`.
+//!
+//! Each turn starts a fresh ACP agent process and creates a clean session (`session/new`), avoiding bloated
+//! multi-hundred-thousand-token resumed sessions while delegating built-in tool execution to the agent and
+//! routing `session/request_permission` callbacks through Relie's interactive approval cards.
+use crate::app::{approvals, emit, AppState};
+use crate::domain::agents::{claude_tools, short};
+use crate::infra::cli::{self, Grants, CHROME};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Configuration for a single ACP turn.
+pub struct AcpTurnConfig<'a> {
+    pub engine: &'a str,
+    pub prompt: &'a str,
+    pub dirs: &'a [String],
+    pub grants: &'a Grants,
+    pub permission_mode: &'a str,
+    pub model: Option<&'a str>,
+    pub links_env: &'a str,
+    pub idle: Duration,
+}
+
+/// Extracted effect from a single `session/update` notification.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct UpdateEffect {
+    pub text_chunk: Option<String>,
+    pub log: Option<String>,
+    pub cli_session_id: Option<String>,
+}
+
+/// Spawns an ACP server process (`agy.exe acp` or `node .../claude-agent-acp/dist/index.js`) with piped stdio.
+pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState) -> Result<Child, String> {
+    Command::new(bin)
+        .args(args)
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("RELIE_LINKS", links_env)
+        .env("RELIE_PORT", s.port.to_string())
+        .env("RELIE_TOKEN", &*s.token)
+        .current_dir(&s.ws)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start ACP agent ({bin}): {e}"))
+}
+
+async fn send_rpc(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.map_err(|e| format!("ACP write failed: {e}"))?;
+    stdin.flush().await.map_err(|e| format!("ACP flush failed: {e}"))
+}
+
+/// Maps Relie's permission mode (`acceptEdits`, `auto`, `bypassPermissions`, `default`, `plan`)
+/// onto the modes advertised by the ACP agent in `session/new` (`acceptEdits` vs `accept-edits`, etc.).
+pub fn resolve_acp_mode(requested: &str, available: &[String]) -> String {
+    let has = |m: &str| available.iter().any(|a| a == m);
+    let accept_edits_spelling = || {
+        if has("acceptEdits") {
+            "acceptEdits".to_string()
+        } else if has("accept-edits") {
+            "accept-edits".to_string()
+        } else {
+            requested.to_string()
+        }
+    };
+    match requested {
+        "bypassPermissions" => {
+            if has("bypassPermissions") {
+                "bypassPermissions".to_string()
+            } else {
+                accept_edits_spelling()
+            }
+        }
+        "auto" => {
+            if has("auto") {
+                "auto".to_string()
+            } else {
+                accept_edits_spelling()
+            }
+        }
+        "acceptEdits" | "accept-edits" => accept_edits_spelling(),
+        "plan" if has("plan") => "plan".to_string(),
+        "default" if has("default") => "default".to_string(),
+        _ => accept_edits_spelling(),
+    }
+}
+
+/// Selects the appropriate `optionId` from `session/request_permission`'s `options` array.
+pub fn select_permission_option(options: &[Value], allow: bool) -> String {
+    if allow {
+        for target_kind in ["allow_once", "allow_always"] {
+            if let Some(id) = options
+                .iter()
+                .find(|o| o["kind"].as_str() == Some(target_kind))
+                .and_then(|o| o["optionId"].as_str())
+            {
+                return id.to_string();
+            }
+        }
+        if let Some(id) = options
+            .iter()
+            .find(|o| o["optionId"].as_str().is_some_and(|s| s.contains("allow")))
+            .and_then(|o| o["optionId"].as_str())
+        {
+            return id.to_string();
+        }
+        "allow_once".to_string()
+    } else {
+        for target_kind in ["reject_once", "reject_always"] {
+            if let Some(id) = options
+                .iter()
+                .find(|o| o["kind"].as_str() == Some(target_kind))
+                .and_then(|o| o["optionId"].as_str())
+            {
+                return id.to_string();
+            }
+        }
+        if let Some(id) = options
+            .iter()
+            .find(|o| {
+                o["optionId"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("reject") || s.contains("deny"))
+            })
+            .and_then(|o| o["optionId"].as_str())
+        {
+            return id.to_string();
+        }
+        "reject_once".to_string()
+    }
+}
+
+/// Extracts `(tool_display_name, normalized_input)` from an ACP `session/request_permission` params payload
+/// so Relie's `AgentQuestion.tsx` card displays the tool name and command/file path clearly.
+pub fn normalize_permission_request(
+    params: &Value,
+    tracked_tools: &HashMap<String, (String, Value)>,
+) -> (String, Value) {
+    let tc = &params["toolCall"];
+    let tc_id = tc["toolCallId"].as_str().unwrap_or("");
+    let tracked = tracked_tools.get(tc_id);
+
+    let raw_name = tc["name"]
+        .as_str()
+        .or_else(|| tc["_meta"]["claudeCode"]["toolName"].as_str())
+        .or_else(|| tracked.map(|(n, _)| n.as_str()))
+        .or_else(|| tc["title"].as_str())
+        .or_else(|| params["title"].as_str())
+        .unwrap_or("Tool");
+
+    let mut input = if tc["rawInput"].as_object().is_some_and(|m| !m.is_empty()) {
+        tc["rawInput"].clone()
+    } else if tc["args"].as_object().is_some_and(|m| !m.is_empty()) {
+        tc["args"].clone()
+    } else if let Some((_, tr_in)) = tracked.filter(|(_, v)| v.as_object().is_some_and(|m| !m.is_empty())) {
+        tr_in.clone()
+    } else {
+        json!({})
+    };
+
+    if let Some(obj) = input.as_object_mut() {
+        // Normalize Antigravity tool keys (`CommandLine`, `Path`, `TargetFile`) so UI's
+        // `q.input.command ?? q.input.file_path ?? q.input.path` renders them cleanly.
+        if !obj.contains_key("command") {
+            if let Some(cmd) = obj.get("CommandLine").and_then(Value::as_str).map(String::from) {
+                obj.insert("command".into(), Value::String(cmd));
+            }
+        }
+        if !obj.contains_key("file_path") {
+            if let Some(p) = obj
+                .get("Path")
+                .or_else(|| obj.get("TargetFile"))
+                .or_else(|| obj.get("AbsolutePath"))
+                .and_then(Value::as_str)
+                .map(String::from)
+            {
+                obj.insert("file_path".into(), Value::String(p));
+            }
+        }
+        if obj.is_empty() {
+            if let Some(title) = tc["title"].as_str().or_else(|| params["title"].as_str()) {
+                obj.insert("command".into(), Value::String(title.to_string()));
+            }
+        }
+    }
+
+    (raw_name.to_string(), input)
+}
+
+/// Processes a single `params.update` object from a `session/update` notification.
+pub fn parse_session_update(
+    update: &Value,
+    tracked_tools: &mut HashMap<String, (String, Value)>,
+    logged_tools: &mut HashSet<String>,
+) -> UpdateEffect {
+    let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            let text = update["content"]["text"]
+                .as_str()
+                .or_else(|| update["text"].as_str())
+                .unwrap_or("");
+            if !text.is_empty() {
+                return UpdateEffect {
+                    text_chunk: Some(text.to_string()),
+                    ..Default::default()
+                };
+            }
+            UpdateEffect::default()
+        }
+        "tool_call" | "tool_call_update" => {
+            let tc_id = update["toolCallId"].as_str().unwrap_or("").to_string();
+            let incoming_name = update["name"]
+                .as_str()
+                .or_else(|| update["_meta"]["claudeCode"]["toolName"].as_str());
+            let incoming_input = if update["rawInput"].as_object().is_some_and(|m| !m.is_empty()) {
+                Some(update["rawInput"].clone())
+            } else if update["args"].as_object().is_some_and(|m| !m.is_empty()) {
+                Some(update["args"].clone())
+            } else {
+                None
+            };
+
+            let entry = tracked_tools
+                .entry(tc_id.clone())
+                .or_insert_with(|| (incoming_name.unwrap_or("tool").to_string(), json!({})));
+            if let Some(n) = incoming_name {
+                entry.0 = n.to_string();
+            }
+            if let Some(inp) = incoming_input {
+                entry.1 = inp;
+            }
+            let tool_name = entry.0.clone();
+            let tool_input = entry.1.clone();
+            let has_args = tool_input.as_object().is_some_and(|m| !m.is_empty());
+            let status = update["status"].as_str().unwrap_or("");
+
+            // Emit the `→ <name> <args>` log line as soon as non-empty arguments are known,
+            // or when a zero-argument tool completes.
+            if !tc_id.is_empty() && !logged_tools.contains(&tc_id) && (has_args || status == "completed" || status == "in_progress") {
+                if has_args || status == "completed" {
+                    logged_tools.insert(tc_id);
+                    return UpdateEffect {
+                        log: Some(format!("→ {tool_name} {}", short(&tool_input))),
+                        ..Default::default()
+                    };
+                }
+            }
+            UpdateEffect::default()
+        }
+        _ => UpdateEffect::default(),
+    }
+}
+
+/// Runs a single turn over ACP (`initialize` -> optional `authenticate` -> `session/new` ->
+/// `session/set_model` / `session/set_config_option` -> `session/set_mode` -> `session/prompt`).
+pub async fn run_turn(s: &AppState, session_id: &str, cfg: AcpTurnConfig<'_>) -> Result<String, String> {
+    let (bin, args) = cli::acp_command(cfg.engine, cfg.dirs, Some(cfg.permission_mode))
+        .ok_or_else(|| format!("Unknown engine \"{}\"", cfg.engine))?;
+    run_turn_with_cmd(s, session_id, &bin, &args, cfg).await
+}
+
+/// Runs a single ACP turn using an explicit `(bin, args)` command.
+pub async fn run_turn_with_cmd(
+    s: &AppState,
+    session_id: &str,
+    bin: &str,
+    args: &[String],
+    cfg: AcpTurnConfig<'_>,
+) -> Result<String, String> {
+    let mut child = spawn_acp(bin, args, cfg.links_env, s)?;
+    let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ACP stdin".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| "Failed to open ACP stdout".to_string())?;
+    let mut stderr = child.stderr.take().ok_or_else(|| "Failed to open ACP stderr".to_string())?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut tracked_tools: HashMap<String, (String, Value)> = HashMap::new();
+    let mut logged_tools: HashSet<String> = HashSet::new();
+    let mut reply = String::new();
+    let mut rpc_seq: i64 = 0;
+    let mut next_id = || {
+        rpc_seq += 1;
+        rpc_seq
+    };
+
+    // 1. initialize
+    let init_id = next_id();
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "relie",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+    )
+    .await?;
+
+    let init_res = wait_for_response(
+        s,
+        session_id,
+        &mut lines,
+        &mut stdin,
+        init_id,
+        cfg.idle,
+        &mut tracked_tools,
+        &mut logged_tools,
+        &mut reply,
+    )
+    .await?;
+
+    // 2. authenticate (if the agent advertises authMethods, e.g. `agy acp` requires `oauth-personal`)
+    if let Some(methods) = init_res["authMethods"].as_array().filter(|a| !a.is_empty()) {
+        let method_id = methods
+            .iter()
+            .find_map(|m| m["id"].as_str().filter(|id| *id == "oauth-personal"))
+            .or_else(|| methods[0]["id"].as_str())
+            .unwrap_or("oauth-personal");
+        let auth_id = next_id();
+        send_rpc(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": auth_id,
+                "method": "authenticate",
+                "params": { "methodId": method_id }
+            }),
+        )
+        .await?;
+        wait_for_response(
+            s,
+            session_id,
+            &mut lines,
+            &mut stdin,
+            auth_id,
+            cfg.idle,
+            &mut tracked_tools,
+            &mut logged_tools,
+            &mut reply,
+        )
+        .await?;
+    }
+
+    // 3. session/new (always a fresh session so context stays fast and compact)
+    let new_id = next_id();
+    let new_params = if cfg.engine == "claude" {
+        let allowed = claude_tools(&cfg.grants.mcp, &cfg.grants.tools, &cfg.grants.read);
+        let mut extra_args = serde_json::Map::new();
+        if cfg.grants.mcp.iter().any(|m| m == CHROME) {
+            extra_args.insert("chrome".into(), Value::Null);
+        }
+        json!({
+            "cwd": s.ws.display().to_string(),
+            "mcpServers": [],
+            "additionalDirectories": cfg.dirs,
+            "_meta": {
+                "claudeCode": {
+                    "options": {
+                        "allowedTools": allowed,
+                        "additionalDirectories": cfg.dirs,
+                        "extraArgs": extra_args,
+                    }
+                }
+            }
+        })
+    } else {
+        json!({
+            "cwd": s.ws.display().to_string(),
+            "mcpServers": [],
+            "additionalDirectories": cfg.dirs,
+        })
+    };
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "method": "session/new",
+            "params": new_params,
+        }),
+    )
+    .await?;
+
+    let new_res = wait_for_response(
+        s,
+        session_id,
+        &mut lines,
+        &mut stdin,
+        new_id,
+        cfg.idle,
+        &mut tracked_tools,
+        &mut logged_tools,
+        &mut reply,
+    )
+    .await?;
+
+    let acp_sid = new_res["sessionId"]
+        .as_str()
+        .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
+        .to_string();
+
+    let _ = crate::infra::db::set_cli_id(&s.db.lock().unwrap(), session_id, &acp_sid);
+
+    let available_modes: Vec<String> = new_res["modes"]["availableModes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 4. Configure model (if specified and not "default")
+    if let Some(m) = cfg
+        .model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+    {
+        let model_req_id = next_id();
+        let req = if cfg.engine == "claude" {
+            json!({
+                "jsonrpc": "2.0",
+                "id": model_req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": acp_sid,
+                    "configId": "model",
+                    "value": m,
+                }
+            })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": model_req_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": acp_sid,
+                    "modelId": m,
+                }
+            })
+        };
+        send_rpc(&mut stdin, &req).await?;
+        // Non-fatal if a user's saved model string isn't offered by the current account tier
+        if let Err(e) = wait_for_response(
+            s,
+            session_id,
+            &mut lines,
+            &mut stdin,
+            model_req_id,
+            cfg.idle,
+            &mut tracked_tools,
+            &mut logged_tools,
+            &mut reply,
+        )
+        .await
+        {
+            emit(
+                s,
+                json!({
+                    "type": "log",
+                    "session": session_id,
+                    "text": format!("Note: model '{m}' could not be selected ({e}); using default.")
+                }),
+            );
+        }
+    }
+
+    // 5. Configure permission mode (`session/set_mode`)
+    let mode_to_set = resolve_acp_mode(cfg.permission_mode, &available_modes);
+    let current_mode = new_res["modes"]["currentModeId"].as_str().unwrap_or("");
+    if !mode_to_set.is_empty() && mode_to_set != current_mode {
+        let mode_req_id = next_id();
+        send_rpc(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": mode_req_id,
+                "method": "session/set_mode",
+                "params": {
+                    "sessionId": acp_sid,
+                    "modeId": mode_to_set,
+                }
+            }),
+        )
+        .await?;
+        let _ = wait_for_response(
+            s,
+            session_id,
+            &mut lines,
+            &mut stdin,
+            mode_req_id,
+            cfg.idle,
+            &mut tracked_tools,
+            &mut logged_tools,
+            &mut reply,
+        )
+        .await;
+    }
+
+    let agent_title = init_res["agentInfo"]["name"]
+        .as_str()
+        .unwrap_or(cfg.engine);
+    let agent_ver = init_res["agentInfo"]["version"].as_str().unwrap_or("?");
+    emit(
+        s,
+        json!({
+            "type": "log",
+            "session": session_id,
+            "text": format!("ACP {agent_title} {agent_ver} · {mode_to_set} · cwd {}", s.ws.display())
+        }),
+    );
+
+    // 6. Send `session/prompt` and stream updates until turn completion
+    let prompt_id = next_id();
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": acp_sid,
+                "prompt": [
+                    { "type": "text", "text": cfg.prompt }
+                ]
+            }
+        }),
+    )
+    .await?;
+
+    let prompt_res = wait_for_response(
+        s,
+        session_id,
+        &mut lines,
+        &mut stdin,
+        prompt_id,
+        cfg.idle,
+        &mut tracked_tools,
+        &mut logged_tools,
+        &mut reply,
+    )
+    .await;
+
+    // Close stdin so the ACP agent process shuts down cleanly.
+    drop(stdin);
+
+    match prompt_res {
+        Ok(res) => {
+            let trimmed = reply.trim().to_string();
+            if !trimmed.is_empty() {
+                Ok(trimmed)
+            } else if let Some(fallback) = res["text"].as_str().or_else(|| res["response"].as_str()) {
+                Ok(fallback.trim().to_string())
+            } else {
+                Ok("Done.".to_string())
+            }
+        }
+        Err(err) => {
+            let stderr_out = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            if err.contains("ACP stream closed") && !stderr_out.trim().is_empty() {
+                Err(stderr_out.trim().to_string())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Reads JSON-RPC lines from `stdout`, dispatching `session/update` notifications and
+/// `session/request_permission` callbacks until the response for `target_id` arrives.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_response(
+    s: &AppState,
+    session_id: &str,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    stdin: &mut ChildStdin,
+    target_id: i64,
+    idle: Duration,
+    tracked_tools: &mut HashMap<String, (String, Value)>,
+    logged_tools: &mut HashSet<String>,
+    reply: &mut String,
+) -> Result<Value, String> {
+    loop {
+        let line = match tokio::time::timeout(idle, lines.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => return Err("ACP stream closed unexpectedly".into()),
+            Ok(Err(e)) => return Err(format!("ACP read error: {e}")),
+            Err(_) if approvals::waiting(s, session_id) => continue,
+            Err(_) => {
+                return Err(format!(
+                    "Stopped: the agent had no ACP activity for {} min, so it looked stuck. (Settings → Agent idle limit)",
+                    idle.as_secs() / 60
+                ))
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        // 1. Incoming request from the ACP agent to Relie (has both `id` and `method`)
+        if msg.get("id").is_some() && msg.get("method").is_some() {
+            let req_id = msg["id"].clone();
+            let method = msg["method"].as_str().unwrap_or("");
+            if method == "session/request_permission" {
+                let params = &msg["params"];
+                let (tool_name, input) = normalize_permission_request(params, tracked_tools);
+                emit(
+                    s,
+                    json!({
+                        "type": "log",
+                        "session": session_id,
+                        "text": format!("? Waiting for approval: {tool_name} {}", short(&input))
+                    }),
+                );
+                let decision = approvals::ask(s, session_id, &tool_name, input).await;
+                let allow = decision["behavior"].as_str() == Some("allow");
+                let options = params["options"].as_array().map( Vec::as_slice).unwrap_or(&[]);
+                let chosen = select_permission_option(options, allow);
+                send_rpc(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": chosen,
+                            },
+                            "decision": chosen,
+                        }
+                    }),
+                )
+                .await?;
+            } else {
+                // Unknown agent->client request: return standard JSON-RPC Method Not Found (-32601)
+                send_rpc(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not supported by client: {method}")
+                        }
+                    }),
+                )
+                .await?;
+            }
+            continue;
+        }
+
+        // 2. Notification from the ACP agent (`method` present, no `id`)
+        if let Some(method) = msg["method"].as_str() {
+            if method == "session/update" {
+                let update = &msg["params"]["update"];
+                let effect = parse_session_update(update, tracked_tools, logged_tools);
+                if let Some(chunk) = effect.text_chunk {
+                    reply.push_str(&chunk);
+                }
+                if let Some(log_text) = effect.log.filter(|t| !t.is_empty()) {
+                    emit(s, json!({ "type": "log", "session": session_id, "text": log_text }));
+                }
+            }
+            continue;
+        }
+
+        // 3. Response to a request sent by Relie (`id` matches `target_id`)
+        if msg["id"].as_i64() == Some(target_id) {
+            if let Some(err) = msg.get("error") {
+                let message = err["message"].as_str().unwrap_or("ACP error");
+                let details = err
+                    .get("data")
+                    .and_then(|d| d.as_str().map(String::from).or_else(|| Some(d.to_string())))
+                    .filter(|d| !d.is_empty() && d != "null");
+                return match details {
+                    Some(d) => Err(format!("{message}: {d}")),
+                    None => Err(message.to_string()),
+                };
+            }
+            return Ok(msg["result"].clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_modes_across_claude_and_agy() {
+        let claude_modes: Vec<String> = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let agy_modes: Vec<String> = ["default", "accept-edits", "plan"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        assert_eq!(resolve_acp_mode("acceptEdits", &claude_modes), "acceptEdits");
+        assert_eq!(resolve_acp_mode("acceptEdits", &agy_modes), "accept-edits");
+        assert_eq!(resolve_acp_mode("auto", &claude_modes), "auto");
+        assert_eq!(resolve_acp_mode("auto", &agy_modes), "accept-edits");
+        assert_eq!(resolve_acp_mode("bypassPermissions", &claude_modes), "bypassPermissions");
+        assert_eq!(resolve_acp_mode("bypassPermissions", &agy_modes), "accept-edits");
+    }
+
+    #[test]
+    fn select_permission_option_picks_allow_or_reject() {
+        let opts = vec![
+            json!({ "optionId": "allow", "name": "Allow", "kind": "allow_once" }),
+            json!({ "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" }),
+            json!({ "optionId": "reject", "name": "Reject", "kind": "reject_once" }),
+        ];
+        assert_eq!(select_permission_option(&opts, true), "allow");
+        assert_eq!(select_permission_option(&opts, false), "reject");
+    }
+
+    #[test]
+    fn normalize_permission_request_maps_agy_and_claude_fields() {
+        let tracked = HashMap::new();
+        let agy_req = json!({
+            "toolCall": {
+                "toolCallId": "tc1",
+                "name": "run_command",
+                "title": "Running `git status`",
+                "rawInput": { "CommandLine": "git status" }
+            }
+        });
+        let (name, input) = normalize_permission_request(&agy_req, &tracked);
+        assert_eq!(name, "run_command");
+        assert_eq!(input["command"], "git status");
+
+        let claude_req = json!({
+            "toolCall": {
+                "toolCallId": "tc2",
+                "_meta": { "claudeCode": { "toolName": "Edit" } },
+                "rawInput": { "file_path": "C:/repo/src/main.rs" }
+            }
+        });
+        let (c_name, c_input) = normalize_permission_request(&claude_req, &tracked);
+        assert_eq!(c_name, "Edit");
+        assert_eq!(c_input["file_path"], "C:/repo/src/main.rs");
+    }
+
+    #[test]
+    fn session_update_streams_text_and_dedupes_tool_calls() {
+        let mut tracked = HashMap::new();
+        let mut logged = HashSet::new();
+
+        // 1. Claude-style pending tool_call with empty rawInput waits for tool_call_update
+        let pending = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "toolu_1",
+            "name": "Read",
+            "rawInput": {},
+            "status": "pending"
+        });
+        assert_eq!(parse_session_update(&pending, &mut tracked, &mut logged).log, None);
+
+        // 2. Refinement carries rawInput -> emits `→ Read {"file_path":"Cargo.toml"}` once
+        let refined = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "toolu_1",
+            "rawInput": { "file_path": "Cargo.toml" }
+        });
+        assert_eq!(
+            parse_session_update(&refined, &mut tracked, &mut logged).log.as_deref(),
+            Some(r#"→ Read {"file_path":"Cargo.toml"}"#)
+        );
+
+        // 3. Completion update for same toolCallId does not duplicate log
+        let done = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "toolu_1",
+            "status": "completed"
+        });
+        assert_eq!(parse_session_update(&done, &mut tracked, &mut logged).log, None);
+
+        // 4. AGY-style immediate tool_call with args logs immediately
+        let agy_tc = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_99",
+            "name": "run_command",
+            "args": { "CommandLine": "cargo test" },
+            "status": "in_progress"
+        });
+        assert_eq!(
+            parse_session_update(&agy_tc, &mut tracked, &mut logged).log.as_deref(),
+            Some(r#"→ run_command {"CommandLine":"cargo test"}"#)
+        );
+
+        // 5. Agent message chunks stream text
+        let chunk = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello ACP!" }
+        });
+        assert_eq!(
+            parse_session_update(&chunk, &mut tracked, &mut logged).text_chunk.as_deref(),
+            Some("Hello ACP!")
+        );
+    }
+
+    #[tokio::test]
+    async fn full_acp_handshake_and_permission_roundtrip() {
+        let ws = std::env::temp_dir().join(format!("relie-acp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        crate::infra::db::create_session(&db, "sess-acp", "ACP Test", "agy", None, "now").unwrap();
+        let s = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(),
+            events: tokio::sync::broadcast::channel(32).0,
+            mcp: Default::default(),
+            port: 0,
+            token: "tok".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+        };
+
+        // Mock ACP server in node: handles initialize -> authenticate -> session/new ->
+        // session/set_model -> session/set_mode -> session/prompt (with tool_call + request_permission + message chunks)
+        let mock_js = r#"
+            const rl = require('readline').createInterface({ input: process.stdin });
+            const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+            rl.on('line', (line) => {
+                const msg = JSON.parse(line);
+                if (msg.method === 'initialize') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: {
+                        protocolVersion: 1,
+                        agentInfo: { name: 'MockACP', version: '1.0' },
+                        authMethods: [{ id: 'oauth-personal' }]
+                    }});
+                } else if (msg.method === 'authenticate') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                } else if (msg.method === 'session/new') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: {
+                        sessionId: 'acp-sess-42',
+                        modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }] }
+                    }});
+                } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                } else if (msg.method === 'session/prompt') {
+                    send({ jsonrpc: '2.0', method: 'session/update', params: {
+                        sessionId: 'acp-sess-42',
+                        update: { sessionUpdate: 'tool_call', toolCallId: 'tc_1', name: 'run_command', rawInput: { CommandLine: 'echo hi' }, status: 'in_progress' }
+                    }});
+                    // Ask Relie for permission (id: 900)
+                    send({ jsonrpc: '2.0', id: 900, method: 'session/request_permission', params: {
+                        sessionId: 'acp-sess-42',
+                        toolCall: { toolCallId: 'tc_1', name: 'run_command', rawInput: { CommandLine: 'echo hi' } },
+                        options: [
+                            { optionId: 'allow_once_id', name: 'Allow', kind: 'allow_once' },
+                            { optionId: 'reject_once_id', name: 'Reject', kind: 'reject_once' }
+                        ]
+                    }});
+                    global.promptId = msg.id;
+                } else if (msg.id === 900) {
+                    const chosen = msg.result.outcome.optionId;
+                    send({ jsonrpc: '2.0', method: 'session/update', params: {
+                        sessionId: 'acp-sess-42',
+                        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Approved with ' + chosen } }
+                    }});
+                    send({ jsonrpc: '2.0', id: global.promptId, result: { stopReason: 'end_turn' } });
+                }
+            });
+        "#;
+
+        // Spawn a background task that approves the permission request as soon as it arrives in `s.approvals`
+        let s_approver = s.clone();
+        tokio::spawn(async move {
+            loop {
+                let list = crate::app::approvals::list(&s_approver);
+                if let Some(first) = list.as_array().and_then(|a| a.first()) {
+                    if let Some(qid) = first["id"].as_str() {
+                        let _ = crate::app::approvals::answer(&s_approver, qid, true, None, None);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let grants = Grants::default();
+        let args = vec!["-e".to_string(), mock_js.to_string()];
+        let out = run_turn_with_cmd(
+            &s,
+            "sess-acp",
+            "node",
+            &args,
+            AcpTurnConfig {
+                engine: "agy",
+                prompt: "Hello",
+                dirs: &[],
+                grants: &grants,
+                permission_mode: "acceptEdits",
+                model: Some("gemini-3.8-flash-low"),
+                links_env: "[]",
+                idle: Duration::from_secs(10),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out, "Approved with allow_once_id");
+        let meta = crate::infra::db::session_meta(&s.db.lock().unwrap(), "sess-acp").unwrap();
+        assert_eq!(meta.cli_id.as_deref(), Some("acp-sess-42"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

@@ -51,7 +51,7 @@ struct Check {
 }
 
 const CHECKS: &[Check] = &[
-    Check { name: "claude", required: true, what: "Runs the agents", install: "npm install -g @anthropic-ai/claude-code, then run `claude` once to log in" },
+    Check { name: "claude", required: true, what: "Runs the agents (with @agentclientprotocol/claude-agent-acp)", install: "npm install -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp, then run `claude` once to log in" },
     Check { name: "git", required: false, what: "The git pack (linked repos) and installing packs", install: "winget install Git.Git" },
     Check { name: "python", required: false, what: "PDF text and unlocking (documents pack)", install: "winget install Python.Python.3.12, then: pip install pymupdf requests" },
     Check { name: "pandoc", required: false, what: "Converting documents and previewing Word files", install: "winget install JohnMacFarlane.Pandoc" },

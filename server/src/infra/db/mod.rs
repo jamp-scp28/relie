@@ -48,6 +48,9 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          -- Next steps an agent proposed at the end of a turn, until the user approves (a new session) or dismisses them.
          CREATE TABLE IF NOT EXISTS proposals (
            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+         -- Next steps the user dismissed, per project: agents are told not to propose them again (for 30 days).
+         CREATE TABLE IF NOT EXISTS declined (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS tasks (
            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, due TEXT,
            priority INTEGER NOT NULL DEFAULT 2, done_at TEXT, session_id TEXT, created_at TEXT NOT NULL);

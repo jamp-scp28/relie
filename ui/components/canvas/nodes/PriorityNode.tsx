@@ -221,12 +221,21 @@ export default function PriorityNode({ data }: { data: Data }) {
             <HelpCircle className={`w-3.5 h-3.5 shrink-0 ${decisionsCount > 0 ? 'text-sun' : 'text-muted'}`} />
             <span>Decisions</span>
             <span
+              title="Agents waiting on your answer"
               className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
-                decisionsCount > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
+                visibleApprovals.length > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
               }`}
             >
-              {decisionsCount}
+              {visibleApprovals.length}
             </span>
+            {visibleProposals.length > 0 && (
+              <span
+                title="Next up: continuation steps agents proposed when they finished"
+                className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line"
+              >
+                +{visibleProposals.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -268,8 +277,8 @@ export default function PriorityNode({ data }: { data: Data }) {
                 {decisionsCount === 0
                   ? 'All agents unblocked'
                   : [
-                      visibleApprovals.length > 0 && `${visibleApprovals.length} waiting on your input`,
-                      visibleProposals.length > 0 && `${visibleProposals.length} proposed step${visibleProposals.length === 1 ? '' : 's'}`,
+                      visibleApprovals.length > 0 && `${visibleApprovals.length} waiting on you`,
+                      visibleProposals.length > 0 && `${visibleProposals.length} next up`,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -287,8 +296,10 @@ export default function PriorityNode({ data }: { data: Data }) {
               <div className="rounded-2xl bg-paper/55 border border-line p-5 text-center space-y-2">
                 <p className="text-xs font-semibold text-ink">No pending decisions</p>
                 <p className="text-[11px] text-muted leading-relaxed">
-                  Questions and tool approvals from working agents land here (and on Telegram), and so do the next steps an agent
-                  proposes when it finishes: approve one and a new agent picks it up with the context.
+                  <b>Waiting on you</b>: questions and tool approvals from agents still working (also on Telegram).
+                  <br />
+                  <b>Next up</b>: what an agent would do next, proposed when it ends its turn. Approve one and a new agent
+                  continues with the context.
                 </p>
                 {archivedApprovalsCount > 0 && !showArchived && (
                   <div className="pt-2">
@@ -314,6 +325,11 @@ export default function PriorityNode({ data }: { data: Data }) {
               </div>
             ) : (
               <div className="space-y-3">
+                {visibleApprovals.length > 0 && (
+                  <div className="px-1 text-[10px] font-mono uppercase tracking-wider text-apricot font-semibold">
+                    Waiting on you · agent is mid-task
+                  </div>
+                )}
                 {visibleApprovals.map((a) => {
                   const sess = data.sessions[a.session];
                   const projName = sess?.project || 'General';
@@ -353,7 +369,9 @@ export default function PriorityNode({ data }: { data: Data }) {
                 {/* Next steps agents proposed when they finished: go (a new agent takes it over) or dismiss */}
                 {proposalGroups.length > 0 && (
                   <div className="space-y-2">
-                    <div className="px-1 text-[10px] font-mono uppercase tracking-wider text-muted font-semibold">Proposed next steps</div>
+                    <div className={`px-1 text-[10px] font-mono uppercase tracking-wider text-azure font-semibold ${visibleApprovals.length > 0 ? 'pt-2 border-t border-line/60' : ''}`}>
+                      Next up · continuation after a finished turn
+                    </div>
                     {proposalGroups.map((group) => {
                       const first = group[0];
                       return (

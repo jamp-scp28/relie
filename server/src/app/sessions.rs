@@ -1,17 +1,17 @@
-//! Agent sessions: many can run at once, each keeps its CLI conversation so it can take follow-up orders,
-//! and every status change / progress line is broadcast as an event for the Office view.
+//! Agent sessions: many can run at once, each starts a fresh ACP session per turn with compact local context
+//! (`next/<Project>.md` + recent chat turns), and every status change / progress line is broadcast for the Office view.
 use super::{e500, emit, packs, AppState, Error, Result};
-use crate::domain::agents::{mentions, parse_agy_event, parse_claude_event, prompt_for, service_alias, services_mentioned};
-use crate::infra::{cli, db};
+use crate::domain::agents::{mentions, prompt_for, service_alias, services_mentioned};
+use crate::infra::{
+    acp::{self, AcpTurnConfig},
+    cli, db,
+};
 use serde_json::{json, Value};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::oneshot,
-};
+use tokio::sync::oneshot;
 
 /// Discovers MCP servers in the background (startup isn't blocked by their health checks), and re-lists them
 /// every 10 min, adding only: a claude.ai connector can miss one listing, and newly added servers appear.
@@ -286,7 +286,7 @@ async fn create_with(
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
-    if cli::engine_cmd(&engine, "", None, &[], &cli::Grants::default(), None, None).is_none() {
+    if cli::acp_command(&engine, &[], None).is_none() {
         return Err(Error::Bad(format!("Unknown engine \"{engine}\"")));
     }
     let (parsed_proj, clean_prompt) = crate::domain::agents::extract_project(&prompt);
@@ -323,9 +323,16 @@ pub fn proposals(s: &AppState) -> Result<Value> {
     Ok(json!({ "proposals": db::list_proposals(&s.db.lock().unwrap()).map_err(e500)? }))
 }
 
-/// Dismisses a proposed next step.
+/// Dismisses a proposed next step and remembers it for the project, so its agents don't propose it again.
 pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
-    db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?;
+    {
+        let c = s.db.lock().unwrap();
+        if let Some((from, text)) = db::take_proposal(&c, pid).map_err(e500)? {
+            if let Some(project) = db::session_meta(&c, &from).ok().and_then(|m| m.project) {
+                db::add_declined(&c, &project, &text, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+            }
+        }
+    }
     emit(s, json!({ "type": "proposals" }));
     Ok(json!({ "ok": true }))
 }
@@ -491,7 +498,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             }
         }
     }
-    let db::SessionMeta { engine, cli_id, project, mut dirs, mcp: mut services, permission_mode } = meta;
+    let db::SessionMeta { engine, cli_id: _, project, mut dirs, mcp: mut services, permission_mode } = meta;
     // A project's linked folders and tools come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
     let mut proj_files = Vec::new();
     let mut proj_tools = Vec::new();
@@ -632,10 +639,11 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         }
     }
 
-    // Handoff file: where the work on this project (or the first linked folder) left off. A new session gets it on
-    // its first turn and keeps it current, so the next conversation can pick up from there.
+    // Handoff file: where the work on this project (or the first linked folder) left off.
+    // Every ACP turn starts a fresh session (`session/new`) to avoid multi-hundred-thousand-token history bloat,
+    // so we always attach the current project handoff (`next/<key>.md`) and compact recent chat turns.
     let handoff_key = project.clone().or_else(|| linked.first().map(|(n, _)| n.clone()));
-    if let (Some(key), None) = (&handoff_key, &cli_id) {
+    if let Some(key) = &handoff_key {
         let rel = format!("next/{key}.md");
         note += &format!(
             "\n\nHandoff: {rel} in the workspace says where the work on \"{key}\" left off. When you finish this task \
@@ -648,54 +656,73 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             note += &format!("\nCurrent {rel}:\n{text}");
         }
     }
-
-    // /compact asks the CLI to summarize its own conversation: it goes through as typed, with nothing appended.
-    let compact = prompt.trim_start().starts_with("/compact");
-    if compact && (engine != "claude" || cli_id.is_none()) {
-        return Err(Error::Bad("Only a claude agent with a conversation can be compacted".into()));
+    // Every turn: end-of-turn continuation steps ("Next up"), kept apart from mid-task AskUserQuestion.
+    note += crate::domain::agents::NEXT_STEPS_RULE;
+    if let Some(proj) = &project {
+        // ponytail: declines expire after 30 days so an idea can come back; exact text only, the agent judges rewordings
+        let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        let declined = db::declined_since(&s.db.lock().unwrap(), proj, &since).unwrap_or_default();
+        if !declined.is_empty() {
+            let list: Vec<String> = declined.iter().map(|d| format!("- {d}")).collect();
+            note += &format!(
+                "
+The user declined these next steps for \"{proj}\"; don't propose them (or rewordings of them) again unless                  they ask, and drop them from the handoff's ## Next when you rewrite it:
+{}",
+                list.join("
+")
+            );
+        }
     }
 
-    // Offload large pasted prompts (> 6,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` so Windows
-    // CreateProcessW never hits its 32,767-char command-line limit and the CLI context window stays lean.
-    let (cli_user_prompt, saved_context_path) = if compact {
-        (prompt.trim().to_string(), None)
-    } else {
-        prepare_prompt_payload(&s.ws, id, &prompt)
-    };
+    // If this session has prior turns in SQLite, attach a compact summary of recent turns (and dump full history
+    // to disk if there are older turns) so follow-ups in the same chat keep full conversational continuity with minimal tokens.
+    let prior_context = format_prior_turns(s, id, &turns);
+    if !prior_context.is_empty() {
+        note += &prior_context;
+    }
 
-    // First turn gets the workspace briefing; follow-ups resume the CLI conversation, which already has it.
+    let compact = prompt.trim_start().starts_with("/compact");
+    if compact {
+        let hist_rel = archive_turns_for_rollover(s, id);
+        let now = chrono::Utc::now().to_rfc3339();
+        let c = s.db.lock().unwrap();
+        db::add_turn(&c, id, "user", &prompt, &now).map_err(e500)?;
+        db::add_turn(
+            &c,
+            id,
+            "agent",
+            &format!("Conversation compacted (fresh ACP sessions run per turn; full transcript saved at `{hist_rel}`)."),
+            &now,
+        )
+        .map_err(e500)?;
+        db::set_status(&c, id, "idle", &now).map_err(e500)?;
+        drop(c);
+        emit_session(s, id);
+        return Ok(());
+    }
+
+    // Offload massive pasted dumps (> 30,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` so the ACP
+    // context window stays lean.
+    let (cli_user_prompt, saved_context_path) = prepare_prompt_payload(&s.ws, id, &prompt);
+
     let mut packs = crate::infra::packs::scan(&s.ws);
     // claude already lists your Claude skills itself; agy only learns of them from the briefing.
     if engine == "agy" {
         packs.push(crate::infra::packs::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
     }
     let briefing_str = packs::briefing(&packs, &services);
-    let full = if compact {
-        cli_user_prompt.clone()
-    } else if cli_id.is_some() {
-        format!("{cli_user_prompt}{note}")
-    } else {
-        prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"))
-    };
+    let full = prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"));
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = packs::allowed_tools(&packs, &services);
     let read_dirs = packs::read_dirs(&packs);
-    let ask_cfg = ask_config(s, id);
     let (default_perm, model) = {
         let st = s.settings.read().unwrap();
         (st.permission_mode.clone(), st.model_for(&engine).map(String::from))
     };
     let perm = permission_mode.as_deref().unwrap_or(&default_perm).to_string();
-    let (bin, args) = cli::engine_cmd(
-        &engine,
-        &full,
-        cli_id.as_deref(),
-        &dirs,
-        &cli::Grants { mcp: mcp.clone(), tools: tools.clone(), read: read_dirs.clone(), ask: Some(ask_cfg.clone()) },
-        Some(&perm),
-        model.as_deref(),
-    )
-    .ok_or_else(|| Error::Bad("Unknown engine".into()))?;
+    if cli::acp_command(&engine, &dirs, Some(&perm)).is_none() {
+        return Err(Error::Bad("Unknown engine".into()));
+    }
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
@@ -725,61 +752,35 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         );
     }
     let tag = model.as_deref().map(|m| format!("{engine}/{m}")).unwrap_or_else(|| engine.clone());
-    println!("[relie] {id} ({tag}) ← {} chars", prompt.len());
+    println!("[relie] {id} (ACP {tag}) ← {} chars", prompt.len());
 
     // the git tool only works in the folders this agent was given: hand it exactly those.
     let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
-        // An idle limit, not a turn limit: long turns run as long as the agent keeps working (drive).
+        // An idle limit, not a turn limit: long turns run as long as the agent keeps working over ACP.
         let idle = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
-        // Dropping the drive future (idle/stop) drops the child, and kill_on_drop ends the CLI.
+        let grants = cli::Grants {
+            mcp,
+            tools,
+            read: read_dirs,
+        };
+        // Dropping the run_turn future (idle/stop) drops the child, and kill_on_drop ends the ACP process.
         let outcome = tokio::select! {
-            r = async {
-                let first = drive(&s, &id, &engine, &bin, args, &links_env, idle).await;
-                // If a resumed conversation hits the LLM context-window limit ("Prompt is too long"), archive prior
-                // turns to a workspace file and seamlessly retry in a fresh CLI conversation pointing to that file.
-                if let Err(ref err_msg) = first {
-                    let low = err_msg.to_ascii_lowercase();
-                    let is_ctx_overflow = cli_id.is_some()
-                        && (low.contains("prompt is too long")
-                            || low.contains("context_length")
-                            || low.contains("too many tokens")
-                            || low.contains("os error 206"));
-                    if is_ctx_overflow {
-                        let hist_rel = archive_turns_for_rollover(&s, &id);
-                        emit(
-                            &s,
-                            json!({
-                                "type": "log",
-                                "session": id,
-                                "text": format!("↻ Conversation context full — archived history to {hist_rel} and continuing seamlessly…")
-                            }),
-                        );
-                        let rollover_user = format!(
-                            "[CONVERSATION CONTEXT ROLLOVER]\n\
-                             The prior CLI session reached its context limit. The previous turns of this conversation have been saved in your workspace at:\n\
-                             \"{hist_rel}\"\n\
-                             Consult \"{hist_rel}\" if you need details from earlier messages.\n\n\
-                             Latest user instruction:\n\
-                             {cli_user_prompt}{note}"
-                        );
-                        let rollover_full = prompt_for(&s.ws, &briefing_str, &rollover_user);
-                        if let Some((r_bin, r_args)) = cli::engine_cmd(
-                            &engine,
-                            &rollover_full,
-                            None,
-                            &dirs,
-                            &cli::Grants { mcp, tools, read: read_dirs, ask: Some(ask_cfg) },
-                            Some(&perm),
-                            model.as_deref(),
-                        ) {
-                            return drive(&s, &id, &engine, &r_bin, r_args, &links_env, idle).await;
-                        }
-                    }
-                }
-                first
-            } => r,
+            r = acp::run_turn(
+                &s,
+                &id,
+                AcpTurnConfig {
+                    engine: &engine,
+                    prompt: &full,
+                    dirs: &dirs,
+                    grants: &grants,
+                    permission_mode: &perm,
+                    model: model.as_deref(),
+                    links_env: &links_env,
+                    idle,
+                },
+            ) => r,
             reason = cancel_rx => match reason {
                 Ok(crate::app::StopReason::Redirect) => Err("Redirected by user".into()),
                 _ => Err("Stopped".into()),
@@ -795,7 +796,6 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 Err(_) => (String::new(), Vec::new()),
             };
             let (role, text, status) = match &outcome {
-                Ok(out) if compact && out.trim().is_empty() => ("agent", "Conversation compacted.", "idle"),
                 Ok(_) => ("agent", reply.as_str(), "idle"),
                 Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),
                 Err(e) => ("error", e.as_str(), "error"),
@@ -804,7 +804,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             if let Err(e) = saved {
                 eprintln!("[relie] failed to save turn for {id}: {e}");
             }
-            if outcome.is_ok() && !compact {
+            if outcome.is_ok() {
                 match db::replace_proposals(&c, &id, &steps, &now) {
                     Ok(()) => emit(&s, json!({ "type": "proposals" })),
                     Err(e) => eprintln!("[relie] failed to save next steps for {id}: {e}"),
@@ -854,11 +854,10 @@ fn spawn_queued_turn(s: AppState, id: String, prompt: String) {
     });
 }
 
-const INLINE_PROMPT_LIMIT: usize = 6000;
+const INLINE_PROMPT_LIMIT: usize = 30_000;
 
-/// Offloads large pasted prompts (> 6,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` and returns
-/// `(cli_prompt, Some(rel_path))`. Keeps the CLI `-p` argument well below Windows CreateProcessW's 32,767-char limit
-/// and avoids stuffing massive raw pastes directly into the conversation context window.
+/// Offloads huge pasted dumps (> 30,000 chars) to `workspace/downloads/prompts/<id>-<ts>.md` and returns
+/// `(cli_prompt, Some(rel_path))` so massive raw pastes don't bloat the conversation context window.
 fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) -> (String, Option<String>) {
     let char_count = prompt.chars().count();
     if char_count <= INLINE_PROMPT_LIMIT {
@@ -871,7 +870,7 @@ fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) 
     let rel_path = format!("downloads/prompts/{file_name}");
     let full_path = dir.join(&file_name);
     if std::fs::write(&full_path, prompt).is_err() {
-        return (prompt.chars().take(12000).collect(), None);
+        return (prompt.chars().take(INLINE_PROMPT_LIMIT).collect(), None);
     }
     let line_count = prompt.lines().count();
     let head: String = prompt.chars().take(2000).collect();
@@ -886,7 +885,7 @@ fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) 
     let wrapped = format!(
         "[LARGE CONTEXT SAVED TO FILE]\n\
          The user pasted a long prompt/context ({char_count} characters, {line_count} lines).\n\
-         To avoid command-line and context-window limits, the complete untruncated text has been saved in your workspace at:\n\
+         To keep the context window lean, the complete untruncated text has been saved in your workspace at:\n\
          \"{rel_path}\"\n\n\
          IMPORTANT: Read \"{rel_path}\" right away (use Read, or Grep / head / tail if very large) so you have the full details before acting.\n\n\
          --- Beginning of user prompt (first 2,000 chars) ---\n\
@@ -898,8 +897,60 @@ fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) 
     (wrapped, Some(rel_path))
 }
 
-/// Dumps a session's prior turns from SQLite to `workspace/downloads/prompts/<id>-history.md` when a resumed CLI
-/// session hits its context limit ("Prompt is too long"), so a fresh CLI turn can continue with full history access.
+/// Formats a compact summary of recent user/agent messages in the current Relie chat session so each fresh ACP
+/// session (`session/new`) retains full conversational continuity without reloading 100k+ tokens of tool-call outputs.
+fn format_prior_turns(s: &AppState, session_id: &str, turns: &[Value]) -> String {
+    let meaningful: Vec<(&str, &str)> = turns
+        .iter()
+        .filter_map(|t| {
+            let role = t["role"].as_str()?;
+            let text = t["text"].as_str()?.trim();
+            if (role == "user" || role == "agent") && !text.is_empty() && text != REDIRECTED {
+                Some((role, text))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if meaningful.is_empty() {
+        return String::new();
+    }
+
+    const MAX_RECENT_TURNS: usize = 6;
+    const MAX_TURN_CHARS: usize = 1500;
+
+    let start_idx = meaningful.len().saturating_sub(MAX_RECENT_TURNS);
+    let recent = &meaningful[start_idx..];
+    let mut any_truncated = start_idx > 0;
+    let mut lines = Vec::with_capacity(recent.len());
+
+    for (role, text) in recent {
+        let label = if *role == "user" { "User" } else { "Agent" };
+        let count = text.chars().count();
+        if count > MAX_TURN_CHARS {
+            any_truncated = true;
+            let snippet: String = text.chars().take(MAX_TURN_CHARS).collect();
+            lines.push(format!("**{label}**: {snippet}… [truncated]"));
+        } else {
+            lines.push(format!("**{label}**: {text}"));
+        }
+    }
+
+    let mut out = format!(
+        "\n\nPrior conversation in this chat session (fresh ACP session started for token efficiency):\n{}",
+        lines.join("\n\n")
+    );
+    if any_truncated {
+        let hist_rel = archive_turns_for_rollover(s, session_id);
+        out.push_str(&format!(
+            "\n\n(Earlier turns or full untruncated messages from this chat are saved at `{hist_rel}` if you need them.)"
+        ));
+    }
+    out
+}
+
+/// Dumps a session's prior turns from SQLite to `workspace/downloads/prompts/<id>-history.md`.
 fn archive_turns_for_rollover(s: &AppState, session_id: &str) -> String {
     let dir = s.ws.join("downloads").join("prompts");
     let _ = std::fs::create_dir_all(&dir);
@@ -915,76 +966,6 @@ fn archive_turns_for_rollover(s: &AppState, session_id: &str) -> String {
     }
     let _ = std::fs::write(dir.join(&file_name), md);
     rel_path
-}
-
-/// The --mcp-config that sends this session's permission prompts to Relie (api/http/approvals.rs).
-fn ask_config(s: &AppState, id: &str) -> String {
-    json!({ "mcpServers": { "relie": {
-        "type": "http",
-        "url": format!("http://127.0.0.1:{}/api/mcp/{id}", s.port),
-        "headers": { "x-relie-token": &*s.token }, // api/http/guard.rs TOKEN_HEADER
-        // A question waits for the user as long as it takes: the CLI otherwise gives up on the call after ~60 s and
-        // the card vanishes. Claude Code's per-server tool-call timeout (ms); this is its maximum (~24.8 days).
-        "timeout": i32::MAX,
-    }}})
-    .to_string()
-}
-
-/// Runs one turn. `idle`: how long the CLI may go without printing anything (a stuck agent) before it's stopped;
-/// waiting on the user's answer to an approval card doesn't count.
-async fn drive(s: &AppState, id: &str, engine: &str, bin: &str, args: Vec<String>, links_env: &str, idle: Duration) -> std::result::Result<String, String> {
-    let mut child = cli::spawn(bin, args, links_env, &s.ws, s.port, &s.token)?;
-
-    let mut stderr = child.stderr.take().unwrap();
-    let stderr_task = tokio::spawn(async move {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s).await;
-        s
-    });
-
-    let parse = if engine == "claude" { parse_claude_event } else { parse_agy_event };
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (mut result, mut error) = (None, None);
-    loop {
-        // next_line is cancel-safe: a timed-out wait loses nothing
-        let line = match tokio::time::timeout(idle, lines.next_line()).await {
-            Ok(r) => match r.map_err(|e| e.to_string())? {
-                Some(line) => line,
-                None => break,
-            },
-            Err(_) if crate::app::approvals::waiting(s, id) => continue,
-            Err(_) => {
-                return Err(format!(
-                    "Stopped: the agent printed nothing for {} min, so it looked stuck. (Settings → Agent idle limit)",
-                    idle.as_secs() / 60
-                ))
-            }
-        };
-        let ev = parse(&line);
-        if let Some(cli) = &ev.cli_id {
-            // Saved right away so even a stopped/timed-out turn can be resumed.
-            let _ = db::set_cli_id(&s.db.lock().unwrap(), id, cli);
-        }
-        if ev.result.is_some() {
-            result = ev.result;
-        }
-        if ev.error.is_some() {
-            error = ev.error;
-        }
-        if let Some(text) = ev.log.filter(|t| !t.is_empty()) {
-            emit(s, json!({ "type": "log", "session": id, "text": text }));
-        }
-    }
-
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    let stderr = stderr_task.await.unwrap_or_default();
-    if let Some(e) = error {
-        return Err(e);
-    }
-    if !status.success() {
-        return Err(if stderr.trim().is_empty() { format!("Exited with {status}") } else { stderr.trim().to_string() });
-    }
-    result.map(|r| r.trim().to_string()).ok_or_else(|| "Agent finished without a result".into())
 }
 
 // ---------- permissions management ----------
@@ -1143,6 +1124,26 @@ mod tests {
         assert!(items.iter().any(|(k, r)| k == "project" && r == "Legacy"));
 
         drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn format_prior_turns_keeps_recent_context_compact() {
+        let (s, ws) = test_app_state("prior-turns");
+        let t = |role: &str, text: &str| json!({ "role": role, "text": text });
+        assert!(format_prior_turns(&s, "s1", &[]).is_empty());
+
+        let turns = [
+            t("user", "First question"),
+            t("agent", "First answer"),
+            t("user", "Follow-up question"),
+            t("agent", REDIRECTED),
+        ];
+        let summary = format_prior_turns(&s, "s1", &turns);
+        assert!(summary.contains("**User**: First question"));
+        assert!(summary.contains("**Agent**: First answer"));
+        assert!(summary.contains("**User**: Follow-up question"));
+        assert!(!summary.contains(REDIRECTED));
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

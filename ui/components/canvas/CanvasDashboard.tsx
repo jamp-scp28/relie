@@ -47,11 +47,13 @@ import { askNotifyPermission, notify } from '@/lib/notify';
 import { plain } from '@/lib/markdown';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
+// Toasts sit on a solid sheet (theme tints like ok-soft are translucent); tone = colored left stripe + dot.
 const TOAST_TONE = {
-  done: 'border-ok-line bg-ok-soft',
-  error: 'border-red-200 bg-red-50',
-  reminder: 'border-apricot-line bg-apricot-soft',
+  done: 'border-l-emerald-500',
+  error: 'border-l-red-500',
+  reminder: 'border-l-sun',
 };
+const TOAST_DOT = { done: 'bg-emerald-500', error: 'bg-red-500', reminder: 'bg-sun' };
 
 export type Engine = 'claude' | 'agy';
 export type { Session };
@@ -675,6 +677,28 @@ export default function CanvasDashboard() {
     : [];
   const focusedRemainingSteps = focusedCtx?.next?.filter((s) => !s.done).length ?? 0;
 
+  // Desk chrome rendered in different spots (Living Context header / session bar / chat toolbar) to save chat height.
+  const workingRobot = activeFocusedSession?.status === 'running' && (
+    <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft/70 border border-apricot-line">
+      <div className="scale-[0.42] -my-5 -mx-7">
+        <Scene id={`focus-${activeFocusedSession.id}`} engine={activeFocusedSession.engine} state="working" />
+      </div>
+      <span className="text-[10px] font-mono font-bold text-apricot pr-1">Working…</span>
+    </div>
+  );
+  const newTaskButton = (
+    <button
+      type="button"
+      onClick={() => {
+        addToOmnibar(`p:${focusedProject} `);
+        focusOmnibar();
+      }}
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-apricot-soft border border-apricot-line text-[10px] font-semibold text-apricot hover:bg-sun/40 shrink-0 cursor-pointer"
+    >
+      <Plus className="w-3 h-3" /> New task
+    </button>
+  );
+
   return (
     <div className="w-full h-full relie-dots-bg flex flex-col relative overflow-hidden">
       {/* ================================================================= */}
@@ -1097,9 +1121,9 @@ export default function CanvasDashboard() {
               /* =========================================================== */
               /* LAYER 2: FOCUSED PROJECT DESK (Full-Height Conversation)    */
               /* =========================================================== */
-              <div className="h-[calc(100vh-108px)] flex flex-col gap-3">
+              <div className="h-[calc(100vh-108px)] flex flex-col gap-2">
                 {/* Project Header Bar */}
-                <div className="rounded-2xl bg-card/95 border-2 border-line px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shadow-2xs shrink-0">
+                <div className="rounded-2xl bg-card/95 border-2 border-line px-4 py-1.5 flex items-center justify-between gap-3 flex-wrap shadow-2xs shrink-0">
                   <div className="flex items-center gap-2.5 flex-wrap">
                     <h1 className="text-base font-bold text-ink tracking-tight">{focusedProject}</h1>
                     {focusedProject !== GENERAL && (
@@ -1196,9 +1220,44 @@ export default function CanvasDashboard() {
                   {/* LEFT SUB-COLUMN: Living Context (`workspace/next/<Project>.md`) */}
                   {!contextCollapsed && (
                     <div
-                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 max-h-[40vh] lg:max-h-none rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs"
+                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 max-h-[40vh] lg:max-h-none flex flex-col gap-2 min-h-0"
                       style={{ '--ctx-w': `${contextPanel.width}px` } as React.CSSProperties}
                     >
+                    {/* Working agent frame, above the Living Context */}
+                    {/* Always there on an open desk: working, or calmly waiting for instructions */}
+                    {(() => {
+                      const busy = activeFocusedSession?.status === 'running';
+                      return (
+                        <div className={`shrink-0 rounded-2xl bg-card/95 border-2 shadow-2xs overflow-hidden ${busy ? 'border-apricot-line' : 'border-azure-line'}`}>
+                          <div className="office-floor px-4 py-3 flex items-center gap-4">
+                            <Scene
+                              id={`focus-${activeFocusedSession?.id ?? focusedProject}`}
+                              engine={activeFocusedSession?.engine ?? engine}
+                              state={busy ? 'working' : 'waiting'}
+                            />
+                            <div className="min-w-0 flex flex-col gap-1.5">
+                              {busy ? (
+                                <span className="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-apricot-soft border border-apricot-line text-xs font-mono font-bold text-apricot">
+                                  <span className="w-2 h-2 rounded-full bg-sun animate-pulse" />
+                                  Working…
+                                </span>
+                              ) : (
+                                <span className="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-azure-soft border border-azure-line text-xs font-mono font-semibold text-azure">
+                                  <span className="w-2 h-2 rounded-full bg-azure animate-softglow" />
+                                  Waiting for instructions
+                                </span>
+                              )}
+                              {activeFocusedSession && (
+                                <span className="text-[11px] text-muted truncate" title={activeFocusedSession.title}>
+                                  {activeFocusedSession.title}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <div className="flex-1 min-h-0 rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs">
                       <div className="flex items-center justify-between border-b border-line/60 pb-2 shrink-0">
                         <div>
                           <span className="text-xs font-bold text-ink">Living Context</span>
@@ -1216,10 +1275,11 @@ export default function CanvasDashboard() {
                               }
                               setEditingRawHandoff((v) => !v);
                             }}
+                            title={editingRawHandoff ? 'Cancel' : 'Edit MD'}
+                            aria-label={editingRawHandoff ? 'Cancel' : 'Edit MD'}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-paper border border-line text-[10px] font-mono text-muted hover:text-ink cursor-pointer"
                           >
                             <Edit3 className="w-3 h-3" />
-                            <span>{editingRawHandoff ? 'Cancel' : 'Edit MD'}</span>
                           </button>
                           <button
                             type="button"
@@ -1357,6 +1417,7 @@ export default function CanvasDashboard() {
                         </>
                       )}
                     </div>
+                    </div>
                   )}
                   {!contextCollapsed && <ResizeHandle label="Living Context width" {...contextPanel.handle} />}
 
@@ -1364,8 +1425,9 @@ export default function CanvasDashboard() {
                   <div
                     className={`flex-1 min-w-0 min-h-[50vh] lg:min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
                   >
-                    {/* Session Switcher Bar + Mini Working Robot */}
-                    <div className="px-3.5 py-2 bg-paper/65 border-b border-line flex items-center justify-between gap-2 flex-wrap shrink-0">
+                    {/* Session Switcher Bar: skipped when there's one session and nothing else to show, to give the chat height */}
+                    {(sessionTabs.length > 1 || !activeFocusedSession || (contextCollapsed && activeFocusedSession.status === 'running')) && (
+                    <div className="px-3.5 py-1.5 bg-paper/65 border-b border-line flex items-center justify-between gap-2 flex-wrap shrink-0">
                       <div className="flex items-center gap-1.5 overflow-x-auto max-w-full py-0.5">
                         {sessionTabs.map((s) => {
                           const st = deskStatus(s, logs[s.id]?.at(-1));
@@ -1394,26 +1456,11 @@ export default function CanvasDashboard() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        {activeFocusedSession && activeFocusedSession.status === 'running' && (
-                          <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft/70 border border-apricot-line">
-                            <div className="scale-[0.42] -my-5 -mx-7">
-                              <Scene id={`focus-${activeFocusedSession.id}`} engine={activeFocusedSession.engine} state="working" />
-                            </div>
-                            <span className="text-[10px] font-mono font-bold text-apricot pr-1">Working…</span>
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            addToOmnibar(`p:${focusedProject} `);
-                            focusOmnibar();
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-apricot-soft border border-apricot-line text-[11px] font-semibold text-apricot hover:bg-sun/40 shrink-0 cursor-pointer"
-                        >
-                          <Plus className="w-3 h-3" /> New task
-                        </button>
+                        {contextCollapsed && workingRobot}
+                        {!activeFocusedSession && newTaskButton}
                       </div>
                     </div>
+                    )}
 
                     {activeFocusedSession ? (
                       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -1424,6 +1471,7 @@ export default function CanvasDashboard() {
                           logs={logs[activeFocusedSession.id] ?? []}
                           approvals={approvals.filter((a) => a.session === activeFocusedSession.id)}
                           actions={actions}
+                          toolbarExtra={newTaskButton}
                         />
                       </div>
                     ) : (
@@ -1510,7 +1558,7 @@ export default function CanvasDashboard() {
       {setup && <SetupWizard workspace={setup.workspace} onDone={() => setSetup(null)} />}
 
       {/* Toasts */}
-      <div className="fixed bottom-4 left-36 z-50 flex flex-col gap-2 w-[300px] pointer-events-none">
+      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 w-[320px] max-w-[calc(100vw-2rem)] pointer-events-none">
         {toasts.map((t) => (
           <button
             key={t.key}
@@ -1518,9 +1566,12 @@ export default function CanvasDashboard() {
               if (t.sessionId) openSessionById(t.sessionId);
               setToasts((prev) => prev.filter((x) => x.key !== t.key));
             }}
-            className={`animate-pop pointer-events-auto text-left rounded-xl border px-3 py-2 shadow-[0_8px_24px_-12px_color-mix(in_srgb,var(--color-shadow)_50%,transparent)] ${TOAST_TONE[t.tone]}`}
+            className={`animate-pop pointer-events-auto text-left rounded-xl bg-sheet border border-line border-l-4 px-3 py-2.5 shadow-[0_12px_32px_-12px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)] cursor-pointer ${TOAST_TONE[t.tone]}`}
           >
-            <p className="text-xs font-semibold text-ink truncate">{t.title}</p>
+            <p className="text-xs font-semibold text-ink truncate flex items-center gap-1.5">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${TOAST_DOT[t.tone]}`} />
+              {t.title}
+            </p>
             {t.body && <p className="text-[11px] text-muted line-clamp-2 mt-0.5">{t.body}</p>}
           </button>
         ))}

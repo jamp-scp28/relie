@@ -35,3 +35,18 @@ pub fn take_proposal(c: &Connection, id: i64) -> rusqlite::Result<Option<(String
     c.execute("DELETE FROM proposals WHERE id = ?1", [id])?;
     Ok(found)
 }
+
+/// Remembers a dismissed next step for its project.
+pub fn add_declined(c: &Connection, project: &str, text: &str, now: &str) -> rusqlite::Result<()> {
+    c.execute("INSERT INTO declined (project, text, created_at) VALUES (?1, ?2, ?3)", params![project, text, now])?;
+    Ok(())
+}
+
+/// A project's steps the user declined since `since` (RFC 3339), newest first, at most 10.
+pub fn declined_since(c: &Connection, project: &str, since: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT text FROM declined WHERE project = ?1 COLLATE NOCASE AND created_at >= ?2 ORDER BY id DESC LIMIT 10",
+    )?;
+    let rows = st.query_map(params![project, since], |r| r.get(0))?;
+    rows.collect()
+}

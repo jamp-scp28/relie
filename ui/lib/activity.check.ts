@@ -13,4 +13,7 @@ assert.equal(activity('→ mcp__stitch__list_projects {}').text, 'stitch · list
 assert.equal(activity('→ mcp__claude_ai_Gmail__search {}').kind, 'service');
 assert.equal(activity('→ Glob {"pattern":"library/**/*.pdf"}').text, 'Searching **/*.pdf');
 assert.equal(activity('→ run_command {"CommandLine":"dir skills"}').text, '$ dir skills');
+assert.equal(activity('→ read_file {"Path":"C:\\\\ws\\\\server\\\\src\\\\infra\\\\acp.rs"}').text, 'Reading infra/acp.rs');
+assert.equal(activity('→ edit_file {"Path":"C:\\\\ws\\\\server\\\\src\\\\app\\\\sessions.rs"}').text, 'Writing app/sessions.rs');
+assert.equal(activity('→ find_by_name {"Pattern":"*.rs"}').text, 'Searching *.rs');
 console.log('activity ok');

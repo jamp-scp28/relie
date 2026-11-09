@@ -66,18 +66,23 @@ Library (organized documents): \"{}\".
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
          Tools & Access: all installed pack tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
          Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…);          open it with Read to see it before acting on it.
-         Next steps: when you finish and there are clear follow-ups you could do yourself (send the email you drafted,          start the next phase of the plan, fix what the tests found), end your reply with a block, one step per line written          as an instruction to an agent (at most 4):
-<next-steps>
-- Send the drafted email in output/email.md to the shelter
-</next-steps>
-         Relie shows each step to the user under Decisions; an approved one starts a new agent that gets the step, your          reply and the project's handoff. Leave the block out when nothing is worth proposing. It's for work an agent          can do, not questions: ask those (AskUserQuestion) instead.
-         Decisions: when you hit ambiguity or a decision gate and call AskUserQuestion, provide 2-3 concise, concrete options (A, B, C) so the user can pick with a single tap in Relie's Decisions panel or Telegram.
+         Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3          concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.
 
          User instruction:
 {user}",
         ws.display(), d("downloads"), d("output"), d("library"),
     )
 }
+
+/// Sent with every turn (not just the first): how to end it with continuation steps. These are what to do *after*
+/// this turn, unlike AskUserQuestion, which is for blocking questions *during* it.
+pub const NEXT_STEPS_RULE: &str = "
+
+When you end this turn: a project is never finished. Close your reply with a <next-steps> block of the 1-4 next moves you would take on this work, deduced from what you just did and the handoff, one per line, each an instruction another agent can carry out on its own:
+<next-steps>
+- Commit deploy/restore.sh and push to main
+</next-steps>
+Relie shows them to the user as \"Next up\"; one they approve starts a new agent with your reply and the handoff. Follow-ups you'd otherwise offer in prose (\"Want me to commit?\", \"I'd start with #1\") go in the block instead. Leave it out only when this message was a pure question with no work on a project. It's not for questions you need answered to finish: ask those with AskUserQuestion while working.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
 /// (reply without the block, the steps). The last block counts; at most 5 steps of 300 chars.
@@ -164,133 +169,8 @@ pub fn parse_mcp_list(out: &str) -> Vec<String> {
         .collect()
 }
 
-// ---------- stream-json parsers ----------
-#[derive(Default, Debug)]
-pub struct Event {
-    pub log: Option<String>,
-    pub result: Option<String>,
-    pub error: Option<String>,
-    pub cli_id: Option<String>,
-}
-
 pub fn short(v: &Value) -> String {
     v.to_string().chars().take(160).collect()
-}
-
-/// One line of `claude --output-format stream-json --verbose`.
-pub fn parse_claude_event(line: &str) -> Event {
-    let Ok(ev) = serde_json::from_str::<Value>(line) else {
-        return Event { log: Some(line.to_string()), ..Default::default() };
-    };
-    match ev["type"].as_str() {
-        // What this machine's Claude Code actually runs with: when an agent misbehaves on one PC only, look here first.
-        Some("system") if ev["subtype"] == "init" => {
-            let plugins: Vec<&str> = ev["plugins"].as_array().map(|a| a.iter().filter_map(|p| p["name"].as_str()).collect()).unwrap_or_default();
-            let log = format!(
-                "Claude Code {} · {} · cwd {} · plugins: {}",
-                ev["claude_code_version"].as_str().unwrap_or("?"),
-                ev["permissionMode"].as_str().unwrap_or("?"),
-                ev["cwd"].as_str().unwrap_or("?"),
-                if plugins.is_empty() { "none".to_string() } else { plugins.join(", ") },
-            );
-            Event { cli_id: ev["session_id"].as_str().map(String::from), log: Some(log), ..Default::default() }
-        }
-        // The user's own hooks run in agents too; one that fails or blocks can stop tools Relie allowed.
-        Some("system") if ev["subtype"] == "hook_response" && ev["outcome"] != "success" => Event {
-            log: Some(format!("Hook {} → {}: {}", ev["hook_name"].as_str().unwrap_or("?"), ev["outcome"], short(&ev["output"]))),
-            ..Default::default()
-        },
-        Some("system") if ev["subtype"] == "compact_boundary" => {
-            let m = &ev["compact_metadata"];
-            Event { log: Some(format!("Compacted: {} → {} tokens", m["pre_tokens"], m["post_tokens"])), ..Default::default() }
-        }
-        Some("result") => {
-            let text = ev["result"].as_str().unwrap_or("").to_string() + &denials(&ev["permission_denials"]);
-            if ev["is_error"].as_bool().unwrap_or(false) {
-                let msg = if text.is_empty() { ev["subtype"].as_str().unwrap_or("error").to_string() } else { text };
-                Event { error: Some(msg), ..Default::default() }
-            } else {
-                Event { result: Some(text), ..Default::default() }
-            }
-        }
-        Some("assistant") => {
-            let parts: Vec<String> = ev["message"]["content"]
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|c| match c["type"].as_str() {
-                    Some("tool_use") => Some(format!("→ {} {}", c["name"].as_str().unwrap_or("?"), short(&c["input"]))),
-                    Some("text") => c["text"].as_str().map(String::from),
-                    _ => None,
-                })
-                .collect();
-            Event { log: Some(parts.join("\n")), ..Default::default() }
-        }
-        _ => Event::default(),
-    }
-}
-
-/// Claude Code's own list of refused tool calls, as a footer: the agent's explanation of a refusal can be wrong.
-fn denials(list: &Value) -> String {
-    let Some(items) = list.as_array().filter(|a| !a.is_empty()) else { return String::new() };
-    let lines: Vec<String> = items
-        .iter()
-        .map(|d| {
-            let input = &d["tool_input"];
-            let what = input["file_path"].as_str().or(input["command"].as_str()).or(input["path"].as_str()).map(String::from).unwrap_or_else(|| short(input));
-            format!("- {}: {what}", d["tool_name"].as_str().unwrap_or("?"))
-        })
-        .collect();
-    format!("
-
----
-Claude Code refused {} tool call(s):
-{}", items.len(), lines.join("
-"))
-}
-
-/// One line of `agy --output-format stream-json`: init / step_update / result.
-pub fn parse_agy_event(line: &str) -> Event {
-    let Ok(ev) = serde_json::from_str::<Value>(line) else {
-        return Event { log: Some(line.to_string()), ..Default::default() };
-    };
-    match ev["event"].as_str() {
-        Some("init") => Event { cli_id: ev["conversation_id"].as_str().map(String::from), ..Default::default() },
-        Some("result") => {
-            let r = &ev["result"];
-            let text = r["response"].as_str().unwrap_or("").to_string();
-            if r["status"] == "SUCCESS" {
-                Event { result: Some(text), ..Default::default() }
-            } else {
-                Event { error: Some(format!("agy {}: {text}", r["status"].as_str().unwrap_or("failed"))), ..Default::default() }
-            }
-        }
-        Some("step_update") => {
-            let st = &ev["step_update"];
-            let kind = st["step_type"].as_str().unwrap_or("");
-            // Tool steps: log once when done. The reply text itself arrives in the result.
-            if st["state"] != "DONE" || matches!(kind, "user_input" | "agent_response") {
-                return Event::default();
-            }
-            // Tool steps: "→ run_command {CommandLine…}" (parameters, not the tool's output).
-            if let Some(name) = st["tool_info"]["name"].as_str() {
-                return Event { log: Some(format!("→ {name} {}", short(&st["tool_info"]["parameters"]))), ..Default::default() };
-            }
-            let mut extra = st.clone();
-            if let Some(m) = extra.as_object_mut() {
-                for k in ["conversation_id", "step_index", "state", "step_type", "usage", "duration_seconds", "text_delta"] {
-                    m.remove(k);
-                }
-            }
-            // Steps with nothing left to show (e.g. system_message) are just noise.
-            if extra.as_object().is_some_and(|m| m.is_empty()) {
-                return Event::default();
-            }
-            Event { log: Some(format!("→ {kind} {}", short(&extra))), ..Default::default() }
-        }
-        _ => Event::default(),
-    }
 }
 
 /// One checklist item parsed from the `## Next` section of `workspace/next/<Project>.md`.
@@ -474,44 +354,6 @@ mod tests {
         assert_eq!(steps, ["Send the email to the shelter", "Build the reports page"]);
         assert_eq!(split_next_steps("No block here.").1.len(), 0);
         assert_eq!(split_next_steps("</next-steps> odd <next-steps>").0, "</next-steps> odd <next-steps>", "malformed stays as is");
-    }
-
-    #[test]
-    fn parses_claude_stream_events() {
-        let tool = parse_claude_event(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.md"}}]}}"#);
-        assert_eq!(tool.log.unwrap(), r#"→ Read {"file_path":"a.md"}"#);
-        assert_eq!(parse_claude_event(r#"{"type":"system","subtype":"init","session_id":"abc"}"#).cli_id.unwrap(), "abc");
-        assert_eq!(parse_claude_event(r#"{"type":"result","result":"ok","is_error":false}"#).result.unwrap(), "ok");
-        let init = parse_claude_event(r#"{"type":"system","subtype":"init","session_id":"abc","claude_code_version":"2.1.303","permissionMode":"acceptEdits","cwd":"C:/ws","plugins":[{"name":"unad"}]}"#);
-        assert_eq!(init.log.unwrap(), r"Claude Code 2.1.303 · acceptEdits · cwd C:/ws · plugins: unad");
-        assert!(parse_claude_event(r#"{"type":"system","subtype":"hook_response","outcome":"success"}"#).log.is_none());
-        let hook = parse_claude_event(r#"{"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Write","outcome":"error","output":"blocked"}"#);
-        assert!(hook.log.unwrap().starts_with("Hook PreToolUse:Write"));
-        let denied = parse_claude_event(
-            r#"{"type":"result","result":"Couldn't write.","is_error":false,"permission_denials":[{"tool_name":"Write","tool_input":{"file_path":"C:/r/a.md"}},{"tool_name":"Bash","tool_input":{"command":"cargo build"}}]}"#,
-        );
-        assert_eq!(denied.result.unwrap(), "Couldn't write.
-
----
-Claude Code refused 2 tool call(s):
-- Write: C:/r/a.md
-- Bash: cargo build");
-        let compact = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":32457,"post_tokens":3837}}"#;
-        assert_eq!(parse_claude_event(compact).log.unwrap(), "Compacted: 32457 → 3837 tokens");
-        assert_eq!(parse_claude_event(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#).error.unwrap(), "error_max_turns");
-    }
-
-    #[test]
-    fn parses_agy_stream_events() {
-        assert_eq!(parse_agy_event(r#"{"event":"init","conversation_id":"c1","init":{}}"#).cli_id.unwrap(), "c1");
-        let reply = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"x"}}"#;
-        assert!(parse_agy_event(reply).log.is_none());
-        let tool = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"run_command","command":"ls","step_index":2}}"#;
-        assert_eq!(parse_agy_event(tool).log.unwrap(), r#"→ run_command {"command":"ls"}"#);
-        let real = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_info":{"name":"view_file","output":"7 lines","parameters":{"AbsolutePath":"a.md"}}}}"#;
-        assert_eq!(parse_agy_event(real).log.unwrap(), r#"→ view_file {"AbsolutePath":"a.md"}"#);
-        assert_eq!(parse_agy_event(r#"{"event":"result","result":{"status":"SUCCESS","response":"pong\n"}}"#).result.unwrap(), "pong\n");
-        assert!(parse_agy_event(r#"{"event":"result","result":{"status":"ERROR","response":"boom"}}"#).error.unwrap().contains("boom"));
     }
 
     #[test]

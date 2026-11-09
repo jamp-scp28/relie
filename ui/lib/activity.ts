@@ -9,7 +9,7 @@ export function activity(log?: string): { kind: ActivityKind; text: string } {
   if (!m) return { kind: 'think', text: log };
   const [, tool, rest] = m;
   const t = tool.toLowerCase();
-  const arg = rest.match(/"(?:file_path|AbsolutePath|path|pattern|url|query|command|CommandLine)"\s*:\s*"([^"]+)/)?.[1] ?? '';
+  const arg = rest.match(/"(?:file_path|AbsolutePath|Path|TargetFile|path|pattern|Pattern|url|query|Query|SearchPath|command|CommandLine)"\s*:\s*"([^"]+)/)?.[1] ?? '';
   // Windows paths arrive with one or two backslashes (JSON-escaped); either way, the last two parts read best.
   const tail = arg.replace(/\\+/g, '/').split('/').filter(Boolean).slice(-2).join('/');
   if (arg.includes('git.ps1')) return { kind: 'git', text: `git ${arg.split('git.ps1')[1]?.trim() ?? ''}` };

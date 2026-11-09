@@ -36,6 +36,7 @@ pub fn set_cli_id(c: &Connection, session: &str, cli_id: &str) -> rusqlite::Resu
 
 pub struct SessionMeta {
     pub engine: String,
+    #[allow(dead_code)]
     pub cli_id: Option<String>,
     pub project: Option<String>,
     /// Linked folders this agent may use.

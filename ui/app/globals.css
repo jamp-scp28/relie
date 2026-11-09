@@ -193,6 +193,20 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 @keyframes shake { 0%, 100% { transform: translateX(0); } 20%, 60% { transform: translateX(-2px); } 40%, 80% { transform: translateX(2px); } }
 .animate-shake { animation: shake 0.45s ease-in-out 1; }
 
+/* Robot waiting for instructions: slow breathing, sleepy blink, "…" thought dots, blinking cursor */
+@keyframes breathe { 0%, 100% { transform: translateY(0) rotate(-1deg); } 50% { transform: translateY(-1.2px) rotate(1deg); } }
+.animate-breathe { animation: breathe 3.6s ease-in-out infinite; }
+@keyframes blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.1); } }
+.animate-blink { animation: blink 4.5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes dot { 0%, 60%, 100% { opacity: 0.25; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-1px); } }
+.animate-dot1, .animate-dot2, .animate-dot3 { animation: dot 1.8s ease-in-out infinite; }
+.animate-dot2 { animation-delay: 0.3s; }
+.animate-dot3 { animation-delay: 0.6s; }
+@keyframes softglow { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.animate-softglow { animation: softglow 3s ease-in-out infinite; }
+@keyframes cursor { 0%, 49% { opacity: 0.7; } 50%, 100% { opacity: 0; } }
+.animate-cursor { animation: cursor 1.1s steps(1) infinite; }
+
 /* Robot eyes: actively scan back and forth across the monitor while working, with quick blink */
 @keyframes glance {
   0%, 100% { transform: translateX(-0.5px) scaleY(1); }
@@ -310,15 +324,15 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 [data-theme="soft-blue"],
 [data-theme="midnight-day"] {
   color-scheme: light;
-  --color-paper: #D8EFF7;       /* Soft Blue lighter tint: root canvas base */
-  --color-sheet: #EDF7FA;       /* Drawers, dialogs, slide-overs */
-  --color-card: #FFFFFF;        /* Stark White: crisp card surfaces */
-  --color-line: #8ABFD3;        /* Muted Mid-Tone: borders/dividers on light surfaces */
+  --color-paper: #B9D3DE;       /* Soft Blue dimmed toward navy: root canvas base (easier on the eyes) */
+  --color-sheet: #CADFE8;       /* Drawers, dialogs, slide-overs */
+  --color-card: #DCEAF0;        /* Muted blue-white: card surfaces (not stark white, too harsh) */
+  --color-line: #7FAFC3;        /* Muted Mid-Tone: borders/dividers on light surfaces */
   --color-ink: #002941;         /* Midnight Navy: primary dark text & icons on light surfaces */
   --color-muted: #0A3D5C;       /* Midnight Navy lighter tint: secondary text & subheadings */
-  --color-faint: #5A839B;       /* Faint navy: placeholders & tertiary captions */
+  --color-faint: #4E7790;       /* Faint navy: placeholders & tertiary captions */
   --color-azure: #0A3D5C;       /* Midnight Navy elevated tint: structural links & active indicators */
-  --color-azure-soft: #B6DFED;  /* Soft Blue: badge fills & subtle selections */
+  --color-azure-soft: #A6CEDE;  /* Soft Blue: badge fills & subtle selections */
   --color-azure-line: #8ABFD3;  /* Muted Mid-Tone: borders on soft blue */
   --color-apricot: #D94E4E;     /* Coral Orange deep tone: readable accent text on light base */
   --color-apricot-soft: rgba(253, 110, 110, 0.12); /* Coral Orange soft fill */
@@ -330,22 +344,22 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 }
 [data-theme="soft-blue"] .relie-dots-bg,
 [data-theme="midnight-day"] .relie-dots-bg {
-  background-color: #D8EFF7;
+  background-color: #B9D3DE;
   background-image:
     radial-gradient(rgba(253, 110, 110, 0.35) 1.55px, transparent 1.55px),
-    radial-gradient(ellipse 80% 60% at 50% -10%, #FFFFFF, #D8EFF7);
+    radial-gradient(ellipse 80% 60% at 50% -10%, #CADFE8, #B9D3DE);
 }
 [data-theme="soft-blue"] .relie-project-card,
 [data-theme="midnight-day"] .relie-project-card {
-  background: #FFFFFF;
+  background: var(--color-card);
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 1px 0 rgba(255, 255, 255, 0.5) inset,
     0 8px 22px -12px rgba(0, 41, 65, 0.15);
 }
 [data-theme="soft-blue"] .relie-project-card:hover,
 [data-theme="midnight-day"] .relie-project-card:hover {
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 1) inset,
+    0 1px 0 rgba(255, 255, 255, 0.6) inset,
     0 16px 32px -14px rgba(0, 41, 65, 0.22);
 }
 [data-theme="soft-blue"] *,
@@ -367,8 +381,12 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 [data-theme="soft-blue"] .react-flow__minimap,
 [data-theme="midnight-day"] .react-flow__minimap {
   box-shadow: 0 10px 25px -10px rgba(0, 41, 65, 0.18) !important;
-  background: #FFFFFF !important;
-  border: 1px solid #8ABFD3 !important;
+  background: var(--color-card) !important;
+  border: 1px solid var(--color-line) !important;
+}
+[data-theme="soft-blue"] :is(.bg-white, .hover\:bg-white:hover),
+[data-theme="midnight-day"] :is(.bg-white, .hover\:bg-white:hover) {
+  background-color: var(--color-card);
 }
 [data-theme="soft-blue"] .md pre,
 [data-theme="midnight-day"] .md pre {

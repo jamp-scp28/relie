@@ -1,20 +1,15 @@
-//! The agent CLIs (claude, agy): where they live, how they're started, which MCP servers claude knows.
-use crate::domain::agents::{claude_tools, parse_mcp_list};
+//! The agent CLIs (claude, agy): where they live, how their ACP servers are started, and which MCP servers claude knows.
+use crate::domain::agents::parse_mcp_list;
 use std::{path::Path, process::Stdio};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 /// What a claude session may use beyond the basics: MCP servers, pack tool commands, folders it may read.
-/// `ask`: an --mcp-config JSON for Relie's permission-prompt server; anything that would prompt goes to the user.
 #[derive(Default)]
 pub struct Grants {
     pub mcp: Vec<String>,
     pub tools: Vec<String>,
     pub read: Vec<String>,
-    pub ask: Option<String>,
 }
-
-/// Relie's permission-prompt tool: MCP server "relie", tool "approve" (api/http/approvals.rs).
-pub const ASK_TOOL: &str = "mcp__relie__approve";
 
 /// The claude binary: CLAUDE_PATH, else the native installer's (~/.local/bin), else npm's (behind the claude.cmd
 /// shim), else whatever `claude.exe` is on PATH.
@@ -44,6 +39,54 @@ pub fn agy_bin() -> String {
     candidates.into_iter().find(|c| c.is_file()).map_or_else(|| "agy.exe".into(), |c| c.display().to_string())
 }
 
+/// The Claude ACP adapter (`@agentclientprotocol/claude-agent-acp`): returns `(binary, initial_args)`.
+/// On Windows, when installed via npm (`%APPDATA%\npm\node_modules\@agentclientprotocol\claude-agent-acp\dist\index.js`),
+/// spawning `node <index.js>` directly avoids `cmd.exe` shim orphan processes under `CREATE_NO_WINDOW` + `kill_on_drop`.
+pub fn claude_acp_cmd() -> (String, Vec<String>) {
+    if let Ok(p) = std::env::var("CLAUDE_ACP_PATH") {
+        return (p, Vec::new());
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let npm_entry = Path::new(&env("APPDATA"))
+        .join("npm")
+        .join("node_modules")
+        .join("@agentclientprotocol")
+        .join("claude-agent-acp")
+        .join("dist")
+        .join("index.js");
+    if npm_entry.is_file() {
+        return ("node".into(), vec![npm_entry.display().to_string()]);
+    }
+    let bin_candidates = [
+        Path::new(&env("USERPROFILE")).join(".local").join("bin").join("claude-agent-acp.exe"),
+        Path::new(&env("APPDATA")).join("npm").join("claude-agent-acp.cmd"),
+    ];
+    for c in bin_candidates {
+        if c.is_file() {
+            return (c.display().to_string(), Vec::new());
+        }
+    }
+    ("claude-agent-acp".into(), Vec::new())
+}
+
+/// Returns `(binary, args)` to launch an ACP server process for `engine` ("claude" or "agy").
+pub fn acp_command(engine: &str, dirs: &[String], permission_mode: Option<&str>) -> Option<(String, Vec<String>)> {
+    match engine {
+        "agy" => {
+            let mut args = vec!["acp".to_string()];
+            if permission_mode == Some("bypassPermissions") {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            for d in dirs {
+                args.extend(["--add-dir".into(), d.clone()]);
+            }
+            Some((agy_bin(), args))
+        }
+        "claude" => Some(claude_acp_cmd()),
+        _ => None,
+    }
+}
+
 /// Claude in Chrome's MCP server name; granted by @chrome.
 pub const CHROME: &str = "claude-in-chrome";
 
@@ -60,123 +103,24 @@ pub async fn discover_mcp() -> Vec<String> {
     }
 }
 
-/// (binary, args). `resume` continues an earlier CLI conversation; `dirs` are linked folders the agent may use;
-/// `grants`: what a claude agent may use (agy runs unrestricted); `permission_mode`: "acceptEdits" (default), "auto" or "bypassPermissions";
-/// `model`: optional `--model` passed to the CLI.
-pub fn engine_cmd(
-    engine: &str,
-    prompt: &str,
-    resume: Option<&str>,
-    dirs: &[String],
-    grants: &Grants,
-    permission_mode: Option<&str>,
-    model: Option<&str>,
-) -> Option<(String, Vec<String>)> {
-    let mut args: Vec<String> = vec!["-p".into(), prompt.into(), "--output-format".into(), "stream-json".into()];
-    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default")) {
-        args.extend(["--model".into(), m.into()]);
-    }
-    // Both CLIs take --add-dir. It must come before claude's variadic --allowedTools.
-    for d in dirs {
-        args.extend(["--add-dir".into(), d.clone()]);
-    }
-    let bin = match engine {
-        "agy" => {
-            args.push("--dangerously-skip-permissions".into());
-            if let Some(id) = resume {
-                args.extend(["--conversation".into(), id.into()]);
-            }
-            agy_bin()
-        }
-        "claude" => {
-            // auto: Claude's classifier approves or refuses each action itself (works where an org policy blocks bypass).
-            let perm = match permission_mode {
-                Some(m @ ("auto" | "bypassPermissions")) => m,
-                _ => "acceptEdits",
-            };
-            args.extend(["--verbose".into(), "--permission-mode".into(), perm.into()]);
-            if perm == "bypassPermissions" {
-                args.push("--dangerously-skip-permissions".into());
-            }
-            // Whatever would still prompt (an org policy can force that) is asked in Relie, not silently refused.
-            if let Some(cfg) = &grants.ask {
-                args.extend(["--mcp-config".into(), cfg.clone(), "--permission-prompt-tool".into(), ASK_TOOL.into()]);
-            }
-            if let Some(id) = resume {
-                args.extend(["--resume".into(), id.into()]);
-            }
-            if grants.mcp.iter().any(|m| m == CHROME) {
-                args.push("--chrome".into());
-            }
-            args.push("--allowedTools".into());
-            args.extend(claude_tools(&grants.mcp, &grants.tools, &grants.read));
-            claude_bin()
-        }
-        _ => return None,
-    };
-    Some((bin, args))
-}
-
-/// Starts an agent CLI in the workspace. RELIE_LINKS hands the git/pdf tools exactly the folders it was given;
-/// RELIE_PORT + RELIE_TOKEN let pack tools call Relie's API.
-/// AGY_CLI_DISABLE_AUTO_UPDATE=1 stops agy from spawning `agy.exe --bg-updater` with DETACHED_PROCESS (0x8), which
-/// detaches from our hidden CREATE_NO_WINDOW console and flashes a visible console window when it runs `agy --version`.
-pub fn spawn(bin: &str, args: Vec<String>, links_env: &str, ws: &Path, port: u16, token: &str) -> Result<Child, String> {
-    Command::new(bin)
-        .args(args)
-        .creation_flags(crate::infra::os::NO_WINDOW)
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-        .env("RELIE_LINKS", links_env)
-        .env("RELIE_PORT", port.to_string())
-        .env("RELIE_TOKEN", token)
-        .current_dir(ws)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed to start {bin}: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resume_flags_per_engine() {
-        let none = Grants::default();
-        let (_, a) = engine_cmd("agy", "hi", Some("c1"), &[], &none, None, Some("gemini-4-argon-high")).unwrap();
-        assert!(a.windows(2).any(|w| w == ["--conversation", "c1"]));
-        assert!(a.windows(2).any(|w| w == ["--model", "gemini-4-argon-high"]));
-        let grants = Grants {
-            mcp: vec!["jira".into()],
-            tools: vec!["python C:/r/packs/documents/tools/pdf_unlock.py".into()],
-            read: vec!["C:/r/packs".into()],
-            ask: Some("{}".into()),
-        };
-        let (_, c) = engine_cmd("claude", "hi", Some("s1"), &["C:/repo".into()], &grants, None, Some("opus")).unwrap();
-        assert!(c.contains(&"mcp__jira".to_string()));
-        assert!(c.contains(&"PowerShell(python -I C:/r/packs/documents/tools/pdf_unlock.py:*)".to_string()));
-        assert!(c.contains(&"Read(//c/r/packs/**)".to_string()));
-        assert!(c.windows(2).any(|w| w == ["--model", "opus"]));
-        // linked dir lands before the variadic --allowedTools list, which stays last
-        let add = c.iter().position(|x| x == "--add-dir").unwrap();
-        let tools = c.iter().position(|x| x == "--allowedTools").unwrap();
-        assert!(add < tools && c[add + 1] == "C:/repo");
-        assert!(c.windows(2).any(|w| w == ["--resume", "s1"]));
-        assert!(c.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
-        assert!(c.windows(4).any(|w| w == ["--mcp-config", "{}", "--permission-prompt-tool", ASK_TOOL]));
-        assert!(c.iter().position(|x| x == "--mcp-config").unwrap() < tools);
-        let (_, auto) = engine_cmd("claude", "hi", None, &[], &none, Some("auto"), None).unwrap();
-        assert!(auto.windows(2).any(|w| w == ["--permission-mode", "auto"]) && !auto.contains(&"--mcp-config".to_string()));
-        let (_, odd) = engine_cmd("claude", "hi", None, &[], &none, Some("plan"), None).unwrap();
-        assert!(odd.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+    fn acp_command_per_engine() {
+        let (agy_exe, agy_args) = acp_command("agy", &["C:/repo".into()], Some("bypassPermissions")).unwrap();
+        assert!(!agy_exe.is_empty());
+        assert_eq!(agy_args[0], "acp");
+        assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(agy_args.windows(2).any(|w| w == ["--add-dir", "C:/repo"]));
 
-        // bypassPermissions passes --dangerously-skip-permissions
-        let (_, bypass) = engine_cmd("claude", "hi", None, &[], &none, Some("bypassPermissions"), None).unwrap();
-        assert!(bypass.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(!bypass.contains(&"--model".to_string()));
+        let (_, agy_safe) = acp_command("agy", &[], Some("acceptEdits")).unwrap();
+        assert_eq!(agy_safe, vec!["acp".to_string()]);
 
-        assert!(engine_cmd("nope", "hi", None, &[], &none, None, None).is_none());
+        let (claude_exe, _) = acp_command("claude", &["C:/repo".into()], Some("acceptEdits")).unwrap();
+        assert!(!claude_exe.is_empty());
+
+        assert!(acp_command("nope", &[], None).is_none());
     }
 }

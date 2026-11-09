@@ -50,12 +50,14 @@ export default function SessionPanel({
   logs,
   approvals,
   actions,
+  toolbarExtra,
 }: {
   id: string;
   live?: Session;
   logs: string[];
   approvals: Approval[];
   actions: SessionActions;
+  toolbarExtra?: React.ReactNode; // e.g. the project desk's "New task" button, shown beside Permissions
 }) {
   // Refetch whenever the live session changes (new turn / status); History items load once.
   const { session, turns } = useApi<{ session?: Session; turns: Turn[] }>(`/api/sessions/${id}`, live?.updatedAt, { turns: [] });
@@ -472,7 +474,7 @@ export default function SessionPanel({
 
   return (
     <>
-      <div className="px-5 py-2 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted flex-wrap">
+      <div className="px-4 py-1.5 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted flex-wrap">
         <Bot className="w-3.5 h-3.5 text-azure" />
         <span>{s?.engine}</span>
         {s?.project && (
@@ -499,6 +501,7 @@ export default function SessionPanel({
           <span>{isBypass ? 'Bypass' : 'Permissions'}</span>
           {totalGrants > 0 && <span className="px-1 rounded bg-black/10 font-bold">{totalGrants}</span>}
         </button>
+        {toolbarExtra}
 
         <div className="ml-auto flex gap-1.5">
           {s?.engine === 'claude' && !running && s.status !== 'closed' && turns.length > 0 && (

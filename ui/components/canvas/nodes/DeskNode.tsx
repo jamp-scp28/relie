@@ -26,13 +26,15 @@ const ICON: Record<ActivityKind, LucideIcon> = {
   shell: Terminal, service: Plug, git: GitBranch, music: Music,
 };
 
-export type SceneState = 'working' | 'done' | 'error';
+// 'waiting': idle at an open project desk, calmly waiting for instructions (only used in the focused desk frame).
+export type SceneState = 'working' | 'done' | 'error' | 'waiting';
 
-export const BULB: Record<SceneState, string> = { working: '#e8912d', done: '#10b981', error: '#dc2626' };
+export const BULB: Record<SceneState, string> = { working: '#e8912d', done: '#10b981', error: '#dc2626', waiting: '#7cb7e0' };
 
 // The little scene: a robot at a desk with a monitor and a coffee. Pure SVG + CSS animations (globals.css).
 export function Scene({ id, engine, state }: { id: string; engine: Session['engine']; state: SceneState }) {
   const working = state === 'working';
+  const waiting = state === 'waiting';
   const screen = state === 'error' ? '#fde2dd' : SCREEN[engine];
   const clip = `scr-${id}`;
   const accent = SHIRT[engine];
@@ -41,7 +43,7 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
       <ellipse cx="60" cy="72" rx="50" ry="3.5" className="fill-line" opacity="0.6" />
 
       {/* robot behind the desk: bobs & leans in while working, leans back when done */}
-      <g className={working ? 'animate-bob' : 'animate-lean'} style={{ transformBox: 'fill-box', transformOrigin: '50% 100%' }}>
+      <g className={working ? 'animate-bob' : waiting ? 'animate-breathe' : 'animate-lean'} style={{ transformBox: 'fill-box', transformOrigin: '50% 100%' }}>
         {/* body with chest panel & blinking activity LEDs */}
         <rect x="27" y="36" width="22" height="20" rx="6" fill={accent} />
         <rect x="33" y="41" width="10" height="6" rx="1.5" fill="#fffaf2" opacity="0.65" />
@@ -57,7 +59,7 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
             <circle cx="38" cy="10" r="2.8" fill="none" stroke={BULB.working} strokeWidth="0.9" className="animate-signal2" />
           </>
         )}
-        <circle cx="38" cy="10" r={working ? '2.6' : '2.2'} fill={BULB[state]} className={working ? 'animate-glow' : ''} />
+        <circle cx="38" cy="10" r={working ? '2.6' : '2.2'} fill={BULB[state]} className={working ? 'animate-glow' : waiting ? 'animate-softglow' : ''} />
         {/* head + ear bolts */}
         <rect x="27.5" y="16" width="21" height="17" rx="6" fill="#d9cdb6" stroke="#8b7a63" strokeWidth="0.8" />
         <rect x="25.5" y="22" width="2.5" height="5" rx="1" fill="#8b7a63" />
@@ -67,6 +69,12 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
         {state === 'done' ? (
           // happy ^ ^
           <path d="M33.5 25.5 q1.5 -2.2 3 0 M39.5 25.5 q1.5 -2.2 3 0" stroke="#7ee0b0" strokeWidth="1.1" fill="none" strokeLinecap="round" />
+        ) : waiting ? (
+          // soft round eyes with a slow, sleepy blink
+          <g className="animate-blink">
+            <circle cx="35" cy="24.5" r="1.7" fill={SCREEN[engine]} />
+            <circle cx="41" cy="24.5" r="1.7" fill={SCREEN[engine]} />
+          </g>
         ) : state === 'error' ? (
           // × ×
           <path d="M33.5 22.8 l2.6 2.6 M36.1 22.8 l-2.6 2.6 M39.9 22.8 l2.6 2.6 M42.5 22.8 l-2.6 2.6" stroke="#ff8a7a" strokeWidth="1.1" strokeLinecap="round" />
@@ -80,6 +88,17 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
           </g>
         )}
       </g>
+
+      {/* waiting: a little thought bubble with "…" dots taking turns */}
+      {waiting && (
+        <g pointerEvents="none">
+          <circle cx="52" cy="13" r="1" className="fill-line" />
+          <rect x="54" y="2" width="20" height="9" rx="4.5" fill="#fffaf2" stroke="#b8a888" strokeWidth="0.6" />
+          <circle cx="59" cy="6.5" r="1.1" fill="#7cb7e0" className="animate-dot1" />
+          <circle cx="64" cy="6.5" r="1.1" fill="#7cb7e0" className="animate-dot2" />
+          <circle cx="69" cy="6.5" r="1.1" fill="#7cb7e0" className="animate-dot3" />
+        </g>
+      )}
 
       {/* arms: rapid alternating typing strokes onto the keyboard */}
       <rect x="44" y="44.5" width="14.5" height="4" rx="2" fill={accent} className={working ? 'animate-typeL' : ''} />
@@ -123,6 +142,7 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
             ))}
           </g>
         )}
+        {waiting && <rect x="71" y="27" width="2" height="4" rx="0.5" fill="#2b2419" opacity="0.7" className="animate-cursor" />}
         {state === 'done' && <path d="M76 35 l4 4 l8 -8" stroke="#059669" strokeWidth="2.4" fill="none" strokeLinecap="round" strokeLinejoin="round" />}
         {state === 'error' && (
           <>

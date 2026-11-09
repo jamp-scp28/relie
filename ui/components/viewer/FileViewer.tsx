@@ -59,9 +59,14 @@ function Body({ url, name }: { url: string; name: string }) {
 /// Full-screen viewer for one file. `url` serves the file (/api/library/file?path=… or /api/links/<name>/file?path=…).
 export default function FileViewer({ url, name, onClose }: { url: string; name: string; onClose: () => void }) {
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', esc);
-    return () => window.removeEventListener('keydown', esc);
+    // Capture phase + stop: Esc closes only the viewer, not also whatever is under it (the desk's "All projects" Esc).
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', esc, true);
+    return () => window.removeEventListener('keydown', esc, true);
   }, [onClose]);
 
   return createPortal(

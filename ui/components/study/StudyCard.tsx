@@ -25,7 +25,7 @@ export const studyAct = async (action: string, body: object = {}) => {
 const GRADES = [
   { g: 1, label: 'Again', cls: 'border-red-200 bg-red-50 hover:bg-red-100' },
   { g: 2, label: 'Hard', cls: 'border-apricot-line bg-apricot-soft hover:brightness-95' },
-  { g: 3, label: 'Good', cls: 'border-[#b9dcc6] bg-[#eef7f1] hover:brightness-95' },
+  { g: 3, label: 'Good', cls: 'border-ok-line bg-ok-soft hover:brightness-95' },
   { g: 4, label: 'Easy', cls: 'border-azure-line bg-azure-soft hover:brightness-95' },
 ];
 
@@ -113,7 +113,7 @@ export default function StudyCard({ study, onClose }: { study: Study; onClose: (
   }
 
   return (
-    <div className="w-[420px] max-w-[calc(100vw-32px)] flex flex-col gap-2 rounded-2xl border border-azure-line bg-card p-4 shadow-[0_12px_32px_-14px_rgba(58,50,39,0.5)] animate-pop">
+    <div className="w-[420px] max-w-[calc(100vw-32px)] flex flex-col gap-2 rounded-2xl border border-azure-line bg-card p-4 shadow-[0_12px_32px_-14px_color-mix(in_srgb,var(--color-shadow)_50%,transparent)] animate-pop">
       {body}
       {error && <p className="text-[11px] text-red-700">{error}</p>}
     </div>

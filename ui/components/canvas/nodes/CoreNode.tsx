@@ -40,7 +40,7 @@ export default function CoreMenu({
   }, []);
 
   return (
-    <div ref={rootRef} className="group relative">
+    <div ref={rootRef} data-keeps-drawer className="group relative">
       <button
         type="button"
         onClick={() => setPinnedOpen((v) => !v)}
@@ -68,7 +68,7 @@ export default function CoreMenu({
             pinnedOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
           }`}
         >
-          <div className="rounded-2xl bg-card/98 backdrop-blur-md border-2 border-line shadow-[0_16px_36px_-16px_rgba(58,50,39,0.55)] p-1.5 space-y-0.5">
+          <div className="rounded-2xl bg-card/98 backdrop-blur-md border-2 border-line shadow-[0_16px_36px_-16px_color-mix(in_srgb,var(--color-shadow)_55%,transparent)] p-1.5 space-y-0.5">
             <div className="px-2.5 py-1 flex items-center justify-between border-b border-line/60 mb-0.5">
               <span className="text-[10px] font-mono uppercase tracking-wider text-muted font-semibold">Relie Brain</span>
               <button

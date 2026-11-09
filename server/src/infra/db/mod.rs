@@ -7,6 +7,7 @@ mod jobs;
 mod links;
 mod sessions;
 mod notes;
+mod proposals;
 mod shortcuts;
 mod tasks;
 
@@ -17,6 +18,7 @@ pub use jobs::*;
 pub use links::*;
 pub use sessions::*;
 pub use notes::*;
+pub use proposals::*;
 pub use shortcuts::*;
 pub use tasks::*;
 
@@ -43,6 +45,9 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, id);
          -- Priorities board. priority: 1 high, 2 medium, 3 low. due: YYYY-MM-DD. session_id: agent handling it.
+         -- Next steps an agent proposed at the end of a turn, until the user approves (a new session) or dismisses them.
+         CREATE TABLE IF NOT EXISTS proposals (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS tasks (
            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, due TEXT,
            priority INTEGER NOT NULL DEFAULT 2, done_at TEXT, session_id TEXT, created_at TEXT NOT NULL);

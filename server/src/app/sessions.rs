@@ -268,6 +268,19 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
 
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
 pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explicit_proj: Option<String>) -> Result<Value> {
+    create_with(s, prompt, engine, explicit_proj, &[], &[]).await
+}
+
+/// `create`, starting with these linked folders and MCP servers already granted (an approved next step keeps its
+/// predecessor's access).
+async fn create_with(
+    s: &AppState,
+    prompt: String,
+    engine: Option<String>,
+    explicit_proj: Option<String>,
+    dirs: &[String],
+    mcp: &[String],
+) -> Result<Value> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let engine = engine.unwrap_or_else(|| s.settings.read().unwrap().engine.clone());
     if prompt.trim().is_empty() {
@@ -286,6 +299,8 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
     {
         let c = s.db.lock().unwrap();
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
+        db::set_dirs(&c, &id, dirs).map_err(e500)?;
+        db::set_mcp(&c, &id, mcp).map_err(e500)?;
         if let Some(ref p) = project {
             if !p.eq_ignore_ascii_case("general") {
                 let exists: bool = c.query_row("SELECT 1 FROM projects WHERE name = ?1 COLLATE NOCASE", [p], |_| Ok(true)).unwrap_or(false);
@@ -302,6 +317,40 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
     get(s, &id)
 }
 
+
+/// GET /proposals: next steps agents proposed, waiting for a go.
+pub fn proposals(s: &AppState) -> Result<Value> {
+    Ok(json!({ "proposals": db::list_proposals(&s.db.lock().unwrap()).map_err(e500)? }))
+}
+
+/// Dismisses a proposed next step.
+pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
+    db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?;
+    emit(s, json!({ "type": "proposals" }));
+    Ok(json!({ "ok": true }))
+}
+
+/// Approves a proposed next step: a new session on the same project takes it over, with what it needs to continue:
+/// the step, the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
+pub async fn approve_proposal(s: &AppState, pid: i64) -> Result<Value> {
+    let (from, step) =
+        db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
+    emit(s, json!({ "type": "proposals" }));
+    let (meta, title, last) = {
+        let c = s.db.lock().unwrap();
+        let meta = db::session_meta(&c, &from).map_err(|_| Error::NotFound("The session that proposed it is gone".into()))?;
+        let title: String = c.query_row("SELECT title FROM sessions WHERE id = ?1", [&from], |r| r.get(0)).unwrap_or_default();
+        let turns = db::get_turns(&c, &from).unwrap_or_default();
+        // ponytail: last reply only (3000 chars); the full conversation stays in that session's history
+        let last: String = turns.iter().rev().find(|t| t["role"] == "agent").and_then(|t| t["text"].as_str()).unwrap_or("").chars().take(3000).collect();
+        (meta, title, last)
+    };
+    let prompt = format!(
+        "{step}\n\n[This is a next step the user approved. The agent of the session \"{title}\" proposed it when it \
+         finished; its last reply, for context:]\n{last}"
+    );
+    create_with(s, prompt, Some(meta.engine), meta.project, &meta.dirs, &meta.mcp).await
+}
 
 /// More orders for an existing session (also reopens a closed one).
 /// If `queue` is true, queues the message to run when the current turn finishes.
@@ -321,20 +370,19 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
         return Ok(json!({ "ok": true, "queued": true, "prompt": prompt, "queue": list }));
     }
 
-    let is_running = s.procs.lock().unwrap().contains_key(id);
-    if is_running {
-        // Midway redirection!
-        println!("[relie] midway redirection for session {id}...");
-        signal_stop(s, id, crate::app::StopReason::Redirect);
-        let mut waited_ms = 0;
-        while s.procs.lock().unwrap().contains_key(id) && waited_ms < 3000 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            waited_ms += 50;
+    // Midway redirection: the new order jumps the queue and the current turn is stopped; the turn's own teardown
+    // (start_turn's task) then runs it, resuming the same CLI conversation. No waiting here, so nothing can race or
+    // time out and drop the order. Pushed while holding `procs`, so the teardown (which removes its procs entry
+    // before popping the queue) can't miss it.
+    {
+        let procs = s.procs.lock().unwrap();
+        if procs.contains_key(id) {
+            s.queues.lock().unwrap().entry(id.to_string()).or_default().push_front(prompt);
+            drop(procs);
+            println!("[relie] midway redirection for session {id}");
+            signal_stop(s, id, crate::app::StopReason::Redirect);
+            return get(s, id);
         }
-        if s.procs.lock().unwrap().contains_key(id) {
-            return Err(Error::Conflict("Agent process is still winding down; please retry in a second".into()));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     start_turn(s.clone(), id.to_string(), prompt).await?;
@@ -395,7 +443,18 @@ async fn refresh_mcp_for(s: &AppState, names: &[String]) {
     let unknown = names
         .iter()
         .any(|n| !linked.iter().any(|(l, _)| l == n) && services_mentioned(std::slice::from_ref(n), &known).is_empty());
-    if unknown {
+    // `claude mcp list` health-checks every server (seconds) and the order isn't saved until it's done. Pasted text is
+    // full of @words that aren't servers (emails, @decorators, @someone), so rescan at most every 5 minutes.
+    static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let due = {
+        let mut last = LAST_SCAN.lock().unwrap();
+        let due = last.is_none_or(|t| t.elapsed() > Duration::from_secs(300));
+        if unknown && due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if unknown && due {
         // Add, never drop: claude.ai connectors sometimes miss a listing, and an allow rule for an absent server is inert.
         let found = cli::discover_mcp().await;
         let mut mcp = s.mcp.write().unwrap();
@@ -527,6 +586,16 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     services.extend(new_services.iter().cloned());
 
     let mut note = String::new();
+    // Right after a redirect the CLI was killed mid-turn, so its transcript can end abruptly (no reply, a tool call
+    // without its result). Say so and repeat what it was doing, so it carries on with the change instead of losing the thread.
+    let turns = db::get_turns(&s.db.lock().unwrap(), id).unwrap_or_default();
+    if let Some(prev) = interrupted_order(&turns) {
+        note += &format!(
+            "
+
+[The user interrupted your previous turn mid-way. You were working on: \"{prev}\". Some of that may already be              done (check before redoing it). The message above redirects or adds to that task: continue from where you were, with this change.]"
+        );
+    }
     if !linked.is_empty() {
         let list: Vec<String> = linked.iter().map(|(n, p)| format!("- \"{n}\" (path: {p})")).collect();
         note += &format!(
@@ -595,7 +664,11 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     };
 
     // First turn gets the workspace briefing; follow-ups resume the CLI conversation, which already has it.
-    let packs = crate::infra::packs::scan(&s.ws);
+    let mut packs = crate::infra::packs::scan(&s.ws);
+    // claude already lists your Claude skills itself; agy only learns of them from the briefing.
+    if engine == "agy" {
+        packs.push(crate::infra::packs::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
+    }
     let briefing_str = packs::briefing(&packs, &services);
     let full = if compact {
         cli_user_prompt.clone()
@@ -716,15 +789,26 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
         {
             let mut c = s.db.lock().unwrap();
+            // A finished turn's <next-steps> become Decisions (replacing this session's older ones); the reply keeps the rest.
+            let (reply, steps) = match &outcome {
+                Ok(out) => crate::domain::agents::split_next_steps(out),
+                Err(_) => (String::new(), Vec::new()),
+            };
             let (role, text, status) = match &outcome {
                 Ok(out) if compact && out.trim().is_empty() => ("agent", "Conversation compacted.", "idle"),
-                Ok(out) => ("agent", out.as_str(), "idle"),
-                Err(e) if e == "Redirected by user" => ("agent", "↷ Redirected by user mid-turn.", "idle"),
+                Ok(_) => ("agent", reply.as_str(), "idle"),
+                Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),
                 Err(e) => ("error", e.as_str(), "error"),
             };
             let saved = db::add_turn(&c, &id, role, text, &now).and_then(|_| db::set_status(&c, &id, status, &now));
             if let Err(e) = saved {
                 eprintln!("[relie] failed to save turn for {id}: {e}");
+            }
+            if outcome.is_ok() && !compact {
+                match db::replace_proposals(&c, &id, &steps, &now) {
+                    Ok(()) => emit(&s, json!({ "type": "proposals" })),
+                    Err(e) => eprintln!("[relie] failed to save next steps for {id}: {e}"),
+                }
             }
             // The agent may have filed new PDFs.
             if let Err(e) = db::rescan_library(&mut c, &s.ws) {
@@ -745,6 +829,20 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// What a turn records when a redirect stops it.
+const REDIRECTED: &str = "↷ Redirected by user mid-turn.";
+
+/// The order the agent was working on when the user redirected it: set only when the last turn is a redirect stop.
+fn interrupted_order(turns: &[Value]) -> Option<String> {
+    let (last, before) = turns.split_last()?;
+    if last["role"] != "agent" || last["text"] != REDIRECTED {
+        return None;
+    }
+    let order = before.iter().rev().find(|t| t["role"] == "user")?["text"].as_str()?;
+    // ponytail: the first 1500 chars; the full order is still in the CLI transcript and the History panel.
+    Some(order.chars().take(1500).collect())
 }
 
 fn spawn_queued_turn(s: AppState, id: String, prompt: String) {
@@ -825,6 +923,9 @@ fn ask_config(s: &AppState, id: &str) -> String {
         "type": "http",
         "url": format!("http://127.0.0.1:{}/api/mcp/{id}", s.port),
         "headers": { "x-relie-token": &*s.token }, // api/http/guard.rs TOKEN_HEADER
+        // A question waits for the user as long as it takes: the CLI otherwise gives up on the call after ~60 s and
+        // the card vanishes. Claude Code's per-server tool-call timeout (ms); this is its maximum (~24.8 days).
+        "timeout": i32::MAX,
     }}})
     .to_string()
 }
@@ -962,8 +1063,32 @@ pub async fn update_permissions(
 mod tests {
     use super::*;
 
-    fn test_app_state() -> (AppState, std::path::PathBuf) {
-        let ws = std::env::temp_dir().join(format!("relie-sess-test-{}", std::process::id()));
+    #[test]
+    fn redirect_note_names_the_interrupted_order() {
+        let t = |role: &str, text: &str| json!({ "role": role, "text": text });
+        let turns = [t("user", "build the API"), t("agent", "done"), t("user", "now the reports page"), t("agent", REDIRECTED)];
+        assert_eq!(interrupted_order(&turns).as_deref(), Some("now the reports page"));
+        assert_eq!(interrupted_order(&turns[..3]), None, "only right after a redirect");
+        assert_eq!(interrupted_order(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn redirect_jumps_the_queue_and_stops_the_turn() {
+        let (s, ws) = test_app_state("redirect");
+        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-r", "R", "claude", None, "now").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.procs.lock().unwrap().insert("sess-r".into(), Some(tx));
+        s.queues.lock().unwrap().entry("sess-r".into()).or_default().push_back("queued later".into());
+        send(&s, "sess-r", "use Postgres instead".into(), Some(true), None).await.unwrap();
+        assert!(matches!(rx.await, Ok(crate::app::StopReason::Redirect)));
+        let q: Vec<String> = s.queues.lock().unwrap()["sess-r"].iter().cloned().collect();
+        assert_eq!(q, ["use Postgres instead", "queued later"], "the redirect runs next, the queue keeps its order");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A fresh workspace per test (`tag`), so tests running in parallel don't delete each other's.
+    fn test_app_state(tag: &str) -> (AppState, std::path::PathBuf) {
+        let ws = std::env::temp_dir().join(format!("relie-sess-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join("next")).unwrap();
         std::fs::create_dir_all(ws.join("library/Alpha")).unwrap();
@@ -985,7 +1110,7 @@ mod tests {
 
     #[test]
     fn project_archival_and_linking() {
-        let (s, ws) = test_app_state();
+        let (s, ws) = test_app_state("archival");
 
         // 1. Create project Alpha and add a task for it
         update_project(&s, "Alpha", Some("Software"), Some(false), None).unwrap();

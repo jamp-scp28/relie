@@ -74,7 +74,7 @@ export default function CategoryNode({ data }: { data: CategoryNodeData }) {
       <div
         onClick={onToggle}
         title={collapsed ? `Click to expand ${projects.length} projects on the canvas` : `Click to collapse ${category} projects`}
-        className={`w-[225px] cursor-pointer rounded-2xl bg-card border-2 transition shadow-[0_8px_22px_-12px_rgba(58,50,39,0.42)] px-3.5 py-3 ${
+        className={`w-[225px] cursor-pointer rounded-2xl bg-card border-2 transition shadow-[0_8px_22px_-12px_color-mix(in_srgb,var(--color-shadow)_42%,transparent)] px-3.5 py-3 ${
           workingSessions > 0
             ? 'border-apricot-line ring-2 ring-apricot-soft/70'
             : collapsed
@@ -120,7 +120,7 @@ export default function CategoryNode({ data }: { data: CategoryNodeData }) {
         <div className="min-h-0 overflow-hidden opacity-0 group-hover:opacity-100 transition-opacity duration-300">
           <div
             onClick={(e) => e.stopPropagation()}
-            className="rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_16px_36px_-16px_rgba(58,50,39,0.55)] p-2 space-y-1.5"
+            className="rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_16px_36px_-16px_color-mix(in_srgb,var(--color-shadow)_55%,transparent)] p-2 space-y-1.5"
           >
             {projects.length > 4 && (
               <div className="relative">

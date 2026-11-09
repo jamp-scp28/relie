@@ -158,3 +158,18 @@ mod tests {
         assert_eq!(r.permission_mode, Some(Some("acceptEdits".into())));
     }
 }
+
+/// GET /proposals: next steps agents proposed (the Decisions tab).
+pub async fn proposals(State(s): State<AppState>) -> Answer {
+    sessions::proposals(&s).map(Json)
+}
+
+/// POST /proposals/{id}/approve: a new session takes the step over.
+pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    sessions::approve_proposal(&s, id).await.map(Json)
+}
+
+/// DELETE /proposals/{id}
+pub async fn dismiss_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    sessions::dismiss_proposal(&s, id).map(Json)
+}

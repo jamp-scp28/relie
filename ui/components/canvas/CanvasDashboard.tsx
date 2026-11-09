@@ -34,7 +34,7 @@ import {
 import { Scene, deskStatus, BULB, type Session } from './nodes/DeskNode';
 import PriorityNode from './nodes/PriorityNode';
 import HoldButton from './HoldButton';
-import Plant from './Plant';
+import { ResizeHandle, useResizable } from './Resizable';
 import NotesButton from './NotesButton';
 import DetailDrawer from '../drawer/DetailDrawer';
 import SessionPanel from '../drawer/panels/SessionPanel';
@@ -48,7 +48,7 @@ import { plain } from '@/lib/markdown';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
 const TOAST_TONE = {
-  done: 'border-[#b9dcc6] bg-[#eef7f1]',
+  done: 'border-ok-line bg-ok-soft',
   error: 'border-red-200 bg-red-50',
   reminder: 'border-apricot-line bg-apricot-soft',
 };
@@ -107,6 +107,9 @@ export default function CanvasDashboard() {
   // Collapsible panels: Right tab (Decisions/Priorities) and Left sub-column (Living Context inside Focused Project)
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [contextCollapsed, setContextCollapsed] = useState(false);
+  // Side panel widths on wide screens (drag the strip between columns). Below lg everything stacks.
+  const rightPanel = useResizable('relie_right_w', 400, 300, 640, 'right');
+  const contextPanel = useResizable('relie_context_w', 340, 240, 600, 'left');
 
   useEffect(() => {
     try {
@@ -331,7 +334,7 @@ export default function CanvasDashboard() {
       ) {
         if (msg.type === 'settings') loadSettings();
         refreshHubs();
-      } else if (msg.type === 'tasks') {
+      } else if (msg.type === 'tasks' || msg.type === 'proposals') {
         setTasksVersion((v) => v + 1);
       } else if (msg.type === 'approvals') {
         const list: Approval[] = msg.approvals;
@@ -769,11 +772,11 @@ export default function CanvasDashboard() {
       {/* ================================================================= */}
       {/* MAIN WORKSPACE GRID: Expands to 12 Cols when Right Panel Minimized*/}
       {/* ================================================================= */}
-      <main className="flex-1 min-h-0 px-6 pb-4 pt-1 overflow-hidden">
-        <div className="max-w-[1600px] mx-auto h-full grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* LEFT WORKSPACE: Full 12 cols when rightCollapsed, else 8 cols */}
+      <main className="flex-1 min-h-0 px-4 sm:px-6 pb-4 pt-1 overflow-y-auto lg:overflow-hidden">
+        <div className="max-w-[1600px] mx-auto lg:h-full flex flex-col lg:flex-row gap-5 lg:gap-1 items-stretch lg:items-start">
+          {/* LEFT WORKSPACE: takes whatever the right panel leaves (stacked above it on narrow screens) */}
           <div
-            className={`${rightCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'} h-[calc(100vh-92px)] ${
+            className={`lg:flex-1 min-w-0 w-full h-[calc(100vh-92px)] shrink-0 lg:shrink ${
               focusedProject ? 'overflow-hidden' : 'overflow-y-auto pr-1 pb-16 space-y-4'
             } transition-all`}
           >
@@ -783,7 +786,7 @@ export default function CanvasDashboard() {
               /* =========================================================== */
               <>
                 {/* Warm Office Desks Header Bar */}
-                <div className="rounded-2xl bg-card/95 backdrop-blur border-2 border-apricot-line shadow-[0_8px_24px_-14px_rgba(58,50,39,0.35)] px-4 py-2.5 space-y-2.5">
+                <div className="rounded-2xl bg-card/95 backdrop-blur border-2 border-apricot-line shadow-[0_8px_24px_-14px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] px-4 py-2.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-3 flex-wrap">
                     <div className="flex items-center gap-2.5">
                       <div className="p-1.5 bg-gradient-to-tr from-sun to-amber-300 text-ink rounded-xl shrink-0">
@@ -973,7 +976,7 @@ export default function CanvasDashboard() {
                     const borderClass = hasApproval
                       ? 'border-2 border-sun ring-2 ring-apricot-soft'
                       : workingCount > 0
-                        ? 'border-2 border-sun shadow-[0_10px_28px_-10px_rgba(232,145,45,0.45)]'
+                        ? 'border-2 border-sun shadow-[0_10px_28px_-10px_color-mix(in_srgb,var(--color-sun)_45%,transparent)]'
                         : 'border-2 border-line hover:border-azure-line';
 
                     return (
@@ -1174,10 +1177,28 @@ export default function CanvasDashboard() {
                 </div>
 
                 {/* Deep-Dive Body: Left = Collapsible Living Context, Right = Full-Height Conversation Stream */}
-                <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+                <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-1 items-stretch">
+                  {/* Hidden Living Context: a slim strip on the left edge brings it back */}
+                  {contextCollapsed && (
+                    <button
+                      type="button"
+                      onClick={() => toggleContextPanel(false)}
+                      title={`Show Living Context (next/${focusedProject}.md)`}
+                      aria-label="Show Living Context"
+                      className="shrink-0 lg:w-9 rounded-2xl bg-card/95 hover:bg-card border-2 border-apricot-line px-3 py-2 lg:px-0 lg:py-3 flex lg:flex-col items-center gap-2 text-apricot shadow-2xs transition cursor-pointer"
+                    >
+                      <PanelLeftOpen className="w-4 h-4 shrink-0" />
+                      <span className="text-[11px] font-mono font-semibold lg:[writing-mode:vertical-rl] lg:rotate-180 whitespace-nowrap">
+                        Next steps{focusedRemainingSteps ? ` (${focusedRemainingSteps})` : ''}
+                      </span>
+                    </button>
+                  )}
                   {/* LEFT SUB-COLUMN: Living Context (`workspace/next/<Project>.md`) */}
                   {!contextCollapsed && (
-                    <div className="lg:col-span-4 rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs">
+                    <div
+                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 max-h-[40vh] lg:max-h-none rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs"
+                      style={{ '--ctx-w': `${contextPanel.width}px` } as React.CSSProperties}
+                    >
                       <div className="flex items-center justify-between border-b border-line/60 pb-2 shrink-0">
                         <div>
                           <span className="text-xs font-bold text-ink">Living Context</span>
@@ -1261,7 +1282,7 @@ export default function CanvasDashboard() {
                                         .then(() => refreshHubs())
                                         .catch((err) => console.error(err));
                                     }}
-                                    className="mt-0.5 cursor-pointer accent-[#1e6aa3]"
+                                    className="mt-0.5 cursor-pointer accent-azure"
                                   />
                                   <span className={`text-xs text-ink flex-1 leading-snug ${step.done ? 'line-through' : ''}`}>
                                     {step.text}
@@ -1337,12 +1358,11 @@ export default function CanvasDashboard() {
                       )}
                     </div>
                   )}
+                  {!contextCollapsed && <ResizeHandle label="Living Context width" {...contextPanel.handle} />}
 
-                  {/* RIGHT SUB-COLUMN: Active Project Sessions & Conversation Stream (Expands to 12 cols when contextCollapsed) */}
+                  {/* RIGHT SUB-COLUMN: Active Project Sessions & Conversation Stream (takes the rest) */}
                   <div
-                    className={`${
-                      contextCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'
-                    } rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
+                    className={`flex-1 min-w-0 min-h-[50vh] lg:min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
                   >
                     {/* Session Switcher Bar + Mini Working Robot */}
                     <div className="px-3.5 py-2 bg-paper/65 border-b border-line flex items-center justify-between gap-2 flex-wrap shrink-0">
@@ -1425,8 +1445,12 @@ export default function CanvasDashboard() {
           </div>
 
           {/* RIGHT 4 COLUMNS: 90% Height Scrollable Window with Decisions / Priorities Tabs (Hidden when Minimized) */}
+          {!rightCollapsed && <ResizeHandle label="Decisions & Priorities width" {...rightPanel.handle} />}
           {!rightCollapsed && (
-            <div className="lg:col-span-4">
+            <div
+              className="w-full lg:w-(--right-w) lg:max-w-[45vw] shrink-0"
+              style={{ '--right-w': `${rightPanel.width}px` } as React.CSSProperties}
+            >
               <PriorityNode
                 data={{
                   version: tasksVersion,
@@ -1452,7 +1476,7 @@ export default function CanvasDashboard() {
           type="button"
           onClick={() => toggleRightPanel(false)}
           title="Expand Decisions & Priorities panel"
-          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-2xl bg-card/95 hover:bg-card border-2 border-r-0 border-apricot-line px-2 py-3 shadow-[0_8px_24px_rgba(58,50,39,0.35)] flex flex-col items-center gap-2 transition cursor-pointer"
+          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-2xl bg-card/95 hover:bg-card border-2 border-r-0 border-apricot-line px-2 py-3 shadow-[0_8px_24px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] flex flex-col items-center gap-2 transition cursor-pointer"
         >
           <PanelRightOpen className="w-4 h-4 text-apricot" />
           {activeApprovals.length > 0 && (
@@ -1466,13 +1490,6 @@ export default function CanvasDashboard() {
           </div>
         </button>
       )}
-
-      {/* ================================================================= */}
-      {/* POTTED OFFICE PLANT (Bottom-Left — Hover to water!)               */}
-      {/* ================================================================= */}
-      <div className="fixed left-5 bottom-2 z-20 pointer-events-none" title="Hover to water the office plant">
-        <Plant />
-      </div>
 
       {/* Floating Quick Notes Button (Bottom-Right) */}
       <NotesButton drawerOpen={!!selectedNode || isSessionDrawer} />
@@ -1501,7 +1518,7 @@ export default function CanvasDashboard() {
               if (t.sessionId) openSessionById(t.sessionId);
               setToasts((prev) => prev.filter((x) => x.key !== t.key));
             }}
-            className={`animate-pop pointer-events-auto text-left rounded-xl border px-3 py-2 shadow-[0_8px_24px_-12px_rgba(58,50,39,0.5)] ${TOAST_TONE[t.tone]}`}
+            className={`animate-pop pointer-events-auto text-left rounded-xl border px-3 py-2 shadow-[0_8px_24px_-12px_color-mix(in_srgb,var(--color-shadow)_50%,transparent)] ${TOAST_TONE[t.tone]}`}
           >
             <p className="text-xs font-semibold text-ink truncate">{t.title}</p>
             {t.body && <p className="text-[11px] text-muted line-clamp-2 mt-0.5">{t.body}</p>}

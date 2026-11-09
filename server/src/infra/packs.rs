@@ -1,5 +1,5 @@
 //! Finds packs on disk: every folder in relie/packs (built-in) and workspace/packs (private).
-use crate::domain::packs::{command_for, field, mention, tool_description, Pack, Skill, Tool};
+use crate::domain::packs::{command_for, field, frontmatter, mention, tool_description, Pack, Skill, Tool};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -64,7 +64,8 @@ pub fn read_pack(dir: &Path, private: bool) -> Pack {
         let md = std::fs::read_to_string(&file).unwrap_or_default();
         gate = gate.or_else(|| mention(&md));
         let name = s.file_name().unwrap().to_string_lossy().to_string();
-        skills.push(Skill { name, description: field(&md, "Description").unwrap_or_else(|| "Operational skill".into()), file });
+        let description = field(&md, "Description").or_else(|| frontmatter(&md, "description")).unwrap_or_else(|| "Operational skill".into());
+        skills.push(Skill { name, description, file });
     }
     let tools = sorted(&dir.join("tools"))
         .into_iter()
@@ -99,6 +100,28 @@ pub fn read_pack(dir: &Path, private: bool) -> Pack {
         skills,
         tools,
     }
+}
+
+/// Your Claude Code skills, read in place from where Claude installed them (never copied): ~/.claude/skills and
+/// user-scope plugins from installed_plugins.json. One read-only pack, so agy can follow them too.
+/// ponytail: only <dir>/skills/<name>/SKILL.md layouts; plugins that nest skills elsewhere are skipped.
+pub fn claude_skills(home: &Path) -> Pack {
+    let claude = home.join(".claude");
+    let mut dirs = vec![claude.clone()];
+    dirs.extend(sorted(&claude.join("skills"))); // folder plugins like ~/.claude/skills/unad/skills/*
+    let installed: serde_json::Value = std::fs::read_to_string(claude.join("plugins/installed_plugins.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for entries in installed["plugins"].as_object().into_iter().flat_map(|o| o.values()) {
+        // project-scope plugins belong to their project, not to Relie sessions
+        let user = entries.as_array().into_iter().flatten().filter(|e| e["scope"] == "user");
+        dirs.extend(user.filter_map(|e| e["installPath"].as_str()).map(PathBuf::from));
+    }
+    let mut skills: Vec<Skill> = dirs.iter().flat_map(|d| read_pack(d, true).skills).collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills.dedup_by(|a, b| a.name == b.name);
+    Pack { name: "claude".into(), dir: claude, private: true, source: "claude".into(), skills, ..Pack::default() }
 }
 
 /// Scans all packs (both built-in and workspace), including disabled ones, applying metadata from packs.json.
@@ -315,6 +338,42 @@ pub fn delete_pack_config(ws: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_claude_skills_in_place() {
+        let home = std::env::temp_dir().join(format!("relie-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let c = home.join(".claude");
+        let plug = home.join("cache/fd/1.0");
+        for d in [c.join("skills/mine"), c.join("skills/unad/skills/plan"), plug.join("skills/frontend"), home.join("proj/skills/sec")] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), "---
+name: x
+description: Does x.
+---
+").unwrap();
+        }
+        std::fs::write(c.join("skills/mine/SKILL.md"), "---
+description: >
+  Folded
+  text.
+version: 1
+---
+").unwrap();
+        let json = serde_json::json!({ "plugins": {
+            "fd@m": [{ "scope": "user", "installPath": plug }],
+            "sec@m": [{ "scope": "project", "installPath": home.join("proj") }],
+        }});
+        std::fs::create_dir_all(c.join("plugins")).unwrap();
+        std::fs::write(c.join("plugins/installed_plugins.json"), json.to_string()).unwrap();
+        let p = claude_skills(&home);
+        let names: Vec<&str> = p.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["frontend", "mine", "plan"]);
+        assert_eq!(p.skills[0].description, "Does x.");
+        assert_eq!(p.skills[1].description, "Folded text.");
+        assert!(p.tools.is_empty() && p.private);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn finds_skills_tools_and_gates() {

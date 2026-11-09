@@ -3,7 +3,8 @@
 /* Palette: beige paper + beige cards (never white), light blue for structure/navigation,
    apricot (yellow-orange) for activity/agents. Each accent has a dark text tone (azure / apricot, >= 4.5:1 on cards)
    and light tones for fills/borders (-soft / -line). `sun` is the bright orange for solid fills, always with ink text. */
-@theme inline {
+/* Colors are real CSS variables (plain @theme, not inline) so a [data-theme] block can swap them at runtime. */
+@theme {
   --color-paper: #e8dcc4;
   --color-card: #f2e9d8;
   --color-line: #d6c6a8;
@@ -17,6 +18,13 @@
   --color-apricot-soft: #f6dfb8;
   --color-apricot-line: #e3b877;
   --color-sun: #e8912d;
+  --color-sheet: #efe4d0; /* drawers and dialogs */
+  --color-shadow: #3a3227;
+  --color-ok-soft: #eef7f1;
+  --color-ok-line: #b9dcc6;
+}
+
+@theme inline {
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
@@ -230,3 +238,66 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   .animate-deskIn, .animate-bob, .animate-typing, .animate-typeL, .animate-typeR, .animate-code,
   .animate-glow, .animate-steam, .animate-lean, .animate-pop, .animate-shake, .animate-glance { animation: none; }
 }
+
+/* ===================================================================================================
+   Theme "navy": Midnight Navy base (60%), Soft Blue secondary (30%), Coral Orange accent (10%), white text.
+   Colors only. The default beige theme above is untouched; Settings → Theme sets <html data-theme="navy">.
+   =================================================================================================== */
+[data-theme="navy"] {
+  color-scheme: dark;
+  --color-paper: #001B2B;       /* deepest root canvas */
+  --color-sheet: #001B2B;       /* drawers, dialogs */
+  --color-card: #002941;        /* surfaces */
+  --color-line: #0A3D5C;        /* borders on navy */
+  --color-ink: #FFFFFF;
+  --color-muted: #B6DFED;
+  --color-faint: #8ABFD3;
+  --color-azure: #FD6E6E;       /* links, CTAs, active nav, focus */
+  --color-azure-soft: #0A3D5C;  /* hover / selected fills (keep white and coral text readable) */
+  --color-azure-line: #8ABFD3;
+  --color-apricot: #B6DFED;     /* agent activity, now the soft-blue secondary */
+  --color-apricot-soft: #0A3D5C;
+  --color-apricot-line: #8ABFD3;
+  --color-sun: #FD6E6E;         /* solid accent fills, white text on them */
+  --color-shadow: #001B2B;
+  --color-ok-soft: rgba(52, 211, 153, 0.14);
+  --color-ok-line: rgba(52, 211, 153, 0.45);
+}
+[data-theme="navy"] .relie-dots-bg {
+  background-color: #001B2B;
+  background-image:
+    radial-gradient(rgba(253, 110, 110, 0.35) 1.55px, transparent 1.55px),
+    radial-gradient(ellipse 80% 60% at 50% -10%, #0A3D5C, #001B2B);
+}
+[data-theme="navy"] .relie-project-card { background: #002941; box-shadow: 0 1px 0 rgba(182, 223, 237, 0.08) inset, 0 8px 22px -12px rgba(0, 27, 43, 0.9); }
+[data-theme="navy"] .relie-project-card:hover { box-shadow: 0 1px 0 rgba(182, 223, 237, 0.12) inset, 0 16px 32px -14px rgba(0, 27, 43, 0.95); }
+[data-theme="navy"] * { scrollbar-color: rgba(182, 223, 237, 0.25) transparent; }
+[data-theme="navy"] *:hover { scrollbar-color: rgba(182, 223, 237, 0.5) transparent; }
+[data-theme="navy"] ::-webkit-scrollbar-thumb { background: rgba(182, 223, 237, 0.25); }
+[data-theme="navy"] :hover::-webkit-scrollbar-thumb { background: rgba(182, 223, 237, 0.5); }
+[data-theme="navy"] .react-flow__minimap { box-shadow: 0 10px 25px -10px rgba(0, 27, 43, 0.9) !important; }
+[data-theme="navy"] .md pre { background: #001B2B; color: #FFFFFF; }
+[data-theme="navy"] .office-floor {
+  background-color: rgba(10, 61, 92, 0.35);
+  background-image:
+    linear-gradient(rgba(182, 223, 237, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(182, 223, 237, 0.06) 1px, transparent 1px);
+}
+/* Accent gradient (from-sun to-amber-300): coral → deep coral */
+[data-theme="navy"] .to-amber-300 { --tw-gradient-to: #D94E4E; }
+[data-theme="navy"] :is(.bg-white, .hover\:bg-white:hover) { background-color: #0A3D5C; }
+
+/* Status colors were dark text on light tints (made for beige). On navy: red → coral, green/amber → light tones. */
+[data-theme="navy"] :is(.text-red-500, .text-red-600, .text-red-700, .text-red-800, .hover\:text-red-600:hover, .hover\:text-red-700:hover) { color: #FE8585; }
+[data-theme="navy"] :is(.bg-red-50, .hover\:bg-red-50:hover) { background-color: rgba(253, 110, 110, 0.12); }
+[data-theme="navy"] :is(.bg-red-100, .hover\:bg-red-100:hover) { background-color: rgba(253, 110, 110, 0.2); }
+[data-theme="navy"] :is(.border-red-200, .border-red-300, .hover\:border-red-200:hover, .hover\:border-red-400:hover) { border-color: rgba(253, 110, 110, 0.45); }
+[data-theme="navy"] .bg-red-600 { background-color: #FD6E6E; }
+[data-theme="navy"] .hover\:bg-red-700:hover { background-color: #E05252; }
+[data-theme="navy"] .stroke-red-600 { stroke: #FD6E6E; }
+[data-theme="navy"] :is(.text-emerald-600, .text-emerald-700, .text-emerald-800) { color: #6EE7B7; }
+[data-theme="navy"] :is(.bg-emerald-50, .bg-emerald-100, .hover\:bg-emerald-100:hover) { background-color: rgba(52, 211, 153, 0.14); }
+[data-theme="navy"] :is(.border-emerald-200, .border-emerald-300) { border-color: rgba(52, 211, 153, 0.45); }
+[data-theme="navy"] :is(.text-amber-600, .text-amber-700, .text-amber-800, .text-amber-900) { color: #FCD34D; }
+[data-theme="navy"] :is(.bg-amber-50, .bg-amber-100, .hover\:bg-amber-100:hover) { background-color: rgba(251, 191, 36, 0.14); }
+[data-theme="navy"] :is(.border-amber-200, .border-amber-300, .border-amber-400, .hover\:border-amber-300:hover, .hover\:border-amber-400:hover) { border-color: rgba(251, 191, 36, 0.45); }

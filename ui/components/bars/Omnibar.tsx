@@ -6,6 +6,7 @@ import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, 
 import type { Engine } from '../canvas/CanvasDashboard';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
 import { parseReminder } from '@/lib/remind';
+import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
 import { startRecording, transcribe } from '@/lib/voice';
 import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
@@ -289,7 +290,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   return (
     <div className="w-full mx-auto flex flex-col gap-1.5">
       <form ref={barRef} onSubmit={handleSubmit} className="relative z-30 w-full">
-        <div className="relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md rounded-[24px] p-2.5 flex flex-col gap-1.5">
+        <div className="relative w-full bg-card/85 text-ink border border-line shadow-[0_6px_18px_-12px_color-mix(in_srgb,var(--color-shadow)_40%,transparent)] focus-within:bg-card focus-within:border-azure-line transition-colors backdrop-blur-md rounded-[24px] p-2.5 flex flex-col gap-1.5">
           {/* Top input zone: 1 line by default (28px), grows up to 4 lines (100px), scrolls on 4+ lines */}
           <div className="flex gap-2.5 w-full items-center">
             {/* the assistant you're talking to: a face, not just a bar */}
@@ -303,6 +304,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
               ref={inputRef}
               rows={1}
               value={query}
+              onPaste={(e) => pasteImages(e, (ref) => setQuery((cur) => withPiece(cur, ref)), setError)}
               onChange={(e) => {
                 setQuery(e.target.value);
                 setPick(0);

@@ -38,7 +38,7 @@ export function Scene({ id, engine, state }: { id: string; engine: Session['engi
   const accent = SHIRT[engine];
   return (
     <svg viewBox="0 0 120 76" className={`w-[120px] h-[76px] shrink-0 overflow-visible ${state === 'error' ? 'animate-shake' : ''}`} aria-hidden>
-      <ellipse cx="60" cy="72" rx="50" ry="3.5" fill="#d6c6a8" opacity="0.6" />
+      <ellipse cx="60" cy="72" rx="50" ry="3.5" className="fill-line" opacity="0.6" />
 
       {/* robot behind the desk: bobs & leans in while working, leans back when done */}
       <g className={working ? 'animate-bob' : 'animate-lean'} style={{ transformBox: 'fill-box', transformOrigin: '50% 100%' }}>

@@ -62,7 +62,7 @@ export default function HomeNode({ data }: { data: HomeNodeData }) {
   const archivedCount = data.archivedProjects.length;
 
   return (
-    <div className="nodrag pointer-events-auto w-[290px] rounded-3xl bg-card border-2 border-apricot-line shadow-[0_8px_24px_-12px_rgba(58,50,39,0.35)] px-4 py-3.5 cursor-default">
+    <div className="nodrag pointer-events-auto w-[290px] rounded-3xl bg-card border-2 border-apricot-line shadow-[0_8px_24px_-12px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] px-4 py-3.5 cursor-default">
       {SIDES.map((p) => (
         <Handle key={p} type="source" position={p} id={p} className={handle} />
       ))}

@@ -22,7 +22,12 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
+      <head>
+        {/* Apply the saved theme before first paint (Settings → Theme), so there's no beige flash. */}
+        <script dangerouslySetInnerHTML={{ __html: "try{var t=localStorage.getItem('relie-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}" }} />
+      </head>
       <body className="min-h-full flex flex-col">{children}</body>
     </html>
   );

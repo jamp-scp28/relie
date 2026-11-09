@@ -134,6 +134,22 @@ pub fn field(md: &str, key: &str) -> Option<String> {
     md.lines().find_map(|l| l.split_once(tag.as_str()).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty())
 }
 
+/// A `key: value` line in a SKILL.md's YAML frontmatter (Claude Code's format).
+pub fn frontmatter(md: &str, key: &str) -> Option<String> {
+    let body = md.strip_prefix("---")?.split("
+---").next()?;
+    let tag = format!("{key}:");
+    let mut lines = body.lines().skip_while(|l| !l.starts_with(tag.as_str()));
+    let v = lines.next()?[tag.len()..].trim();
+    // `key: >` / `key: |`: the value is the indented lines that follow
+    let v = if v.starts_with(['>', '|']) {
+        lines.take_while(|l| l.starts_with([' ', '\t'])).map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        v.trim_matches('"').to_string()
+    };
+    Some(v).filter(|v| !v.is_empty())
+}
+
 /// "@Drive" / "drive" → "drive".
 pub fn mention(md: &str) -> Option<String> {
     field(md, "Mention").map(|m| m.trim_start_matches('@').to_ascii_lowercase())

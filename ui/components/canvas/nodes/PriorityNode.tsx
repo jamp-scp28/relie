@@ -1,15 +1,18 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose } from 'lucide-react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play } from 'lucide-react';
 import { dueLabel, sortTasks, today, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
 import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
+// A next step an agent proposed when it finished (its reply's <next-steps>), waiting for a go.
+type Proposal = { id: number; session: string; text: string; title: string; project: string | null };
+
 type Data = {
-  version: number; // bumped by the workspace on every "tasks" SSE event
+  version: number; // bumped by the workspace on every "tasks" / "proposals" SSE event
   sessions: Record<string, Session>;
   approvals?: (Approval & { archived?: boolean; project?: string })[];
   archivedProjects?: string[];
@@ -46,6 +49,8 @@ async function call(method: string, url: string, body?: object) {
 // 90%-height right-side scrollable window with instant tabs between Decisions and Priorities.
 export default function PriorityNode({ data }: { data: Data }) {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [busyProposal, setBusyProposal] = useState<number | null>(null);
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -73,16 +78,35 @@ export default function PriorityNode({ data }: { data: Data }) {
   }, [allApprovals, archivedSet]);
 
   const archivedApprovalsCount = allApprovals.length - activeApprovalsCount;
-  const prevApprovalsCount = useRef(0);
 
-  // Automatically surface the Decisions tab when a new agent question arrives,
-  // while keeping Priorities 1 click away at all times.
+  const visibleProposals = useMemo(
+    () => proposals.filter((p) => showArchived || !(p.project && archivedSet.has(p.project.toLowerCase()))),
+    [proposals, showArchived, archivedSet]
+  );
+  // One group per agent that proposed steps, in the order they arrived.
+  const proposalGroups = useMemo(() => {
+    const m = new Map<string, Proposal[]>();
+    for (const p of visibleProposals) m.set(p.session, [...(m.get(p.session) ?? []), p]);
+    return [...m.values()];
+  }, [visibleProposals]);
+  const decisionsCount = visibleApprovals.length + visibleProposals.length;
+  const activeDecisions = activeApprovalsCount + visibleProposals.length;
+  const prevDecisions = useRef(0);
+
+  // Surface the Decisions tab when a new question or proposed step arrives; Priorities stay one click away.
   useEffect(() => {
-    if (activeApprovalsCount > prevApprovalsCount.current) {
+    if (activeDecisions > prevDecisions.current) {
       setTab('decisions');
     }
-    prevApprovalsCount.current = activeApprovalsCount;
-  }, [activeApprovalsCount]);
+    prevDecisions.current = activeDecisions;
+  }, [activeDecisions]);
+
+  useEffect(() => {
+    fetch('/api/proposals')
+      .then((r) => r.json())
+      .then((d) => setProposals(d.proposals ?? []))
+      .catch(() => {});
+  }, [data.version]);
 
   useEffect(() => {
     fetch(`/api/tasks${showArchived ? '?all=true' : ''}`)
@@ -128,6 +152,22 @@ export default function PriorityNode({ data }: { data: Data }) {
     p.catch((e) => setError(e.message));
   };
 
+  // Go: a new agent takes the step over (with the proposing agent's reply and access); its desk opens.
+  const approveProposal = (p: Proposal) => {
+    setBusyProposal(p.id);
+    setError(null);
+    fetch(`/api/proposals/${p.id}/approve`, { method: 'POST' })
+      .then(async (r) => {
+        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        const res = await r.json();
+        const id = res?.session?.id;
+        if (id) data.openSession(id);
+      })
+      .catch((e) => setError(e.message))
+      .finally(() => setBusyProposal(null));
+  };
+  const dismissProposal = (p: Proposal) => run(call('DELETE', `/api/proposals/${p.id}`));
+
   const add = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
@@ -167,7 +207,7 @@ export default function PriorityNode({ data }: { data: Data }) {
   const totalPriorities = pending.length + projectNextSteps.length;
 
   return (
-    <aside className="h-[calc(100vh-92px)] w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_rgba(58,50,39,0.45)] overflow-hidden">
+    <aside className="h-[calc(100vh-92px)] w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_color-mix(in_srgb,var(--color-shadow)_45%,transparent)] overflow-hidden">
       {/* Segmented Tab Header: Instant switch between Decisions and Priorities + Minimize Button */}
       <div className="p-2.5 bg-paper/65 border-b border-line shrink-0 flex items-center gap-1.5">
         <div className="flex-1 grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-paper/90 border border-line/80">
@@ -178,14 +218,14 @@ export default function PriorityNode({ data }: { data: Data }) {
               isDecisions ? 'bg-card text-ink shadow-xs border border-line' : 'text-muted hover:text-ink'
             }`}
           >
-            <HelpCircle className={`w-3.5 h-3.5 shrink-0 ${visibleApprovals.length > 0 ? 'text-sun' : 'text-muted'}`} />
+            <HelpCircle className={`w-3.5 h-3.5 shrink-0 ${decisionsCount > 0 ? 'text-sun' : 'text-muted'}`} />
             <span>Decisions</span>
             <span
               className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
-                visibleApprovals.length > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
+                decisionsCount > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
               }`}
             >
-              {visibleApprovals.length}
+              {decisionsCount}
             </span>
           </button>
 
@@ -225,7 +265,14 @@ export default function PriorityNode({ data }: { data: Data }) {
           <>
             <div className="flex items-center justify-between px-1">
               <span className="text-[11px] font-mono text-muted">
-                {visibleApprovals.length === 0 ? 'All agents unblocked' : `${visibleApprovals.length} waiting on your input`}
+                {decisionsCount === 0
+                  ? 'All agents unblocked'
+                  : [
+                      visibleApprovals.length > 0 && `${visibleApprovals.length} waiting on your input`,
+                      visibleProposals.length > 0 && `${visibleProposals.length} proposed step${visibleProposals.length === 1 ? '' : 's'}`,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
               </span>
               <button
                 type="button"
@@ -236,11 +283,12 @@ export default function PriorityNode({ data }: { data: Data }) {
               </button>
             </div>
 
-            {visibleApprovals.length === 0 ? (
+            {decisionsCount === 0 ? (
               <div className="rounded-2xl bg-paper/55 border border-line p-5 text-center space-y-2">
                 <p className="text-xs font-semibold text-ink">No pending decisions</p>
                 <p className="text-[11px] text-muted leading-relaxed">
-                  Whenever an agent hits an A/B/C decision gate or needs tool approval, it appears here and on Telegram.
+                  Questions and tool approvals from working agents land here (and on Telegram), and so do the next steps an agent
+                  proposes when it finishes: approve one and a new agent picks it up with the context.
                 </p>
                 {archivedApprovalsCount > 0 && !showArchived && (
                   <div className="pt-2">
@@ -301,6 +349,55 @@ export default function PriorityNode({ data }: { data: Data }) {
                     </div>
                   );
                 })}
+
+                {/* Next steps agents proposed when they finished: go (a new agent takes it over) or dismiss */}
+                {proposalGroups.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="px-1 text-[10px] font-mono uppercase tracking-wider text-muted font-semibold">Proposed next steps</div>
+                    {proposalGroups.map((group) => {
+                      const first = group[0];
+                      return (
+                        <div key={first.session} className="rounded-2xl bg-paper/60 border border-azure-line p-2.5 space-y-1.5 shadow-2xs">
+                          <button
+                            type="button"
+                            onClick={() => data.openSession(first.session)}
+                            title="Open the agent that proposed these"
+                            className="w-full flex items-center gap-1.5 text-left text-[11px] font-bold text-azure hover:underline cursor-pointer min-w-0"
+                          >
+                            <Bot className="w-3.5 h-3.5 shrink-0" />
+                            <span className="shrink-0">{first.project || 'General'}</span>
+                            <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
+                          </button>
+                          <ul className="space-y-1">
+                            {group.map((p) => (
+                              <li key={p.id} className="flex items-start gap-2 rounded-xl bg-card border border-line px-2.5 py-2">
+                                <p className="flex-1 min-w-0 text-xs leading-snug text-ink">{p.text}</p>
+                                <button
+                                  type="button"
+                                  onClick={() => approveProposal(p)}
+                                  disabled={busyProposal !== null}
+                                  title="Go: a new agent takes this step over, with the context"
+                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer"
+                                >
+                                  <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => dismissProposal(p)}
+                                  title="Dismiss"
+                                  aria-label="Dismiss"
+                                  className="shrink-0 p-1 rounded-lg text-muted hover:text-red-700 hover:bg-red-100 cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </>

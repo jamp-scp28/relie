@@ -22,6 +22,57 @@ pub fn local_file(s: &AppState, link: Option<&str>, path: &str) -> Result<PathBu
     Ok(full)
 }
 
+/// A file an agent pointed at in a reply, for the viewer: workspace-relative ("output/report.md") or absolute.
+/// Only inside the workspace (never Relie's secrets/ or browser/) or a linked folder, judged on the resolved path so
+/// a junction or symlink can't lead out.
+pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
+    let raw = raw.trim();
+    let p = Path::new(raw);
+    let full = if p.is_absolute() { p.to_path_buf() } else { s.ws.join(p) };
+    let real = std::fs::canonicalize(&full).map_err(|_| Error::NotFound(format!("Not found: {raw}")))?;
+    let links: Vec<PathBuf> = db::list_links(&s.db.lock().unwrap())
+        .map_err(e500)?
+        .iter()
+        .filter_map(|l| l["path"].as_str().map(PathBuf::from))
+        .collect();
+    if !real.is_file() || !allowed(&real, &s.ws, &links) {
+        return Err(bad("Only files in the workspace or a linked folder can be previewed"));
+    }
+    Ok(real)
+}
+
+/// `real` (a resolved path) is in the workspace but not Relie's private folders, or in a linked folder.
+fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
+    let under = |root: &Path| std::fs::canonicalize(root).ok().and_then(|r| real.strip_prefix(r).ok().map(Path::to_path_buf));
+    if let Some(rel) = under(ws) {
+        return !private_to_relie(&rel.to_string_lossy());
+    }
+    links.iter().any(|l| under(l).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_stay_in_the_workspace_and_links() {
+        let root = std::env::temp_dir().join(format!("relie-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["ws/output", "ws/secrets", "repo", "other"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["ws/output/a.md", "ws/secrets/api.json", "repo/b.json", "other/c.txt"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let (ws, links) = (root.join("ws"), vec![root.join("repo")]);
+        let ok = |f: &str| allowed(&std::fs::canonicalize(root.join(f)).unwrap(), &ws, &links);
+        assert!(ok("ws/output/a.md") && ok("repo/b.json"));
+        assert!(!ok("ws/secrets/api.json"), "Relie's secrets stay private");
+        assert!(!ok("other/c.txt"), "nothing outside the workspace and links");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// library/<rel>, checked.
 pub fn library_path(s: &AppState, rel: &str) -> Result<PathBuf> {
     inside_link(&s.ws.join("library"), rel).map_err(Error::Bad)

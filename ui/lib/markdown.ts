@@ -5,10 +5,31 @@ import { Marked, type Tokens } from 'marked';
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const safe = (href: string) => /^(https?:|mailto:|file:|#|\/(?!\/)|[a-zA-Z]:[/\\]|[.\w_-]+[/\\])/i.test(href.trim());
 
+// A file path written as code in a reply (`output/report.md`, `C:\repo\data.json`): it gets a link to preview it.
+// At least one folder in it, so a bare `README.md` (which folder?) stays plain code.
+const FILE_PATH = /^(?:[a-zA-Z]:)?[\w .@()~-]*(?:[/\\][\w .@()~-]+)+\.(?:md|markdown|txt|csv|tsv|json|log|ya?ml|toml|xml|html?|typ|pdf|png|jpe?g|gif|webp|svg|docx|odt|pptx)$/i;
+
+/** The local file a reply's link points at (`file:///C:/x.md#L3`, `./output/a.md`), or null for web/mail links. */
+export function localFile(href: string): string | null {
+  const h = href.trim();
+  if (!h || /^(https?:|mailto:|#)/i.test(h)) return null;
+  let p = h.replace(/^file:\/\/\/?/i, '').replace(/[?#].*$/, '');
+  try {
+    p = decodeURIComponent(p);
+  } catch {}
+  // file:///C:/x → C:/x; a leading ./ means the workspace
+  return p.replace(/^\/(?=[a-zA-Z]:)/, '').replace(/^\.\//, '') || null;
+}
+
 const md = new Marked({ gfm: true, breaks: true, async: false });
 md.use({
   renderer: {
     html: ({ text }: Tokens.HTML | Tokens.Tag) => esc(text),
+    // marked escapes code in its own renderer, so this one must too (esc)
+    codespan: ({ text }: Tokens.Codespan) =>
+      FILE_PATH.test(text)
+        ? `<a href="${esc(text)}" title="Preview" class="cursor-pointer hover:underline text-azure"><code>${esc(text)}</code></a>`
+        : `<code>${esc(text)}</code>`,
     link(this: { parser: { parseInline: (t: Tokens.Generic[]) => string } }, { href, title, tokens }: Tokens.Link) {
       const text = this.parser.parseInline(tokens);
       if (!safe(href)) return text;

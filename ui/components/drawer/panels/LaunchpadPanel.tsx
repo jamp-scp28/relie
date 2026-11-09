@@ -59,7 +59,7 @@ export default function LaunchpadPanel({ version, onPrompt }: { version: unknown
               <button
                 onClick={() => start(sc)}
                 title={sc.value}
-                className={`w-full text-left p-3 rounded-xl border bg-card hover:shadow-[0_6px_16px_-10px_rgba(58,50,39,0.5)] transition ${
+                className={`w-full text-left p-3 rounded-xl border bg-card hover:shadow-[0_6px_16px_-10px_color-mix(in_srgb,var(--color-shadow)_50%,transparent)] transition ${
                   sc.kind === 'url' ? 'border-azure-line hover:border-azure' : 'border-apricot-line hover:border-sun'
                 }`}
               >

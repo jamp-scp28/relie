@@ -73,7 +73,7 @@ export default function ProjectNode({ id, data }: { id: string; data: ProjectNod
 
       <div
         onClick={() => last && onSelect(last.id)}
-        className={`w-[220px] rounded-2xl bg-card border transition shadow-[0_6px_18px_-10px_rgba(58,50,39,0.4)] ${
+        className={`w-[220px] rounded-2xl bg-card border transition shadow-[0_6px_18px_-10px_color-mix(in_srgb,var(--color-shadow)_40%,transparent)] ${
           last ? 'cursor-pointer' : 'cursor-default'
         } ${archived ? 'opacity-70 border-dashed' : ''} ${
           active
@@ -141,7 +141,7 @@ export default function ProjectNode({ id, data }: { id: string; data: ProjectNod
       {/* hover: every session, category & archive controls, and expandable items */}
       <div className="nowheel nopan absolute left-1/2 -translate-x-1/2 top-full pt-2 w-[300px] z-50 grid grid-rows-[0fr] group-hover:grid-rows-[1fr] transition-[grid-template-rows] duration-300 ease-out pointer-events-none group-hover:pointer-events-auto">
         <div className="min-h-0 overflow-hidden opacity-0 group-hover:opacity-100 transition-opacity duration-300">
-          <div className="rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_16px_36px_-16px_rgba(58,50,39,0.55)] p-2">
+          <div className="rounded-2xl bg-card/95 backdrop-blur border border-line shadow-[0_16px_36px_-16px_color-mix(in_srgb,var(--color-shadow)_55%,transparent)] p-2">
             {/* Project metadata bar: Category picker + Archive/Unarchive */}
             {!isGeneral && (onSetCategory || onToggleArchive) && (
               <div className="flex items-center justify-between gap-1.5 pb-1.5 mb-1.5 border-b border-line/60 px-1">

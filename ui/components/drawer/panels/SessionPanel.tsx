@@ -22,10 +22,11 @@ import {
   FileText,
   Slash,
 } from 'lucide-react';
-import { renderMarkdown } from '@/lib/markdown';
+import { renderMarkdown, localFile } from '@/lib/markdown';
+import FileViewer, { canView } from '../../viewer/FileViewer';
 import { suggest, applySuggestion, type Sources } from '@/lib/suggest';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
-import { useApi } from '../shared';
+import { useApi, pasteImages, withPiece } from '../shared';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
@@ -65,6 +66,9 @@ export default function SessionPanel({
   const [collapsedOrder, setCollapsedOrder] = useState(false);
   const [queue, setQueue] = useState<string[]>([]);
   const [isRedirecting, setIsRedirecting] = useState(false);
+  // The order just sent, shown right away until the server records it as a turn (that can take a few seconds).
+  // `after`: how many turns existed when it was sent; a new user turn past that replaces it.
+  const [pending, setPending] = useState<{ text: string; after: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>({});
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -129,8 +133,22 @@ export default function SessionPanel({
     if (running && options?.redirect) {
       setIsRedirecting(true);
     }
-    act(() => actions.send(id, text, options));
+    // Queued orders show in the queue list instead.
+    if (!options?.queue) {
+      setPending({ text, after: turns.length });
+      requestAnimationFrame(() => scrollToBottom(true)); // once the bubble is on screen
+    }
+    act(() => actions.send(id, text, options)).then((ok) => {
+      if (!ok) {
+        // Not sent: take the bubble back and give the text back, so nothing is lost.
+        setPending(null);
+        setOrder((cur) => cur || text);
+      }
+    });
   };
+
+  // The recorded turn arrived: drop the placeholder.
+  if (pending && turns.slice(pending.after).some((t) => t.role === 'user')) setPending(null);
 
   // Mentions (@ / p: / /) autocomplete
   const [sources, setSources] = useState<Omit<Sources, 'projects'>>({
@@ -198,12 +216,26 @@ export default function SessionPanel({
     orderRef.current?.focus();
   };
 
+  // A file an agent's reply links to, open in Relie's viewer.
+  const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
+
   const handleTurnClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const a = (e.target as HTMLElement).closest('a');
     if (!a) return;
     const href = a.getAttribute('href');
     if (!href) return;
     e.preventDefault();
+    // Files in the workspace or a linked folder preview here; anything else (web links, other folders) opens as before.
+    const file = localFile(href);
+    const name = file?.split(/[\\/]/).pop() ?? '';
+    if (file && canView(name)) {
+      const url = `/api/file?path=${encodeURIComponent(file)}`;
+      const ok = await fetch(url, { method: 'HEAD' }).then((r) => r.ok).catch(() => false);
+      if (ok) {
+        setViewing({ url, name });
+        return;
+      }
+    }
     try {
       await fetch('/api/open', {
         method: 'POST',
@@ -344,12 +376,15 @@ export default function SessionPanel({
     }
   }, [logs.length]);
 
+  /** Runs an action; resolves true when it went through, false after showing its error. */
   const act = async (fn: () => Promise<unknown>) => {
     setError(null);
     try {
       await fn();
+      return true;
     } catch (e: unknown) {
       setError((e as Error).message);
+      return false;
     }
   };
 
@@ -883,7 +918,16 @@ export default function SessionPanel({
             </div>
           );
         })}
-        {running && (
+        {pending && (
+          <div className="ml-10 p-3 rounded-xl border border-dashed border-azure-line bg-azure-soft/60 text-xs text-ink whitespace-pre-wrap opacity-80 animate-pop" aria-live="polite">
+            <div>{pending.text.length > 1400 ? `${pending.text.slice(0, 700)}…` : pending.text}</div>
+            <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10px] font-mono text-faint">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              {pending.text.length > 1400 ? `Sending ${pending.text.length.toLocaleString()} chars…` : 'Sending…'}
+            </div>
+          </div>
+        )}
+        {running && !pending && (
           <div
             ref={logsBoxRef}
             className="mr-6 px-3 py-2 rounded-xl border border-line text-[10px] leading-4 font-mono text-faint max-h-32 overflow-y-auto"
@@ -917,6 +961,7 @@ export default function SessionPanel({
         )}
       </div>
 
+      {viewing && <FileViewer url={viewing.url} name={viewing.name} onClose={() => setViewing(null)} />}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -998,6 +1043,7 @@ export default function SessionPanel({
               ref={orderRef}
               rows={1}
               value={order}
+              onPaste={(e) => pasteImages(e, (ref) => setOrder((cur) => withPiece(cur, ref)), setError)}
               onChange={(e) => {
                 const v = e.target.value;
                 setOrder(v);

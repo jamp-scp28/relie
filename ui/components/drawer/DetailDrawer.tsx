@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Brain, X } from 'lucide-react';
 import type { Session, SessionActions } from '../canvas/CanvasDashboard';
 import { HUBS } from '../canvas/nodes/CoreNode';
@@ -41,14 +41,29 @@ export default function DetailDrawer({
   onSelectHub,
   onClose,
 }: DetailDrawerProps) {
-  if (!selectedNode && !sessionId) return null;
+  const ref = useRef<HTMLDivElement>(null);
+  const open = !!(selectedNode || sessionId);
+  // A click outside closes it. Things floating over it (dialogs, the file viewer) or that switch it (the brain menu)
+  // don't count. Capture phase, so a component that stops the event (canvas, a menu) can't keep it open.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t || ref.current?.contains(t) || t.closest?.('[role="dialog"],[data-keeps-drawer]')) return;
+      onClose();
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [open, onClose]);
+
+  if (!open) return null;
   const id = selectedNode?.id;
   const data = selectedNode?.data ?? {};
   // Asking about a file hires an agent and jumps to it, so you watch it work.
   const ask = (prompt: string) => actions.create(prompt).then(onOpenSession);
 
   return (
-    <div className="fixed inset-y-0 right-0 w-full sm:w-[500px] bg-[#efe4d0] border-l border-line shadow-[0_10px_30px_-15px_rgba(58,50,39,0.35)] backdrop-blur-2xl z-50 flex flex-col animate-slideLeft">
+    <div ref={ref} className="fixed inset-y-0 right-0 w-full sm:w-[500px] bg-sheet border-l border-line shadow-[0_10px_30px_-15px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] backdrop-blur-2xl z-50 flex flex-col animate-slideLeft">
       <div className="px-5 pt-4 pb-3 border-b border-line space-y-2.5 bg-card/45">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">

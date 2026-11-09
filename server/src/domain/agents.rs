@@ -65,12 +65,40 @@ Library (organized documents): \"{}\".
          Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill):          README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a          project, read its README.md first and follow its index. If you file, move or trash a document in a project as          part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex          a project unless the user asks (the Library's Index button does that).
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
          Tools & Access: all installed pack tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
+         Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…);          open it with Read to see it before acting on it.
+         Next steps: when you finish and there are clear follow-ups you could do yourself (send the email you drafted,          start the next phase of the plan, fix what the tests found), end your reply with a block, one step per line written          as an instruction to an agent (at most 4):
+<next-steps>
+- Send the drafted email in output/email.md to the shelter
+</next-steps>
+         Relie shows each step to the user under Decisions; an approved one starts a new agent that gets the step, your          reply and the project's handoff. Leave the block out when nothing is worth proposing. It's for work an agent          can do, not questions: ask those (AskUserQuestion) instead.
          Decisions: when you hit ambiguity or a decision gate and call AskUserQuestion, provide 2-3 concise, concrete options (A, B, C) so the user can pick with a single tap in Relie's Decisions panel or Telegram.
 
          User instruction:
 {user}",
         ws.display(), d("downloads"), d("output"), d("library"),
     )
+}
+
+/// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
+/// (reply without the block, the steps). The last block counts; at most 5 steps of 300 chars.
+pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
+    let (Some(start), Some(end)) = (reply.rfind("<next-steps>"), reply.rfind("</next-steps>")) else {
+        return (reply.to_string(), Vec::new());
+    };
+    if end < start {
+        return (reply.to_string(), Vec::new());
+    }
+    let steps = reply[start + "<next-steps>".len()..end]
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
+        .map(|l| l.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')']).trim())
+        .map(|l| l.trim_start_matches("[ ]").trim())
+        .filter(|l| !l.is_empty())
+        .take(5)
+        .map(|l| l.chars().take(300).collect())
+        .collect();
+    let clean = format!("{}{}", &reply[..start], &reply[end + "</next-steps>".len()..]);
+    (clean.trim().to_string(), steps)
 }
 
 /// The @name for an MCP server: "claude_ai_Google_Calendar" → "google-calendar", "jira" → "jira".
@@ -437,6 +465,16 @@ pub fn add_handoff_step(md: &str, step_text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_steps_leave_the_reply() {
+        let reply = "Drafted the email in `output/email.md`.\n\n<next-steps>\n- Send the email to the shelter\n2. [ ] Build the reports page\n\n</next-steps>";
+        let (clean, steps) = split_next_steps(reply);
+        assert_eq!(clean, "Drafted the email in `output/email.md`.");
+        assert_eq!(steps, ["Send the email to the shelter", "Build the reports page"]);
+        assert_eq!(split_next_steps("No block here.").1.len(), 0);
+        assert_eq!(split_next_steps("</next-steps> odd <next-steps>").0, "</next-steps> odd <next-steps>", "malformed stays as is");
+    }
 
     #[test]
     fn parses_claude_stream_events() {

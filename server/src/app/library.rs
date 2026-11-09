@@ -175,6 +175,20 @@ pub fn upload(s: &AppState, dir: &str, name: &str, bytes: &[u8]) -> Result<Value
     Ok(json!({ "path": path.strip_prefix(&lib).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
 }
 
+/// An image pasted into a prompt: saved to downloads/attachments/ (not the library, whose top-level folders are
+/// projects), answered with its workspace path for the agent to open.
+pub fn attach(s: &AppState, name: &str, bytes: &[u8]) -> Result<Value> {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return Err(Error::Bad("Only images (png, jpg, gif, webp) can be attached".into()));
+    }
+    let dir = s.ws.join("downloads").join("attachments");
+    std::fs::create_dir_all(&dir).map_err(e500)?;
+    let path = safe_name(&dir, name);
+    std::fs::write(&path, bytes).map_err(e500)?;
+    Ok(json!({ "path": path.strip_prefix(&s.ws).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
+}
+
 pub fn new_folder(s: &AppState, rel: &str) -> Result<Value> {
     if rel.trim().trim_matches('/').is_empty() {
         return Err(Error::Bad("Give the folder a name".into()));

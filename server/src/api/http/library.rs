@@ -70,6 +70,11 @@ pub async fn upload(State(s): State<AppState>, Query(q): Query<UploadQ>, body: B
     library::upload(&s, &q.dir, &q.name, &body).map(Json)
 }
 
+/// POST /attachments?name=…: an image pasted into a prompt (raw body) → {path} in the workspace.
+pub async fn attach(State(s): State<AppState>, Query(q): Query<UploadQ>, body: Bytes) -> Answer {
+    library::attach(&s, &q.name, &body).map(Json)
+}
+
 /// POST /library/folder {path}
 pub async fn new_folder(State(s): State<AppState>, Json(r): Json<PathReq>) -> Answer {
     library::new_folder(&s, &r.path).map(Json)
@@ -92,6 +97,16 @@ pub struct NewLink {
 
 pub async fn add_link(State(s): State<AppState>, Json(r): Json<NewLink>) -> Answer {
     links::add(&s, &r.name, &r.path).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct ParentReq {
+    path: String,
+}
+
+/// POST /links/each {path}: every subfolder of path becomes its own link.
+pub async fn add_each_link(State(s): State<AppState>, Json(r): Json<ParentReq>) -> Answer {
+    links::add_each(&s, &r.path).map(Json)
 }
 
 pub async fn delete_link(State(s): State<AppState>, Path(name): Path<String>) -> StatusCode {
@@ -173,6 +188,17 @@ async fn serve(file: PathBuf, as_html: bool) -> Result<Response, Error> {
 /// GET /library/file?path=courses/big-data/guide.pdf[&as=html]
 pub async fn library_file(State(s): State<AppState>, Query(q): Query<FileQ>) -> Result<Response, Error> {
     serve(files::library_path(&s, &q.path)?, q.as_.as_deref() == Some("html")).await
+}
+
+/// GET /file?path=output/report.md (or an absolute path)[&as=html]: a file an agent's reply points at, in the
+/// workspace or a linked folder. Only kinds the viewer shows: nothing else in the workspace (like relie.db) leaves this way.
+pub async fn any_file(State(s): State<AppState>, Query(q): Query<FileQ>) -> Result<Response, Error> {
+    let file = files::viewable_path(&s, &q.path)?;
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if media_type(&ext).is_none() && !PANDOC_HTML.contains(&ext.as_str()) {
+        return Err(Error::Bad("No preview for this kind of file".into()));
+    }
+    serve(file, q.as_.as_deref() == Some("html")).await
 }
 
 /// GET /links/{name}/file?path=2026-2/big-data/3/task.md[&as=html]

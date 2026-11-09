@@ -109,6 +109,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
 
       <section className="space-y-2">
         <h3 className={h}>Preferences</h3>
+        <ThemeSelect />
         {groups.map((g) => (
           <div key={g}>
             <p className="text-[11px] font-semibold text-ink mb-1">{g}</p>
@@ -221,5 +222,27 @@ export default function SettingsPanel({ version }: { version: unknown }) {
         <Connections version={version} />
       </section>
     </div>
+  );
+}
+
+/** Color theme: applies instantly, remembered on this device (app/layout.tsx re-applies it before first paint). */
+function ThemeSelect() {
+  const [theme, setTheme] = useState(() => (typeof document === 'undefined' ? '' : document.documentElement.dataset.theme ?? ''));
+  const pick = (t: string) => {
+    setTheme(t);
+    if (t) document.documentElement.dataset.theme = t;
+    else delete document.documentElement.dataset.theme;
+    try {
+      localStorage.setItem('relie-theme', t);
+    } catch {}
+  };
+  return (
+    <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+      Theme
+      <select value={theme} onChange={(e) => pick(e.target.value)} className="bg-paper border border-line rounded px-1 text-xs text-ink">
+        <option value="">Beige (default)</option>
+        <option value="navy">Midnight Navy</option>
+      </select>
+    </label>
   );
 }

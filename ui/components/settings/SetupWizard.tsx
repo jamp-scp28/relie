@@ -21,8 +21,8 @@ export default function SetupWizard({ workspace, onDone }: { workspace: string; 
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/30 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-line bg-[#efe4d0] p-5 space-y-4 shadow-[0_20px_60px_-20px_rgba(58,50,39,0.6)]">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/30 backdrop-blur-sm p-4">
+      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-line bg-sheet p-5 space-y-4 shadow-[0_20px_60px_-20px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)]">
         <div className="flex items-center gap-3">
           <div className="p-2.5 bg-gradient-to-tr from-sun to-amber-300 text-ink rounded-xl">
             <Brain className="w-5 h-5" />

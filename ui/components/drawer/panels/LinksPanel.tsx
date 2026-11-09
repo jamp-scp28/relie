@@ -12,6 +12,9 @@ type Link = { name: string; path: string; createdAt: string };
 export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk: (prompt: string) => Promise<unknown> }) {
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
+  // "each": link every subfolder of `path` as its own @link (a folder full of repos), named after each folder.
+  const [each, setEach] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -73,6 +76,19 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          setNotice(null);
+          if (each) {
+            if (!path.trim()) return;
+            setError(null);
+            postJson('/api/links/each', { path })
+              .then(({ added, skipped }: { added: Link[]; skipped: { path: string; reason: string }[] }) => {
+                const linked = added.length ? `Linked ${added.length}: ${added.map((l) => '@' + l.name).join(', ')}.` : 'Nothing new to link.';
+                setNotice(skipped.length ? `${linked} Skipped ${skipped.length} (${skipped.map((x) => x.reason).join('; ')}).` : linked);
+                setPath('');
+              })
+              .catch((err) => setError(err.message));
+            return;
+          }
           if (!name.trim() || !path.trim()) return;
           call(fetch('/api/links', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, path }) }));
           setName('');
@@ -81,15 +97,32 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
         className="space-y-2"
       >
         <div className="flex gap-2">
-          <span className="flex items-center text-xs font-mono text-azure">@</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="name, e.g. my-app" className={`${input} max-w-[40%] font-mono`} />
-          <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\Users\you\source\repos\my-app" className={`${input} font-mono`} />
+          {!each && (
+            <>
+              <span className="flex items-center text-xs font-mono text-azure">@</span>
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="name, e.g. my-app" className={`${input} max-w-[40%] font-mono`} />
+            </>
+          )}
+          <input
+            value={path}
+            onChange={(e) => setPath(e.target.value)}
+            placeholder={each ? 'C:\\Users\\you\\source\\repos' : 'C:\\Users\\you\\source\\repos\\my-app'}
+            className={`${input} font-mono`}
+          />
         </div>
-        <button disabled={!name.trim() || !path.trim()} className="w-full py-2 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white text-xs font-semibold">
-          Link folder
+        <label className="flex items-center gap-2 text-[11px] text-muted cursor-pointer select-none">
+          <input type="checkbox" checked={each} onChange={(e) => setEach(e.target.checked)} className="accent-azure" />
+          Link each subfolder separately (named after the folder; ones already linked are skipped)
+        </label>
+        <button
+          disabled={!path.trim() || (!each && !name.trim())}
+          className="w-full py-2 rounded-xl bg-azure hover:bg-azure/85 disabled:opacity-40 text-white text-xs font-semibold"
+        >
+          {each ? 'Link each subfolder' : 'Link folder'}
         </button>
       </form>
       {error && <p className="text-[11px] text-red-700">{error}</p>}
+      {notice && <p className="text-[11px] text-emerald-700">{notice}</p>}
 
       {links.length > 0 && (
         <div className="flex items-center gap-2">

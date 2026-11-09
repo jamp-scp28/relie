@@ -66,7 +66,7 @@ export default function NotesButton({ drawerOpen = false }: { drawerOpen?: boole
   return (
     <div className={`absolute bottom-[178px] z-40 flex flex-col items-end gap-2 ${drawerOpen ? 'hidden sm:flex sm:right-[516px]' : 'right-4'}`}>
       {open && (
-        <div className="animate-pop w-[340px] max-w-[calc(100vw-2rem)] max-h-[max(240px,calc(100vh-430px))] flex flex-col rounded-2xl border border-line bg-card shadow-[0_12px_32px_-14px_rgba(58,50,39,0.55)] overflow-hidden">
+        <div className="animate-pop w-[340px] max-w-[calc(100vw-2rem)] max-h-[max(240px,calc(100vh-430px))] flex flex-col rounded-2xl border border-line bg-card shadow-[0_12px_32px_-14px_color-mix(in_srgb,var(--color-shadow)_55%,transparent)] overflow-hidden">
           <div className="flex items-center justify-between px-3 py-2 border-b border-line">
             <span className="flex items-center gap-1.5 text-sm font-bold text-ink">
               <StickyNote className="w-4 h-4 text-apricot" /> Notes
@@ -169,7 +169,7 @@ export default function NotesButton({ drawerOpen = false }: { drawerOpen?: boole
         onClick={() => setOpen((o) => !o)}
         title="Notes"
         aria-label="Notes"
-        className={`cursor-pointer w-11 h-11 rounded-full border flex items-center justify-center shadow-[0_8px_20px_-10px_rgba(58,50,39,0.6)] transition ${
+        className={`cursor-pointer w-11 h-11 rounded-full border flex items-center justify-center shadow-[0_8px_20px_-10px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)] transition ${
           open ? 'bg-apricot text-white border-apricot' : 'bg-card text-apricot border-line hover:border-apricot-line'
         }`}
       >

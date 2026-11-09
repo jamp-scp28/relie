@@ -657,7 +657,7 @@ export default function PacksPanel({
       {/* INSTALL MODAL WITH TRUST & PERMISSION DIALOG */}
       {showInstall && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-ink/30 backdrop-blur-sm p-4 animate-fadeIn">
-          <div className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-2xl border border-line bg-[#efe4d0] p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-2xl border border-line bg-sheet p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Package className="w-5 h-5 text-azure" />
@@ -841,7 +841,7 @@ export default function PacksPanel({
       {/* PACK CONFIGURATION MODAL */}
       {configuringPack && configuringPack.config && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-ink/30 backdrop-blur-sm p-4 animate-fadeIn">
-          <div className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl border border-line bg-[#efe4d0] p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl border border-line bg-sheet p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Key className="w-5 h-5 text-azure" />

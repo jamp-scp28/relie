@@ -109,7 +109,7 @@ export default function ClockBar({ clock }: { clock: Clock | null }) {
   const tone = clock.prompted ? 'border-apricot-line bg-apricot-soft' : 'border-line bg-card/80';
   return (
     <div className="flex flex-col items-center gap-0.5">
-      <div className={`flex items-center gap-2 rounded-full border px-3 py-1 shadow-[0_6px_18px_-12px_rgba(58,50,39,0.4)] backdrop-blur-md ${tone}`}>
+      <div className={`flex items-center gap-2 rounded-full border px-3 py-1 shadow-[0_6px_18px_-12px_color-mix(in_srgb,var(--color-shadow)_40%,transparent)] backdrop-blur-md ${tone}`}>
         {body}
       </div>
       {(error || today) && <p className={`text-[10px] ${error ? 'text-red-700' : 'text-muted'}`}>{error ?? today}</p>}

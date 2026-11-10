@@ -344,8 +344,8 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
 }
 
 /// Approves a proposed next step: a new session on the same project takes it over, with what it needs to continue:
-/// the step, the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
-pub async fn approve_proposal(s: &AppState, pid: i64) -> Result<Value> {
+/// the step, optional user custom instructions, the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
+pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>) -> Result<Value> {
     let (from, step) =
         db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
     emit(s, json!({ "type": "proposals" }));
@@ -358,10 +358,16 @@ pub async fn approve_proposal(s: &AppState, pid: i64) -> Result<Value> {
         let last: String = turns.iter().rev().find(|t| t["role"] == "agent").and_then(|t| t["text"].as_str()).unwrap_or("").chars().take(3000).collect();
         (meta, title, last)
     };
-    let prompt = format!(
-        "{step}\n\n[This is a next step the user approved. The agent of the session \"{title}\" proposed it when it \
-         finished; its last reply, for context:]\n{last}"
-    );
+    let prompt = if let Some(d) = details.map(str::trim).filter(|d| !d.is_empty()) {
+        format!(
+            "{step}\n\n[User's additional instructions / details:]\n{d}\n\n[This is a next step the user approved with custom instructions. The agent of the session \"{title}\" proposed it when it finished; its last reply, for context:]\n{last}"
+        )
+    } else {
+        format!(
+            "{step}\n\n[This is a next step the user approved. The agent of the session \"{title}\" proposed it when it \
+             finished; its last reply, for context:]\n{last}"
+        )
+    };
     create_with(s, prompt, Some(meta.engine), meta.project, &meta.dirs, &meta.mcp).await
 }
 

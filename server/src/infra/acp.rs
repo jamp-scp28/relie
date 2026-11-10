@@ -40,6 +40,7 @@ pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState) -> R
         .args(args)
         .creation_flags(crate::infra::os::NO_WINDOW)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("CLAUDE_CODE_EXECUTABLE", crate::infra::cli::claude_bin())
         .env("RELIE_LINKS", links_env)
         .env("RELIE_PORT", s.port.to_string())
         .env("RELIE_TOKEN", &*s.token)

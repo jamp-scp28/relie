@@ -3,6 +3,7 @@ use super::{done, Answer};
 use crate::app::{plugins, sessions, AppState};
 use crate::domain::agents::service_alias;
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
     Json,
@@ -157,6 +158,14 @@ mod tests {
         let r: UpdatePermissionsReq = serde_json::from_value(json!({ "permissionMode": "acceptEdits" })).unwrap();
         assert_eq!(r.permission_mode, Some(Some("acceptEdits".into())));
     }
+
+    #[test]
+    fn approve_proposal_req_parses_details() {
+        let r: ApproveProposalReq = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(r.details, None);
+        let r: ApproveProposalReq = serde_json::from_value(json!({ "details": "custom notes" })).unwrap();
+        assert_eq!(r.details.as_deref(), Some("custom notes"));
+    }
 }
 
 /// GET /proposals: next steps agents proposed (the Decisions tab).
@@ -164,9 +173,19 @@ pub async fn proposals(State(s): State<AppState>) -> Answer {
     sessions::proposals(&s).map(Json)
 }
 
-/// POST /proposals/{id}/approve: a new session takes the step over.
-pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
-    sessions::approve_proposal(&s, id).await.map(Json)
+#[derive(Deserialize, Default)]
+pub struct ApproveProposalReq {
+    pub details: Option<String>,
+}
+
+/// POST /proposals/{id}/approve: a new session takes the step over (optionally with custom user instructions).
+pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
+    let details = if !body.is_empty() {
+        serde_json::from_slice::<ApproveProposalReq>(&body).ok().and_then(|r| r.details)
+    } else {
+        None
+    };
+    sessions::approve_proposal(&s, id, details.as_deref()).await.map(Json)
 }
 
 /// DELETE /proposals/{id}

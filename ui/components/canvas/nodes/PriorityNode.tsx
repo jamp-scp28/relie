@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play } from 'lucide-react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus } from 'lucide-react';
 import { dueLabel, sortTasks, today, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
@@ -51,6 +51,8 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [busyProposal, setBusyProposal] = useState<number | null>(null);
+  const [editingProposalId, setEditingProposalId] = useState<number | null>(null);
+  const [proposalDetails, setProposalDetails] = useState<Record<number, string>>({});
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -152,11 +154,16 @@ export default function PriorityNode({ data }: { data: Data }) {
     p.catch((e) => setError(e.message));
   };
 
-  // Go: a new agent takes the step over (with the proposing agent's reply and access); its desk opens.
-  const approveProposal = (p: Proposal) => {
+  // Go: a new agent takes the step over (with custom instructions, the proposing agent's reply and access); its desk opens.
+  const approveProposal = (p: Proposal, customDetails?: string) => {
     setBusyProposal(p.id);
     setError(null);
-    fetch(`/api/proposals/${p.id}/approve`, { method: 'POST' })
+    const details = (customDetails ?? proposalDetails[p.id])?.trim();
+    fetch(`/api/proposals/${p.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ details: details || undefined }),
+    })
       .then(async (r) => {
         if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
         const res = await r.json();
@@ -386,30 +393,120 @@ export default function PriorityNode({ data }: { data: Data }) {
                             <span className="shrink-0">{first.project || 'General'}</span>
                             <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
                           </button>
-                          <ul className="space-y-1">
-                            {group.map((p) => (
-                              <li key={p.id} className="flex items-start gap-2 rounded-xl bg-card border border-line px-2.5 py-2">
-                                <p className="flex-1 min-w-0 text-xs leading-snug text-ink">{p.text}</p>
-                                <button
-                                  type="button"
-                                  onClick={() => approveProposal(p)}
-                                  disabled={busyProposal !== null}
-                                  title="Go: a new agent takes this step over, with the context"
-                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer"
-                                >
-                                  <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => dismissProposal(p)}
-                                  title="Dismiss"
-                                  aria-label="Dismiss"
-                                  className="shrink-0 p-1 rounded-lg text-muted hover:text-red-700 hover:bg-red-100 cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </li>
-                            ))}
+                          <ul className="space-y-1.5">
+                            {group.map((p) => {
+                              const isEditing = editingProposalId === p.id;
+                              const customText = proposalDetails[p.id] ?? '';
+                              const hasCustom = customText.trim().length > 0;
+                              return (
+                                <li key={p.id} className="rounded-xl bg-card border border-line px-2.5 py-2 space-y-1.5 shadow-2xs">
+                                  <div className="flex items-start gap-2">
+                                    <div className="flex-1 min-w-0">
+                                      <p className="text-xs leading-snug text-ink">{p.text}</p>
+                                      {hasCustom && !isEditing && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingProposalId(p.id)}
+                                          title="Click to edit instructions"
+                                          className="mt-1 inline-flex items-center gap-1 text-[10px] font-mono text-azure bg-azure-soft border border-azure-line px-1.5 py-0.5 rounded cursor-pointer hover:underline text-left max-w-full truncate"
+                                        >
+                                          <MessageSquarePlus className="w-3 h-3 shrink-0" />
+                                          <span className="truncate">Instructions: {customText.trim()}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingProposalId(isEditing ? null : p.id)}
+                                        title={isEditing ? 'Hide instructions' : 'Add custom instructions for agent'}
+                                        aria-label="Add instructions"
+                                        className={`p-1 rounded-lg text-muted hover:text-azure hover:bg-azure-soft transition cursor-pointer ${
+                                          isEditing || hasCustom ? 'text-azure bg-azure-soft' : ''
+                                        }`}
+                                      >
+                                        <MessageSquarePlus className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => approveProposal(p, customText)}
+                                        disabled={busyProposal !== null}
+                                        title={hasCustom ? 'Go with custom instructions' : 'Go: a new agent takes this step over, with the context'}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => dismissProposal(p)}
+                                        title="Dismiss"
+                                        aria-label="Dismiss"
+                                        className="p-1 rounded-lg text-muted hover:text-red-700 hover:bg-red-100 cursor-pointer"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {isEditing && (
+                                    <div className="pt-2 border-t border-line/60 space-y-1.5">
+                                      <div className="flex items-center justify-between text-[10px] text-muted font-mono">
+                                        <span>Custom instructions for this continuation:</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingProposalId(null)}
+                                          className="text-faint hover:text-ink cursor-pointer"
+                                        >
+                                          Done
+                                        </button>
+                                      </div>
+                                      <textarea
+                                        value={customText}
+                                        onChange={(e) => setProposalDetails((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                                        onKeyDown={(e) => {
+                                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                            e.preventDefault();
+                                            approveProposal(p, customText);
+                                          }
+                                        }}
+                                        rows={2}
+                                        placeholder="Add instructions, constraints, or specifics for the agent (Ctrl+Enter to Go)..."
+                                        className="w-full text-xs rounded-lg border border-line bg-paper/70 px-2.5 py-1.5 text-ink placeholder:text-faint focus:outline-none focus:border-azure focus:ring-1 focus:ring-azure resize-y"
+                                        autoFocus
+                                      />
+                                      <div className="flex items-center justify-between pt-0.5">
+                                        <span className="text-[10px] font-mono text-faint">Ctrl+Enter to Go</span>
+                                        <div className="flex items-center gap-1.5">
+                                          {hasCustom && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setProposalDetails((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[p.id];
+                                                  return next;
+                                                });
+                                              }}
+                                              className="text-[10px] text-red-600 hover:underline px-1 py-0.5 cursor-pointer"
+                                            >
+                                              Clear note
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => approveProposal(p, customText)}
+                                            disabled={busyProposal !== null}
+                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs"
+                                          >
+                                            <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : hasCustom ? 'Go with details' : 'Go'}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+                                </li>
+                              );
+                            })}
                           </ul>
                         </div>
                       );

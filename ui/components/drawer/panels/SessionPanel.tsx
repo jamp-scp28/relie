@@ -313,6 +313,17 @@ export default function SessionPanel({
   const [selectedLink, setSelectedLink] = useState('');
   const [selectedService, setSelectedService] = useState('');
   const [permSuccessMsg, setPermSuccessMsg] = useState<string | null>(null);
+  const [dismissedStuck, setDismissedStuck] = useState<string | null>(null);
+
+  // Close permissions on Escape key
+  useEffect(() => {
+    if (!showPermissions) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowPermissions(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showPermissions]);
 
   const loadPermissions = useCallback(async () => {
     setLoadingPerms(true);
@@ -468,6 +479,9 @@ export default function SessionPanel({
       lastTurn.role === 'agent' &&
       /(permission|denied|outside the workspace|not allowed|say @|allowedTools)/i.test(lastTurn.text));
 
+  const stuckKey = `${id}-${lastTurn?.id ?? s?.status ?? 'stuck'}`;
+  const isStuckDismissed = dismissedStuck === stuckKey;
+
   const effectiveMode = draftMode ?? permissions?.defaultPermissionMode ?? 'acceptEdits';
   const isBypass = (permissions?.permissionMode ?? s?.permissionMode) === 'bypassPermissions';
   const totalGrants = (permissions?.dirs.length ?? 0) + (permissions?.mcp.length ?? 0);
@@ -490,18 +504,18 @@ export default function SessionPanel({
         <button
           type="button"
           onClick={togglePermissions}
-          className={`flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border transition ${
+          className={`flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border transition cursor-pointer ${
             showPermissions
-              ? 'bg-azure text-white border-azure'
+              ? 'bg-azure text-white border-azure shadow-2xs'
               : isBypass
-              ? 'bg-amber-100 text-amber-900 border-amber-300 hover:border-amber-400'
+              ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-800 hover:border-amber-400'
               : 'bg-card hover:bg-paper text-muted border-line hover:text-ink'
           }`}
           title="Inspect and manage permissions (linked folders, MCP services, bypass mode)"
         >
           <Shield className="w-3 h-3" />
           <span>{isBypass ? 'Bypass' : 'Permissions'}</span>
-          {totalGrants > 0 && <span className="px-1 rounded bg-black/10 font-bold">{totalGrants}</span>}
+          {totalGrants > 0 && <span className="px-1 rounded bg-black/10 dark:bg-white/10 font-bold">{totalGrants}</span>}
         </button>
         {toolbarExtra}
 
@@ -536,19 +550,32 @@ export default function SessionPanel({
       </div>
 
       {/* Permissions Stuck / Alert Banner */}
-      {isPermissionStuck && !showPermissions && (
-        <div className="mx-5 my-2 p-3 rounded-xl border border-amber-200 bg-amber-50/90 flex items-start gap-2.5 text-xs text-amber-900">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <div className="flex-1 space-y-1.5">
-            <p className="font-semibold text-[11px]">Agent stuck or permission issue detected</p>
-            <p className="text-[10px] text-amber-800 leading-tight">
+      {isPermissionStuck && !isStuckDismissed && !showPermissions && (
+        <div className="mx-4 sm:mx-5 my-2.5 p-3 rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/95 dark:bg-amber-950/40 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200 shadow-sm animate-fadeIn">
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="flex-1 space-y-1.5 min-w-0">
+            <div className="flex items-start justify-between gap-2">
+              <p className="font-semibold text-[11px] text-amber-950 dark:text-amber-200">
+                Agent stuck or permission issue detected
+              </p>
+              <button
+                type="button"
+                onClick={() => setDismissedStuck(stuckKey)}
+                className="p-1 -mr-1 -mt-1 rounded-lg text-amber-700/70 hover:text-amber-900 dark:text-amber-400 dark:hover:text-amber-200 hover:bg-amber-200/50 dark:hover:bg-amber-900/50 transition cursor-pointer shrink-0"
+                title="Dismiss warning"
+                aria-label="Dismiss warning"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <p className="text-[10px] text-amber-800 dark:text-amber-300 leading-tight">
               The agent may be blocked by missing folder access, MCP service grants, or tool confirmation prompts.
             </p>
             <div className="pt-0.5 flex items-center gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={openPermissions}
-                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white flex items-center gap-1"
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white flex items-center gap-1 shadow-2xs transition cursor-pointer"
               >
                 <Shield className="w-3 h-3" /> Manage Permissions
               </button>
@@ -557,11 +584,18 @@ export default function SessionPanel({
                   type="button"
                   onClick={quickUnblockBypass}
                   disabled={savingPerms || running}
-                  className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 flex items-center gap-1 shadow-sm disabled:opacity-40"
+                  className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-white/90 dark:bg-amber-900/40 hover:bg-white dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 flex items-center gap-1 shadow-2xs disabled:opacity-40 transition cursor-pointer"
                 >
-                  <Zap className="w-3 h-3 text-amber-600" /> Grant Bypass & Resume
+                  <Zap className="w-3 h-3 text-amber-600 dark:text-amber-400" /> Grant Bypass & Resume
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setDismissedStuck(stuckKey)}
+                className="text-[10px] font-medium px-2 py-1 rounded-lg border border-amber-200/80 dark:border-amber-900/80 bg-white/60 dark:bg-amber-950/30 hover:bg-white dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 transition cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
           </div>
         </div>
@@ -569,35 +603,54 @@ export default function SessionPanel({
 
       {/* Permissions Management Drawer / Card */}
       {showPermissions && (
-        <div className="border-b border-line bg-card/60 p-4 space-y-4 text-xs select-text">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 font-semibold text-ink">
-              <Shield className="w-4 h-4 text-azure" />
-              <span>Agent Permissions & Grants</span>
+        <div className="border-b-2 border-azure-line/70 bg-card/95 backdrop-blur-md p-4 space-y-3.5 text-xs select-text max-h-[min(65vh,540px)] overflow-y-auto overscroll-contain pr-3 scrollbar-thin shadow-inner animate-fadeIn">
+          {/* Sticky Header */}
+          <div className="flex items-center justify-between sticky top-0 -mt-1 pt-1 pb-2.5 bg-card/95 backdrop-blur z-10 border-b border-line/60">
+            <div className="flex items-center gap-2 font-semibold text-ink">
+              <div className="p-1 rounded-lg bg-azure-soft text-azure border border-azure-line">
+                <Shield className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-bold text-ink">Agent Permissions & Access</span>
+                  {isBypass ? (
+                    <span className="px-1.5 py-0.2 rounded-md bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 font-mono text-[9px] font-bold">
+                      Bypass Active
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.2 rounded-md bg-azure-soft text-azure border border-azure-line font-mono text-[9px] font-semibold">
+                      {effectiveMode}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10px] text-muted font-normal">Folders, MCP services, and execution policy for this agent</p>
+              </div>
             </div>
             <button
               type="button"
               onClick={() => setShowPermissions(false)}
-              className="p-1 rounded hover:bg-paper text-muted hover:text-ink"
+              className="p-1.5 rounded-xl hover:bg-paper text-muted hover:text-ink transition cursor-pointer"
+              title="Close permissions (Esc)"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
 
           {loadingPerms && !permissions ? (
-            <div className="flex items-center gap-2 py-4 text-muted justify-center text-[11px]">
+            <div className="flex items-center gap-2 py-8 text-muted justify-center text-[11px]">
               <Loader2 className="w-4 h-4 animate-spin text-azure" />
               <span>Loading permissions…</span>
             </div>
           ) : (
             <>
-              {/* Linked Folders */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1">
-                    <Folder className="w-3.5 h-3.5 text-apricot" /> Linked Folders ({draftDirs.length})
+              {/* Linked Folders Card */}
+              <div className="rounded-xl border border-line bg-paper/40 p-3 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-1">
+                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1.5">
+                    <Folder className="w-3.5 h-3.5 text-apricot shrink-0" />
+                    <span>Linked Folders ({draftDirs.length})</span>
                   </span>
-                  <span className="text-[10px] text-faint">Agents can read and edit inside these folders</span>
+                  <span className="text-[10px] text-muted">Agent can read & edit files inside granted paths</span>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 min-h-[26px]">
@@ -609,7 +662,7 @@ export default function SessionPanel({
                       return (
                         <span
                           key={dir}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-paper text-[11px] font-mono text-ink"
+                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-line bg-card text-[11px] font-mono text-ink shadow-2xs"
                           title={dir}
                         >
                           <Folder className="w-3 h-3 text-apricot shrink-0" />
@@ -617,7 +670,7 @@ export default function SessionPanel({
                           <button
                             type="button"
                             onClick={() => removeDir(dir)}
-                            className="text-muted hover:text-red-600 p-0.5 rounded"
+                            className="text-muted hover:text-red-600 p-0.5 rounded cursor-pointer transition"
                             title="Revoke access"
                           >
                             <X className="w-2.5 h-2.5" />
@@ -631,11 +684,11 @@ export default function SessionPanel({
                 {/* Add folder controls */}
                 <div className="flex items-center gap-1.5 pt-1 flex-wrap">
                   {permissions && permissions.availableLinks.filter((l) => !draftDirs.includes(l.path)).length > 0 && (
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 flex-1 min-w-[200px]">
                       <select
                         value={selectedLink}
                         onChange={(e) => setSelectedLink(e.target.value)}
-                        className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink"
+                        className="bg-card border border-line rounded-lg px-2 py-1 text-[11px] text-ink flex-1 truncate"
                       >
                         <option value="">-- Add Registered Link --</option>
                         {permissions.availableLinks
@@ -650,19 +703,19 @@ export default function SessionPanel({
                         type="button"
                         onClick={() => selectedLink && addDir(selectedLink)}
                         disabled={!selectedLink}
-                        className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40"
+                        className="px-2.5 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40 transition cursor-pointer shrink-0"
                       >
                         <Plus className="w-3 h-3 inline mr-0.5" /> Add
                       </button>
                     </div>
                   )}
 
-                  <div className="flex items-center gap-1 flex-1 min-w-[200px]">
+                  <div className="flex items-center gap-1 flex-1 min-w-[220px]">
                     <input
                       value={customPath}
                       onChange={(e) => setCustomPath(e.target.value)}
                       placeholder="Or enter path e.g. C:\repos\my-proj"
-                      className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink flex-1 placeholder-faint focus:outline-none focus:border-azure"
+                      className="bg-card border border-line rounded-lg px-2.5 py-1 text-[11px] text-ink flex-1 placeholder-faint focus:outline-none focus:border-azure"
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
@@ -674,7 +727,7 @@ export default function SessionPanel({
                       type="button"
                       onClick={() => addDir(customPath)}
                       disabled={!customPath.trim()}
-                      className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40 shrink-0"
+                      className="px-2.5 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40 transition cursor-pointer shrink-0"
                     >
                       <Plus className="w-3 h-3 inline mr-0.5" /> Add Path
                     </button>
@@ -682,13 +735,14 @@ export default function SessionPanel({
                 </div>
               </div>
 
-              {/* Connected Services & MCP */}
-              <div className="space-y-1.5 pt-1 border-t border-line/60">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1">
-                    <Plug className="w-3.5 h-3.5 text-azure" /> Connected Services & MCP ({draftMcp.length})
+              {/* Connected Services & MCP Card */}
+              <div className="rounded-xl border border-line bg-paper/40 p-3 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-1">
+                  <span className="font-semibold text-ink text-[11px] flex items-center gap-1.5">
+                    <Plug className="w-3.5 h-3.5 text-azure shrink-0" />
+                    <span>Connected Services & MCP ({draftMcp.length})</span>
                   </span>
-                  <span className="text-[10px] text-faint">MCP servers and plugin integrations</span>
+                  <span className="text-[10px] text-muted">MCP servers and plugin tool integrations</span>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 min-h-[26px]">
@@ -698,14 +752,14 @@ export default function SessionPanel({
                     draftMcp.map((srv) => (
                       <span
                         key={srv}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-paper text-[11px] font-mono text-ink"
+                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-line bg-card text-[11px] font-mono text-ink shadow-2xs"
                       >
                         <Plug className="w-3 h-3 text-azure shrink-0" />
                         <span>@{srv}</span>
                         <button
                           type="button"
                           onClick={() => removeService(srv)}
-                          className="text-muted hover:text-red-600 p-0.5 rounded"
+                          className="text-muted hover:text-red-600 p-0.5 rounded cursor-pointer transition"
                           title="Revoke service"
                         >
                           <X className="w-2.5 h-2.5" />
@@ -716,11 +770,11 @@ export default function SessionPanel({
                 </div>
 
                 {permissions && permissions.availableServices.filter((s) => !draftMcp.includes(s.server)).length > 0 && (
-                  <div className="flex items-center gap-1 pt-1">
+                  <div className="flex items-center gap-1.5 pt-1 flex-wrap">
                     <select
                       value={selectedService}
                       onChange={(e) => setSelectedService(e.target.value)}
-                      className="bg-paper border border-line rounded-lg px-2 py-1 text-[11px] text-ink"
+                      className="bg-card border border-line rounded-lg px-2 py-1 text-[11px] text-ink flex-1 min-w-[200px] truncate"
                     >
                       <option value="">-- Add Service / MCP Server --</option>
                       {permissions.availableServices
@@ -735,7 +789,7 @@ export default function SessionPanel({
                       type="button"
                       onClick={() => selectedService && addService(selectedService)}
                       disabled={!selectedService}
-                      className="px-2 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40"
+                      className="px-2.5 py-1 rounded-lg bg-card border border-line hover:border-azure text-[11px] font-semibold text-ink disabled:opacity-40 transition cursor-pointer shrink-0"
                     >
                       <Plus className="w-3 h-3 inline mr-0.5" /> Grant Service
                     </button>
@@ -743,93 +797,98 @@ export default function SessionPanel({
                 )}
               </div>
 
-              {/* Execution Permission Mode (Claude) */}
+              {/* Execution Permission Mode (Claude) Card */}
               {s?.engine === 'claude' && (
-                <div className="space-y-1.5 pt-1 border-t border-line/60">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-ink text-[11px]">Execution Mode (Claude)</span>
-                    <span className="text-[10px] text-faint">How Claude handles tool/command permissions</span>
+                <div className="rounded-xl border border-line bg-paper/40 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-1">
+                    <span className="font-semibold text-ink text-[11px] flex items-center gap-1.5">
+                      <Shield className="w-3.5 h-3.5 text-azure shrink-0" />
+                      <span>Execution Mode (Claude)</span>
+                    </span>
+                    <span className="text-[10px] text-muted">How Claude handles tool/command permissions</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
                     <label
-                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                      className={`flex flex-col gap-1 p-2.5 rounded-xl border cursor-pointer transition ${
                         effectiveMode === 'acceptEdits'
-                          ? 'border-azure bg-azure-soft text-azure'
-                          : 'border-line bg-paper text-muted hover:border-azure-line'
+                          ? 'border-azure bg-azure-soft text-azure shadow-2xs font-medium'
+                          : 'border-line bg-card text-muted hover:border-azure-line hover:text-ink'
                       }`}
                     >
-                      <div className="flex items-center gap-1 font-semibold text-ink">
+                      <div className="flex items-center gap-1.5 font-semibold text-ink">
                         <input
                           type="radio"
                           name="permMode"
                           checked={effectiveMode === 'acceptEdits'}
                           onChange={() => setDraftMode('acceptEdits')}
-                          className="text-azure"
+                          className="text-azure cursor-pointer"
                         />
-                        <span>Safe (acceptEdits)</span>
+                        <span>Safe</span>
                       </div>
                       <span className="text-[10px] text-muted leading-tight">
-                        Allows edits inside workspace & linked dirs; requires explicit tool grants.
+                        Allows edits inside workspace & linked dirs; asks before external tools.
                       </span>
                     </label>
 
                     <label
-                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                      className={`flex flex-col gap-1 p-2.5 rounded-xl border cursor-pointer transition ${
                         effectiveMode === 'auto'
-                          ? 'border-azure bg-azure-soft text-azure'
-                          : 'border-line bg-paper text-muted hover:border-azure-line'
+                          ? 'border-azure bg-azure-soft text-azure shadow-2xs font-medium'
+                          : 'border-line bg-card text-muted hover:border-azure-line hover:text-ink'
                       }`}
                     >
-                      <div className="flex items-center gap-1 font-semibold text-ink">
+                      <div className="flex items-center gap-1.5 font-semibold text-ink">
                         <input
                           type="radio"
                           name="permMode"
                           checked={effectiveMode === 'auto'}
                           onChange={() => setDraftMode('auto')}
-                          className="text-azure"
+                          className="text-azure cursor-pointer"
                         />
                         <span>Auto</span>
                       </div>
                       <span className="text-[10px] text-muted leading-tight">
-                        Claude&apos;s classifier approves or refuses each action. Works where policy blocks bypass.
+                        Claude classifier auto-approves routine actions; prompts on high risk.
                       </span>
                     </label>
 
                     <label
-                      className={`flex flex-col gap-0.5 p-2 rounded-lg border cursor-pointer transition ${
+                      className={`flex flex-col gap-1 p-2.5 rounded-xl border cursor-pointer transition ${
                         effectiveMode === 'bypassPermissions'
-                          ? 'border-amber-400 bg-amber-50 text-amber-900'
-                          : 'border-line bg-paper text-muted hover:border-amber-300'
+                          ? 'border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 shadow-2xs font-medium'
+                          : 'border-line bg-card text-muted hover:border-amber-300 hover:text-ink'
                       }`}
                     >
-                      <div className="flex items-center gap-1 font-semibold text-ink">
+                      <div className="flex items-center gap-1.5 font-semibold text-ink">
                         <input
                           type="radio"
                           name="permMode"
                           checked={effectiveMode === 'bypassPermissions'}
                           onChange={() => setDraftMode('bypassPermissions')}
-                          className="text-amber-600"
+                          className="text-amber-600 cursor-pointer"
                         />
                         <span className="flex items-center gap-1">
-                          <Zap className="w-3 h-3 text-amber-600" /> Unrestricted (Bypass)
+                          <Zap className="w-3 h-3 text-amber-600 shrink-0" />
+                          <span>Bypass (Unrestricted)</span>
                         </span>
                       </div>
                       <span className="text-[10px] text-muted leading-tight">
-                        Runs with --dangerously-skip-permissions. Bypasses stalls and confirmation prompts.
+                        Skips permission prompts via --dangerously-skip-permissions.
                       </span>
                     </label>
                   </div>
                 </div>
               )}
 
-              {/* Actions & Feedback */}
-              <div className="pt-2 flex items-center justify-between flex-wrap gap-2 border-t border-line/60">
-                <div className="flex items-center gap-2">
+              {/* Actions & Feedback - Sticky bottom toolbar */}
+              <div className="pt-2.5 pb-1 flex items-center justify-between flex-wrap gap-2 border-t border-line/70 sticky bottom-0 bg-card/95 backdrop-blur z-10 -mb-1">
+                <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
                     onClick={() => savePermissions()}
                     disabled={savingPerms}
-                    className="px-3 py-1.5 rounded-xl bg-azure hover:bg-azure/85 text-white font-semibold text-xs disabled:opacity-40"
+                    className="px-3.5 py-1.5 rounded-xl bg-azure hover:bg-azure/90 text-white font-semibold text-xs shadow-2xs transition cursor-pointer disabled:opacity-40"
                   >
                     {savingPerms ? 'Saving…' : 'Save Grants'}
                   </button>
@@ -847,7 +906,7 @@ export default function SessionPanel({
                         )
                       }
                       disabled={savingPerms}
-                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1 disabled:opacity-40 shadow-sm"
+                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer disabled:opacity-40"
                       title="Save permissions and immediately prompt agent to resume"
                     >
                       <Zap className="w-3.5 h-3.5" /> Save & Resume Agent
@@ -858,15 +917,15 @@ export default function SessionPanel({
                 <button
                   type="button"
                   onClick={() => setShowPermissions(false)}
-                  className="px-2.5 py-1 text-xs text-muted hover:text-ink"
+                  className="px-3 py-1.5 rounded-xl border border-line hover:bg-paper text-xs text-muted hover:text-ink transition cursor-pointer"
                 >
                   Close
                 </button>
               </div>
 
               {permSuccessMsg && (
-                <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] flex items-center gap-1">
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] flex items-center gap-1.5 animate-fadeIn">
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>{permSuccessMsg}</span>
                 </div>
               )}

@@ -1561,22 +1561,39 @@ export default function CanvasDashboard() {
       {setup && <SetupWizard workspace={setup.workspace} onDone={() => setSetup(null)} />}
 
       {/* Toasts */}
-      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 w-[320px] max-w-[calc(100vw-2rem)] pointer-events-none">
+      <div className="fixed top-20 right-4 z-50 flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)] pointer-events-none">
         {toasts.map((t) => (
-          <button
+          <div
             key={t.key}
-            onClick={() => {
-              if (t.sessionId) openSessionById(t.sessionId);
-              setToasts((prev) => prev.filter((x) => x.key !== t.key));
-            }}
-            className={`animate-pop pointer-events-auto text-left rounded-xl bg-sheet border border-line border-l-4 px-3 py-2.5 shadow-[0_12px_32px_-12px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)] cursor-pointer ${TOAST_TONE[t.tone]}`}
+            className={`animate-pop pointer-events-auto rounded-xl bg-sheet border border-line border-l-4 p-2.5 shadow-[0_12px_32px_-12px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)] flex items-start gap-2 ${TOAST_TONE[t.tone]}`}
           >
-            <p className="text-xs font-semibold text-ink truncate flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full shrink-0 ${TOAST_DOT[t.tone]}`} />
-              {t.title}
-            </p>
-            {t.body && <p className="text-[11px] text-muted line-clamp-2 mt-0.5">{t.body}</p>}
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (t.sessionId) openSessionById(t.sessionId);
+                setToasts((prev) => prev.filter((x) => x.key !== t.key));
+              }}
+              className="flex-1 text-left min-w-0 cursor-pointer"
+            >
+              <p className="text-xs font-semibold text-ink truncate flex items-center gap-1.5">
+                <span className={`w-2 h-2 rounded-full shrink-0 ${TOAST_DOT[t.tone]}`} />
+                <span className="truncate">{t.title}</span>
+              </p>
+              {t.body && <p className="text-[11px] text-muted line-clamp-2 mt-0.5">{t.body}</p>}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setToasts((prev) => prev.filter((x) => x.key !== t.key));
+              }}
+              className="text-muted hover:text-ink p-1 rounded-lg hover:bg-paper transition cursor-pointer shrink-0"
+              title="Close notification"
+              aria-label="Close notification"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         ))}
       </div>
     </div>

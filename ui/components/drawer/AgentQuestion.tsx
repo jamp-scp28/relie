@@ -106,16 +106,16 @@ export default function AgentQuestion({ a }: { a: Approval }) {
   }
 
   return (
-    <div className="mr-6 p-3 rounded-xl border border-amber-300 bg-amber-50 text-xs space-y-2">
-      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-        <ShieldQuestion className="w-3.5 h-3.5" /> The agent wants to use {a.tool}
+    <div className="mr-6 p-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs space-y-2">
+      <div className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+        <ShieldQuestion className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" /> The agent wants to use {a.tool}
       </div>
       <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-ink bg-paper border border-line rounded-lg px-2 py-1.5 max-h-40 overflow-y-auto">{summary(a)}</pre>
       <div className="flex gap-1.5">
         <button type="button" disabled={busy} onClick={() => send({ allow: true })} className={`${btn} bg-emerald-600 text-white border-emerald-600`}>
           <Check className="w-3 h-3" /> Allow
         </button>
-        <button type="button" disabled={busy} onClick={() => send({ allow: false })} className={`${btn} bg-paper text-red-700 border-red-200`}>
+        <button type="button" disabled={busy} onClick={() => send({ allow: false })} className={`${btn} bg-paper text-red-700 dark:text-red-400 border-red-200 dark:border-red-900`}>
           <X className="w-3 h-3" /> Deny
         </button>
       </div>

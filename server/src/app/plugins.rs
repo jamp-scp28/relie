@@ -88,9 +88,8 @@ pub fn skill_note(ws: &Path, msg: &str) -> Result<String> {
     }
     let all = invocable_skills(ws);
     let mut note = String::from(
-        "
-
-Skills the user invoked for this message with /name: follow each one for this request, even ones marked          user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.",
+        "\n\nSkills the user invoked for this message with /name: follow each one for this request, even ones marked \
+         user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.",
     );
     for r in refs {
         // "plugin:skill" (Claude Code's form) → the skill's own name

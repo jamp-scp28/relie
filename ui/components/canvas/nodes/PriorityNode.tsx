@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus } from 'lucide-react';
-import { dueLabel, sortTasks, today, type Task, type DueTone } from '@/lib/priorities';
+import { dueLabel, sortTasks, today, parseStepCategory, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
 import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
@@ -383,18 +383,33 @@ export default function PriorityNode({ data }: { data: Data }) {
                       const first = group[0];
                       return (
                         <div key={first.session} className="rounded-2xl bg-paper/60 border border-azure-line p-2.5 space-y-1.5 shadow-2xs">
-                          <button
-                            type="button"
-                            onClick={() => data.openSession(first.session)}
-                            title="Open the agent that proposed these"
-                            className="w-full flex items-center gap-1.5 text-left text-[11px] font-bold text-azure hover:underline cursor-pointer min-w-0"
-                          >
-                            <Bot className="w-3.5 h-3.5 shrink-0" />
-                            <span className="shrink-0">{first.project || 'General'}</span>
-                            <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
-                          </button>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => data.openSession(first.session)}
+                              title="Open the agent that proposed these"
+                              className="flex-1 flex items-center gap-1.5 text-left text-[11px] font-bold text-azure hover:underline cursor-pointer min-w-0 truncate"
+                            >
+                              <Bot className="w-3.5 h-3.5 shrink-0" />
+                              <span className="shrink-0">{first.project || 'General'}</span>
+                              <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
+                            </button>
+                            {group.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  for (const p of group) dismissProposal(p);
+                                }}
+                                title="Dismiss all continuation suggestions from this agent"
+                                className="text-[10px] font-mono text-muted hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/20 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
+                              >
+                                Skip all
+                              </button>
+                            )}
+                          </div>
                           <ul className="space-y-1.5">
                             {group.map((p) => {
+                              const parsed = parseStepCategory(p.text);
                               const isEditing = editingProposalId === p.id;
                               const customText = proposalDetails[p.id] ?? '';
                               const hasCustom = customText.trim().length > 0;
@@ -402,7 +417,16 @@ export default function PriorityNode({ data }: { data: Data }) {
                                 <li key={p.id} className="rounded-xl bg-card border border-line px-2.5 py-2 space-y-1.5 shadow-2xs">
                                   <div className="flex items-start gap-2">
                                     <div className="flex-1 min-w-0">
-                                      <p className="text-xs leading-snug text-ink">{p.text}</p>
+                                      <div className="flex items-start gap-1.5 flex-wrap">
+                                        {parsed.label && (
+                                          <span
+                                            className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider ${parsed.badgeClass}`}
+                                          >
+                                            {parsed.label}
+                                          </span>
+                                        )}
+                                        <p className="text-xs leading-snug text-ink flex-1 min-w-0">{parsed.cleanText}</p>
+                                      </div>
                                       {hasCustom && !isEditing && (
                                         <button
                                           type="button"
@@ -559,41 +583,53 @@ export default function PriorityNode({ data }: { data: Data }) {
                   <span className="text-[10px] font-mono text-faint">{projectNextSteps.length} steps</span>
                 </div>
                 <ul className="space-y-1.5">
-                  {projectNextSteps.slice(0, 12).map((item) => (
-                    <li
-                      key={`${item.project}-${item.index}`}
-                      className="group flex items-start gap-2 rounded-2xl bg-paper/55 hover:bg-paper/90 border border-line/80 px-2.5 py-2 transition"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => toggleProjectStep(item.project, item.index)}
-                        title={`Mark done in next/${item.project}.md`}
-                        className="mt-0.5 w-4 h-4 shrink-0 rounded-full border border-faint hover:border-azure flex items-center justify-center cursor-pointer"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs leading-snug text-ink">{item.text}</p>
-                        <div className="mt-1 flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => data.onFocusProject?.(item.project)}
-                            className="text-[10px] font-mono px-1.5 py-0.2 rounded-md bg-azure-soft text-azure border border-azure-line hover:underline cursor-pointer"
-                          >
-                            {item.project}
-                          </button>
-                          {item.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
-                          <span className="text-[9px] font-mono text-faint">next/{item.project}.md</span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handProjectStep(item.project, item.text)}
-                        title="Hand this step to an agent"
-                        className="p-1 rounded-lg text-muted hover:text-apricot hover:bg-apricot-soft opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
+                  {projectNextSteps.slice(0, 12).map((item) => {
+                    const parsed = parseStepCategory(item.text);
+                    return (
+                      <li
+                        key={`${item.project}-${item.index}`}
+                        className="group flex items-start gap-2 rounded-2xl bg-paper/55 hover:bg-paper/90 border border-line/80 px-2.5 py-2 transition"
                       >
-                        <Bot className="w-3.5 h-3.5" />
-                      </button>
-                    </li>
-                  ))}
+                        <button
+                          type="button"
+                          onClick={() => toggleProjectStep(item.project, item.index)}
+                          title={`Mark done in next/${item.project}.md`}
+                          className="mt-0.5 w-4 h-4 shrink-0 rounded-full border border-faint hover:border-azure flex items-center justify-center cursor-pointer"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start gap-1.5 flex-wrap">
+                            {parsed.label && (
+                              <span
+                                className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider ${parsed.badgeClass}`}
+                              >
+                                {parsed.label}
+                              </span>
+                            )}
+                            <p className="text-xs leading-snug text-ink flex-1 min-w-0">{parsed.cleanText}</p>
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => data.onFocusProject?.(item.project)}
+                              className="text-[10px] font-mono px-1.5 py-0.2 rounded-md bg-azure-soft text-azure border border-azure-line hover:underline cursor-pointer"
+                            >
+                              {item.project}
+                            </button>
+                            {item.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
+                            <span className="text-[9px] font-mono text-faint">next/{item.project}.md</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handProjectStep(item.project, item.text)}
+                          title="Hand this step to an agent"
+                          className="p-1 rounded-lg text-muted hover:text-apricot hover:bg-apricot-soft opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
+                        >
+                          <Bot className="w-3.5 h-3.5" />
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}

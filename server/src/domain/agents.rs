@@ -72,20 +72,28 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
 pub fn prompt_for(ws: &Path, plugins: &str, user: &str) -> String {
     let d = |p: &str| ws.join(p).display().to_string();
     format!(
-        "You are the Relie Autonomous Engine.
-         Workspace: \"{}\" (your working folder; run tools from here).
-         {plugins}
-         Downloads: \"{}\".
-Output folder: \"{}\".
-Library (organized documents): \"{}\".
-         Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill):          README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a          project, read its README.md first and follow its index. If you file, move or trash a document in a project as          part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex          a project unless the user asks (the Library's Index button does that).
-         Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.
-         Tools & Access: all installed plugin tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.
-         Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…);          open it with Read to see it before acting on it.
-         Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3          concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.
-
-         User instruction:
-{user}",
+        // ponytail: `\n\` continuations so the indentation doesn't ship as spaces in every briefing
+        "You are the Relie Autonomous Engine.\n\
+         Workspace: \"{}\" (your working folder; run tools from here).\n\
+         {plugins}\
+         Downloads: \"{}\".\n\
+         Output folder: \"{}\".\n\
+         Library (organized documents): \"{}\".\n\
+         Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill): \
+         README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a \
+         project, read its README.md first and follow its index. If you file, move or trash a document in a project as \
+         part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex \
+         a project unless the user asks (the Library's Index button does that).\n\
+         Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it \
+         (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.\n\
+         Tools & Access: all installed plugin tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.\n\
+         Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…); \
+         open it with Read to see it before acting on it.\n\
+         Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3 \
+         concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.\n\
+         \n\
+         User instruction:\n\
+         {user}",
         ws.display(), d("downloads"), d("output"), d("library"),
     )
 }
@@ -94,11 +102,17 @@ Library (organized documents): \"{}\".
 /// this turn, unlike AskUserQuestion, which is for blocking questions *during* it.
 pub const NEXT_STEPS_RULE: &str = "
 
-When you end this turn: a project is never finished. Close your reply with a <next-steps> block of the 1-4 next moves you would take on this work, deduced from what you just did and the handoff, one per line, each an instruction another agent can carry out on its own:
+When you end this turn (a project is never finished), close your reply with a <next-steps> block:
+- Only 1-2 high-impact moves, strictly relevant to what you just worked on (up to 4 only for genuinely distinct high-value tasks or critical findings). No generic side-quests, trivial chores, duplicates or speculative fluff.
+- Always include critical/high/medium bugs, regressions, unhandled exceptions or architectural hazards you uncovered, so they aren't lost.
+- Prefix each with a category: [Immediate] blocker, commit/push, critical/high finding or prerequisite; [Next] main continuation or medium finding; [Verify] test or validation check; [Optional] skippable polish or cleanup.
+- One per line, each a self-contained instruction for an autonomous agent:
 <next-steps>
-- Commit deploy/restore.sh and push to main
+- [Immediate] Commit deploy/restore.sh and push to main
+- [Next] Implement session restore handler in engine
+- [Optional] Add log telemetry for failed restores
 </next-steps>
-Relie shows them to the user as \"Next up\"; one they approve starts a new agent with your reply and the handoff. Follow-ups you'd otherwise offer in prose (\"Want me to commit?\", \"I'd start with #1\") go in the block instead. Leave it out only when this message was a pure question with no work on a project. It's not for questions you need answered to finish: ask those with AskUserQuestion while working.";
+Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the handoff. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
 /// (reply without the block, the steps). The last block counts; at most 5 steps of 300 chars.
@@ -113,13 +127,85 @@ pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
         .lines()
         .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
         .map(|l| l.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')']).trim())
-        .map(|l| l.trim_start_matches("[ ]").trim())
+        .map(|l| {
+            let t = l.trim();
+            if let Some(rest) = t.strip_prefix("[ ]").or_else(|| t.strip_prefix("[x]")).or_else(|| t.strip_prefix("[X]")) {
+                rest.trim()
+            } else {
+                t
+            }
+        })
         .filter(|l| !l.is_empty())
         .take(5)
         .map(|l| l.chars().take(300).collect())
         .collect();
     let clean = format!("{}{}", &reply[..start], &reply[end + "</next-steps>".len()..]);
     (clean.trim().to_string(), steps)
+}
+
+/// Normalizes a step or task string for duplicate comparison:
+/// strips leading markdown bullets, numbering, checkboxes, category tags like [Immediate]/[Next], trailing punctuation, and normalizes case/whitespace.
+pub fn normalize_step(s: &str) -> String {
+    let mut t = s.trim();
+    // Strip markdown bullet points and leading numbers
+    t = t.trim_start_matches(['-', '*', '•', ' ']);
+    t = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')', ' ']);
+    if let Some(rest) = t.strip_prefix("[ ]").or_else(|| t.strip_prefix("[x]")).or_else(|| t.strip_prefix("[X]")) {
+        t = rest.trim();
+    }
+    // Strip leading category tags in brackets: e.g. [Immediate], [Next], [Verify], [Optional], [Follow-up], etc.
+    if t.starts_with('[') {
+        if let Some(close_idx) = t.find(']') {
+            let cat = t[1..close_idx].trim().to_ascii_lowercase();
+            if matches!(
+                cat.as_str(),
+                "immediate"
+                    | "next"
+                    | "verify"
+                    | "optional"
+                    | "follow-up"
+                    | "followup"
+                    | "chore"
+                    | "task"
+                    | "priority"
+                    | "high"
+                    | "low"
+                    | "medium"
+                    | "critical"
+                    | "finding"
+                    | "findings"
+                    | "fix"
+                    | "bug"
+                    | "test"
+                    | "doc"
+            ) {
+                t = t[close_idx + 1..].trim().trim_start_matches([':', '-', ' ']);
+            }
+        }
+    }
+    let t = t.trim().trim_end_matches(['.', '!', ';']);
+    t.to_ascii_lowercase()
+}
+
+/// Checks if `candidate` is a duplicate of any item in `existing`.
+pub fn is_duplicate_step(candidate: &str, existing: &[String]) -> bool {
+    let norm_candidate = normalize_step(candidate);
+    if norm_candidate.is_empty() {
+        return true;
+    }
+    existing.iter().any(|ex| {
+        let norm_ex = normalize_step(ex);
+        if norm_ex == norm_candidate {
+            return true;
+        }
+        // Substring check for longer phrases (>= 15 chars) to catch rewordings
+        if norm_candidate.len() >= 15 && norm_ex.len() >= 15 {
+            if norm_candidate.contains(&norm_ex) || norm_ex.contains(&norm_candidate) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// The @name for an MCP server: "claude_ai_Google_Calendar" → "google-calendar", "jira" → "jira".
@@ -319,9 +405,14 @@ pub fn toggle_handoff_step(md: &str, target_index: usize) -> String {
 }
 
 /// Appends a new `- [ ] {step_text}` item under `## Next` in `md` (or creates a fresh handoff structure if missing).
+/// If a duplicate step already exists under `## Next`, returns `md` unchanged to prevent clutter.
 pub fn add_handoff_step(md: &str, step_text: &str) -> String {
     let clean = step_text.trim();
     if clean.is_empty() {
+        return md.to_string();
+    }
+    let ctx = parse_handoff(md);
+    if ctx.next.iter().any(|s| is_duplicate_step(&s.text, &[clean.to_string()])) {
         return md.to_string();
     }
     if md.trim().is_empty() {
@@ -370,6 +461,14 @@ mod tests {
         assert_eq!(steps, ["Send the email to the shelter", "Build the reports page"]);
         assert_eq!(split_next_steps("No block here.").1.len(), 0);
         assert_eq!(split_next_steps("</next-steps> odd <next-steps>").0, "</next-steps> odd <next-steps>", "malformed stays as is");
+    }
+
+    #[test]
+    fn briefing_has_no_indentation_runs() {
+        let p = prompt_for(Path::new("C:/ws"), "Skills:\n- a\nTools:\n- b\n", "do it");
+        assert!(!p.contains("  "), "{p}");
+        assert!(p.contains("- b\nDownloads: ") && p.ends_with("User instruction:\ndo it"), "{p}");
+        assert!(!NEXT_STEPS_RULE.contains("  "));
     }
 
     #[test]
@@ -446,6 +545,29 @@ mod tests {
         assert_eq!(ctx3.next.len(), 3);
         assert_eq!(ctx3.next[2].text, "Configure Helpets env");
         assert!(!ctx3.next[2].done);
+
+        // Duplicate step is rejected and does not append
+        let dup = add_handoff_step(&added, "configure helpets env.");
+        assert_eq!(dup, added);
+    }
+
+    #[test]
+    fn duplicate_step_detection() {
+        let existing = vec![
+            "Commit deploy/restore.sh and push to main".to_string(),
+            "Run cargo test -p relie-server".to_string(),
+        ];
+        assert!(is_duplicate_step("commit deploy/restore.sh and push to main", &existing));
+        assert!(is_duplicate_step("- [ ] Commit deploy/restore.sh and push to main.", &existing));
+        assert!(is_duplicate_step("[Immediate] Commit deploy/restore.sh and push to main", &existing));
+        assert!(is_duplicate_step("[Next] Commit deploy/restore.sh and push to main", &existing));
+        assert!(is_duplicate_step("[Critical] Commit deploy/restore.sh and push to main", &existing));
+        assert!(is_duplicate_step("[Fix] Commit deploy/restore.sh and push to main", &existing));
+        assert!(is_duplicate_step("1. Run cargo test -p relie-server", &existing));
+        assert!(is_duplicate_step("[Verify]: Run cargo test -p relie-server.", &existing));
+        assert!(is_duplicate_step("Run cargo test -p relie-server.", &existing));
+        assert!(!is_duplicate_step("Create a new unit test for jobs", &existing));
+        assert!(!is_duplicate_step("[Optional] Create a new unit test for jobs", &existing));
     }
 }
 

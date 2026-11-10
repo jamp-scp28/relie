@@ -2,13 +2,100 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-/// A session's proposals after a new turn: the fresh ones replace whatever it proposed before.
-pub fn replace_proposals(c: &Connection, session: &str, steps: &[String], now: &str) -> rusqlite::Result<()> {
-    c.execute("DELETE FROM proposals WHERE session_id = ?1", [session])?;
-    for step in steps {
-        c.execute("INSERT INTO proposals (session_id, text, created_at) VALUES (?1, ?2, ?3)", params![session, step, now])?;
+/// Returns distinct titles/descriptions of pending tasks and open proposals currently active.
+pub fn list_pending_items(c: &Connection, project: Option<&str>) -> rusqlite::Result<Vec<String>> {
+    let mut items = Vec::new();
+
+    // 1. Pending tasks from tasks table
+    if let Some(p) = project {
+        let mut st = c.prepare(
+            "SELECT title FROM tasks WHERE done_at IS NULL AND (project = ?1 COLLATE NOCASE OR project IS NULL) ORDER BY id DESC LIMIT 20",
+        )?;
+        let rows = st.query_map([p], |r| r.get::<_, String>(0))?;
+        for r in rows.flatten() {
+            if !r.trim().is_empty() {
+                items.push(r.trim().to_string());
+            }
+        }
+    } else {
+        let mut st = c.prepare(
+            "SELECT title FROM tasks WHERE done_at IS NULL ORDER BY id DESC LIMIT 20",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows.flatten() {
+            if !r.trim().is_empty() {
+                items.push(r.trim().to_string());
+            }
+        }
     }
-    Ok(())
+
+    // 2. Open proposals from active sessions
+    let mut st_prop = c.prepare(
+        "SELECT p.text FROM proposals p JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' ORDER BY p.id DESC LIMIT 20",
+    )?;
+    let prop_rows = st_prop.query_map([], |r| r.get::<_, String>(0))?;
+    for r in prop_rows.flatten() {
+        let t = r.trim().to_string();
+        if !t.is_empty() && !crate::domain::agents::is_duplicate_step(&t, &items) {
+            items.push(t);
+        }
+    }
+
+    Ok(items)
+}
+
+/// A session's proposals after a new turn: filters out duplicates against already pending tasks,
+/// other open proposals, workspace handoff items, and declined steps before inserting.
+pub fn replace_proposals(
+    c: &Connection,
+    session: &str,
+    steps: &[String],
+    extra_existing: &[String],
+    now: &str,
+) -> rusqlite::Result<Vec<String>> {
+    c.execute("DELETE FROM proposals WHERE session_id = ?1", [session])?;
+
+    // Gather existing pending items to check against
+    let project: Option<String> = c
+        .query_row("SELECT project FROM sessions WHERE id = ?1", [session], |r| r.get(0))
+        .ok()
+        .flatten();
+
+    let mut existing = list_pending_items(c, project.as_deref()).unwrap_or_default();
+    for extra in extra_existing {
+        if !extra.trim().is_empty() {
+            existing.push(extra.trim().to_string());
+        }
+    }
+
+    // Also include declined steps for this project
+    if let Some(ref proj) = project {
+        let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        if let Ok(declined) = declined_since(c, proj, &since) {
+            for d in declined {
+                existing.push(d);
+            }
+        }
+    }
+
+    let mut saved = Vec::new();
+    for step in steps {
+        let clean = step.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        // Check against existing items AND against steps already saved in this turn
+        if crate::domain::agents::is_duplicate_step(clean, &existing) || crate::domain::agents::is_duplicate_step(clean, &saved) {
+            continue;
+        }
+        c.execute(
+            "INSERT INTO proposals (session_id, text, created_at) VALUES (?1, ?2, ?3)",
+            params![session, clean, now],
+        )?;
+        saved.push(clean.to_string());
+    }
+
+    Ok(saved)
 }
 
 /// Every open proposal, newest session first, with its session's title and project.
@@ -49,4 +136,51 @@ pub fn declined_since(c: &Connection, project: &str, since: &str) -> rusqlite::R
     )?;
     let rows = st.query_map(params![project, since], |r| r.get(0))?;
     rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::db::tasks::add_task;
+
+    #[test]
+    fn replace_proposals_filters_duplicates_against_pending_tasks_and_proposals() {
+        let ws = std::env::temp_dir().join(format!("relie-prop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&ws);
+        let c = crate::infra::db::open(&ws).unwrap();
+
+        let now = "2026-11-09T20:00:00Z";
+        // Create session
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s1', 'Test', 'idle', 'claude', 'Relie', ?1, ?1)",
+            [now],
+        ).unwrap();
+
+        // Add a pending task
+        add_task(&c, "Fix memory leak in parser", None, None, 2, Some("Relie"), now).unwrap();
+
+        // Steps proposed by agent include:
+        // 1. Duplicate of pending task: "fix memory leak in parser"
+        // 2. New step: "Add comprehensive unit tests"
+        // 3. Repeated new step within the same block: "add comprehensive unit tests."
+        // 4. Duplicate of handoff: "Sync with main"
+        let proposed = vec![
+            "Fix memory leak in parser".to_string(),
+            "Add comprehensive unit tests".to_string(),
+            "add comprehensive unit tests.".to_string(),
+            "Sync with main".to_string(),
+        ];
+        let handoff = vec!["- [ ] Sync with main".to_string()];
+
+        let saved = replace_proposals(&c, "s1", &proposed, &handoff, now).unwrap();
+
+        // Only "Add comprehensive unit tests" should be saved
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0], "Add comprehensive unit tests");
+
+        let open = list_proposals(&c).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["text"], "Add comprehensive unit tests");
+    }
 }

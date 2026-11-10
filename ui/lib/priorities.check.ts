@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types lib/priorities.check.ts
 import assert from 'node:assert/strict';
-import { dueLabel, sortTasks, type Task } from './priorities.ts';
+import { dueLabel, sortTasks, parseStepCategory, type Task } from './priorities.ts';
 
 const now = '2026-10-14';
 assert.deepEqual(dueLabel('2026-10-12', now), { text: 'Overdue 2d', tone: 'overdue' });
@@ -19,5 +19,46 @@ const order = sortTasks(
 ).map((x) => x.id);
 // overdue low beats everything pending; then high by date; then medium; then low; done last
 assert.deepEqual(order, [3, 4, 2, 6, 1, 5]);
+
+// Step categorization and badge parsing for continuation proposals & next steps
+const imm = parseStepCategory('[Immediate] Commit deploy/restore.sh and push to main');
+assert.equal(imm.category, 'immediate');
+assert.equal(imm.label, 'Immediate');
+assert.equal(imm.cleanText, 'Commit deploy/restore.sh and push to main');
+
+const crit = parseStepCategory('[Critical] Fix memory leak in background worker');
+assert.equal(crit.category, 'immediate');
+assert.equal(crit.label, 'Critical');
+assert.equal(crit.cleanText, 'Fix memory leak in background worker');
+
+const finding = parseStepCategory('[Finding] Null pointer exception in auth header parser');
+assert.equal(finding.category, 'immediate');
+assert.equal(finding.label, 'Finding');
+assert.equal(finding.cleanText, 'Null pointer exception in auth header parser');
+
+const nxt = parseStepCategory('[Next]: Implement session restore handler in engine');
+assert.equal(nxt.category, 'next');
+assert.equal(nxt.label, 'Next');
+assert.equal(nxt.cleanText, 'Implement session restore handler in engine');
+
+const vrf = parseStepCategory('[Verify] - Run cargo test -p relie-server');
+assert.equal(vrf.category, 'verify');
+assert.equal(vrf.label, 'Verify');
+assert.equal(vrf.cleanText, 'Run cargo test -p relie-server');
+
+const opt = parseStepCategory('[Optional] Add log telemetry for failed restores');
+assert.equal(opt.category, 'optional');
+assert.equal(opt.label, 'Optional');
+assert.equal(opt.cleanText, 'Add log telemetry for failed restores');
+
+const flw = parseStepCategory('[Follow-up] Check cloud sync latency');
+assert.equal(flw.category, 'followup');
+assert.equal(flw.label, 'Follow-up');
+assert.equal(flw.cleanText, 'Check cloud sync latency');
+
+const plain = parseStepCategory('Plain uncategorized step without tag');
+assert.equal(plain.category, null);
+assert.equal(plain.label, '');
+assert.equal(plain.cleanText, 'Plain uncategorized step without tag');
 
 console.log('priorities ok');

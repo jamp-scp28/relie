@@ -53,3 +53,82 @@ export function sortTasks(tasks: Task[], now: string): Task[] {
     );
   });
 }
+
+export interface ParsedStepCategory {
+  category: 'immediate' | 'next' | 'verify' | 'optional' | 'followup' | null;
+  label: string;
+  badgeClass: string;
+  cleanText: string;
+}
+
+export function parseStepCategory(raw: string): ParsedStepCategory {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^\[([a-zA-Z0-9\-_ ]+)\]\s*(.*)$/);
+  if (match) {
+    const rawTag = match[1].trim().toLowerCase();
+    const cleanText = match[2].replace(/^[:-]\s*/, '').trim() || trimmed;
+    if (['immediate', 'urgent', 'high', 'blocker', 'critical', 'fix', 'bug'].includes(rawTag)) {
+      const label =
+        rawTag === 'critical' ? 'Critical' :
+        rawTag === 'fix' || rawTag === 'bug' ? 'Fix' : 'Immediate';
+      return {
+        category: 'immediate',
+        label,
+        badgeClass: 'bg-apricot-soft text-apricot border-apricot-line font-bold',
+        cleanText,
+      };
+    }
+    if (['finding', 'findings', 'exception', 'exceptions'].includes(rawTag)) {
+      return {
+        category: 'immediate',
+        label: 'Finding',
+        badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border-amber-300 dark:border-amber-800 font-bold',
+        cleanText,
+      };
+    }
+    if (['next', 'priority', 'primary'].includes(rawTag)) {
+      return {
+        category: 'next',
+        label: 'Next',
+        badgeClass: 'bg-azure-soft text-azure border-azure-line font-semibold',
+        cleanText,
+      };
+    }
+    if (['verify', 'test', 'validation', 'check'].includes(rawTag)) {
+      return {
+        category: 'verify',
+        label: 'Verify',
+        badgeClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400 border-emerald-300 dark:border-emerald-800 font-semibold',
+        cleanText,
+      };
+    }
+    if (['optional', 'nice-to-have', 'low', 'polish', 'chore'].includes(rawTag)) {
+      return {
+        category: 'optional',
+        label: 'Optional',
+        badgeClass: 'bg-paper text-muted border-line font-normal',
+        cleanText,
+      };
+    }
+    if (['follow-up', 'followup', 'future'].includes(rawTag)) {
+      return {
+        category: 'followup',
+        label: 'Follow-up',
+        badgeClass: 'bg-apricot-soft/60 text-apricot/90 border-apricot-line/60 font-semibold',
+        cleanText,
+      };
+    }
+    return {
+      category: null,
+      label: match[1].trim(),
+      badgeClass: 'bg-paper text-muted border-line',
+      cleanText,
+    };
+  }
+  return {
+    category: null,
+    label: '',
+    badgeClass: '',
+    cleanText: trimmed,
+  };
+}

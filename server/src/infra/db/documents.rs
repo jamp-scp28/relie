@@ -3,6 +3,35 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// What `rescan_library` reads, hashed cheaply: path, size and mtime of every library/ file (hidden ones skipped,
+/// as rescan does) plus the top of output/ (PDFs' extracted text). Equal hashes mean a rescan would rebuild the
+/// same index. Paths catch moves and renames, which keep a file's own mtime.
+pub fn library_fingerprint(ws: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(dir: &Path, h: &mut impl Hasher, recurse: bool) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                if recurse {
+                    walk(&e.path(), h, true);
+                }
+                continue;
+            }
+            e.path().hash(h);
+            m.len().hash(h);
+            m.modified().ok().hash(h);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(&ws.join("library"), &mut h, true);
+    walk(&ws.join("output"), &mut h, false);
+    h.finish()
+}
+
 /// Rebuild the documents index from library/ on disk (the files are the source of truth). Every file is listed,
 /// except a .md next to a same-named PDF: that's the PDF's summary. Search text: a PDF's output/<stem>.txt
 /// (from tools/pdf_extractor.py) plus its summary; a .md/.txt/.csv note's own content.
@@ -118,4 +147,31 @@ pub fn search(c: &Connection, q: &str) -> rusqlite::Result<Vec<Value>> {
         }))
     })?;
     rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn library_fingerprint_changes_only_with_the_library() {
+        let ws = std::env::temp_dir().join(format!("relie-fp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("library/A")).unwrap();
+        std::fs::create_dir_all(ws.join("library/B")).unwrap();
+        std::fs::write(ws.join("library/A/note.md"), "hi").unwrap();
+        let fp = || super::library_fingerprint(&ws);
+        let a = fp();
+        assert_eq!(a, fp(), "nothing changed");
+        std::fs::write(ws.join("library/.hidden"), "x").unwrap();
+        assert_eq!(a, fp(), "hidden files aren't indexed");
+        std::fs::rename(ws.join("library/A/note.md"), ws.join("library/B/note.md")).unwrap();
+        let b = fp();
+        assert_ne!(a, b, "a move");
+        std::fs::write(ws.join("library/B/note.md"), "hello").unwrap();
+        let c = fp();
+        assert_ne!(b, c, "an edit");
+        std::fs::create_dir_all(ws.join("output")).unwrap();
+        std::fs::write(ws.join("output/doc.txt"), "pdf text").unwrap();
+        assert_ne!(c, fp(), "a PDF's extracted text");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

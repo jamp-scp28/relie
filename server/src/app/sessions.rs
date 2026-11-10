@@ -611,9 +611,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let turns = db::get_turns(&s.db.lock().unwrap(), id).unwrap_or_default();
     if let Some(prev) = interrupted_order(&turns) {
         note += &format!(
-            "
-
-[The user interrupted your previous turn mid-way. You were working on: \"{prev}\". Some of that may already be              done (check before redoing it). The message above redirects or adds to that task: continue from where you were, with this change.]"
+            "\n\n[The user interrupted your previous turn mid-way. You were working on: \"{prev}\". Some of that may already be \
+             done (check before redoing it). The message above redirects or adds to that task: continue from where you were, with this change.]"
         );
     }
     if !linked.is_empty() {
@@ -659,10 +658,11 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     if let Some(key) = &handoff_key {
         let rel = format!("next/{key}.md");
         note += &format!(
-            "\n\nHandoff: {rel} in the workspace says where the work on \"{key}\" left off. When you finish this task \
-             (and after each later order), rewrite it in under 20 lines: \"## Last done (YYYY-MM-DD)\" with 1-3 lines of \
-             what you did, \"## Next\" as a short checklist of the next concrete steps, optionally \"## Notes\" for \
-             decisions or blockers worth remembering. Replace, don't append: it's a snapshot, not a log."
+            "\n\nHandoff: {rel} in the workspace says where the work on \"{key}\" left off. After each turn that does work on \
+             it (skip pure questions or chat that changed nothing), rewrite it in under 20 lines: \"## Last done (YYYY-MM-DD)\" with 1-3 lines of \
+             what you did, \"## Next\" as a short checklist of 1-3 next concrete steps (keep them strictly relevant to \
+             what you worked on, plus any critical/high/medium findings or exceptions discovered), optionally \"## Notes\" for \
+             decisions, exceptions, or blockers worth remembering. Replace, don't append: it's a snapshot, not a log."
         );
         if let Ok(text) = std::fs::read_to_string(s.ws.join(&rel)) {
             let text: String = text.chars().take(4000).collect();
@@ -680,13 +680,21 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         if !declined.is_empty() {
             let list: Vec<String> = declined.iter().map(|d| format!("- {d}")).collect();
             note += &format!(
-                "
-The user declined these next steps for \"{proj}\"; don't propose them (or rewordings of them) again unless                  they ask, and drop them from the handoff's ## Next when you rewrite it:
-{}",
-                list.join("
-")
+                "\nThe user declined these next steps for \"{proj}\"; don't propose them (or rewordings of them) again unless \
+                 they ask, and drop them from the handoff's ## Next when you rewrite it:\n{}",
+                list.join("\n")
             );
         }
+    }
+
+    // Pending priorities and open decisions so the agent avoids proposing duplicates
+    let pending_items = db::list_pending_items(&s.db.lock().unwrap(), project.as_deref()).unwrap_or_default();
+    if !pending_items.is_empty() {
+        let list: Vec<String> = pending_items.iter().take(15).map(|item| format!("- {item}")).collect();
+        note += &format!(
+            "\n\nAlready pending in the user's Priorities / Decisions board (do NOT duplicate or re-propose these in <next-steps> or in the handoff's ## Next):\n{}",
+            list.join("\n")
+        );
     }
 
     // If this session has prior turns in SQLite, attach a compact summary of recent turns (and dump full history
@@ -805,6 +813,8 @@ The user declined these next steps for \"{proj}\"; don't propose them (or reword
         };
 
         let now = chrono::Utc::now().to_rfc3339();
+        // Hashed before taking the db lock: the walk is disk I/O, and most turns leave the library untouched.
+        let library_fp = db::library_fingerprint(&s.ws);
         {
             let mut c = s.db.lock().unwrap();
             // A finished turn's <next-steps> become Decisions (replacing this session's older ones); the reply keeps the rest.
@@ -822,14 +832,43 @@ The user declined these next steps for \"{proj}\"; don't propose them (or reword
                 eprintln!("[relie] failed to save turn for {id}: {e}");
             }
             if outcome.is_ok() {
-                match db::replace_proposals(&c, &id, &steps, &now) {
-                    Ok(()) => emit(&s, json!({ "type": "proposals" })),
+                let project_name: Option<String> = c.query_row("SELECT project FROM sessions WHERE id = ?1", [&id], |r| r.get(0)).ok().flatten();
+                let handoff_steps = project_name
+                    .as_deref()
+                    .and_then(|k| handoff_path(&s.ws, k))
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|md| {
+                        crate::domain::agents::parse_handoff(&md)
+                            .next
+                            .into_iter()
+                            .map(|st| st.text)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+
+                match db::replace_proposals(&c, &id, &steps, &handoff_steps, &now) {
+                    Ok(saved) => {
+                        if steps.len() > saved.len() {
+                            println!(
+                                "[relie] {id}: saved {} next steps (filtered {} duplicate(s) from pending list)",
+                                saved.len(),
+                                steps.len() - saved.len()
+                            );
+                        }
+                        emit(&s, json!({ "type": "proposals" }));
+                    }
                     Err(e) => eprintln!("[relie] failed to save next steps for {id}: {e}"),
                 }
             }
-            // The agent may have filed new PDFs.
-            if let Err(e) = db::rescan_library(&mut c, &s.ws) {
-                eprintln!("[relie] library rescan failed: {e}");
+            // The agent may have filed new PDFs: rescan unless the library is as the last turn's rescan saw it.
+            // (Startup, the Index button and jobs rescan on their own, so a skip never leaves the index older than disk.)
+            static LAST_LIBRARY: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+            let mut last = LAST_LIBRARY.lock().unwrap();
+            if *last != Some(library_fp) {
+                match db::rescan_library(&mut c, &s.ws) {
+                    Ok(_) => *last = Some(library_fp),
+                    Err(e) => eprintln!("[relie] library rescan failed: {e}"),
+                }
             }
         }
         s.procs.lock().unwrap().remove(&id);

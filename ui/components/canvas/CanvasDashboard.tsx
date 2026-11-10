@@ -791,12 +791,12 @@ export default function CanvasDashboard() {
       {/* ================================================================= */}
       {/* MAIN WORKSPACE GRID: Expands to 12 Cols when Right Panel Minimized*/}
       {/* ================================================================= */}
-      <main className="flex-1 min-h-0 px-4 sm:px-6 pb-4 pt-1 overflow-y-auto lg:overflow-hidden">
-        <div className="max-w-[1600px] mx-auto lg:h-full flex flex-col lg:flex-row gap-5 lg:gap-1 items-stretch lg:items-start">
-          {/* LEFT WORKSPACE: takes whatever the right panel leaves (stacked above it on narrow screens) */}
+      <main className="flex-1 min-h-0 px-3 sm:px-6 pb-3 pt-0.5 flex flex-col overflow-hidden">
+        <div className="max-w-[1600px] w-full mx-auto flex-1 min-h-0 flex flex-col lg:flex-row gap-3.5 lg:gap-1.5 items-stretch overflow-hidden">
+          {/* LEFT WORKSPACE: takes whatever the right panel leaves */}
           <div
-            className={`lg:flex-1 min-w-0 w-full h-[calc(100vh-92px)] shrink-0 lg:shrink ${
-              focusedProject ? 'overflow-hidden' : 'overflow-y-auto pr-1 pb-16 space-y-4'
+            className={`lg:flex-1 min-w-0 w-full h-full min-h-0 flex flex-col ${
+              focusedProject ? 'overflow-hidden' : 'overflow-y-auto pr-1 pb-4 space-y-4'
             } transition-all`}
           >
             {!focusedProject ? (
@@ -1156,7 +1156,7 @@ export default function CanvasDashboard() {
               /* =========================================================== */
               /* LAYER 2: FOCUSED PROJECT DESK (Full-Height Conversation)    */
               /* =========================================================== */
-              <div className="h-[calc(100vh-108px)] flex flex-col gap-2">
+              <div className="h-full min-h-0 flex flex-col gap-2 overflow-hidden">
                 {/* Project Header Bar */}
                 <div className="rounded-2xl bg-card/95 border-2 border-line px-4 py-1.5 flex items-center justify-between gap-3 flex-wrap shadow-2xs shrink-0">
                   <div className="flex items-center gap-2.5 flex-wrap">
@@ -1236,7 +1236,7 @@ export default function CanvasDashboard() {
                 </div>
 
                 {/* Deep-Dive Body: Left = Collapsible Living Context, Right = Full-Height Conversation Stream */}
-                <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-1 items-stretch">
+                <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5 lg:gap-1.5 items-stretch overflow-hidden">
                   {/* Hidden Living Context: a slim strip on the left edge brings it back */}
                   {contextCollapsed && (
                     <button
@@ -1255,7 +1255,7 @@ export default function CanvasDashboard() {
                   {/* LEFT SUB-COLUMN: Living Context (`workspace/next/<Project>.md`) */}
                   {!contextCollapsed && (
                     <div
-                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 max-h-[40vh] lg:max-h-none flex flex-col gap-2 min-h-0"
+                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 h-full max-h-full flex flex-col gap-2 min-h-0 overflow-hidden"
                       style={{ '--ctx-w': `${contextPanel.width}px` } as React.CSSProperties}
                     >
                     {/* Working agent frame, above the Living Context */}
@@ -1264,21 +1264,21 @@ export default function CanvasDashboard() {
                       const busy = activeFocusedSession?.status === 'running';
                       return (
                         <div className={`shrink-0 rounded-2xl bg-card/95 border-2 shadow-2xs overflow-hidden ${busy ? 'border-apricot-line' : 'border-azure-line'}`}>
-                          <div className="office-floor px-4 py-3 flex items-center gap-4">
+                          <div className="office-floor px-4 py-2.5 flex items-center gap-3">
                             <Scene
                               id={`focus-${activeFocusedSession?.id ?? focusedProject}`}
                               engine={activeFocusedSession?.engine ?? engine}
                               state={busy ? 'working' : 'waiting'}
                               initial={focusedProject}
                             />
-                            <div className="min-w-0 flex flex-col gap-1.5">
+                            <div className="min-w-0 flex flex-col gap-1">
                               {busy ? (
-                                <span className="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-apricot-soft border border-apricot-line text-xs font-mono font-bold text-apricot">
+                                <span className="self-start inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft border border-apricot-line text-xs font-mono font-bold text-apricot">
                                   <span className="w-2 h-2 rounded-full bg-sun animate-pulse" />
                                   Working…
                                 </span>
                               ) : (
-                                <span className="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-azure-soft border border-azure-line text-xs font-mono font-semibold text-azure">
+                                <span className="self-start inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-azure-soft border border-azure-line text-xs font-mono font-semibold text-azure">
                                   <span className="w-2 h-2 rounded-full bg-azure animate-softglow" />
                                   Waiting for instructions
                                 </span>
@@ -1293,7 +1293,7 @@ export default function CanvasDashboard() {
                         </div>
                       );
                     })()}
-                    <div className="flex-1 min-h-0 rounded-2xl bg-card/95 border-2 border-line p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xs">
+                    <div className="flex-1 min-h-0 rounded-2xl bg-card/95 border-2 border-line p-3 flex flex-col gap-2.5 overflow-hidden shadow-2xs">
                       <div className="flex items-center justify-between border-b border-line/60 pb-2 shrink-0">
                         <div>
                           <span className="text-xs font-bold text-ink">Living Context</span>
@@ -1329,14 +1329,14 @@ export default function CanvasDashboard() {
                       </div>
 
                       {editingRawHandoff ? (
-                        <div className="space-y-2 flex-1 flex flex-col">
+                        <div className="space-y-2 flex-1 min-h-0 flex flex-col">
                           <textarea
-                            rows={14}
+                            rows={10}
                             value={rawHandoffDraft}
                             onChange={(e) => setRawHandoffDraft(e.target.value)}
-                            className="w-full flex-1 bg-paper/70 border border-line rounded-xl p-2.5 text-xs font-mono text-ink focus:outline-none focus:border-azure"
+                            className="w-full flex-1 min-h-0 bg-paper/70 border border-line rounded-xl p-2.5 text-xs font-mono text-ink focus:outline-none focus:border-azure resize-none"
                           />
-                          <div className="flex justify-end gap-2">
+                          <div className="flex justify-end gap-2 shrink-0">
                             <button
                               type="button"
                               onClick={() => {
@@ -1354,7 +1354,7 @@ export default function CanvasDashboard() {
                           </div>
                         </div>
                       ) : (
-                        <>
+                        <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
                           {/* Next Steps Checklist */}
                           <div className="space-y-2">
                             <div className="flex items-center justify-between">
@@ -1380,7 +1380,7 @@ export default function CanvasDashboard() {
                                     }}
                                     className="mt-0.5 cursor-pointer accent-azure"
                                   />
-                                  <span className={`text-xs text-ink flex-1 leading-snug ${step.done ? 'line-through' : ''}`}>
+                                  <span className={`text-xs text-ink flex-1 leading-snug break-words ${step.done ? 'line-through' : ''}`}>
                                     {step.text}
                                   </span>
                                   {!step.done && (
@@ -1435,7 +1435,7 @@ export default function CanvasDashboard() {
                           {/* Last Done */}
                           <div className="space-y-1">
                             <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Last done</div>
-                            <p className="text-xs text-ink leading-relaxed bg-paper/55 rounded-xl p-2.5 border border-line/60 whitespace-pre-line">
+                            <p className="text-xs text-ink leading-relaxed bg-paper/55 rounded-xl p-2.5 border border-line/60 whitespace-pre-line break-words">
                               {focusedCtx?.lastDone ||
                                 'No handoff recorded yet. Agents update this automatically after completing tasks.'}
                             </p>
@@ -1445,12 +1445,12 @@ export default function CanvasDashboard() {
                           {focusedCtx?.notes && (
                             <div className="space-y-1">
                               <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Project rules & notes</div>
-                              <p className="text-[11px] text-muted font-mono bg-paper/40 rounded-xl p-2.5 border border-line/60 whitespace-pre-line">
+                              <p className="text-[11px] text-muted font-mono bg-paper/40 rounded-xl p-2.5 border border-line/60 whitespace-pre-line break-words">
                                 {focusedCtx.notes}
                               </p>
                             </div>
                           )}
-                        </>
+                        </div>
                       )}
                     </div>
                     </div>
@@ -1459,7 +1459,7 @@ export default function CanvasDashboard() {
 
                   {/* RIGHT SUB-COLUMN: Active Project Sessions & Conversation Stream (takes the rest) */}
                   <div
-                    className={`flex-1 min-w-0 min-h-[50vh] lg:min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
+                    className={`flex-1 min-w-0 h-full min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col shadow-2xs`}
                   >
                     {/* Session Switcher Bar: skipped when there's one session and nothing else to show, to give the chat height */}
                     {(sessionTabs.length > 1 || !activeFocusedSession) && (
@@ -1531,7 +1531,7 @@ export default function CanvasDashboard() {
           {!rightCollapsed && <ResizeHandle label="Decisions & Priorities width" {...rightPanel.handle} />}
           {!rightCollapsed && (
             <div
-              className="w-full lg:w-(--right-w) lg:max-w-[45vw] shrink-0"
+              className="w-full lg:w-(--right-w) lg:max-w-[45vw] shrink-0 h-full min-h-0 flex flex-col overflow-hidden"
               style={{ '--right-w': `${rightPanel.width}px` } as React.CSSProperties}
             >
               <PriorityNode

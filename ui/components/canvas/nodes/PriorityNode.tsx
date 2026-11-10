@@ -214,7 +214,7 @@ export default function PriorityNode({ data }: { data: Data }) {
   const totalPriorities = pending.length + projectNextSteps.length;
 
   return (
-    <aside className="h-[calc(100vh-92px)] w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_color-mix(in_srgb,var(--color-shadow)_45%,transparent)] overflow-hidden">
+    <aside className="h-full max-h-full w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_color-mix(in_srgb,var(--color-shadow)_45%,transparent)] overflow-hidden">
       {/* Segmented Tab Header: Instant switch between Decisions and Priorities + Minimize Button */}
       <div className="p-2.5 bg-paper/65 border-b border-line shrink-0 flex items-center gap-1.5">
         <div className="flex-1 grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-paper/90 border border-line/80">
@@ -425,7 +425,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                                             {parsed.label}
                                           </span>
                                         )}
-                                        <p className="text-xs leading-snug text-ink flex-1 min-w-0">{parsed.cleanText}</p>
+                                        <p className="text-xs leading-snug text-ink flex-1 min-w-0 break-words">{parsed.cleanText}</p>
                                       </div>
                                       {hasCustom && !isEditing && (
                                         <button
@@ -605,7 +605,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                                 {parsed.label}
                               </span>
                             )}
-                            <p className="text-xs leading-snug text-ink flex-1 min-w-0">{parsed.cleanText}</p>
+                            <p className="text-xs leading-snug text-ink flex-1 min-w-0 break-words">{parsed.cleanText}</p>
                           </div>
                           <div className="mt-1 flex items-center gap-1.5">
                             <button
@@ -747,9 +747,9 @@ function Row({
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 flex-wrap">
-          <p className={`text-xs font-medium leading-snug text-ink ${isDone ? 'line-through' : ''}`}>{t.title}</p>
-          {t.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded">archived</span>}
-          {t.project && <span className="text-[9px] font-mono text-azure bg-azure-soft px-1 rounded">{t.project}</span>}
+          <p className={`text-xs font-medium leading-snug text-ink flex-1 min-w-0 break-words ${isDone ? 'line-through' : ''}`}>{t.title}</p>
+          {t.archived && <span className="text-[9px] font-mono text-amber-700 bg-amber-100 px-1 rounded shrink-0">archived</span>}
+          {t.project && <span className="text-[9px] font-mono text-azure bg-azure-soft px-1 rounded shrink-0">{t.project}</span>}
         </div>
         {(label || t.sessionId) && (
           <div className="mt-1 flex items-center gap-1.5 flex-wrap">

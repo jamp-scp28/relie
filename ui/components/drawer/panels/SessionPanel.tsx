@@ -490,7 +490,7 @@ export default function SessionPanel({
 
   return (
     <>
-      <div className="px-4 py-1.5 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted flex-wrap">
+      <div className="px-4 py-1.5 border-b border-line flex items-center gap-2 text-[11px] font-mono text-muted flex-wrap shrink-0">
         <Bot className="w-3.5 h-3.5 text-azure" />
         <span>{s?.engine}</span>
         {s?.project && (

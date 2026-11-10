@@ -9,3 +9,4 @@ models/
 # (make it a private repo of its own if you want it backed up).
 workspace/
 /desktop/gen/
+**/backup_old/

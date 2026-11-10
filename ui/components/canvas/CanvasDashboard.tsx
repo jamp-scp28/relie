@@ -19,6 +19,7 @@ import {
   Plus,
   Search,
   X,
+  Zap,
 } from 'lucide-react';
 
 import CoreMenu, { HUBS } from './nodes/CoreNode';
@@ -680,15 +681,6 @@ export default function CanvasDashboard() {
     : [];
   const focusedRemainingSteps = focusedCtx?.next?.filter((s) => !s.done).length ?? 0;
 
-  // Desk chrome rendered in different spots (Living Context header / session bar / chat toolbar) to save chat height.
-  const workingRobot = activeFocusedSession?.status === 'running' && (
-    <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft/70 border border-apricot-line">
-      <div className="scale-[0.42] -my-5 -mx-7">
-        <Scene id={`focus-${activeFocusedSession.id}`} engine={activeFocusedSession.engine} state="working" />
-      </div>
-      <span className="text-[10px] font-mono font-bold text-apricot pr-1">Working…</span>
-    </div>
-  );
   const newTaskButton = (
     <button
       type="button"
@@ -999,6 +991,7 @@ export default function CanvasDashboard() {
 
                     const sceneState = hasApproval ? 'error' : workingCount > 0 ? 'working' : status?.state ?? 'done';
                     const sceneEngine = activeSess?.engine ?? engine;
+                    const initial = name.charAt(0).toUpperCase();
 
                     const borderClass = hasApproval
                       ? 'border-2 border-sun ring-2 ring-apricot-soft'
@@ -1010,35 +1003,30 @@ export default function CanvasDashboard() {
                       <article
                         key={name}
                         onClick={() => openProjectDesk(name)}
-                        className={`relie-project-card cursor-pointer rounded-2xl ${borderClass} p-3 flex flex-col justify-between gap-2.5 ${
+                        className={`relie-project-card cursor-pointer rounded-2xl ${borderClass} p-3.5 flex flex-col justify-between gap-3 ${
                           archived ? 'opacity-70 border-dashed' : ''
                         }`}
                       >
-                        {/* 1. Header: Project Name + Status/Session Badges + Archive Button + Category Tag */}
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="text-sm font-bold text-ink truncate flex-1">{name}</span>
-                            {hasApproval && (
-                              <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-sun text-ink shrink-0 animate-pulse">
-                                A/B/C
+                        {/* 1. Header: Project Name, Category, Archive button, Task CTA and Desk Jump */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <h2 className="text-base font-extrabold text-ink tracking-tight truncate">{name}</h2>
+                            {!isGeneral ? (
+                              <div onClick={(e) => e.stopPropagation()}>
+                                <CategoryBadge
+                                  category={cat}
+                                  onSet={(nextCat) => updateProject(name, { category: nextCat }).catch(() => {})}
+                                  compact
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-mono font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-paper border border-line text-faint shrink-0">
+                                General
                               </span>
                             )}
-                            {workingCount > 0 && !hasApproval && (
-                              <span className="inline-flex items-center gap-1 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-sun text-ink shrink-0">
-                                <span>WORKING</span>
-                                <span className="inline-flex gap-0.5">
-                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing" />
-                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing [animation-delay:0.2s]" />
-                                  <i className="w-1 h-1 rounded-full bg-ink animate-typing [animation-delay:0.4s]" />
-                                </span>
-                              </span>
-                            )}
-                            <span
-                              className="text-[10px] font-mono px-1.5 rounded-full bg-paper border border-line text-muted shrink-0"
-                              title={`${list.length} open session(s)`}
-                            >
-                              {list.length}
-                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                             {!isGeneral && (
                               <button
                                 type="button"
@@ -1047,72 +1035,116 @@ export default function CanvasDashboard() {
                                   updateProject(name, { archived: !archived }).catch((err) => console.error(err));
                                 }}
                                 title={archived ? `Unarchive ${name}` : `Archive ${name}`}
-                                className="p-1 rounded-lg bg-paper/80 text-muted border border-line hover:text-apricot hover:border-apricot-line transition shrink-0"
+                                className="p-1 rounded-lg bg-paper/80 text-muted border border-line hover:text-apricot hover:border-apricot-line transition cursor-pointer"
                               >
-                                {archived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
+                                {archived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
                               </button>
                             )}
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                addToOmnibar(`p:${name} `);
+                              }}
+                              title={`Create new task for ${name}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-paper hover:bg-card border border-line hover:border-sun text-ink text-xs font-bold transition shadow-2xs hover:shadow-sm active:scale-95 cursor-pointer"
+                            >
+                              <Zap className="w-3.5 h-3.5 fill-sun text-sun" />
+                              <span>Task</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => openProjectDesk(name)}
+                              title="Open Project Desk"
+                              className="w-7 h-7 rounded-lg bg-paper border border-line text-muted hover:text-ink hover:border-azure flex items-center justify-center text-xs font-mono transition cursor-pointer"
+                            >
+                              ↗
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 2. Integrated Cockpit Stage (Fixed 108px Height — Rock Solid!) */}
+                        <div
+                          className={`office-floor rounded-2xl border p-2.5 grid grid-cols-[120px_1fr] items-center gap-2.5 h-[108px] overflow-hidden ${
+                            hasApproval
+                              ? 'border-amber-300'
+                              : workingCount > 0
+                                ? 'border-apricot-line bg-apricot-soft/30'
+                                : 'border-line/70'
+                          }`}
+                        >
+                          <div className="flex justify-center items-center">
+                            <Scene
+                              id={activeSess?.id ?? `proj-${name}`}
+                              engine={sceneEngine}
+                              state={sceneState}
+                              initial={initial}
+                            />
                           </div>
 
-                          <div className="flex items-center justify-between gap-1" onClick={(e) => e.stopPropagation()}>
-                            {!isGeneral ? (
-                              <CategoryBadge
-                                category={cat}
-                                onSet={(nextCat) => updateProject(name, { category: nextCat }).catch(() => {})}
-                                compact
-                              />
-                            ) : (
-                              <span className="text-[9px] font-mono text-faint">Workspace general</span>
-                            )}
-                            <div className="flex items-center gap-1.5 text-[9px] font-mono text-faint">
-                              {remainingSteps > 0 && <span className="text-apricot font-semibold">{remainingSteps} next</span>}
-                              {relTime && <span>{relTime}</span>}
+                          {/* Activity HUD: Fixed Height with Locked Speech Bubble */}
+                          <div className="flex flex-col justify-between h-[82px] min-w-0">
+                            <div className="flex items-center justify-between gap-1 shrink-0">
+                              <span
+                                className={`inline-flex items-center gap-1 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                  sceneEngine === 'claude'
+                                    ? 'bg-apricot-soft text-apricot border border-apricot-line'
+                                    : 'bg-azure-soft text-azure border border-azure-line'
+                                }`}
+                              >
+                                {sceneEngine === 'claude' ? '⚡ claude' : '🌀 agy'}
+                              </span>
+
+                              {hasApproval ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 font-mono">
+                                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                                  APPROVAL
+                                </span>
+                              ) : workingCount > 0 ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-apricot font-mono">
+                                  <span className="w-2 h-2 rounded-full bg-sun animate-ping" />
+                                  WORKING
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-faint font-mono">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
+                                  READY
+                                </span>
+                              )}
+                            </div>
+
+                            {/* FIXED HEIGHT SPEECH BUBBLE (h-[50px] — ZERO LAYOUT SHIFT!) */}
+                            <div
+                              className={`h-[50px] w-full bg-card rounded-xl px-2.5 py-1.5 border text-xs text-ink font-medium leading-snug shadow-2xs flex items-center overflow-hidden ${
+                                hasApproval
+                                  ? 'border-amber-300'
+                                  : workingCount > 0
+                                    ? 'border-line'
+                                    : 'border-line/80'
+                              }`}
+                            >
+                              <span className="line-clamp-2 w-full text-[11px]">
+                                {status
+                                  ? plain(status.text)
+                                  : nextStep
+                                    ? nextStep.text
+                                    : 'Click to open project desk'}
+                              </span>
                             </div>
                           </div>
                         </div>
 
-                        {/* 2. Illustrated Desk Robot Stage (with subtle office-floor tiles & active glow when working) */}
-                        <div
-                          className={`office-floor rounded-xl border py-1.5 flex justify-center items-center transition ${
-                            workingCount > 0
-                              ? 'border-apricot-line bg-apricot-soft/45'
-                              : list.length === 0 && !nextStep
-                                ? 'border-line/60 opacity-65'
-                                : 'border-line/60'
-                          }`}
-                        >
-                          <Scene id={activeSess?.id ?? `proj-${name}`} engine={sceneEngine} state={sceneState} />
-                        </div>
-
-                        {/* 3. Inset Speech / Next Step Bar */}
-                        <div
-                          className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 min-w-0 ${
-                            workingCount > 0 ? 'bg-apricot-soft/55 border-apricot-line' : 'bg-paper/70 border-line/80'
-                          }`}
-                        >
-                          {status ? (
-                            <>
-                              <status.Icon className="w-3.5 h-3.5 shrink-0" style={{ color: BULB[status.state] }} />
-                              <span className="text-[11px] text-ink/90 font-medium truncate">
-                                {status.state === 'working'
-                                  ? plain(status.text)
-                                  : nextStep
-                                    ? nextStep.text
-                                    : plain(status.text)}
-                              </span>
-                            </>
-                          ) : nextStep ? (
-                            <>
-                              <span className="w-2 h-2 rounded-full bg-apricot shrink-0" />
-                              <span className="text-[11px] text-ink/90 font-medium truncate">{nextStep.text}</span>
-                            </>
-                          ) : (
-                            <span className="text-[11px] text-faint truncate">Click to open project desk</span>
-                          )}
-                          {workingCount > 1 && (
-                            <span className="ml-auto text-[9px] font-mono text-apricot font-bold shrink-0">
-                              {workingCount} working
+                        {/* 3. Footer: Activity relative time + desk hint / remaining steps */}
+                        <div className="flex items-center justify-between px-1 text-[11px] font-mono text-faint">
+                          <span>{relTime ? relTime : 'No recent activity'}</span>
+                          {remainingSteps > 0 ? (
+                            <span className="text-apricot font-semibold hover:underline">
+                              {remainingSteps} next step{remainingSteps > 1 ? 's' : ''} →
                             </span>
+                          ) : (
+                            <span className="hover:text-azure">Click to open desk →</span>
                           )}
                         </div>
                       </article>
@@ -1237,6 +1269,7 @@ export default function CanvasDashboard() {
                               id={`focus-${activeFocusedSession?.id ?? focusedProject}`}
                               engine={activeFocusedSession?.engine ?? engine}
                               state={busy ? 'working' : 'waiting'}
+                              initial={focusedProject}
                             />
                             <div className="min-w-0 flex flex-col gap-1.5">
                               {busy ? (
@@ -1429,7 +1462,7 @@ export default function CanvasDashboard() {
                     className={`flex-1 min-w-0 min-h-[50vh] lg:min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col h-full shadow-2xs`}
                   >
                     {/* Session Switcher Bar: skipped when there's one session and nothing else to show, to give the chat height */}
-                    {(sessionTabs.length > 1 || !activeFocusedSession || (contextCollapsed && activeFocusedSession.status === 'running')) && (
+                    {(sessionTabs.length > 1 || !activeFocusedSession) && (
                     <div className="px-3.5 py-1.5 bg-paper/65 border-b border-line flex items-center justify-between gap-2 flex-wrap shrink-0">
                       <div className="flex items-center gap-1.5 overflow-x-auto max-w-full py-0.5">
                         {sessionTabs.map((s) => {
@@ -1459,7 +1492,6 @@ export default function CanvasDashboard() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        {contextCollapsed && workingRobot}
                         {!activeFocusedSession && newTaskButton}
                       </div>
                     </div>
@@ -1480,7 +1512,7 @@ export default function CanvasDashboard() {
                     ) : (
                       <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
                         <div className="office-floor rounded-2xl border border-line/70 px-6 py-3">
-                          <Scene id={`empty-${focusedProject}`} engine={engine} state="done" />
+                          <Scene id={`empty-${focusedProject}`} engine={engine} state="done" initial={focusedProject} />
                         </div>
                         <p className="text-xs font-semibold text-ink">No active agent session for {focusedProject}</p>
                         <p className="text-[11px] text-muted max-w-sm">

@@ -122,7 +122,7 @@ export default function ProjectNode({ id, data }: { id: string; data: ProjectNod
         )}
 
         <div className={`flex justify-center pt-1 ${last ? '' : 'opacity-40 grayscale'}`}>
-          <Scene id={last?.id ?? id} engine={last?.engine ?? 'claude'} state={status?.state ?? 'done'} />
+          <Scene id={last?.id ?? id} engine={last?.engine ?? 'claude'} state={status?.state ?? 'done'} initial={id} />
         </div>
 
         <div className="mx-2.5 mb-2.5 px-2 py-1 rounded-lg bg-paper/60 border border-line/70 flex items-center gap-1.5 min-w-0">

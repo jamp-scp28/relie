@@ -250,7 +250,153 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-deskIn, .animate-bob, .animate-typing, .animate-typeL, .animate-typeR, .animate-code,
-  .animate-glow, .animate-steam, .animate-lean, .animate-pop, .animate-shake, .animate-glance { animation: none; }
+  .animate-glow, .animate-steam, .animate-lean, .animate-pop, .animate-shake, .animate-glance,
+  .animate-fast-typeL, .animate-fast-typeR, .animate-fast-bob, .animate-code-bars,
+  .animate-bit-one, .animate-bit-zero, .animate-spark-bit1, .animate-spark-bit0 { animation: none; }
+}
+
+/* =====================================================================
+   DESK ROBOT ANIMATIONS & COFFEE SIPPING TRANSITION
+   ===================================================================== */
+@keyframes fastTypeL {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50% { transform: translateY(-3.8px) rotate(-8deg); }
+}
+@keyframes fastTypeR {
+  0%, 100% { transform: translateY(-3.8px) rotate(-8deg); }
+  50% { transform: translateY(0) rotate(2.5deg); }
+}
+.animate-fast-typeL {
+  animation: fastTypeL 0.27s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: left center;
+}
+.animate-fast-typeR {
+  animation: fastTypeR 0.27s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: left center;
+}
+
+@keyframes fastBob {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  25% { transform: translateY(-3px) rotate(2deg); }
+  50% { transform: translateY(-1px) rotate(0.8deg); }
+  75% { transform: translateY(-3.5px) rotate(2.2deg); }
+}
+.animate-fast-bob {
+  animation: fastBob 0.85s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+/* SCROLLING SYNTAX CODE BARS (Loop every 40 units = 10 lines) */
+@keyframes codeBarsScroll {
+  from { transform: translateY(0); }
+  to { transform: translateY(-40px); }
+}
+.animate-code-bars {
+  animation: codeBarsScroll 1.35s linear infinite;
+}
+
+/* Transmitting Binary Waves (Antenna) */
+@keyframes floatBitOne {
+  0% { transform: translate(0, 0) scale(0.6); opacity: 0; }
+  25% { opacity: 0.95; }
+  100% { transform: translate(-6px, -14px) scale(1.15); opacity: 0; }
+}
+.animate-bit-one {
+  animation: floatBitOne 1.4s ease-out infinite;
+}
+
+@keyframes floatBitZero {
+  0% { transform: translate(0, 0) scale(0.6); opacity: 0; }
+  25% { opacity: 0.95; }
+  100% { transform: translate(6px, -15px) scale(1.15); opacity: 0; }
+}
+.animate-bit-zero {
+  animation: floatBitZero 1.4s ease-out 0.7s infinite;
+}
+
+/* Keyboard Binary Sparks */
+@keyframes sparkBit1 {
+  0% { transform: translate(0, 0) scale(0.5); opacity: 0; }
+  30% { opacity: 1; }
+  100% { transform: translate(-4px, -10px) scale(1); opacity: 0; }
+}
+@keyframes sparkBit0 {
+  0% { transform: translate(0, 0) scale(0.5); opacity: 0; }
+  30% { opacity: 1; }
+  100% { transform: translate(4px, -11px) scale(1); opacity: 0; }
+}
+.animate-spark-bit1 { animation: sparkBit1 0.65s ease-out infinite; }
+.animate-spark-bit0 { animation: sparkBit0 0.65s ease-out 0.32s infinite; }
+
+/* Coffee Sipping Motion */
+.mug-group {
+  transition: transform 0.8s cubic-bezier(0.25, 1, 0.5, 1);
+  transform-origin: 21.5px 48.5px;
+}
+.is-sipping .mug-group {
+  transform: translate(13px, -18px) rotate(16deg);
+}
+
+.sipping-arm {
+  opacity: 0;
+  transition: opacity 0.4s ease, transform 0.8s cubic-bezier(0.25, 1, 0.5, 1);
+  transform-origin: 28px 41px;
+  transform: rotate(0deg);
+}
+.is-sipping .sipping-arm {
+  opacity: 1;
+  transform: translate(3px, -4px) rotate(42deg);
+}
+
+.typing-arms-group {
+  transition: opacity 0.45s ease;
+}
+.is-sipping .typing-arms-group {
+  opacity: 0;
+}
+
+.sparks-group {
+  transition: opacity 0.35s ease;
+}
+.is-sipping .sparks-group {
+  opacity: 0;
+}
+
+.robot-body-group {
+  transition: transform 0.75s ease;
+}
+.is-sipping .animate-fast-bob {
+  animation-play-state: paused;
+}
+.is-sipping .robot-body-group {
+  transform: translateY(-1.5px) rotate(-1deg);
+}
+
+.eyes-glance {
+  transition: opacity 0.4s ease;
+}
+.eyes-smile {
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+.is-sipping .eyes-glance {
+  opacity: 0;
+}
+.is-sipping .eyes-smile {
+  opacity: 1;
+}
+
+.is-sipping .animate-code-bars {
+  animation-play-state: paused;
+}
+.is-sipping .binary-transmissions {
+  opacity: 0;
+}
+.binary-transmissions {
+  transition: opacity 0.4s ease;
 }
 
 /* ===================================================================================================

@@ -232,7 +232,12 @@ pub fn services_mentioned(names: &[String], available: &[String]) -> Vec<String>
         .iter()
         .filter(|server| {
             let alias = service_alias(server);
-            names.iter().any(|n| alias == *n || alias.split('-').any(|part| part == n))
+            names.iter().any(|n| {
+                alias == *n
+                    || alias.split('-').any(|part| part == n)
+                    // Atlassian's Rovo server serves Jira and Confluence: @jira / @rovo / @confluence load it too.
+                    || (matches!(n.as_str(), "jira" | "rovo" | "confluence") && alias.contains("atlassian"))
+            })
         })
         .cloned()
         .collect()
@@ -542,6 +547,10 @@ mod tests {
         assert_eq!(pick(&["meta-ads"]), vec!["meta-ads"]);
         assert!(pick(&["google"]).contains(&"claude_ai_Google_Calendar".to_string())); // a shared part matches both Google ones
         assert!(pick(&["my-app"]).is_empty());
+        let rovo: Vec<String> = ["atlassian", "meta-ads"].map(String::from).to_vec();
+        for m in ["jira", "rovo", "confluence", "atlassian"] {
+            assert_eq!(services_mentioned(&[m.to_string()], &rovo), vec!["atlassian"], "{m}");
+        }
     }
 
     #[test]

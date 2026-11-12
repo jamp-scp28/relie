@@ -450,7 +450,7 @@ pub async fn run_turn_with_cmd(
     )
     .await?;
 
-    let new_res = wait_for_response(
+    let new_res = match wait_for_response(
         s,
         session_id,
         &mut lines,
@@ -462,7 +462,38 @@ pub async fn run_turn_with_cmd(
         &mut logged_tools,
         &mut reply,
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        // A bad MCP entry (missing field, odd shape) must not kill the turn: retry once with no MCP servers, so
+        // the @mention just reads as plain text.
+        Err(e) if e.contains("Invalid params") && has_mcp(&new_params) => {
+            emit(
+                s,
+                json!({ "type": "log", "session": session_id, "text": format!("⚠ MCP servers left out of this turn (the agent rejected their config): {}", e.chars().take(160).collect::<String>()) }),
+            );
+            let retry_id = next_id();
+            send_rpc(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "id": retry_id, "method": "session/new", "params": without_mcp(new_params) }),
+            )
+            .await?;
+            wait_for_response(
+                s,
+                session_id,
+                &mut lines,
+                &mut stdin,
+                retry_id,
+                cfg.idle,
+                auto_approve,
+                &mut tracked_tools,
+                &mut logged_tools,
+                &mut reply,
+            )
+            .await?
+        }
+        Err(e) => return Err(e),
+    };
 
     let acp_sid = new_res["sessionId"]
         .as_str()
@@ -646,6 +677,22 @@ pub async fn run_turn_with_cmd(
 /// Reads JSON-RPC lines from `stdout`, dispatching `session/update` notifications and
 /// `session/request_permission` callbacks until the response for `target_id` arrives.
 #[allow(clippy::too_many_arguments)]
+/// Whether `session/new` params carry any MCP server (ACP `mcpServers` or claude's own `options.mcpServers`).
+fn has_mcp(params: &Value) -> bool {
+    let acp = params["mcpServers"].as_array().is_some_and(|a| !a.is_empty());
+    let native = params["_meta"]["claudeCode"]["options"]["mcpServers"].as_object().is_some_and(|m| !m.is_empty());
+    acp || native
+}
+
+/// The same `session/new` params with every MCP server removed.
+fn without_mcp(mut params: Value) -> Value {
+    params["mcpServers"] = json!([]);
+    if let Some(opts) = params.pointer_mut("/_meta/claudeCode/options").and_then(Value::as_object_mut) {
+        opts.insert("mcpServers".into(), json!({}));
+    }
+    params
+}
+
 async fn wait_for_response(
     s: &AppState,
     session_id: &str,
@@ -772,6 +819,19 @@ async fn wait_for_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_mcp_for_retry() {
+        let claude = json!({ "mcpServers": [], "_meta": { "claudeCode": { "options": { "mcpServers": { "atlassian": { "type": "http" } }, "allowedTools": ["x"] } } } });
+        assert!(has_mcp(&claude));
+        let c = without_mcp(claude);
+        assert!(!has_mcp(&c));
+        assert_eq!(c["_meta"]["claudeCode"]["options"]["allowedTools"], json!(["x"]));
+        let agy = json!({ "cwd": ".", "mcpServers": [{ "type": "http", "name": "a", "url": "u" }] });
+        assert!(has_mcp(&agy));
+        assert!(!has_mcp(&without_mcp(agy)));
+        assert!(!has_mcp(&json!({ "mcpServers": [] })));
+    }
 
     #[test]
     fn resolve_modes_across_claude_and_agy() {

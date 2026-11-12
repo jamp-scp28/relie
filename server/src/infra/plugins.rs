@@ -128,7 +128,17 @@ pub fn claude_skills(home: &Path) -> Plugin {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    for entries in installed["plugins"].as_object().into_iter().flat_map(|o| o.values()) {
+    let settings: serde_json::Value = std::fs::read_to_string(claude.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let enabled_plugins = settings.get("enabledPlugins").and_then(|v| v.as_object());
+    for (name, entries) in installed["plugins"].as_object().into_iter().flat_map(|o| o.iter()) {
+        if let Some(enabled) = enabled_plugins {
+            if enabled.get(name).and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+        }
         // project-scope plugins belong to their project, not to Relie sessions
         let user = entries.as_array().into_iter().flatten().filter(|e| e["scope"] == "user");
         dirs.extend(user.filter_map(|e| e["installPath"].as_str()).map(PathBuf::from));
@@ -406,6 +416,18 @@ version: 1
         assert_eq!(p.skills[0].description, "Does x.");
         assert_eq!(p.skills[1].description, "Folded text.");
         assert!(p.tools.is_empty() && p.private);
+
+        // Disabling fd@m in settings.json should skip its skills
+        let settings = serde_json::json!({
+            "enabledPlugins": {
+                "fd@m": false
+            }
+        });
+        std::fs::write(c.join("settings.json"), settings.to_string()).unwrap();
+        let p_disabled = claude_skills(&home);
+        let disabled_names: Vec<&str> = p_disabled.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(disabled_names, ["mine", "plan"]);
+
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -19,15 +19,40 @@ pub fn read_dirs(plugins: &[Plugin]) -> Vec<String> {
 
 /// The skills + tools part of an agent's first-turn briefing. Gated tools the session wasn't given are listed
 /// with the mention they need, so the agent can tell the user what to say.
-pub fn briefing(plugins: &[Plugin], services: &[String]) -> String {
+pub fn briefing(plugins: &[Plugin], services: &[String], project: Option<&str>) -> String {
     let mut skills = String::new();
     let mut tools = String::new();
     for p in plugins {
-        for s in &p.skills {
-            skills += &format!("- {} ({}): {}\n", s.name, slash(&s.file), s.description);
+        let is_open = open_for(p, services);
+        // Only list skills if the plugin is open for this session
+        if is_open {
+            for s in &p.skills {
+                // If project is specified and not UNAD, skip specialized UNAD skills unless mentioned or requested
+                let is_unad_skill = s.name.starts_with("unad")
+                    || matches!(s.name.as_str(), "apa" | "execute" | "humanize" | "pdf-audit" | "plan" | "slides" | "task")
+                    || s.file.to_string_lossy().contains("unad");
+                if is_unad_skill {
+                    let is_unad_ctx = project.is_some_and(|proj| proj.to_ascii_lowercase().contains("unad"))
+                        || services.iter().any(|svc| svc.to_ascii_lowercase().contains("unad"));
+                    if !is_unad_ctx {
+                        continue;
+                    }
+                }
+                // If project is specified and not investment/finance, skip AAI stock screening skill
+                if s.name == "aai-screening-acciones" {
+                    let is_invest_ctx = project.is_some_and(|proj| {
+                        let p = proj.to_ascii_lowercase();
+                        p.contains("invest") || p.contains("inversion") || p.contains("stock") || p.contains("aai")
+                    }) || services.iter().any(|svc| svc.to_ascii_lowercase().contains("aai"));
+                    if !is_invest_ctx {
+                        continue;
+                    }
+                }
+                skills += &format!("- {} ({}): {}\n", s.name, slash(&s.file), s.description);
+            }
         }
         for t in &p.tools {
-            match (&p.mention, open_for(p, services)) {
+            match (&p.mention, is_open) {
                 (Some(m), false) => tools += &format!("- {}: only when the user mentions @{m}. {}\n", t.name, t.description),
                 _ => tools += &format!("- {}: `{}` {}\n", t.name, t.command, t.description),
             }
@@ -183,8 +208,60 @@ mod tests {
         let plugins = [open, gated];
         assert_eq!(allowed_tools(&plugins, &[]).len(), 1);
         assert_eq!(allowed_tools(&plugins, &["campus".into()]).len(), 2);
-        let b = briefing(&plugins, &[]);
+        let b = briefing(&plugins, &[], None);
         assert!(b.contains("`powershell -NoProfile -File C:/p/git.ps1`") && b.contains("campus.ps1: only when the user mentions @campus"));
         assert_eq!(read_dirs(&plugins), vec!["C:/r/plugins"]);
+    }
+
+    #[test]
+    fn briefing_scopes_domain_skills_by_project() {
+        let make_skill = |name: &str, file: &str| crate::domain::plugins::Skill {
+            name: name.into(),
+            description: "skill desc".into(),
+            file: std::path::PathBuf::from(file),
+        };
+        let p = Plugin {
+            name: "mixed".into(),
+            dir: "C:/ws/plugins/mixed".into(),
+            private: false,
+            mention: None,
+            skills: vec![
+                make_skill("git-helper", "C:/ws/plugins/git/SKILL.md"),
+                make_skill("unad-campus", "C:/ws/plugins/unad/SKILL.md"),
+                make_skill("apa", "C:/home/.claude/skills/unad/skills/apa/SKILL.md"),
+                make_skill("aai-screening-acciones", "C:/home/.claude/skills/aai/SKILL.md"),
+            ],
+            tools: vec![],
+            ..Default::default()
+        };
+        let plugins = [p];
+
+        // In Relie project: UNAD and AAI skills are omitted
+        let relie_brief = briefing(&plugins, &[], Some("Relie"));
+        assert!(relie_brief.contains("git-helper"));
+        assert!(!relie_brief.contains("unad-campus"));
+        assert!(!relie_brief.contains("apa"));
+        assert!(!relie_brief.contains("aai-screening-acciones"));
+
+        // In UNAD project: UNAD skills are included, AAI is omitted
+        let unad_brief = briefing(&plugins, &[], Some("Unad"));
+        assert!(unad_brief.contains("git-helper"));
+        assert!(unad_brief.contains("unad-campus"));
+        assert!(unad_brief.contains("apa"));
+        assert!(!unad_brief.contains("aai-screening-acciones"));
+
+        // When @unad is mentioned in services: UNAD skills are included even without project
+        let unad_svc_brief = briefing(&plugins, &["unad".into()], None);
+        assert!(unad_svc_brief.contains("git-helper"));
+        assert!(unad_svc_brief.contains("unad-campus"));
+        assert!(unad_svc_brief.contains("apa"));
+        assert!(!unad_svc_brief.contains("aai-screening-acciones"));
+
+        // When unad is not in project or services: UNAD skills are kept out of the briefing for token efficiency
+        let general_brief = briefing(&plugins, &[], None);
+        assert!(general_brief.contains("git-helper"));
+        assert!(!general_brief.contains("unad-campus"));
+        assert!(!general_brief.contains("apa"));
+        assert!(!general_brief.contains("aai-screening-acciones"));
     }
 }

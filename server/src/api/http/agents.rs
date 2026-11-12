@@ -160,11 +160,13 @@ mod tests {
     }
 
     #[test]
-    fn approve_proposal_req_parses_details() {
+    fn approve_proposal_req_parses_details_and_engine() {
         let r: ApproveProposalReq = serde_json::from_value(json!({})).unwrap();
         assert_eq!(r.details, None);
-        let r: ApproveProposalReq = serde_json::from_value(json!({ "details": "custom notes" })).unwrap();
+        assert_eq!(r.engine, None);
+        let r: ApproveProposalReq = serde_json::from_value(json!({ "details": "custom notes", "engine": "agy" })).unwrap();
         assert_eq!(r.details.as_deref(), Some("custom notes"));
+        assert_eq!(r.engine.as_deref(), Some("agy"));
     }
 }
 
@@ -176,16 +178,17 @@ pub async fn proposals(State(s): State<AppState>) -> Answer {
 #[derive(Deserialize, Default)]
 pub struct ApproveProposalReq {
     pub details: Option<String>,
+    pub engine: Option<String>,
 }
 
-/// POST /proposals/{id}/approve: a new session takes the step over (optionally with custom user instructions).
+/// POST /proposals/{id}/approve: a new session takes the step over (optionally with custom user instructions and an engine override).
 pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
-    let details = if !body.is_empty() {
-        serde_json::from_slice::<ApproveProposalReq>(&body).ok().and_then(|r| r.details)
+    let req = if !body.is_empty() {
+        serde_json::from_slice::<ApproveProposalReq>(&body).unwrap_or_default()
     } else {
-        None
+        ApproveProposalReq::default()
     };
-    sessions::approve_proposal(&s, id, details.as_deref()).await.map(Json)
+    sessions::approve_proposal(&s, id, req.details.as_deref(), req.engine).await.map(Json)
 }
 
 /// DELETE /proposals/{id}

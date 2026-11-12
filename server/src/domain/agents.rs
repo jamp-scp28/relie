@@ -91,6 +91,20 @@ pub fn prompt_for(ws: &Path, plugins: &str, user: &str) -> String {
          open it with Read to see it before acting on it.\n\
          Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3 \
          concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.\n\
+         Autonomous Turns & Background Execution (CRITICAL): in Relie, your execution lasts ONLY while this current turn is \
+         actively calling tools. When you stop calling tools and output your final response, your ACP process shuts down and the \
+         session becomes idle—there are NO asynchronous wakeups or background callbacks. Therefore, NEVER end your turn saying \
+         'I will run X and notify you when finished', 'Te avisaré en cuanto finalice', 'voy a correr X...', or that a process is running in the background. \
+         You MUST run all commands, tests, builds, and migrations synchronously to completion within this turn. If a command runs \
+         longer than a few seconds or is moved to a background task by your CLI (e.g. by run_command after 10s), DO NOT end the turn; \
+         keep the turn alive by checking manage_task status until it completes, inspect the exit code/output, and only write your \
+         final response when the job is completely finished.\n\
+         Output Discipline & Context Hygiene: keep the conversational context lean to avoid token runaway and rate limits. \
+         Never run `cat` or print entire source files to stdout; use targeted tools (Read with line ranges, grep, head, tail). \
+         Run test suites and builds quietly where possible (e.g. `cargo test -q`, `npm test --silent`). \
+         If a command generates large output (e.g. build logs, full test runs, schema dumps), redirect stdout to a log file \
+         in `output/` (e.g. `cmd > output/run.log 2>&1`), then grep or tail errors/summary into context. Only bring the relevant \
+         error lines and status code into the conversation.\n\
          \n\
          User instruction:\n\
          {user}",

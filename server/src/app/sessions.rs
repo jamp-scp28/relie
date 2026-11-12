@@ -344,8 +344,8 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
 }
 
 /// Approves a proposed next step: a new session on the same project takes it over, with what it needs to continue:
-/// the step, optional user custom instructions, the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
-pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>) -> Result<Value> {
+/// the step, optional user custom instructions, optional engine override (claude/agy), the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
+pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>) -> Result<Value> {
     let (from, step) =
         db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
     emit(s, json!({ "type": "proposals" }));
@@ -358,6 +358,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>) -> 
         let last: String = turns.iter().rev().find(|t| t["role"] == "agent").and_then(|t| t["text"].as_str()).unwrap_or("").chars().take(3000).collect();
         (meta, title, last)
     };
+    let target_engine = engine.filter(|e| !e.trim().is_empty()).unwrap_or(meta.engine);
     let prompt = if let Some(d) = details.map(str::trim).filter(|d| !d.is_empty()) {
         format!(
             "{step}\n\n[User's additional instructions / details:]\n{d}\n\n[This is a next step the user approved with custom instructions. The agent of the session \"{title}\" proposed it when it finished; its last reply, for context:]\n{last}"
@@ -368,7 +369,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>) -> 
              finished; its last reply, for context:]\n{last}"
         )
     };
-    create_with(s, prompt, Some(meta.engine), meta.project, &meta.dirs, &meta.mcp).await
+    create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp).await
 }
 
 /// More orders for an existing session (also reopens a closed one).
@@ -733,7 +734,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     if engine == "agy" {
         plugins.push(crate::infra::plugins::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
     }
-    let briefing_str = plugins::briefing(&plugins, &services);
+    let briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
     let full = prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"));
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = plugins::allowed_tools(&plugins, &services);

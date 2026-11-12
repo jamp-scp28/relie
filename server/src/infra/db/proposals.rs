@@ -30,14 +30,27 @@ pub fn list_pending_items(c: &Connection, project: Option<&str>) -> rusqlite::Re
     }
 
     // 2. Open proposals from active sessions
-    let mut st_prop = c.prepare(
-        "SELECT p.text FROM proposals p JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' ORDER BY p.id DESC LIMIT 20",
-    )?;
-    let prop_rows = st_prop.query_map([], |r| r.get::<_, String>(0))?;
-    for r in prop_rows.flatten() {
-        let t = r.trim().to_string();
-        if !t.is_empty() && !crate::domain::agents::is_duplicate_step(&t, &items) {
-            items.push(t);
+    if let Some(p) = project {
+        let mut st_prop = c.prepare(
+            "SELECT p.text FROM proposals p JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' AND (s.project = ?1 COLLATE NOCASE OR s.project IS NULL) ORDER BY p.id DESC LIMIT 20",
+        )?;
+        let prop_rows = st_prop.query_map([p], |r| r.get::<_, String>(0))?;
+        for r in prop_rows.flatten() {
+            let t = r.trim().to_string();
+            if !t.is_empty() && !crate::domain::agents::is_duplicate_step(&t, &items) {
+                items.push(t);
+            }
+        }
+    } else {
+        let mut st_prop = c.prepare(
+            "SELECT p.text FROM proposals p JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' ORDER BY p.id DESC LIMIT 20",
+        )?;
+        let prop_rows = st_prop.query_map([], |r| r.get::<_, String>(0))?;
+        for r in prop_rows.flatten() {
+            let t = r.trim().to_string();
+            if !t.is_empty() && !crate::domain::agents::is_duplicate_step(&t, &items) {
+                items.push(t);
+            }
         }
     }
 
@@ -101,13 +114,14 @@ pub fn replace_proposals(
 /// Every open proposal, newest session first, with its session's title and project.
 pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut st = c.prepare(
-        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project FROM proposals p
+        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine FROM proposals p
          JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' ORDER BY p.created_at DESC, p.id",
     )?;
     let rows = st.query_map([], |r| {
         Ok(json!({
             "id": r.get::<_, i64>(0)?, "session": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)?,
             "createdAt": r.get::<_, String>(3)?, "title": r.get::<_, String>(4)?, "project": r.get::<_, Option<String>>(5)?,
+            "engine": r.get::<_, Option<String>>(6)?,
         }))
     })?;
     rows.collect()
@@ -182,5 +196,35 @@ mod tests {
         let open = list_proposals(&c).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0]["text"], "Add comprehensive unit tests");
+        assert_eq!(open[0]["engine"], "claude");
+    }
+
+    #[test]
+    fn list_pending_items_scopes_proposals_by_project() {
+        let ws = std::env::temp_dir().join(format!("relie-prop-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&ws);
+        let c = crate::infra::db::open(&ws).unwrap();
+
+        let now = "2026-11-09T20:00:00Z";
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s1', 'Relie Ses', 'idle', 'claude', 'Relie', ?1, ?1)",
+            [now],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s2', 'Unad Ses', 'idle', 'claude', 'Unad', ?1, ?1)",
+            [now],
+        ).unwrap();
+
+        c.execute("INSERT INTO proposals (session_id, text, created_at) VALUES ('s1', 'Improve agent prompt', ?1)", [now]).unwrap();
+        c.execute("INSERT INTO proposals (session_id, text, created_at) VALUES ('s2', 'Format APA 7 citations', ?1)", [now]).unwrap();
+
+        let relie_pending = list_pending_items(&c, Some("Relie")).unwrap();
+        assert!(relie_pending.iter().any(|p| p.contains("Improve agent prompt")));
+        assert!(!relie_pending.iter().any(|p| p.contains("Format APA 7 citations")));
+
+        let all_pending = list_pending_items(&c, None).unwrap();
+        assert!(all_pending.iter().any(|p| p.contains("Improve agent prompt")));
+        assert!(all_pending.iter().any(|p| p.contains("Format APA 7 citations")));
     }
 }

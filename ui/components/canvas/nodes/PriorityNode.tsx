@@ -9,7 +9,7 @@ import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
 // A next step an agent proposed when it finished (its reply's <next-steps>), waiting for a go.
-type Proposal = { id: number; session: string; text: string; title: string; project: string | null };
+type Proposal = { id: number; session: string; text: string; title: string; project: string | null; engine?: string };
 
 type Data = {
   version: number; // bumped by the workspace on every "tasks" / "proposals" SSE event
@@ -53,6 +53,7 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [busyProposal, setBusyProposal] = useState<number | null>(null);
   const [editingProposalId, setEditingProposalId] = useState<number | null>(null);
   const [proposalDetails, setProposalDetails] = useState<Record<number, string>>({});
+  const [proposalEngines, setProposalEngines] = useState<Record<number, 'claude' | 'agy'>>({});
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -154,15 +155,23 @@ export default function PriorityNode({ data }: { data: Data }) {
     p.catch((e) => setError(e.message));
   };
 
-  // Go: a new agent takes the step over (with custom instructions, the proposing agent's reply and access); its desk opens.
-  const approveProposal = (p: Proposal, customDetails?: string) => {
+  const toggleProposalEngine = (p: Proposal) => {
+    setProposalEngines((prev) => {
+      const cur = prev[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
+      return { ...prev, [p.id]: cur === 'claude' ? 'agy' : 'claude' };
+    });
+  };
+
+  // Go: a new agent takes the step over (with custom instructions, engine choice, the proposing agent's reply and access); its desk opens.
+  const approveProposal = (p: Proposal, customDetails?: string, engineOverride?: 'claude' | 'agy') => {
     setBusyProposal(p.id);
     setError(null);
     const details = (customDetails ?? proposalDetails[p.id])?.trim();
+    const engine = engineOverride ?? proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
     fetch(`/api/proposals/${p.id}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ details: details || undefined }),
+      body: JSON.stringify({ details: details || undefined, engine }),
     })
       .then(async (r) => {
         if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
@@ -413,6 +422,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                               const isEditing = editingProposalId === p.id;
                               const customText = proposalDetails[p.id] ?? '';
                               const hasCustom = customText.trim().length > 0;
+                              const currentEngine = proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
                               return (
                                 <li key={p.id} className="rounded-xl bg-card border border-line px-2.5 py-2 space-y-1.5 shadow-2xs">
                                   <div className="flex items-start gap-2">
@@ -442,6 +452,18 @@ export default function PriorityNode({ data }: { data: Data }) {
                                     <div className="flex items-center gap-1 shrink-0">
                                       <button
                                         type="button"
+                                        onClick={() => toggleProposalEngine(p)}
+                                        title={`Agent: ${currentEngine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch to ${currentEngine === 'claude' ? 'agy' : 'claude'})`}
+                                        className={`px-1.5 py-0.5 rounded-lg text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-0.5 select-none ${
+                                          currentEngine === 'agy'
+                                            ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure/25'
+                                            : 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot/25'
+                                        }`}
+                                      >
+                                        {currentEngine === 'claude' ? '⚡ claude' : '🌀 agy'}
+                                      </button>
+                                      <button
+                                        type="button"
                                         onClick={() => setEditingProposalId(isEditing ? null : p.id)}
                                         title={isEditing ? 'Hide instructions' : 'Add custom instructions for agent'}
                                         aria-label="Add instructions"
@@ -453,9 +475,9 @@ export default function PriorityNode({ data }: { data: Data }) {
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => approveProposal(p, customText)}
+                                        onClick={() => approveProposal(p, customText, currentEngine)}
                                         disabled={busyProposal !== null}
-                                        title={hasCustom ? 'Go with custom instructions' : 'Go: a new agent takes this step over, with the context'}
+                                        title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
                                         className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer"
                                       >
                                         <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
@@ -475,7 +497,33 @@ export default function PriorityNode({ data }: { data: Data }) {
                                   {isEditing && (
                                     <div className="pt-2 border-t border-line/60 space-y-1.5">
                                       <div className="flex items-center justify-between text-[10px] text-muted font-mono">
-                                        <span>Custom instructions for this continuation:</span>
+                                        <div className="flex items-center gap-1.5">
+                                          <span>Agent:</span>
+                                          <div className="inline-flex items-center p-0.5 rounded-lg bg-paper border border-line">
+                                            <button
+                                              type="button"
+                                              onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'claude' }))}
+                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer ${
+                                                currentEngine === 'claude'
+                                                  ? 'bg-apricot text-white shadow-2xs'
+                                                  : 'text-muted hover:text-ink'
+                                              }`}
+                                            >
+                                              ⚡ claude
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'agy' }))}
+                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer ${
+                                                currentEngine === 'agy'
+                                                  ? 'bg-azure text-white shadow-2xs'
+                                                  : 'text-muted hover:text-ink'
+                                              }`}
+                                            >
+                                              🌀 agy
+                                            </button>
+                                          </div>
+                                        </div>
                                         <button
                                           type="button"
                                           onClick={() => setEditingProposalId(null)}
@@ -490,7 +538,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                                         onKeyDown={(e) => {
                                           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                                             e.preventDefault();
-                                            approveProposal(p, customText);
+                                            approveProposal(p, customText, currentEngine);
                                           }
                                         }}
                                         rows={2}
@@ -518,11 +566,11 @@ export default function PriorityNode({ data }: { data: Data }) {
                                           )}
                                           <button
                                             type="button"
-                                            onClick={() => approveProposal(p, customText)}
+                                            onClick={() => approveProposal(p, customText, currentEngine)}
                                             disabled={busyProposal !== null}
                                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs"
                                           >
-                                            <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : hasCustom ? 'Go with details' : 'Go'}
+                                            <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : hasCustom ? `Go with ${currentEngine}` : 'Go'}
                                           </button>
                                         </div>
                                       </div>

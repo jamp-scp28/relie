@@ -46,6 +46,16 @@ async function call(method: string, url: string, body?: object) {
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
 }
 
+const PROPOSAL_CHAR_LIMIT = 130;
+
+function truncateAtWord(text: string, limit: number): { truncated: string; isLong: boolean } {
+  if (text.length <= limit) return { truncated: text, isLong: false };
+  const sub = text.slice(0, limit);
+  const lastSpace = sub.lastIndexOf(' ');
+  const clean = lastSpace > limit * 0.7 ? sub.slice(0, lastSpace) : sub;
+  return { truncated: clean.trimEnd() + '…', isLong: true };
+}
+
 // 90%-height right-side scrollable window with instant tabs between Decisions and Priorities.
 export default function PriorityNode({ data }: { data: Data }) {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -54,6 +64,8 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [editingProposalId, setEditingProposalId] = useState<number | null>(null);
   const [proposalDetails, setProposalDetails] = useState<Record<number, string>>({});
   const [proposalEngines, setProposalEngines] = useState<Record<number, 'claude' | 'agy'>>({});
+  const [expandedProposalTexts, setExpandedProposalTexts] = useState<Record<number, boolean>>({});
+  const [expandedProjectSteps, setExpandedProjectSteps] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -423,38 +435,70 @@ export default function PriorityNode({ data }: { data: Data }) {
                               const customText = proposalDetails[p.id] ?? '';
                               const hasCustom = customText.trim().length > 0;
                               const currentEngine = proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
+                              const isLong = parsed.cleanText.length > PROPOSAL_CHAR_LIMIT;
+                              const isExpanded = !!expandedProposalTexts[p.id];
+                              const { truncated } = truncateAtWord(parsed.cleanText, PROPOSAL_CHAR_LIMIT);
                               return (
-                                <li key={p.id} className="rounded-xl bg-card border border-line px-2.5 py-2 space-y-1.5 shadow-2xs">
-                                  <div className="flex items-start gap-2">
-                                    <div className="flex-1 min-w-0">
-                                      <div className="flex items-start gap-1.5 flex-wrap">
-                                        {parsed.label && (
-                                          <span
-                                            className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider ${parsed.badgeClass}`}
-                                          >
-                                            {parsed.label}
-                                          </span>
-                                        )}
-                                        <p className="text-xs leading-snug text-ink flex-1 min-w-0 break-words">{parsed.cleanText}</p>
-                                      </div>
-                                      {hasCustom && !isEditing && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditingProposalId(p.id)}
-                                          title="Click to edit instructions"
-                                          className="mt-1 inline-flex items-center gap-1 text-[10px] font-mono text-azure bg-azure-soft border border-azure-line px-1.5 py-0.5 rounded cursor-pointer hover:underline text-left max-w-full truncate"
+                                <li key={p.id} className="rounded-xl bg-card border border-line p-2.5 space-y-2 shadow-2xs">
+                                  {/* Step text and badge, full width */}
+                                  <div className="space-y-1">
+                                    <div className="flex items-start gap-1.5">
+                                      {parsed.label && (
+                                        <span
+                                          className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider mt-0.5 ${parsed.badgeClass}`}
                                         >
-                                          <MessageSquarePlus className="w-3 h-3 shrink-0" />
-                                          <span className="truncate">Instructions: {customText.trim()}</span>
-                                        </button>
+                                          {parsed.label}
+                                        </span>
                                       )}
+                                      <p className="text-xs leading-relaxed text-ink flex-1 min-w-0 break-words">
+                                        {isExpanded || !isLong ? parsed.cleanText : truncated}
+                                        {isLong && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setExpandedProposalTexts((prev) => ({
+                                                ...prev,
+                                                [p.id]: !prev[p.id],
+                                              }))
+                                            }
+                                            className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
+                                          >
+                                            {isExpanded ? 'See less' : 'See more'}
+                                          </button>
+                                        )}
+                                      </p>
                                     </div>
-                                    <div className="flex items-center gap-1 shrink-0">
+                                    {hasCustom && !isEditing && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingProposalId(p.id)}
+                                        title="Click to edit instructions"
+                                        className="inline-flex items-center gap-1 text-[10px] font-mono text-azure bg-azure-soft border border-azure-line px-1.5 py-0.5 rounded cursor-pointer hover:underline text-left max-w-full truncate"
+                                      >
+                                        <MessageSquarePlus className="w-3 h-3 shrink-0" />
+                                        <span className="truncate">Instructions: {customText.trim()}</span>
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {/* Action bar separated from text */}
+                                  <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-line/50">
+                                    <button
+                                      type="button"
+                                      onClick={() => dismissProposal(p)}
+                                      title="Dismiss"
+                                      aria-label="Dismiss"
+                                      className="inline-flex items-center gap-1 text-[10px] font-mono text-muted hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 px-1.5 py-0.5 rounded transition cursor-pointer"
+                                    >
+                                      <X className="w-3 h-3" />
+                                      <span>Dismiss</span>
+                                    </button>
+                                    <div className="flex items-center gap-1.5 shrink-0">
                                       <button
                                         type="button"
                                         onClick={() => toggleProposalEngine(p)}
                                         title={`Agent: ${currentEngine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch to ${currentEngine === 'claude' ? 'agy' : 'claude'})`}
-                                        className={`px-1.5 py-0.5 rounded-lg text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-0.5 select-none ${
+                                        className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 select-none ${
                                           currentEngine === 'agy'
                                             ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure/25'
                                             : 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot/25'
@@ -465,31 +509,25 @@ export default function PriorityNode({ data }: { data: Data }) {
                                       <button
                                         type="button"
                                         onClick={() => setEditingProposalId(isEditing ? null : p.id)}
-                                        title={isEditing ? 'Hide instructions' : 'Add custom instructions for agent'}
-                                        aria-label="Add instructions"
-                                        className={`p-1 rounded-lg text-muted hover:text-azure hover:bg-azure-soft transition cursor-pointer ${
-                                          isEditing || hasCustom ? 'text-azure bg-azure-soft' : ''
+                                        title={isEditing ? 'Hide custom context' : 'Add custom context / instructions for agent'}
+                                        aria-label="Add custom context"
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10px] font-mono border transition cursor-pointer ${
+                                          isEditing || hasCustom
+                                            ? 'text-azure bg-azure-soft border-azure-line'
+                                            : 'text-muted border-line/60 hover:text-azure hover:bg-azure-soft hover:border-azure-line/50'
                                         }`}
                                       >
-                                        <MessageSquarePlus className="w-3.5 h-3.5" />
+                                        <MessageSquarePlus className="w-3 h-3" />
+                                        <span>{hasCustom ? 'Context' : '+ Context'}</span>
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() => approveProposal(p, customText, currentEngine)}
                                         disabled={busyProposal !== null}
                                         title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs"
                                       >
                                         <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => dismissProposal(p)}
-                                        title="Dismiss"
-                                        aria-label="Dismiss"
-                                        className="p-1 rounded-lg text-muted hover:text-red-700 hover:bg-red-100 cursor-pointer"
-                                      >
-                                        <X className="w-3.5 h-3.5" />
                                       </button>
                                     </div>
                                   </div>
@@ -633,9 +671,13 @@ export default function PriorityNode({ data }: { data: Data }) {
                 <ul className="space-y-1.5">
                   {projectNextSteps.slice(0, 12).map((item) => {
                     const parsed = parseStepCategory(item.text);
+                    const stepKey = `${item.project}-${item.index}`;
+                    const isExpanded = !!expandedProjectSteps[stepKey];
+                    const isLong = parsed.cleanText.length > PROPOSAL_CHAR_LIMIT;
+                    const { truncated } = truncateAtWord(parsed.cleanText, PROPOSAL_CHAR_LIMIT);
                     return (
                       <li
-                        key={`${item.project}-${item.index}`}
+                        key={stepKey}
                         className="group flex items-start gap-2 rounded-2xl bg-paper/55 hover:bg-paper/90 border border-line/80 px-2.5 py-2 transition"
                       >
                         <button
@@ -645,15 +687,31 @@ export default function PriorityNode({ data }: { data: Data }) {
                           className="mt-0.5 w-4 h-4 shrink-0 rounded-full border border-faint hover:border-azure flex items-center justify-center cursor-pointer"
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-start gap-1.5 flex-wrap">
+                          <div className="flex items-start gap-1.5">
                             {parsed.label && (
                               <span
-                                className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider ${parsed.badgeClass}`}
+                                className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider mt-0.5 ${parsed.badgeClass}`}
                               >
                                 {parsed.label}
                               </span>
                             )}
-                            <p className="text-xs leading-snug text-ink flex-1 min-w-0 break-words">{parsed.cleanText}</p>
+                            <p className="text-xs leading-relaxed text-ink flex-1 min-w-0 break-words">
+                              {isExpanded || !isLong ? parsed.cleanText : truncated}
+                              {isLong && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedProjectSteps((prev) => ({
+                                      ...prev,
+                                      [stepKey]: !prev[stepKey],
+                                    }))
+                                  }
+                                  className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
+                                >
+                                  {isExpanded ? 'See less' : 'See more'}
+                                </button>
+                              )}
+                            </p>
                           </div>
                           <div className="mt-1 flex items-center gap-1.5">
                             <button

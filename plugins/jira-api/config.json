@@ -1,5 +1,5 @@
 {
-  "secret": "jira.json",
+  "secret": "jira-api.json",
   "title": "Jira Cloud Credentials",
   "description": "Connect to your Jira Cloud workspace using your email and an Atlassian API token.",
   "fields": [

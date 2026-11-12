@@ -45,6 +45,11 @@ pub struct AcpTurnConfig<'a> {
     pub links_env: &'a str,
     pub idle: Duration,
     pub mcp_servers: &'a [Value],
+    /// Claude turns: the same servers in claude's own config format (see `TurnServers::native`).
+    pub claude_mcp: &'a serde_json::Map<String, Value>,
+    /// A claude.ai connector (Gmail, Calendar…) was granted: claude must load its cloud connectors, which have no
+    /// URL to pass in `mcpServers`.
+    pub claude_ai_connectors: bool,
 }
 
 /// Extracted effect from a single `session/update` notification.
@@ -402,22 +407,26 @@ pub async fn run_turn_with_cmd(
         }
         json!({
             "cwd": s.ws.display().to_string(),
-            "mcpServers": cfg.mcp_servers,
+            // Not through ACP's `mcpServers`: its schema can't carry `oauth`, `headersHelper`… and rejects partial
+            // entries. The adapter merges `options.mcpServers` into claude's `--mcp-config` as-is.
+            "mcpServers": [],
             "additionalDirectories": cfg.dirs,
             "_meta": {
                 "claudeCode": {
                     "options": {
+                        "mcpServers": cfg.claude_mcp,
                         "allowedTools": allowed,
                         "additionalDirectories": cfg.dirs,
                         "extraArgs": extra_args,
                         "disallowedTools": CLAUDE_DISALLOWED,
                         // Only the servers Relie granted (cfg.mcp_servers): user-level ones from ~/.claude.json
-                        // (stitch, jira, meta-ads…) otherwise load in every session (~2.3k tokens).
-                        "strictMcpConfig": true,
+                        // (stitch, jira, meta-ads…) otherwise load in every session (~2.3k tokens). claude.ai
+                        // connectors come from the account, not a config, so a turn that needs one can't be strict.
+                        "strictMcpConfig": !cfg.claude_ai_connectors,
                         // An extra model call over the whole cached context at the end of each turn; Relie never shows it.
                         "promptSuggestions": false,
                         "settings": claude_session_settings(),
-                        "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": "false" },
+                        "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": if cfg.claude_ai_connectors { "true" } else { "false" } },
                     }
                 }
             }
@@ -979,6 +988,8 @@ mod tests {
                 links_env: "[]",
                 idle: Duration::from_secs(10),
                 mcp_servers: &[],
+                claude_mcp: &serde_json::Map::new(),
+                claude_ai_connectors: false,
             },
         )
         .await

@@ -5,6 +5,7 @@ use crate::domain::agents::service_alias;
 use crate::domain::mcp::{check_duplicate, McpServerConfig};
 use crate::infra::mcp::{self, scan_all};
 use serde_json::{json, Value};
+use std::{collections::HashMap, sync::RwLock};
 
 /// Returns all configured MCP servers with metadata and aliases.
 pub fn list(s: &AppState) -> Value {
@@ -113,23 +114,76 @@ pub fn delete(s: &AppState, name: &str) -> Result<Value> {
     Ok(json!({ "deleted": clean_name }))
 }
 
-/// Extracts ACP-compatible `mcpServers` parameter objects for all MCP servers granted for a turn.
-pub fn get_acp_servers(s: &AppState, granted_names: &[String]) -> Vec<Value> {
-    let all = scan_all(&s.ws);
-    let mut out = Vec::new();
+/// Servers `claude mcp list` reported as not connected → their status ("Needs authentication", "Failed to
+/// connect — …"). Replaced on every listing, so a server you authenticate becomes usable on the next one.
+static UNREADY: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
 
-    for srv in all {
+/// Records the latest `claude mcp list` health (from `cli::discover_mcp`); returns the server names.
+pub fn record_health(found: Vec<(String, Option<String>)>) -> Vec<String> {
+    let unready = found.iter().filter_map(|(n, st)| st.clone().map(|st| (n.to_ascii_lowercase(), st))).collect();
+    *UNREADY.write().unwrap() = Some(unready);
+    found.into_iter().map(|(n, _)| n).collect()
+}
+
+/// Why a server can't be used right now, if claude said so.
+pub fn unready_reason(name: &str) -> Option<String> {
+    UNREADY.read().unwrap().as_ref()?.get(&name.to_ascii_lowercase()).cloned()
+}
+
+/// What a turn's granted MCP servers turn into.
+#[derive(Debug, Default)]
+pub struct TurnServers {
+    /// ACP `session/new` `mcpServers` entries (connected servers with a URL or command).
+    pub acp: Vec<Value>,
+    /// The same servers in claude's own config format (name → original `~/.claude.json` entry), for Claude turns:
+    /// passed straight to claude's `--mcp-config`, so nothing is lost converting to ACP's stricter shape.
+    pub native: serde_json::Map<String, Value>,
+    /// Granted claude.ai connectors: claude loads these itself (they have no URL), so the turn must allow them.
+    pub cloud: Vec<String>,
+    /// Granted servers left out, with why (not authenticated, failed to connect).
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Resolves the MCP servers granted for a turn. Only servers Relie knows (`s.mcp`, or the catalog) and that are
+/// connected are sent; a server that needs authentication would only add an empty, failing entry.
+pub fn get_acp_servers(s: &AppState, granted_names: &[String]) -> TurnServers {
+    let mut out = TurnServers::default();
+    let raw = mcp::raw_entries(&s.ws);
+    for srv in scan_all(&s.ws) {
         let alias = service_alias(&srv.name);
         let granted = granted_names.iter().any(|g| {
             g.eq_ignore_ascii_case(&srv.name)
                 || g.eq_ignore_ascii_case(&alias)
                 || g.strip_prefix("mcp__").is_some_and(|p| p.eq_ignore_ascii_case(&srv.name))
         });
-
-        if granted {
-            out.push(srv.to_acp_value());
+        if !granted {
+            continue;
+        }
+        if let Some(why) = unready_reason(&srv.name) {
+            out.skipped.push((srv.name, why));
+            continue;
+        }
+        match srv.to_acp_value() {
+            Some(v) => {
+                let native = raw.get(&srv.name.to_ascii_lowercase()).cloned().or_else(|| srv.to_claude_value());
+                if let Some(n) = native {
+                    out.native.insert(srv.name.clone(), n);
+                }
+                out.acp.push(v)
+            }
+            None if srv.source == "claude.ai" => out.cloud.push(srv.name),
+            None => out.skipped.push((srv.name, "incomplete config (no URL or command)".into())),
         }
     }
-
+    // claude.ai connectors `claude mcp list` showed but ~/.claude.json doesn't record (never "ever connected").
+    for g in granted_names.iter().filter(|g| g.starts_with("claude_ai_")) {
+        if out.cloud.contains(g) || out.skipped.iter().any(|(n, _)| n == g) {
+            continue;
+        }
+        match unready_reason(g) {
+            Some(why) => out.skipped.push((g.clone(), why)),
+            None => out.cloud.push(g.clone()),
+        }
+    }
     out
 }

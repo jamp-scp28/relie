@@ -163,7 +163,7 @@ pub fn scan_all(ws: &Path) -> Vec<Plugin> {
             let saved = secret_path(ws, &cfg.secret).ok().and_then(|f| std::fs::read_to_string(f).ok());
             cfg.configured = saved.is_some();
             // ponytail: Jira's account line is hardcoded; a "status" field in config.json if a second plugin wants one.
-            if cfg.secret == "jira.json" {
+            if cfg.secret == "jira-api.json" {
                 if let Some(v) = saved.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
                     cfg.status_info = Some(format!("{} @ {}", v["email"].as_str().unwrap_or_default(), v["domain"].as_str().unwrap_or_default()));
                 }
@@ -342,7 +342,7 @@ pub async fn save_plugin_config(ws: &Path, name: &str, body: &serde_json::Value)
 
     let mut answer = serde_json::json!({ "ok": true });
     // ponytail: the one plugin with a live check; a "check" command in config.json when a second plugin needs one.
-    if name == "jira" {
+    if name == "jira-api" {
         let domain = data["domain"].as_str().unwrap_or_default().trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/').to_string();
         let (email, token) = (data["email"].as_str().unwrap_or_default(), data["token"].as_str().unwrap_or_default());
         let res = reqwest::Client::builder()

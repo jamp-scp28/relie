@@ -1,4 +1,4 @@
-//! Background jobs: every N minutes, run a plugin tool (e.g. `jira.ps1 pull ...`) or hire an agent with a saved
+//! Background jobs: every N minutes, run a plugin tool (e.g. `jira-api.ps1 pull ...`) or hire an agent with a saved
 //! prompt. A tool job writes into a folder inside library/ that is filed under its project, so the project's agents
 //! see the results (and the user can @reference them). Jobs an agent creates wait for the user's approval.
 use super::{e500, emit, AppState, Error, Result};
@@ -88,7 +88,7 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
             let wanted = r.tool.as_deref().map(str::trim).unwrap_or_default();
             let found = crate::infra::plugins::scan(&s.ws).into_iter().flat_map(|p| p.tools).find(|t| t.name.eq_ignore_ascii_case(wanted) || t.name.trim_end_matches(".ps1").trim_end_matches(".py").eq_ignore_ascii_case(wanted));
             let Some(t) = found else {
-                return Err(Error::Bad(format!("Unknown tool \"{wanted}\": a job runs one of the plugin tools (e.g. jira.ps1)")));
+                return Err(Error::Bad(format!("Unknown tool \"{wanted}\": a job runs one of the plugin tools (e.g. jira-api.ps1)")));
             };
             if r.args.len() > 40 || r.args.iter().any(|a| a.len() > 2000) {
                 return Err(Error::Bad("Too many or too long arguments".into()));

@@ -38,39 +38,50 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Translates this MCP server into the ACP `session/new` (`mcpServers`) object.
-    pub fn to_acp_value(&self) -> Value {
+    /// Translates this MCP server into the ACP `session/new` (`mcpServers`) object, or `None` when it can't be
+    /// expressed there (a claude.ai connector has no URL; claude loads those itself).
+    ///
+    /// ACP requires every field of the variant: `headers` (http/sse) and `args` + `env` (stdio) must be arrays even
+    /// when empty, and stdio carries no `type`. Leaving one out fails `session/new` with "Invalid params"
+    /// ("headers: expected array, received undefined", "command: expected string"...) and the whole turn dies.
+    pub fn to_acp_value(&self) -> Option<Value> {
+        let pairs = |m: &HashMap<String, String>| -> Vec<Value> {
+            let mut v: Vec<_> = m.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
+            v.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            v
+        };
         if self.server_type == "http" || self.server_type == "sse" {
-            let mut obj = json!({
-                "name": self.name,
+            let url = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty())?;
+            Some(json!({
                 "type": self.server_type,
-                "url": self.url.as_deref().unwrap_or(""),
-            });
-            if !self.headers.is_empty() {
-                let h_arr: Vec<_> = self
-                    .headers
-                    .iter()
-                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                    .collect();
-                obj["headers"] = Value::Array(h_arr);
-            }
-            obj
-        } else {
-            let mut obj = json!({
                 "name": self.name,
-                "type": "stdio",
-                "command": self.command.as_deref().unwrap_or(""),
+                "url": url,
+                "headers": pairs(&self.headers),
+            }))
+        } else {
+            let command = self.command.as_deref().map(str::trim).filter(|c| !c.is_empty())?;
+            Some(json!({
+                "name": self.name,
+                "command": command,
                 "args": self.args,
-            });
-            if !self.env.is_empty() {
-                let e_arr: Vec<_> = self
-                    .env
-                    .iter()
-                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                    .collect();
-                obj["env"] = Value::Array(e_arr);
+                "env": pairs(&self.env),
+            }))
+        }
+    }
+
+    /// This server in Claude Code's own config format (the `~/.claude.json` shape), for servers whose original entry
+    /// isn't at hand (Antigravity's). `None` when it has no URL or command (claude.ai connectors).
+    pub fn to_claude_value(&self) -> Option<Value> {
+        if self.server_type == "http" || self.server_type == "sse" {
+            let url = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty())?;
+            let mut v = json!({ "type": self.server_type, "url": url });
+            if !self.headers.is_empty() {
+                v["headers"] = json!(self.headers);
             }
-            obj
+            Some(v)
+        } else {
+            let command = self.command.as_deref().map(str::trim).filter(|c| !c.is_empty())?;
+            Some(json!({ "type": "stdio", "command": command, "args": self.args, "env": self.env }))
         }
     }
 }
@@ -339,10 +350,45 @@ mod tests {
             read_only: false,
             description: None,
         };
-        let acp_val = stdio.to_acp_value();
+        let acp_val = stdio.to_acp_value().unwrap();
         assert_eq!(acp_val["name"], "local");
         assert_eq!(acp_val["command"], "node");
         assert_eq!(acp_val["env"][0]["name"], "KEY");
         assert_eq!(acp_val["env"][0]["value"], "VAL");
+        assert!(acp_val.get("type").is_none(), "ACP stdio servers carry no type");
+
+        // An OAuth HTTP server (Atlassian Rovo) has no headers in ~/.claude.json: ACP still needs `headers: []`.
+        let http = McpServerConfig {
+            name: "atlassian".into(),
+            server_type: "http".into(),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some("https://mcp.atlassian.com/v2/mcp".into()),
+            headers: HashMap::new(),
+            source: "claude".into(),
+            read_only: true,
+            description: None,
+        };
+        let v = http.to_acp_value().unwrap();
+        assert_eq!(v["type"], "http");
+        assert_eq!(v["url"], "https://mcp.atlassian.com/v2/mcp");
+        assert_eq!(v["headers"], json!([]));
+
+        // Stdio with no env still sends `args: []` and `env: []`.
+        let bare = McpServerConfig { command: Some("npx".into()), server_type: "stdio".into(), url: None, ..http.clone() };
+        let v = bare.to_acp_value().unwrap();
+        assert_eq!(v["args"], json!([]));
+        assert_eq!(v["env"], json!([]));
+
+        // A claude.ai connector (no URL) can't go through ACP at all.
+        let cloud = McpServerConfig { url: None, source: "claude.ai".into(), ..http.clone() };
+        assert!(cloud.to_acp_value().is_none());
+        assert!(cloud.to_claude_value().is_none());
+
+        // Claude's own format: headers left out when empty, so the OAuth token key (type+url+headers) matches
+        // what `claude mcp add` saved.
+        assert_eq!(http.to_claude_value().unwrap(), json!({ "type": "http", "url": "https://mcp.atlassian.com/v2/mcp" }));
+        assert_eq!(bare.to_claude_value().unwrap(), json!({ "type": "stdio", "command": "npx", "args": [], "env": {} }));
     }
 }

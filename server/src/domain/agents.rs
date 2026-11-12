@@ -300,10 +300,19 @@ pub fn extract_project(prompt: &str) -> (Option<String>, String) {
 
 /// MCP server names as tool prefixes, from `claude mcp list` lines like
 /// "claude.ai Google Calendar: https://... - ✔ Connected" → "claude_ai_Google_Calendar".
-pub fn parse_mcp_list(out: &str) -> Vec<String> {
+/// Each server's health too: `None` when "✔ Connected", else the status claude printed
+/// ("Needs authentication", "Failed to connect — …"). A server that isn't connected has no tools to offer.
+pub fn parse_mcp_health(out: &str) -> Vec<(String, Option<String>)> {
     out.lines()
-        .filter_map(|l| l.split_once(": ").filter(|(_, rest)| rest.contains(" - ")).map(|(name, _)| name.trim()))
-        .map(|n| n.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect())
+        .filter_map(|l| {
+            let (name, rest) = l.split_once(": ")?;
+            // the first " - " ends the command/URL; error details after it may contain more dashes
+            let (_, status) = rest.split_once(" - ")?;
+            let name: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+            let status = status.trim();
+            let ok = status.contains("Connected") && !status.contains("Failed");
+            Some((name, (!ok).then(|| status.trim_start_matches(['!', '✘', '✗', ' ']).to_string())))
+        })
         .collect()
 }
 
@@ -536,12 +545,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_mcp_list() {
+    fn parses_mcp_health() {
         let out = "Checking MCP server health\u{2026}\n\n\
                    claude.ai Google Calendar: https://calendarmcp.googleapis.com/mcp/v1 - \u{2714} Connected\n\
                    meta-ads: https://mcp.facebook.com/ads (HTTP) - ! Needs authentication\n\
                    jira: https://mcp.atlassian.com/v1/sse (SSE) - \u{2714} Connected\n";
-        assert_eq!(parse_mcp_list(out), vec!["claude_ai_Google_Calendar", "meta-ads", "jira"]);
+        let health = parse_mcp_health(out);
+        let names: Vec<_> = health.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["claude_ai_Google_Calendar", "meta-ads", "jira"]);
+        assert_eq!(health[0].1, None);
+        assert_eq!(health[1].1.as_deref(), Some("Needs authentication"));
+        assert_eq!(health[2].1, None);
+        let failed = parse_mcp_health("magic: npx -y @21st-dev/magic@latest - \u{2718} Failed to connect \u{2014} -32001: Not authenticated - key\n");
+        assert_eq!(failed[0].0, "magic");
+        assert!(failed[0].1.as_deref().is_some_and(|s| s.starts_with("Failed to connect")));
     }
 
     #[test]

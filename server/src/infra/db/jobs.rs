@@ -148,7 +148,7 @@ mod tests {
             name: "jira-agil",
             project: Some("AGIL"),
             kind: "tool",
-            tool: Some("jira.ps1"),
+            tool: Some("jira-api.ps1"),
             args: &["pull".into(), "-Project".into(), "AGIL".into()],
             prompt: None,
             every_min: 5,

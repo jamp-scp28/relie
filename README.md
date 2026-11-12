@@ -35,7 +35,7 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 - **Sandboxed File Viewer:** Preview PDFs, Markdown, code, images, audio/video, and Office/EPUB documents (rendered via Pandoc) directly inside the app under strict `Content-Security-Policy: sandbox` headers.
 
 ### 3. Priorities, Work Clock & Spaced Repetition (Learn)
-- **Priorities:** Manage tasks with priority levels (`P1`–`P3`), due dates, and automated reminders. Agents and plugins (like `@jira`) can create and update tasks directly.
+- **Priorities:** Manage tasks with priority levels (`P1`–`P3`), due dates, and automated reminders. Agents and plugins (like `@jira-api`) can create and update tasks directly.
 - **Work Clock:** Built-in focus timer with configurable work/break intervals, snooze, water reminders, and Telegram notifications.
 - **Learn Hub (FSRS):** Organize study subjects, drop in lecture PDFs or notes, ask an agent to generate flashcards, and review them on an FSRS spaced-repetition schedule (`Again / Hard / Good / Easy`).
 
@@ -54,7 +54,7 @@ Capabilities in Relie aren't hardcoded into the server—they live as modular **
 | **`codemap`** | *(always available)* | A repo's `CODEMAP.md` (key definitions + line numbers, ranked like Aider's repo map, built in-process with tree-sitter and refreshed before every agent on that repo) and the rules for writing and keeping `ARCHITECTURE.md` current. **Map** button on each linked folder |
 | **`study`** | *(always available)* | Turn sources in `library/Learn/<Subject>/sources/` into FSRS study notes and flashcards |
 | **`google-drive`** | `@drive` | Upload files of any size to Google Drive using your own OAuth client (`workspace/secrets/google-oauth.json`) |
-| **`jira`** | `@jira` | Pull Jira boards and issues into local Markdown, sync due dates to Priorities, and transition/comment on tickets |
+| **`jira-api`** | `@jira-api` | Jira REST fallback for what the Rovo MCP lacks: pull Jira boards and issues into local Markdown, sync due dates to Priorities, and create, update, assign, delete, transition and comment on tickets and sub-tasks |
 
 You can enable/disable plugins, configure plugin credentials, or install new plugins from a local folder or Git repository URL directly from the **Plugins** hub in the UI.
 
@@ -123,7 +123,7 @@ relie/
 │       ├── app/         Use cases orchestrating domain + infra + SSE events
 │       └── api/         HTTP handlers (127.0.0.1) and Telegram long-polling bot
 ├── ui/                  Next.js + Tailwind CSS visual canvas & drawer panels
-├── plugins/               Built-in skill & tool plugins (documents, git, google-drive, jira, study)
+├── plugins/               Built-in skill & tool plugins (documents, git, google-drive, jira-api, study)
 └── workspace.example/   Template copied to create a fresh user workspace on first run
 ```
 

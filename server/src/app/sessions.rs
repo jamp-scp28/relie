@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 pub fn watch_mcp(s: AppState) {
     tokio::spawn(async move {
         loop {
-            let found = cli::discover_mcp().await;
+            let found = crate::app::mcp::record_health(cli::discover_mcp().await);
             {
                 let mut all = s.mcp.write().unwrap();
                 let mut new: Vec<String> = found.into_iter().filter(|f| !all.contains(f)).collect();
@@ -477,7 +477,7 @@ async fn refresh_mcp_for(s: &AppState, names: &[String]) {
     };
     if unknown && due {
         // Add, never drop: claude.ai connectors sometimes miss a listing, and an allow rule for an absent server is inert.
-        let found = cli::discover_mcp().await;
+        let found = crate::app::mcp::record_health(cli::discover_mcp().await);
         let mut mcp = s.mcp.write().unwrap();
         for f in found {
             if !mcp.contains(&f) {
@@ -805,7 +805,15 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             tools,
             read: read_dirs,
         };
-        let acp_mcp_servers = crate::app::mcp::get_acp_servers(&s, &services);
+        let turn_mcp = crate::app::mcp::get_acp_servers(&s, &services);
+        for (name, why) in &turn_mcp.skipped {
+            let fix = if why.to_ascii_lowercase().contains("auth") {
+                format!(" Sign in once: run `claude` in a terminal, type /mcp, pick {name} and authenticate; the next turn picks it up.")
+            } else {
+                String::new()
+            };
+            emit(&s, json!({ "type": "log", "session": id, "text": format!("⚠ MCP @{name} left out of this turn: {why}.{fix}") }));
+        }
         // Dropping the run_turn future (idle/stop) drops the child, and kill_on_drop ends the ACP process.
         let outcome = tokio::select! {
             r = acp::run_turn(
@@ -820,7 +828,9 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                     model: model.as_deref(),
                     links_env: &links_env,
                     idle,
-                    mcp_servers: &acp_mcp_servers,
+                    mcp_servers: &turn_mcp.acp,
+                    claude_mcp: &turn_mcp.native,
+                    claude_ai_connectors: !turn_mcp.cloud.is_empty(),
                 },
             ) => r,
             reason = cancel_rx => match reason {

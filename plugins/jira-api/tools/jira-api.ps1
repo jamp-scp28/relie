@@ -1,18 +1,31 @@
-# Jira integration: pull boards and issues, organize tasks locally in Markdown, push deadlines to Priorities, and update tickets.
+# Jira integration: pull boards and issues, organize tasks locally in Markdown, push deadlines to Priorities, and create, update, assign, delete and comment on issues and sub-tasks.
 # Usage:
-#   jira.ps1 auth -Domain <domain> -Email <email> -Token <api_token>
-#   jira.ps1 status
-#   jira.ps1 projects
-#   jira.ps1 boards [-Project <key>]
-#   jira.ps1 issues [-Jql <query>] [-Max <n>]
-#   jira.ps1 issue -Key <issueKey>
-#   jira.ps1 pull [-Project <key>] [-Board <id>] [-Jql <query>] [-Link <link>] [-OutDir <dir>]
-#   jira.ps1 transition -Key <issueKey> -To <statusName>
-#   jira.ps1 comment -Key <issueKey> -Text <commentText>
-#   jira.ps1 create -Project <key> -Summary <summary> [-Type <Task|Bug|Story>] [-Description <text>]
+#   jira-api.ps1 auth -Domain <domain> -Email <email> -Token <api_token>
+#   jira-api.ps1 status
+#   jira-api.ps1 projects
+#   jira-api.ps1 boards [-Project <key>]
+#   jira-api.ps1 issues [-Jql <query>] [-Max <n>]
+#   jira-api.ps1 issue -Key <issueKey>
+#   jira-api.ps1 pull [-Project <key>] [-Board <id>] [-Jql <query>] [-Link <link>] [-OutDir <dir>]
+#   jira-api.ps1 transition -Key <issueKey> -To <statusName>
+#   jira-api.ps1 create -Project <key> -Summary <summary> [-Type <Task|Bug|Story>] [-Description <text>]
+#                [-Parent <issueKey>] [-Assignee <who>] [-Priority <name>] [-Due <yyyy-MM-dd>] [-Labels a,b]
+#   jira-api.ps1 subtask -Parent <issueKey> -Summary <summary> [-Description ...] [-Assignee ...] [-Priority ...] [-Due ...]
+#   jira-api.ps1 subtasks -Key <issueKey>
+#   jira-api.ps1 update -Key <issueKey> [-Summary ...] [-Description ...] [-Assignee ...] [-Priority ...] [-Due <date|none>]
+#                [-Labels a,b] [-Parent <issueKey>] [-Type <name>]
+#   jira-api.ps1 assign -Key <issueKey> -Assignee <me|none|email|name|accountId>
+#   jira-api.ps1 delete -Key <issueKey> [-WithSubtasks]
+#   jira-api.ps1 users -Query <name|email>
+#   jira-api.ps1 comments -Key <issueKey> [-Max <n>]
+#   jira-api.ps1 comment -Key <issueKey> -Text <commentText>
+#   jira-api.ps1 comment-edit -Key <issueKey> -CommentId <id> -Text <newText>
+#   jira-api.ps1 comment-delete -Key <issueKey> -CommentId <id>
 param(
   [Parameter(Mandatory=$true, Position=0)]
-  [ValidateSet('status', 'auth', 'logout', 'projects', 'boards', 'issues', 'issue', 'pull', 'transition', 'comment', 'create')]
+  [ValidateSet('status', 'auth', 'logout', 'projects', 'boards', 'issues', 'issue', 'pull', 'transition',
+    'comment', 'comments', 'comment-edit', 'comment-delete',
+    'create', 'subtask', 'subtasks', 'update', 'assign', 'delete', 'users')]
   [string]$Command,
 
   [string]$Domain,
@@ -25,8 +38,16 @@ param(
   [string]$To,
   [string]$Text,
   [string]$Summary,
-  [string]$Type = "Task",
+  [string]$Type,
   [string]$Description,
+  [string]$Parent,
+  [string]$Assignee,
+  [string]$Priority,
+  [string]$Due,
+  [string[]]$Labels,
+  [string]$Query,
+  [string]$CommentId,
+  [switch]$WithSubtasks,
   [string]$OutDir,
   [string]$Link,
   [int]$Max = 50
@@ -39,7 +60,7 @@ $ErrorActionPreference = 'Stop'
 $ws = if ($env:RELIE_WORKSPACE) { $env:RELIE_WORKSPACE } else { (Get-Location).Path }
 $secretsDir = Join-Path $ws "secrets"
 # Plugin credentials live apart from Relie's own secrets (the Plugins hub saves them here too).
-$configFile = Join-Path $secretsDir "plugins/jira.json"
+$configFile = Join-Path $secretsDir "plugins/jira-api.json"
 
 function Fail($msg) {
   @{ ok = $false; error = $msg } | ConvertTo-Json -Compress
@@ -48,7 +69,7 @@ function Fail($msg) {
 
 function Get-JiraConfig {
   if (-not (Test-Path $configFile)) {
-    throw "Jira is not configured. Ask the user for their Jira domain (e.g. company.atlassian.net), email, and Atlassian API token, then run: jira.ps1 auth -Domain <domain> -Email <email> -Token <token>"
+    throw "Jira is not configured. Ask the user for their Jira domain (e.g. company.atlassian.net), email, and Atlassian API token, then run: jira-api.ps1 auth -Domain <domain> -Email <email> -Token <token>"
   }
   Get-Content -Raw $configFile -Encoding UTF8 | ConvertFrom-Json
 }
@@ -121,6 +142,60 @@ function Push-RelieTask {
   }
 }
 
+# Turns "me", "none", an accountId, an email or a display name into a Jira accountId ($null = unassigned).
+function Resolve-JiraUser([string]$Who) {
+  $w = $Who.Trim()
+  if ($w -in @('none', 'unassigned', 'nobody', '-')) { return $null }
+  if ($w -in @('me', 'myself', 'currentUser()')) { return (Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/myself").accountId }
+  if ($w -match '^[0-9a-f]{24}$' -or $w -match '^\d+:[0-9a-f-]{36}$') { return $w }
+  $found = @(Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/user/search?query=$([Uri]::EscapeDataString($w))&maxResults=20" | ForEach-Object { $_ } |
+    Where-Object { $_.active -and $_.accountType -eq 'atlassian' })
+  if ($found.Count -eq 0) { throw "No active Jira user matches '$w'. Try 'users -Query <part of name>'." }
+  if ($found.Count -eq 1) { return $found[0].accountId }
+  $exact = @($found | Where-Object { $_.emailAddress -eq $w -or $_.displayName -eq $w })
+  if ($exact.Count -eq 1) { return $exact[0].accountId }
+  $names = ($found | ForEach-Object { "$($_.displayName) ($($_.accountId))" }) -join '; '
+  throw "'$w' matches several users: $names. Pass the accountId instead."
+}
+
+# The sub-task issue type of a project (its name varies: "Sub-task", "Subtask", "Subtarea"...).
+function Get-SubtaskType([string]$ProjectKey) {
+  $meta = Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/issue/createmeta/$ProjectKey/issuetypes?maxResults=100"
+  $types = if ($meta.issueTypes) { $meta.issueTypes } else { $meta.values }
+  $sub = $types | Where-Object { $_.subtask } | Select-Object -First 1
+  if (-not $sub) { throw "Project $ProjectKey has no sub-task issue type enabled." }
+  $sub
+}
+
+# Optional fields shared by create, subtask and update. "none" clears a field.
+function Add-OptionalFields($fields) {
+  if ($script:Description) { $fields.description = $script:Description }
+  if ($script:Priority) { $fields.priority = @{ name = $script:Priority } }
+  if ($script:Due) {
+    if ($script:Due -eq 'none') { $fields.duedate = $null }
+    else {
+      try { $fields.duedate = ([datetime]$script:Due).ToString('yyyy-MM-dd') } catch { throw "-Due must be a date like 2026-12-01 (or 'none')." }
+    }
+  }
+  if ($script:Labels) {
+    $l = @($script:Labels | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' })
+    $fields.labels = [object[]]$l
+  }
+  if ($script:Assignee) {
+    $id = Resolve-JiraUser $script:Assignee
+    $fields.assignee = if ($id) { @{ accountId = $id } } else { $null }
+  }
+}
+
+function Format-Comment($c) {
+  @{ id = $c.id; author = $c.author.displayName; created = $c.created; updated = $c.updated; body = $c.body }
+}
+
+function Get-IssueLink([string]$IssueKey) {
+  $d = (Get-JiraConfig).domain.Trim().TrimEnd('/') -replace '^https?://', ''
+  "https://$d/browse/$IssueKey"
+}
+
 try {
   switch ($Command) {
     'auth' {
@@ -149,7 +224,7 @@ try {
 
     'status' {
       if (-not (Test-Path $configFile)) {
-        @{ ok = $true; configured = $false; message = "Jira is not configured. Run 'jira.ps1 auth' to set up credentials." } | ConvertTo-Json -Compress
+        @{ ok = $true; configured = $false; message = "Jira is not configured. Run 'jira-api.ps1 auth' to set up credentials." } | ConvertTo-Json -Compress
         break
       }
       $cfg = Get-JiraConfig
@@ -166,7 +241,7 @@ try {
 
     'logout' {
       if (Test-Path $configFile) { Remove-Item -Path $configFile -Force }
-      @{ ok = $true; message = "Logged out from Jira (removed secrets/plugins/jira.json)." } | ConvertTo-Json -Compress
+      @{ ok = $true; message = "Logged out from Jira (removed secrets/plugins/jira-api.json)." } | ConvertTo-Json -Compress
     }
 
     'projects' {
@@ -218,12 +293,9 @@ try {
     'issue' {
       if (-not $Key) { throw "issue command requires -Key <issueKey>" }
       $res = Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/issue/$Key"
-      $comments = @($res.fields.comment.comments | ForEach-Object {
-        @{
-          author = $_.author.displayName
-          created = $_.created
-          body = $_.body
-        }
+      $comments = @($res.fields.comment.comments | ForEach-Object { Format-Comment $_ })
+      $subtasks = @($res.fields.subtasks | ForEach-Object {
+        @{ key = $_.key; summary = $_.fields.summary; status = $_.fields.status.name }
       })
       @{
         ok = $true
@@ -236,8 +308,11 @@ try {
         assignee = if ($res.fields.assignee) { $res.fields.assignee.displayName } else { "Unassigned" }
         reporter = if ($res.fields.reporter) { $res.fields.reporter.displayName } else { "Unknown" }
         dueDate = $res.fields.duedate
+        labels = @($res.fields.labels)
+        parent = if ($res.fields.parent) { $res.fields.parent.key } else { $null }
+        subtasks = $subtasks
         comments = $comments
-      } | ConvertTo-Json -Compress
+      } | ConvertTo-Json -Compress -Depth 5
     }
 
     'pull' {
@@ -401,24 +476,92 @@ _Individual tickets are stored in [issues/](./issues/)._
       } | ConvertTo-Json -Compress
     }
 
-    'create' {
-      if (-not $Project -or -not $Summary) { throw "create requires -Project <key> and -Summary <text>" }
-      $body = @{
-        fields = @{
-          project = @{ key = $Project }
-          summary = $Summary
-          issuetype = @{ name = $Type }
-        }
+    'comments' {
+      if (-not $Key) { throw "comments requires -Key <issueKey>" }
+      $res = Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/issue/$Key/comment?maxResults=$Max&orderBy=-created"
+      $items = @($res.comments | ForEach-Object { Format-Comment $_ })
+      @{ ok = $true; key = $Key; total = $res.total; comments = $items } | ConvertTo-Json -Compress -Depth 5
+    }
+
+    'comment-edit' {
+      if (-not $Key -or -not $CommentId -or -not $Text) { throw "comment-edit requires -Key <issueKey> -CommentId <id> -Text <newText>" }
+      Invoke-JiraApi -Method 'Put' -Endpoint "/rest/api/2/issue/$Key/comment/$CommentId" -Body @{ body = $Text } | Out-Null
+      @{ ok = $true; message = "Edited comment $CommentId on $Key."; key = $Key; commentId = $CommentId } | ConvertTo-Json -Compress
+    }
+
+    'comment-delete' {
+      if (-not $Key -or -not $CommentId) { throw "comment-delete requires -Key <issueKey> -CommentId <id>" }
+      Invoke-JiraApi -Method 'Delete' -Endpoint "/rest/api/2/issue/$Key/comment/$CommentId" | Out-Null
+      @{ ok = $true; message = "Deleted comment $CommentId on $Key."; key = $Key; commentId = $CommentId } | ConvertTo-Json -Compress
+    }
+
+    { $_ -in 'create', 'subtask' } {
+      if ($Command -eq 'subtask' -and -not $Parent) { throw "subtask requires -Parent <issueKey> and -Summary <text>" }
+      if (-not $Summary) { throw "$Command requires -Summary <text>" }
+      $projKey = $Project
+      if ($Parent -and -not $projKey) {
+        $projKey = (Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/issue/$($Parent)?fields=project").fields.project.key
       }
-      if ($Description) { $body.fields.description = $Description }
-      $res = Invoke-JiraApi -Method 'Post' -Endpoint "/rest/api/2/issue" -Body $body
-      $cfg = Get-JiraConfig
+      if (-not $projKey) { throw "create requires -Project <key> (or -Parent <issueKey>)" }
+      $issueType = if ($Type) { @{ name = $Type } }
+        elseif ($Parent) { @{ id = (Get-SubtaskType $projKey).id } }
+        else { @{ name = 'Task' } }
+      $fields = @{ project = @{ key = $projKey }; summary = $Summary; issuetype = $issueType }
+      if ($Parent) { $fields.parent = @{ key = $Parent } }
+      Add-OptionalFields $fields
+      $res = Invoke-JiraApi -Method 'Post' -Endpoint "/rest/api/2/issue" -Body @{ fields = $fields }
+      $what = if ($Parent) { "sub-task $($res.key) under $Parent" } else { "issue $($res.key)" }
       @{
         ok = $true
-        message = "Created issue $($res.key)."
+        message = "Created $what."
         key = $res.key
-        link = "https://$($cfg.domain)/browse/$($res.key)"
+        parent = if ($Parent) { $Parent } else { $null }
+        link = Get-IssueLink $res.key
       } | ConvertTo-Json -Compress
+    }
+
+    'subtasks' {
+      if (-not $Key) { throw "subtasks requires -Key <issueKey>" }
+      $res = Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/issue/$($Key)?fields=subtasks"
+      $items = @($res.fields.subtasks | ForEach-Object {
+        @{ key = $_.key; summary = $_.fields.summary; status = $_.fields.status.name; type = $_.fields.issuetype.name }
+      })
+      @{ ok = $true; key = $Key; count = $items.Count; subtasks = $items } | ConvertTo-Json -Compress -Depth 5
+    }
+
+    'update' {
+      if (-not $Key) { throw "update requires -Key <issueKey> and at least one field to change" }
+      $fields = @{}
+      if ($Summary) { $fields.summary = $Summary }
+      if ($Type) { $fields.issuetype = @{ name = $Type } }
+      if ($Parent) { $fields.parent = @{ key = $Parent } }
+      Add-OptionalFields $fields
+      if ($fields.Count -eq 0) { throw "update needs at least one of -Summary -Description -Assignee -Priority -Due -Labels -Parent -Type" }
+      Invoke-JiraApi -Method 'Put' -Endpoint "/rest/api/2/issue/$Key" -Body @{ fields = $fields } | Out-Null
+      @{ ok = $true; message = "Updated $Key."; key = $Key; changed = @($fields.Keys); link = Get-IssueLink $Key } | ConvertTo-Json -Compress
+    }
+
+    'assign' {
+      if (-not $Key -or -not $Assignee) { throw "assign requires -Key <issueKey> -Assignee <me|none|email|name|accountId>" }
+      $accountId = Resolve-JiraUser $Assignee
+      Invoke-JiraApi -Method 'Put' -Endpoint "/rest/api/2/issue/$Key/assignee" -Body @{ accountId = $accountId } | Out-Null
+      $who = if ($accountId) { (Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/user?accountId=$accountId").displayName } else { 'Unassigned' }
+      @{ ok = $true; message = "Assigned $Key to $who."; key = $Key; assignee = $who; accountId = $accountId } | ConvertTo-Json -Compress
+    }
+
+    'delete' {
+      if (-not $Key) { throw "delete requires -Key <issueKey>" }
+      $flag = if ($WithSubtasks) { 'true' } else { 'false' }
+      Invoke-JiraApi -Method 'Delete' -Endpoint "/rest/api/2/issue/$($Key)?deleteSubtasks=$flag" | Out-Null
+      @{ ok = $true; message = "Deleted $Key$(if ($WithSubtasks) { ' and its sub-tasks' })."; key = $Key } | ConvertTo-Json -Compress
+    }
+
+    'users' {
+      if (-not $Query) { throw "users requires -Query <name or email>" }
+      $res = @(Invoke-JiraApi -Method 'Get' -Endpoint "/rest/api/2/user/search?query=$([Uri]::EscapeDataString($Query))&maxResults=$Max" | ForEach-Object { $_ } |
+        Where-Object { $_.active -and $_.accountType -eq 'atlassian' })
+      $items = @($res | ForEach-Object { @{ accountId = $_.accountId; name = $_.displayName; email = $_.emailAddress } })
+      @{ ok = $true; count = $items.Count; users = $items } | ConvertTo-Json -Compress -Depth 5
     }
   }
 } catch {

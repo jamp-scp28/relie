@@ -265,6 +265,32 @@ pub fn load_agy_servers(home: &Path) -> Vec<McpServerConfig> {
     out
 }
 
+/// The original `mcpServers` entries of Relie's registry and `~/.claude.json` (Relie's win), keyed by lowercase
+/// name. Claude turns hand these to claude untouched, so fields Relie doesn't model (`oauth`, `headersHelper`,
+/// `timeout`…) survive and the OAuth token claude saved for the server still matches it.
+pub fn raw_entries(ws: &Path) -> HashMap<String, Value> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let mut out = HashMap::new();
+    for p in [relie_mcp_file(ws), home.join(".claude.json")] {
+        let Some(val) = std::fs::read_to_string(p).ok().and_then(|c| serde_json::from_str::<Value>(&c).ok()) else {
+            continue;
+        };
+        if let Some(obj) = val.get("mcpServers").and_then(Value::as_object) {
+            for (name, srv) in obj {
+                let mut srv = srv.clone();
+                if let Some(o) = srv.as_object_mut() {
+                    o.remove("description"); // Relie's own note, not part of claude's schema
+                }
+                out.entry(name.to_ascii_lowercase()).or_insert(srv);
+            }
+        }
+    }
+    out
+}
+
 /// Scans and returns the complete unified MCP catalog from Relie, Claude Code, and Antigravity.
 /// Relie-managed servers take precedence in case of name collision.
 pub fn scan_all(ws: &Path) -> Vec<McpServerConfig> {

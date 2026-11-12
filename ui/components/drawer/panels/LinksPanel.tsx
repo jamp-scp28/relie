@@ -225,7 +225,7 @@ export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk
       <div className="pt-3 border-t border-line space-y-2">
         <h4 className="text-xs font-semibold text-ink">Connected services</h4>
         <p className="text-[11px] text-muted leading-relaxed">
-          Agents can use these only when the prompt mentions them, e.g. <span className="font-mono text-azure">@jira create a ticket for…</span> or{' '}
+          Agents can use these only when the prompt mentions them, e.g. <span className="font-mono text-azure">@atlassian create a ticket for…</span> or{' '}
           <span className="font-mono text-azure">@calendar what&apos;s next?</span>. Click one to copy its mention.
         </p>
         <div className="flex flex-wrap gap-1.5">

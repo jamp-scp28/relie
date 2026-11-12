@@ -1,5 +1,5 @@
 //! The agent CLIs (claude, agy): where they live, how their ACP servers are started, and which MCP servers claude knows.
-use crate::domain::agents::parse_mcp_list;
+use crate::domain::agents::parse_mcp_health;
 use std::{path::Path, process::Stdio};
 use tokio::process::Command;
 
@@ -91,12 +91,13 @@ pub fn acp_command(engine: &str, dirs: &[String], permission_mode: Option<&str>)
 /// Claude in Chrome's MCP server name; granted by @chrome.
 pub const CHROME: &str = "claude-in-chrome";
 
-/// Ask claude which MCP servers are configured (runs once at startup; takes a few seconds for health checks).
-pub async fn discover_mcp() -> Vec<String> {
+/// Ask claude which MCP servers are configured and whether each is connected (`None`) or not (`Some(status)`, e.g.
+/// "Needs authentication"). Takes a few seconds for health checks.
+pub async fn discover_mcp() -> Vec<(String, Option<String>)> {
     let out = Command::new(claude_bin()).args(["mcp", "list"]).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
     match out {
         // Claude in Chrome is built into claude (--chrome), so `mcp list` never shows it.
-        Ok(o) => parse_mcp_list(&String::from_utf8_lossy(&o.stdout)).into_iter().chain([CHROME.into()]).collect(),
+        Ok(o) => parse_mcp_health(&String::from_utf8_lossy(&o.stdout)).into_iter().chain([(CHROME.into(), None)]).collect(),
         Err(e) => {
             eprintln!("[relie] couldn't list MCP servers: {e}");
             Vec::new()

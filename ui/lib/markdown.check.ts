@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { renderMarkdown, plain, localFile } from './markdown.ts';
 
 // file paths written as code become preview links; other code stays code, and is always escaped
-const paths = renderMarkdown('saved `output/report.md` and `C:\\repo\\data.json`; see `README.md`, `<b>&x`, `a/<img>.md`');
+const paths = renderMarkdown('saved `output/report.md`, `output/token-audit/audit.py`, `source/repos/relie/server/src/lib.rs` and `C:\\repo\\data.json`; see `README.md`, `<b>&x`, `a/<img>.md`');
 assert.match(paths, /<a href="output\/report.md"[^>]*><code>output\/report.md<\/code><\/a>/);
+assert.match(paths, /<a href="output\/token-audit\/audit.py"[^>]*><code>output\/token-audit\/audit.py<\/code><\/a>/);
+assert.match(paths, /<a href="source\/repos\/relie\/server\/src\/lib.rs"[^>]*><code>source\/repos\/relie\/server\/src\/lib.rs<\/code><\/a>/);
 assert.match(paths, /<a href="C:\\repo\\data.json"/);
 assert.match(paths, /<code>README.md<\/code>/, 'no folder → plain code');
 assert.match(paths, /<code>&lt;b&gt;&amp;x<\/code>/);
@@ -12,6 +14,9 @@ assert.doesNotMatch(paths, /<b>|<img/);
 
 // links → the file they mean
 assert.equal(localFile('file:///C:/Users/me/repo/page.tsx#L1-L26'), 'C:/Users/me/repo/page.tsx');
+assert.equal(localFile('file://C:/Users/me/repo/page.tsx'), 'C:/Users/me/repo/page.tsx');
+assert.equal(localFile('file:///source/repos/relie/README.md'), 'source/repos/relie/README.md');
+assert.equal(localFile('source/repos/relie/README.md'), 'source/repos/relie/README.md');
 assert.equal(localFile('./output/a%20b.md'), 'output/a b.md');
 assert.equal(localFile('https://example.com/x.md'), null);
 assert.equal(localFile('mailto:a@b.co'), null);

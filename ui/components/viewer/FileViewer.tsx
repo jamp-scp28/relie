@@ -10,7 +10,11 @@ const IMAGE = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
 const AUDIO = ['mp3', 'm4a', 'wav', 'ogg', 'oga', 'opus'];
 const VIDEO = ['mp4', 'webm'];
 const MARKDOWN = ['md', 'markdown'];
-const TEXT = ['txt', 'csv', 'tsv', 'json', 'typ', 'log', 'yml', 'yaml', 'toml', 'xml', 'html', 'htm', 'svg', 'rs', 'py', 'js', 'ts', 'tsx', 'ps1', 'sh', 'bib', 'tex', 'ini'];
+const TEXT = [
+  'txt', 'csv', 'tsv', 'json', 'typ', 'log', 'yml', 'yaml', 'toml', 'xml', 'html', 'htm', 'svg', 'rs', 'py', 'js',
+  'jsx', 'ts', 'tsx', 'ps1', 'sh', 'bash', 'zsh', 'bib', 'tex', 'ini', 'env', 'css', 'scss', 'sass', 'less', 'sql', 'c', 'cpp', 'cc',
+  'cxx', 'h', 'hpp', 'cs', 'go', 'java', 'kt', 'kts', 'swift', 'rb', 'php', 'lua', 'r', 'dart', 'vue', 'svelte', 'astro', 'bat', 'cmd',
+];
 // turned into a page by pandoc on the server (?as=html)
 const OFFICE = ['docx', 'odt', 'pptx', 'epub', 'rtf'];
 

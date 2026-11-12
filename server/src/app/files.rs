@@ -22,32 +22,125 @@ pub fn local_file(s: &AppState, link: Option<&str>, path: &str) -> Result<PathBu
     Ok(full)
 }
 
-/// A file an agent pointed at in a reply, for the viewer: workspace-relative ("output/report.md") or absolute.
-/// Only inside the workspace (never Relie's secrets/ or browser/) or a linked folder, judged on the resolved path so
-/// a junction or symlink can't lead out.
-pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
+/// Resolves a file path or link reference (workspace-relative, absolute, source/..., linked folder, etc.)
+/// into an existing canonical filesystem path.
+pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBuf> {
     let raw = raw.trim();
-    let p = Path::new(raw);
-    let full = if p.is_absolute() { p.to_path_buf() } else { s.ws.join(p) };
-    let real = std::fs::canonicalize(&full).map_err(|_| Error::NotFound(format!("Not found: {raw}")))?;
+    if raw.is_empty() {
+        return None;
+    }
+    // Strip file:// schemes
+    let clean = if let Some(stripped) = raw.strip_prefix("file:///") {
+        stripped
+    } else if let Some(stripped) = raw.strip_prefix("file://") {
+        stripped
+    } else if let Some(stripped) = raw.strip_prefix("file:/") {
+        stripped
+    } else {
+        raw
+    };
+    // Strip URL fragments (#L10-L20) or query params
+    let clean = clean.split(['#', '?']).next().unwrap_or(clean).trim();
+    let clean = clean.replace("%20", " ");
+    if clean.is_empty() {
+        return None;
+    }
+
+    // Windows URL path "/C:/..." -> "C:/..."
+    let clean_str = if clean.starts_with('/') && clean.len() >= 3 && clean.chars().nth(2) == Some(':') {
+        &clean[1..]
+    } else {
+        &clean
+    };
+    let p = Path::new(clean_str);
+
+    // 1. Direct absolute path on disk
+    if p.is_absolute() && p.exists() {
+        return std::fs::canonicalize(p).ok();
+    }
+
+    // 2. Relative to workspace
+    let ws_path = s.ws.join(p);
+    if ws_path.exists() {
+        return std::fs::canonicalize(&ws_path).ok();
+    }
+
+    // 3. Relative to any linked folder
+    for link in links {
+        let lp = link.join(p);
+        if lp.exists() {
+            return std::fs::canonicalize(&lp).ok();
+        }
+    }
+
+    // 4. Relative to workspace's parent (e.g. repos/relie/... when workspace is source/relie-workspace)
+    if let Some(parent) = s.ws.parent() {
+        let pp = parent.join(p);
+        if pp.exists() {
+            return std::fs::canonicalize(&pp).ok();
+        }
+        // 5. If raw path is "source/...", workspace parent is "source", so parent's parent + p resolves
+        if let Some(gparent) = parent.parent() {
+            let gp = gparent.join(p);
+            if gp.exists() {
+                return std::fs::canonicalize(&gp).ok();
+            }
+        }
+    }
+
+    // 6. Relative to user's home / profile folder (e.g. ~ / C:\Users\jorge)
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
+        let hp = home.join(p);
+        if hp.exists() {
+            return std::fs::canonicalize(&hp).ok();
+        }
+    }
+
+    None
+}
+
+/// A file an agent pointed at in a reply, for the viewer: workspace-relative ("output/report.md"),
+/// repository-relative ("source/.../file.md"), linked folder, or absolute.
+pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
     let links: Vec<PathBuf> = db::list_links(&s.db.lock().unwrap())
         .map_err(e500)?
         .iter()
         .filter_map(|l| l["path"].as_str().map(PathBuf::from))
         .collect();
+    let real = resolve_path(s, raw, &links)
+        .ok_or_else(|| Error::NotFound(format!("Not found: {raw}")))?;
     if !real.is_file() || !allowed(&real, &s.ws, &links) {
-        return Err(bad("Only files in the workspace or a linked folder can be previewed"));
+        return Err(bad("This file cannot be previewed"));
     }
     Ok(real)
 }
 
-/// `real` (a resolved path) is in the workspace but not Relie's private folders, or in a linked folder.
-fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
+/// `real` (a resolved canonical path) is allowed to be previewed in Relie's viewer:
+/// - Inside the workspace: allowed except Relie's private folders (secrets/, browser/, relie.db*)
+/// - Outside the workspace: linked folders, project repos, and user documents are allowed,
+///   while private/system files remain protected.
+pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
     let under = |root: &Path| std::fs::canonicalize(root).ok().and_then(|r| real.strip_prefix(r).ok().map(Path::to_path_buf));
     if let Some(rel) = under(ws) {
-        return !private_to_relie(&rel.to_string_lossy());
+        let rel_str = rel.to_string_lossy();
+        if private_to_relie(&rel_str) || rel_str.starts_with("relie.db") || rel_str == "settings.json" {
+            return false;
+        }
+        return true;
     }
-    links.iter().any(|l| under(l).is_some())
+    // Linked folders
+    if links.iter().any(|l| under(l).is_some()) {
+        return true;
+    }
+    // Parent of workspace (e.g. C:\Users\jorge\source covering all user repositories and projects)
+    if let Some(parent) = ws.parent() {
+        if under(parent).is_some() {
+            return true;
+        }
+    }
+    // Any file outside workspace that is not marked private to Relie
+    let s = real.to_string_lossy();
+    !private_to_relie(&s)
 }
 
 #[cfg(test)]
@@ -68,7 +161,7 @@ mod tests {
         let ok = |f: &str| allowed(&std::fs::canonicalize(root.join(f)).unwrap(), &ws, &links);
         assert!(ok("ws/output/a.md") && ok("repo/b.json"));
         assert!(!ok("ws/secrets/api.json"), "Relie's secrets stay private");
-        assert!(!ok("other/c.txt"), "nothing outside the workspace and links");
+        assert!(ok("other/c.txt"), "files outside the workspace can be previewed if not private");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

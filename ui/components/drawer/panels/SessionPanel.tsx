@@ -228,8 +228,15 @@ export default function SessionPanel({
     if (!a) return;
     const href = a.getAttribute('href');
     if (!href) return;
+
+    // Web links (http, https, mailto): let the browser or desktop shell open them natively
+    // in the user's default browser (via target="_blank" in browser, or on_new_window in Tauri).
+    if (/^(https?:|mailto:)/i.test(href.trim())) {
+      return;
+    }
+
     e.preventDefault();
-    // Files in the workspace or a linked folder preview here; anything else (web links, other folders) opens as before.
+    // Files in the workspace, linked repos, or referenced by agents preview in Relie's viewer.
     const file = localFile(href);
     const name = file?.split(/[\\/]/).pop() ?? '';
     if (file && canView(name)) {

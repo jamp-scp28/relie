@@ -7,13 +7,14 @@ const safe = (href: string) => /^(https?:|mailto:|file:|#|\/(?!\/)|[a-zA-Z]:[/\\
 
 // A file path written as code in a reply (`output/report.md`, `C:\repo\data.json`): it gets a link to preview it.
 // At least one folder in it, so a bare `README.md` (which folder?) stays plain code.
-const FILE_PATH = /^(?:[a-zA-Z]:)?[\w .@()~-]*(?:[/\\][\w .@()~-]+)+\.(?:md|markdown|txt|csv|tsv|json|log|ya?ml|toml|xml|html?|typ|pdf|png|jpe?g|gif|webp|svg|docx|odt|pptx)$/i;
+const FILE_PATH =
+  /^(?:[a-zA-Z]:)?[\w .@()~-]*(?:[/\\][\w .@()~-]+)+\.(?:md|markdown|txt|csv|tsv|json|log|ya?ml|toml|xml|html?|typ|pdf|png|jpe?g|gif|webp|svg|docx|odt|pptx|rs|py|jsx?|tsx?|ps1|sh|bash|zsh|css|scss|sql|c|cpp|h|hpp|cs|go|java|kt|swift|rb|php|lua|r|dart|vue|svelte|astro|bat|cmd|ini|env|bib|tex)$/i;
 
 /** The local file a reply's link points at (`file:///C:/x.md#L3`, `./output/a.md`), or null for web/mail links. */
 export function localFile(href: string): string | null {
   const h = href.trim();
   if (!h || /^(https?:|mailto:|#)/i.test(h)) return null;
-  let p = h.replace(/^file:\/\/\/?/i, '').replace(/[?#].*$/, '');
+  let p = h.replace(/^file:[/\\]+/i, '').replace(/[?#].*$/, '');
   try {
     p = decodeURIComponent(p);
   } catch {}

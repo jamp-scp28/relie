@@ -99,15 +99,17 @@ fn main() {
                     if ours(&url) {
                         NewWindowResponse::Allow
                     } else {
-                        let _ = relie_server::open_url(url.as_str());
-                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                        if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
+                            let _ = relie_server::open_url(url.as_str());
+                        }
                         NewWindowResponse::Deny
                     }
                 })
                 .on_navigation(move |url| {
                     ours2(url) || {
-                        let _ = relie_server::open_url(url.as_str());
-                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                        if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
+                            let _ = relie_server::open_url(url.as_str());
+                        }
                         false
                     }
                 })

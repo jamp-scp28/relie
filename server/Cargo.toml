@@ -1,6 +1,6 @@
 [package]
 name = "relie-server"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 
 [dependencies]
@@ -15,7 +15,7 @@ serde_json = "1"
 chrono = "0.4"
 # HTTP to Google and Telegram; DPAPI keeps their tokens encrypted for your Windows account.
 reqwest = { version = "0.12", features = ["json"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Google Drive uploads: OAuth PKCE (random + SHA-256) and base64url. Both were already in the dependency tree.
 ring = "0.17"
 base64 = "0.22"

@@ -1,6 +1,6 @@
 //! Planning: Priorities, the Launchpad, the work clock and study cards.
 use super::{done, Answer};
-use crate::app::{clock, e500, launchpad, notes, study, tasks, AppState, Error};
+use crate::app::{clock, e500, files, launchpad, notes, study, tasks, AppState, Error};
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -149,23 +149,34 @@ pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>
         crate::infra::os::open_url(t).map_err(e500)?;
         return Ok(Json(json!({ "opened": t })));
     }
+    let links: Vec<std::path::PathBuf> = crate::infra::db::list_links(&s.db.lock().unwrap())
+        .map_err(e500)?
+        .iter()
+        .filter_map(|l| l["path"].as_str().map(std::path::PathBuf::from))
+        .collect();
+
     let clean = if let Some(stripped) = t.strip_prefix("file:///") {
         stripped
     } else if let Some(stripped) = t.strip_prefix("file://") {
         stripped
+    } else if let Some(stripped) = t.strip_prefix("file:/") {
+        stripped
     } else {
         t
     };
-    let clean = clean.replace("%20", " ");
-    let path = std::path::PathBuf::from(&clean);
-    let full = if path.is_absolute() && path.exists() {
-        path
-    } else if s.ws.join(&path).exists() {
-        s.ws.join(&path)
-    } else if path.is_absolute() {
-        path
+    let clean = clean.split(['#', '?']).next().unwrap_or(clean).trim().replace("%20", " ");
+
+    let full = if let Some(resolved) = files::resolve_path(&s, t, &links) {
+        resolved
     } else {
-        s.ws.join(&path)
+        let p = std::path::PathBuf::from(&clean);
+        if p.is_dir() {
+            p
+        } else if s.ws.join(&p).is_dir() {
+            s.ws.join(&p)
+        } else {
+            return Err(Error::NotFound(format!("File or directory not found: {clean}")));
+        }
     };
 
     if full.is_dir() {
@@ -175,7 +186,7 @@ pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>
             crate::infra::os::reveal(&full).map_err(e500)?;
         }
     } else {
-        crate::infra::os::open_url(t).map_err(e500)?;
+        return Err(Error::NotFound(format!("File not found: {clean}")));
     }
     Ok(Json(json!({ "opened": t })))
 }

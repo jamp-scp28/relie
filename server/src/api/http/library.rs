@@ -154,7 +154,8 @@ pub struct FileQ {
 
 const TEXT: &[&str] = &[
     "md", "markdown", "txt", "csv", "tsv", "json", "typ", "log", "yml", "yaml", "toml", "xml", "html", "htm", "svg", "rs", "py", "js",
-    "ts", "tsx", "ps1", "sh", "bib", "tex", "ini", "env",
+    "jsx", "ts", "tsx", "ps1", "sh", "bash", "zsh", "bib", "tex", "ini", "env", "css", "scss", "sass", "less", "sql", "c", "cpp", "cc",
+    "cxx", "h", "hpp", "cs", "go", "java", "kt", "kts", "swift", "rb", "php", "lua", "r", "dart", "vue", "svelte", "astro", "bat", "cmd",
 ];
 
 fn media_type(ext: &str) -> Option<&'static str> {

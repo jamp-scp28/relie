@@ -94,7 +94,7 @@ export function CategoryBadge({
           autoFocus
           list="relie-project-categories"
           defaultValue={category ?? ''}
-          placeholder="Category (e.g. Personal)"
+          placeholder="Category"
           onKeyDown={(e) => {
             e.stopPropagation();
             if (e.key === 'Enter') {
@@ -111,7 +111,9 @@ export function CategoryBadge({
             }
             setEditing(false);
           }}
-          className="w-36 text-[10px] font-mono px-1.5 py-0.5 rounded border border-azure bg-card text-ink focus:outline-none"
+          className={`${
+            compact ? 'w-24 text-[9px] px-1 py-0.5' : 'w-36 text-[10px] px-1.5 py-0.5'
+          } font-mono rounded border border-azure bg-card text-ink focus:outline-none`}
         />
         <datalist id="relie-project-categories">
           {PROJECT_CATEGORIES.map((c) => (
@@ -130,16 +132,18 @@ export function CategoryBadge({
         setEditing(true);
       }}
       title={category ? `Category: ${category} (click to change; clear to remove)` : 'Set project category (e.g. Software Development, Personal, Business)'}
-      className={`shrink-0 inline-flex items-center gap-1 font-mono rounded-full border transition cursor-pointer ${
-        compact ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5'
+      className={`shrink-0 inline-flex items-center gap-1 font-mono rounded-full border transition cursor-pointer whitespace-nowrap ${
+        compact ? 'text-[9px] px-1.5 py-0.5 leading-none' : 'text-[10px] px-2 py-0.5'
       } ${
         category
           ? 'bg-apricot-soft/80 text-apricot border-apricot-line hover:bg-apricot-soft'
           : 'text-muted border-line hover:text-azure hover:border-azure-line bg-paper/60'
       }`}
     >
-      <Tag className="w-2.5 h-2.5 shrink-0" />
-      <span className="truncate max-w-[120px]">{category || '+ category'}</span>
+      <Tag className={`${compact ? 'w-2 h-2' : 'w-2.5 h-2.5'} shrink-0`} />
+      <span className={`truncate ${compact ? 'max-w-[70px] sm:max-w-[85px]' : 'max-w-[120px]'}`}>
+        {category || (compact ? '+ tag' : '+ category')}
+      </span>
     </button>
   );
 }

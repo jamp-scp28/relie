@@ -37,11 +37,13 @@ export function Scene({
   engine,
   state,
   initial,
+  className = '',
 }: {
   id: string;
   engine: Session['engine'];
   state: SceneState;
   initial?: string;
+  className?: string;
 }) {
   const working = state === 'working';
   const waiting = state === 'waiting';
@@ -82,9 +84,9 @@ export function Scene({
   return (
     <svg
       viewBox="0 0 120 76"
-      className={`w-[120px] h-[76px] shrink-0 overflow-visible ${sipping ? 'is-sipping' : ''} ${
+      className={`w-full max-w-[120px] h-auto aspect-[120/76] shrink-0 overflow-visible ${sipping ? 'is-sipping' : ''} ${
         state === 'error' ? 'animate-shake' : ''
-      }`}
+      } ${className}`}
       aria-hidden
     >
       <ellipse cx="60" cy="72" rx="50" ry="3.5" className="fill-line" opacity="0.6" />

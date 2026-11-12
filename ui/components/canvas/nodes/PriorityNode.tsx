@@ -237,45 +237,54 @@ export default function PriorityNode({ data }: { data: Data }) {
   return (
     <aside className="h-full max-h-full w-full flex flex-col rounded-3xl bg-card/95 backdrop-blur-md border-2 border-line shadow-[0_14px_36px_-14px_color-mix(in_srgb,var(--color-shadow)_45%,transparent)] overflow-hidden">
       {/* Segmented Tab Header: Instant switch between Decisions and Priorities + Minimize Button */}
-      <div className="p-2.5 bg-paper/65 border-b border-line shrink-0 flex items-center gap-1.5">
-        <div className="flex-1 grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-paper/90 border border-line/80">
+      <div className="p-2 sm:p-2.5 bg-paper/65 border-b border-line shrink-0 flex items-center gap-1.5">
+        <div className="flex-1 grid grid-cols-2 gap-1 sm:gap-1.5 p-1 rounded-2xl bg-paper/90 border border-line/80 min-w-0">
           <button
             type="button"
             onClick={() => setTab('decisions')}
-            className={`cursor-pointer py-1.5 px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+            className={`cursor-pointer py-1.5 px-1.5 sm:px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 min-w-0 transition ${
               isDecisions ? 'bg-card text-ink shadow-xs border border-line' : 'text-muted hover:text-ink'
             }`}
           >
             <HelpCircle className={`w-3.5 h-3.5 shrink-0 ${decisionsCount > 0 ? 'text-sun' : 'text-muted'}`} />
-            <span>Decisions</span>
-            <span
-              title="Agents waiting on your answer"
-              className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
-                visibleApprovals.length > 0 ? 'bg-sun text-ink font-semibold' : 'bg-paper text-muted border border-line'
-              }`}
-            >
-              {visibleApprovals.length}
-            </span>
-            {visibleProposals.length > 0 && (
-              <span
-                title="Next up: continuation steps agents proposed when they finished"
-                className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-azure-soft text-azure border border-azure-line"
-              >
-                +{visibleProposals.length}
-              </span>
-            )}
+            <span className="truncate">Decisions</span>
+            <div className="flex items-center gap-1 shrink-0">
+              {visibleApprovals.length > 0 && (
+                <span
+                  title={`${visibleApprovals.length} agents waiting on your answer`}
+                  className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-sun text-ink font-semibold shrink-0 whitespace-nowrap shadow-2xs"
+                >
+                  {visibleApprovals.length}
+                </span>
+              )}
+              {visibleProposals.length > 0 && (
+                <span
+                  title={`${visibleProposals.length} continuation steps proposed`}
+                  className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-azure-soft text-azure border border-azure-line shrink-0 whitespace-nowrap"
+                >
+                  +{visibleProposals.length}
+                </span>
+              )}
+              {visibleApprovals.length === 0 && visibleProposals.length === 0 && (
+                <span
+                  className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-paper text-muted border border-line shrink-0 whitespace-nowrap"
+                >
+                  0
+                </span>
+              )}
+            </div>
           </button>
 
           <button
             type="button"
             onClick={() => setTab('priorities')}
-            className={`cursor-pointer py-1.5 px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+            className={`cursor-pointer py-1.5 px-1.5 sm:px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 min-w-0 transition ${
               !isDecisions ? 'bg-card text-ink shadow-xs border border-line' : 'text-muted hover:text-ink'
             }`}
           >
             <Flag className="w-3.5 h-3.5 shrink-0 text-apricot" />
-            <span>Priorities</span>
-            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-apricot-soft text-apricot border border-apricot-line">
+            <span className="truncate">Priorities</span>
+            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-apricot-soft text-apricot border border-apricot-line shrink-0 whitespace-nowrap">
               {totalPriorities}
             </span>
           </button>
@@ -286,7 +295,7 @@ export default function PriorityNode({ data }: { data: Data }) {
             type="button"
             onClick={data.onCollapse}
             title="Minimize Decisions & Priorities panel to expand cards and conversation"
-            className="p-2 rounded-xl bg-paper/90 hover:bg-card border border-line/80 text-muted hover:text-ink transition cursor-pointer shrink-0"
+            className="p-1.5 sm:p-2 rounded-xl bg-paper/90 hover:bg-card border border-line/80 text-muted hover:text-ink transition cursor-pointer shrink-0"
           >
             <PanelRightClose className="w-4 h-4" />
           </button>
@@ -440,34 +449,34 @@ export default function PriorityNode({ data }: { data: Data }) {
                               const { truncated } = truncateAtWord(parsed.cleanText, PROPOSAL_CHAR_LIMIT);
                               return (
                                 <li key={p.id} className="rounded-xl bg-card border border-line p-2.5 space-y-2 shadow-2xs">
-                                  {/* Step text and badge, full width */}
+                                  {/* Step text and badge: tag smaller at top right, step text taking full available width */}
                                   <div className="space-y-1">
-                                    <div className="flex items-start gap-1.5">
-                                      {parsed.label && (
+                                    {parsed.label && (
+                                      <div className="flex items-center justify-end">
                                         <span
-                                          className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider mt-0.5 ${parsed.badgeClass}`}
+                                          className={`inline-flex items-center text-[8.5px] font-mono uppercase px-1.5 py-0.2 rounded-md border tracking-wider shrink-0 leading-tight ${parsed.badgeClass}`}
                                         >
                                           {parsed.label}
                                         </span>
+                                      </div>
+                                    )}
+                                    <p className="text-xs leading-relaxed text-ink w-full break-words">
+                                      {isExpanded || !isLong ? parsed.cleanText : truncated}
+                                      {isLong && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedProposalTexts((prev) => ({
+                                              ...prev,
+                                              [p.id]: !prev[p.id],
+                                            }))
+                                          }
+                                          className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
+                                        >
+                                          {isExpanded ? 'See less' : 'See more'}
+                                        </button>
                                       )}
-                                      <p className="text-xs leading-relaxed text-ink flex-1 min-w-0 break-words">
-                                        {isExpanded || !isLong ? parsed.cleanText : truncated}
-                                        {isLong && (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setExpandedProposalTexts((prev) => ({
-                                                ...prev,
-                                                [p.id]: !prev[p.id],
-                                              }))
-                                            }
-                                            className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
-                                          >
-                                            {isExpanded ? 'See less' : 'See more'}
-                                          </button>
-                                        )}
-                                      </p>
-                                    </div>
+                                    </p>
                                     {hasCustom && !isEditing && (
                                       <button
                                         type="button"
@@ -481,43 +490,44 @@ export default function PriorityNode({ data }: { data: Data }) {
                                     )}
                                   </div>
 
-                                  {/* Action bar separated from text */}
-                                  <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-line/50">
+                                  {/* Action bar: responsive flex layout, prevent any overflow */}
+                                  <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-line/50 flex-wrap">
                                     <button
                                       type="button"
                                       onClick={() => dismissProposal(p)}
-                                      title="Dismiss"
-                                      aria-label="Dismiss"
-                                      className="inline-flex items-center gap-1 text-[10px] font-mono text-muted hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 px-1.5 py-0.5 rounded transition cursor-pointer"
+                                      title="Dismiss suggestion"
+                                      aria-label="Dismiss suggestion"
+                                      className="inline-flex items-center gap-1 text-[10px] font-mono text-muted hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
                                     >
-                                      <X className="w-3 h-3" />
+                                      <X className="w-3 h-3 shrink-0" />
                                       <span>Dismiss</span>
                                     </button>
-                                    <div className="flex items-center gap-1.5 shrink-0">
+                                    <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap ml-auto">
                                       <button
                                         type="button"
                                         onClick={() => toggleProposalEngine(p)}
                                         title={`Agent: ${currentEngine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch to ${currentEngine === 'claude' ? 'agy' : 'claude'})`}
-                                        className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 select-none ${
+                                        className={`px-1.5 sm:px-2 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono font-bold border transition cursor-pointer inline-flex items-center gap-1 select-none whitespace-nowrap shrink-0 ${
                                           currentEngine === 'agy'
                                             ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure/25'
                                             : 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot/25'
                                         }`}
                                       >
-                                        {currentEngine === 'claude' ? '⚡ claude' : '🌀 agy'}
+                                        <span className="shrink-0">{currentEngine === 'claude' ? '⚡' : '🌀'}</span>
+                                        <span>{currentEngine}</span>
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() => setEditingProposalId(isEditing ? null : p.id)}
                                         title={isEditing ? 'Hide custom context' : 'Add custom context / instructions for agent'}
                                         aria-label="Add custom context"
-                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[10px] font-mono border transition cursor-pointer ${
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border transition cursor-pointer whitespace-nowrap shrink-0 ${
                                           isEditing || hasCustom
                                             ? 'text-azure bg-azure-soft border-azure-line'
                                             : 'text-muted border-line/60 hover:text-azure hover:bg-azure-soft hover:border-azure-line/50'
                                         }`}
                                       >
-                                        <MessageSquarePlus className="w-3 h-3" />
+                                        <MessageSquarePlus className="w-3 h-3 shrink-0" />
                                         <span>{hasCustom ? 'Context' : '+ Context'}</span>
                                       </button>
                                       <button
@@ -525,23 +535,23 @@ export default function PriorityNode({ data }: { data: Data }) {
                                         onClick={() => approveProposal(p, customText, currentEngine)}
                                         disabled={busyProposal !== null}
                                         title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs"
+                                        className="inline-flex items-center gap-1 px-2.5 py-0.5 sm:py-1 rounded-lg bg-azure text-white text-[10.5px] sm:text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
                                       >
-                                        <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : 'Go'}
+                                        <Play className="w-3 h-3 shrink-0" /> <span>{busyProposal === p.id ? 'Starting…' : 'Go'}</span>
                                       </button>
                                     </div>
                                   </div>
 
                                   {isEditing && (
                                     <div className="pt-2 border-t border-line/60 space-y-1.5">
-                                      <div className="flex items-center justify-between text-[10px] text-muted font-mono">
-                                        <div className="flex items-center gap-1.5">
+                                      <div className="flex items-center justify-between text-[10px] text-muted font-mono flex-wrap gap-1">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
                                           <span>Agent:</span>
                                           <div className="inline-flex items-center p-0.5 rounded-lg bg-paper border border-line">
                                             <button
                                               type="button"
                                               onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'claude' }))}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer ${
+                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
                                                 currentEngine === 'claude'
                                                   ? 'bg-apricot text-white shadow-2xs'
                                                   : 'text-muted hover:text-ink'
@@ -552,7 +562,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                                             <button
                                               type="button"
                                               onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'agy' }))}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer ${
+                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
                                                 currentEngine === 'agy'
                                                   ? 'bg-azure text-white shadow-2xs'
                                                   : 'text-muted hover:text-ink'
@@ -565,7 +575,7 @@ export default function PriorityNode({ data }: { data: Data }) {
                                         <button
                                           type="button"
                                           onClick={() => setEditingProposalId(null)}
-                                          className="text-faint hover:text-ink cursor-pointer"
+                                          className="text-faint hover:text-ink cursor-pointer ml-auto"
                                         >
                                           Done
                                         </button>
@@ -584,9 +594,9 @@ export default function PriorityNode({ data }: { data: Data }) {
                                         className="w-full text-xs rounded-lg border border-line bg-paper/70 px-2.5 py-1.5 text-ink placeholder:text-faint focus:outline-none focus:border-azure focus:ring-1 focus:ring-azure resize-y"
                                         autoFocus
                                       />
-                                      <div className="flex items-center justify-between pt-0.5">
+                                      <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
                                         <span className="text-[10px] font-mono text-faint">Ctrl+Enter to Go</span>
-                                        <div className="flex items-center gap-1.5">
+                                        <div className="flex items-center gap-1.5 flex-wrap ml-auto">
                                           {hasCustom && (
                                             <button
                                               type="button"
@@ -606,9 +616,9 @@ export default function PriorityNode({ data }: { data: Data }) {
                                             type="button"
                                             onClick={() => approveProposal(p, customText, currentEngine)}
                                             disabled={busyProposal !== null}
-                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs"
+                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
                                           >
-                                            <Play className="w-3 h-3" /> {busyProposal === p.id ? 'Starting…' : hasCustom ? `Go with ${currentEngine}` : 'Go'}
+                                            <Play className="w-3 h-3 shrink-0" /> <span>{busyProposal === p.id ? 'Starting…' : hasCustom ? `Go with ${currentEngine}` : 'Go'}</span>
                                           </button>
                                         </div>
                                       </div>
@@ -686,34 +696,34 @@ export default function PriorityNode({ data }: { data: Data }) {
                           title={`Mark done in next/${item.project}.md`}
                           className="mt-0.5 w-4 h-4 shrink-0 rounded-full border border-faint hover:border-azure flex items-center justify-center cursor-pointer"
                         />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-start gap-1.5">
-                            {parsed.label && (
+                        <div className="min-w-0 flex-1 space-y-1">
+                          {parsed.label && (
+                            <div className="flex items-center justify-end">
                               <span
-                                className={`inline-flex items-center text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-md border shrink-0 tracking-wider mt-0.5 ${parsed.badgeClass}`}
+                                className={`inline-flex items-center text-[8.5px] font-mono uppercase px-1.5 py-0.2 rounded-md border tracking-wider shrink-0 leading-tight ${parsed.badgeClass}`}
                               >
                                 {parsed.label}
                               </span>
+                            </div>
+                          )}
+                          <p className="text-xs leading-relaxed text-ink w-full break-words">
+                            {isExpanded || !isLong ? parsed.cleanText : truncated}
+                            {isLong && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedProjectSteps((prev) => ({
+                                    ...prev,
+                                    [stepKey]: !prev[stepKey],
+                                  }))
+                                }
+                                className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
+                              >
+                                {isExpanded ? 'See less' : 'See more'}
+                              </button>
                             )}
-                            <p className="text-xs leading-relaxed text-ink flex-1 min-w-0 break-words">
-                              {isExpanded || !isLong ? parsed.cleanText : truncated}
-                              {isLong && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedProjectSteps((prev) => ({
-                                      ...prev,
-                                      [stepKey]: !prev[stepKey],
-                                    }))
-                                  }
-                                  className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
-                                >
-                                  {isExpanded ? 'See less' : 'See more'}
-                                </button>
-                              )}
-                            </p>
-                          </div>
-                          <div className="mt-1 flex items-center gap-1.5">
+                          </p>
+                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                             <button
                               type="button"
                               onClick={() => data.onFocusProject?.(item.project)}

@@ -1007,26 +1007,28 @@ export default function CanvasDashboard() {
                           archived ? 'opacity-70 border-dashed' : ''
                         }`}
                       >
-                        {/* 1. Header: Project Name, Category, Archive button, Task CTA and Desk Jump */}
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <h2 className="text-base font-extrabold text-ink tracking-tight truncate">{name}</h2>
+                        {/* 1. Header: Project Name on left, Category badge + action icons on right in the same row */}
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <h2
+                            className="text-sm sm:text-base font-extrabold text-ink tracking-tight truncate min-w-0 flex-1"
+                            title={name}
+                          >
+                            {name}
+                          </h2>
+
+                          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                             {!isGeneral ? (
-                              <div onClick={(e) => e.stopPropagation()}>
-                                <CategoryBadge
-                                  category={cat}
-                                  onSet={(nextCat) => updateProject(name, { category: nextCat }).catch(() => {})}
-                                  compact
-                                />
-                              </div>
+                              <CategoryBadge
+                                category={cat}
+                                onSet={(nextCat) => updateProject(name, { category: nextCat }).catch(() => {})}
+                                compact
+                              />
                             ) : (
-                              <span className="text-[10px] font-mono font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-paper border border-line text-faint shrink-0">
+                              <span className="text-[9px] font-mono font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-paper border border-line text-faint shrink-0 whitespace-nowrap">
                                 General
                               </span>
                             )}
-                          </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                             {!isGeneral && (
                               <button
                                 type="button"
@@ -1035,7 +1037,7 @@ export default function CanvasDashboard() {
                                   updateProject(name, { archived: !archived }).catch((err) => console.error(err));
                                 }}
                                 title={archived ? `Unarchive ${name}` : `Archive ${name}`}
-                                className="p-1 rounded-lg bg-paper/80 text-muted border border-line hover:text-apricot hover:border-apricot-line transition cursor-pointer"
+                                className="p-1 rounded-lg bg-paper/80 text-muted border border-line hover:text-apricot hover:border-apricot-line transition cursor-pointer shrink-0"
                               >
                                 {archived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
                               </button>
@@ -1048,9 +1050,9 @@ export default function CanvasDashboard() {
                                 addToOmnibar(`p:${name} `);
                               }}
                               title={`Create new task for ${name}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-paper hover:bg-card border border-line hover:border-sun text-ink text-xs font-bold transition shadow-2xs hover:shadow-sm active:scale-95 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-xl bg-paper hover:bg-card border border-line hover:border-sun text-ink text-xs font-bold transition shadow-2xs hover:shadow-sm active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              <Zap className="w-3.5 h-3.5 fill-sun text-sun" />
+                              <Zap className="w-3.5 h-3.5 fill-sun text-sun shrink-0" />
                               <span>Task</span>
                             </button>
 
@@ -1058,7 +1060,7 @@ export default function CanvasDashboard() {
                               type="button"
                               onClick={() => openProjectDesk(name)}
                               title="Open Project Desk"
-                              className="w-7 h-7 rounded-lg bg-paper border border-line text-muted hover:text-ink hover:border-azure flex items-center justify-center text-xs font-mono transition cursor-pointer"
+                              className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-paper border border-line text-muted hover:text-ink hover:border-azure flex items-center justify-center text-xs font-mono transition cursor-pointer shrink-0"
                             >
                               ↗
                             </button>
@@ -1067,7 +1069,7 @@ export default function CanvasDashboard() {
 
                         {/* 2. Integrated Cockpit Stage (Fixed 108px Height — Rock Solid!) */}
                         <div
-                          className={`office-floor rounded-2xl border p-2.5 grid grid-cols-[120px_1fr] items-center gap-2.5 h-[108px] overflow-hidden ${
+                          className={`office-floor rounded-2xl border p-2 sm:p-2.5 grid grid-cols-[105px_1fr] sm:grid-cols-[120px_1fr] items-center gap-2 sm:gap-2.5 h-[108px] overflow-hidden ${
                             hasApproval
                               ? 'border-amber-300'
                               : workingCount > 0
@@ -1075,7 +1077,7 @@ export default function CanvasDashboard() {
                                 : 'border-line/70'
                           }`}
                         >
-                          <div className="flex justify-center items-center">
+                          <div className="flex justify-center items-center w-full max-w-[120px] overflow-hidden">
                             <Scene
                               id={activeSess?.id ?? `proj-${name}`}
                               engine={sceneEngine}
@@ -1086,38 +1088,39 @@ export default function CanvasDashboard() {
 
                           {/* Activity HUD: Fixed Height with Locked Speech Bubble */}
                           <div className="flex flex-col justify-between h-[82px] min-w-0">
-                            <div className="flex items-center justify-between gap-1 shrink-0">
+                            <div className="flex items-center justify-between gap-1 shrink-0 min-w-0">
                               <span
-                                className={`inline-flex items-center gap-1 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                className={`inline-flex items-center gap-1 font-mono text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded-full whitespace-nowrap shrink-0 ${
                                   sceneEngine === 'claude'
                                     ? 'bg-apricot-soft text-apricot border border-apricot-line'
                                     : 'bg-azure-soft text-azure border border-azure-line'
                                 }`}
                               >
-                                {sceneEngine === 'claude' ? '⚡ claude' : '🌀 agy'}
+                                <span className="shrink-0">{sceneEngine === 'claude' ? '⚡' : '🌀'}</span>
+                                <span>{sceneEngine}</span>
                               </span>
 
                               {hasApproval ? (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 font-mono">
-                                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                                  APPROVAL
+                                <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-bold text-amber-600 font-mono whitespace-nowrap shrink-0">
+                                  <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                  <span>APPROVAL</span>
                                 </span>
                               ) : workingCount > 0 ? (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-apricot font-mono">
-                                  <span className="w-2 h-2 rounded-full bg-sun animate-ping" />
-                                  WORKING
+                                <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-bold text-apricot font-mono whitespace-nowrap shrink-0">
+                                  <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-sun animate-ping shrink-0" />
+                                  <span>WORKING</span>
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-faint font-mono">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-                                  READY
+                                <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-semibold text-faint font-mono whitespace-nowrap shrink-0">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" />
+                                  <span>READY</span>
                                 </span>
                               )}
                             </div>
 
                             {/* FIXED HEIGHT SPEECH BUBBLE (h-[50px] — ZERO LAYOUT SHIFT!) */}
                             <div
-                              className={`h-[50px] w-full bg-card rounded-xl px-2.5 py-1.5 border text-xs text-ink font-medium leading-snug shadow-2xs flex items-center overflow-hidden ${
+                              className={`h-[50px] w-full bg-card rounded-xl px-2 sm:px-2.5 py-1.5 border text-xs text-ink font-medium leading-snug shadow-2xs flex items-center overflow-hidden ${
                                 hasApproval
                                   ? 'border-amber-300'
                                   : workingCount > 0
@@ -1125,7 +1128,7 @@ export default function CanvasDashboard() {
                                     : 'border-line/80'
                               }`}
                             >
-                              <span className="line-clamp-2 w-full text-[11px]">
+                              <span className="line-clamp-2 w-full text-[10.5px] sm:text-[11px] break-words">
                                 {status
                                   ? plain(status.text)
                                   : nextStep

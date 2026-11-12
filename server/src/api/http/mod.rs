@@ -137,6 +137,7 @@ fn api() -> Router<AppState> {
         .route("/links/each", post(library::add_each_link))
         .route("/links/{name}", delete(library::delete_link))
         .route("/links/{name}/files", get(library::link_files))
+        .route("/links/{name}/map", get(library::link_map).post(library::build_link_map))
         .route("/links/{name}/file", get(library::link_file))
         .route("/links/{name}/move", post(library::move_link_file))
         .route("/links/{name}/trash", post(library::trash_link_file))

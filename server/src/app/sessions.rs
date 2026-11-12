@@ -626,11 +626,18 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         );
     }
     if !linked.is_empty() {
-        let list: Vec<String> = linked.iter().map(|(n, p)| format!("- \"{n}\" (path: {p})")).collect();
+        // Repos with a code map get it refreshed now (changed files only) and pointed at, next to their path.
+        let maps = super::links::refresh_maps(s, &linked).await;
+        let list: Vec<String> = linked.iter().zip(&maps).map(|((n, p), m)| format!("- \"{n}\" (path: {p}){m}")).collect();
         note += &format!(
             "\n\nApproved project folders & repositories (granted via --add-dir; you have full read/write access; do NOT ask the user to @mention them):\n{}",
             list.join("\n")
         );
+        if maps.iter().any(|m| !m.is_empty()) {
+            note += "\nmap = CODEMAP.md in the workspace (the repo's key definitions with line numbers, fresh as of this turn); \
+                     architecture = ARCHITECTURE.md in the repo. Read them before exploring the repo; the codemap skill says \
+                     when to update ARCHITECTURE.md.";
+        }
     }
     if !new_services.is_empty() {
         let list: Vec<String> = new_services.iter().map(|m| format!("@{}", service_alias(m))).collect();

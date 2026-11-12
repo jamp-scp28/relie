@@ -1,13 +1,19 @@
 //! Links: outside folders (repos...) agents can be given by mentioning @name, and browsing them from the UI.
 use super::{bad, e500, emit, AppState, Error, Result};
 use crate::domain::paths::inside_link;
-use crate::infra::db;
+use crate::infra::{codemap, db};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn list(s: &AppState) -> Result<Value> {
-    let c = s.db.lock().unwrap();
-    Ok(json!({ "links": db::list_links(&c).map_err(e500)? }))
+    let mut links = db::list_links(&s.db.lock().unwrap()).map_err(e500)?;
+    // For the Map button: has a code map (workspace/maps/<name>/), has an ARCHITECTURE.md (in the repo).
+    for l in links.iter_mut() {
+        let (name, path) = (l["name"].as_str().unwrap_or_default().to_string(), l["path"].as_str().unwrap_or_default().to_string());
+        l["mapped"] = json!(codemap::map_path(&s.ws, &name).is_some());
+        l["architecture"] = json!(!path.is_empty() && Path::new(&path).join("ARCHITECTURE.md").is_file());
+    }
+    Ok(json!({ "links": links }))
 }
 
 /// Links an existing folder as @name.
@@ -126,9 +132,65 @@ pub fn delete(s: &AppState, name: &str) -> bool {
     let _ = db::tag_project_item(&c, "link", name, None);
     drop(c);
     if deleted {
+        // Its code map (workspace/maps/<name>/) goes with it; a new link under the same name starts clean.
+        let _ = std::fs::remove_dir_all(codemap::map_dir(&s.ws, name));
         emit(s, json!({ "type": "links" }));
     }
     deleted
+}
+
+// ---------- code map (CODEMAP.md in workspace/maps/<link>/) ----------
+/// Builds the code map of @name now (the "Map" button, `codemap.ps1 build`). Building it once opts the repo in:
+/// from then on it's refreshed before every agent that gets the repo. `force` parses every file again.
+pub async fn build_map(s: &AppState, name: &str, force: bool, tokens: Option<usize>) -> Result<Value> {
+    let repo = root(s, name)?;
+    if !repo.is_dir() {
+        return Err(Error::NotFound("Linked directory does not exist on disk".into()));
+    }
+    let out = codemap::map_dir(&s.ws, name);
+    // No budget given: keep the one it was last built with.
+    let (title, tokens) = (name.to_string(), tokens.unwrap_or_else(|| codemap::last_tokens(&out)));
+    let built = tokio::task::spawn_blocking(move || codemap::build(&repo, &title, &out, tokens, force))
+        .await
+        .map_err(e500)?
+        .map_err(Error::Internal)?;
+    emit(s, json!({ "type": "links" }));
+    Ok(json!({ "link": name, "map": format!("maps/{name}/{}", codemap::MAP_FILE), "built": built }))
+}
+
+/// GET /links/{name}/map: the map's text, or 404 if the repo was never mapped.
+pub fn read_map(s: &AppState, name: &str) -> Result<Value> {
+    root(s, name)?;
+    let path = codemap::map_path(&s.ws, name).ok_or_else(|| Error::NotFound(format!("@{name} has no map yet: build it first")))?;
+    let text = std::fs::read_to_string(&path).map_err(e500)?;
+    Ok(json!({ "link": name, "map": format!("maps/{name}/{}", codemap::MAP_FILE), "text": text }))
+}
+
+/// Before a turn: refreshes the map of every linked folder that has one (only files that changed are parsed again;
+/// nothing changed costs a stat per file). Returns, per link, the line the prompt shows next to its path:
+/// " · map: maps/<name>/CODEMAP.md · architecture: ARCHITECTURE.md" (each part only if it exists). A failed refresh
+/// keeps the last map rather than holding up the agent.
+pub async fn refresh_maps(s: &AppState, linked: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(linked.len());
+    for (name, path) in linked {
+        let mut extra = String::new();
+        if codemap::map_path(&s.ws, name).is_some() {
+            let (repo, title, dir) = (PathBuf::from(path), name.clone(), codemap::map_dir(&s.ws, name));
+            let tokens = codemap::last_tokens(&dir);
+            let job = tokio::task::spawn_blocking(move || codemap::build(&repo, &title, &dir, tokens, false));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), job).await {
+                Ok(Ok(Err(e))) => eprintln!("codemap @{name}: {e}"),
+                Err(_) => eprintln!("codemap @{name}: still building after 20s; using the last map"),
+                _ => {}
+            }
+            extra += &format!(" · map: maps/{name}/{}", codemap::MAP_FILE);
+        }
+        if Path::new(path).join("ARCHITECTURE.md").is_file() {
+            extra += " · architecture: ARCHITECTURE.md";
+        }
+        out.push(extra);
+    }
+    out
 }
 
 /// The linked folder's path on disk.

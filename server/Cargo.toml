@@ -1,6 +1,6 @@
 [package]
 name = "relie-server"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 
 [dependencies]
@@ -21,6 +21,15 @@ ring = "0.17"
 base64 = "0.22"
 # Speech-to-text (offline Whisper). Build needs LLVM (LIBCLANG_PATH) and CMake; CPU by default.
 whisper-rs = "0.16"
+# Code maps of linked repos (infra/codemap): tree-sitter parses each language; the grammars are C, compiled with MSVC.
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
 
 [features]
 # Whisper on an NVIDIA GPU: needs CUDA 12 to build (.cargo/config.toml). start.ps1 builds with it.

@@ -113,6 +113,24 @@ pub async fn delete_link(State(s): State<AppState>, Path(name): Path<String>) ->
     done(links::delete(&s, &name))
 }
 
+#[derive(Deserialize, Default)]
+pub struct MapReq {
+    #[serde(default)]
+    force: bool,
+    tokens: Option<usize>,
+}
+
+/// GET /links/{name}/map: the code map's text (404 if the repo was never mapped).
+pub async fn link_map(State(s): State<AppState>, Path(name): Path<String>) -> Answer {
+    links::read_map(&s, &name).map(Json)
+}
+
+/// POST /links/{name}/map {force?, tokens?}: builds or refreshes the code map in workspace/maps/<name>/.
+pub async fn build_link_map(State(s): State<AppState>, Path(name): Path<String>, body: Option<Json<MapReq>>) -> Answer {
+    let r = body.map(|Json(r)| r).unwrap_or_default();
+    links::build_map(&s, &name, r.force, r.tokens).await.map(Json)
+}
+
 pub async fn link_files(State(s): State<AppState>, Path(name): Path<String>) -> Answer {
     links::files(&s, &name).map(Json)
 }

@@ -1,12 +1,15 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { Sparkles, Loader2, Link2, ChevronDown, ChevronRight, Search, X, Archive } from 'lucide-react';
+import { Sparkles, Loader2, Link2, ChevronDown, ChevronRight, Search, X, Archive, Map as MapIcon, Landmark } from 'lucide-react';
 import { useApi, input, postJson } from '../shared';
 import { buildTree, TreeView, type Doc, type DocOps } from '../docs';
 import { ProjectTag, useProjects, tagItem } from '../ProjectTag';
 
-type Link = { name: string; path: string; createdAt: string };
+// mapped: has a code map (workspace/maps/<name>/CODEMAP.md, refreshed before every agent that gets the repo).
+// architecture: the repo has an ARCHITECTURE.md at its root.
+type Link = { name: string; path: string; createdAt: string; mapped?: boolean; architecture?: boolean };
+type Built = { files: number; parsed: number; symbols: number; tokens: number; ms: number };
 
 // Outside folders (repos...) an agent may use when its prompt mentions @name.
 export default function LinksPanel({ version, onAsk }: { version: unknown; onAsk: (prompt: string) => Promise<unknown> }) {
@@ -270,7 +273,23 @@ function LinkedFolderItem({
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
   const [data, setData] = useState<LinkFiles | null>(null);
+  const [mapping, setMapping] = useState(false);
+  const [mapNote, setMapNote] = useState<string | null>(null);
   const base = `/api/links/${encodeURIComponent(link.name)}`;
+
+  // Map: builds the code map now (no agent, no tokens). From then on the server refreshes it before each agent.
+  const buildMap = () => {
+    setMapping(true);
+    setMapNote(null);
+    postJson(`${base}/map`, { force: true })
+      .then(({ built }: { built: Built }) =>
+        setMapNote(
+          `Mapped ${built.files} files, ${built.symbols} definitions → maps/${link.name}/CODEMAP.md (~${built.tokens} tokens, ${built.ms} ms). Agents on @${link.name} get it, refreshed before each one starts.`
+        )
+      )
+      .catch((err: Error) => onError(err.message))
+      .finally(() => setMapping(false));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -328,6 +347,36 @@ function LinkedFolderItem({
           <button
             onClick={(e) => {
               e.preventDefault();
+              if (!mapping) buildMap();
+            }}
+            title={
+              link.mapped
+                ? 'Rebuild the code map from scratch (it is already refreshed automatically before each agent)'
+                : 'Build a code map (key definitions + line numbers) that agents on this repo read first. No agent, no tokens; kept fresh automatically'
+            }
+            className={`shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded-md border hover:text-azure hover:border-azure-line hover:bg-azure-soft ${
+              link.mapped ? 'border-azure-line text-azure' : 'border-line text-muted'
+            }`}
+          >
+            {mapping ? <Loader2 className="w-3 h-3 animate-spin" /> : <MapIcon className="w-3 h-3" />} {link.mapped ? 'Remap' : 'Map'}
+          </button>
+          {link.mapped && !link.architecture && (
+            <button
+              onClick={(e) => {
+                e.preventDefault();
+                onAsk(
+                  `@${link.name} Write ARCHITECTURE.md at the root of this repo following the codemap skill (Write ARCHITECTURE.md), starting from its code map maps/${link.name}/CODEMAP.md.`
+                ).catch((err: Error) => onError(err.message));
+              }}
+              title="An agent writes ARCHITECTURE.md in the repo: what the parts are and how they fit (the code map can't say why)"
+              className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded-md border border-line text-muted hover:text-apricot hover:border-apricot-line hover:bg-apricot-soft"
+            >
+              <Landmark className="w-3 h-3" /> Architecture
+            </button>
+          )}
+          <button
+            onClick={(e) => {
+              e.preventDefault();
               onUnlink();
             }}
             title="Unlink (the folder itself is not touched)"
@@ -355,6 +404,7 @@ function LinkedFolderItem({
           </div>
         )}
       </details>
+      {mapNote && <p className="px-3 pb-2 text-[10px] text-emerald-700">{mapNote}</p>}
     </li>
   );
 }

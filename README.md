@@ -51,6 +51,7 @@ Capabilities in Relie aren't hardcoded into the server—they live as modular **
 | :--- | :--- | :--- |
 | **`documents`** | *(always available)* | Read, unlock, split, and organize PDFs; convert Markdown/Typst/Office documents to PDF, Word, or HTML |
 | **`git`** | *(always available)* | Inspect status/diffs, switch branches, commit (with automatic secret-file blocking), push, and open PRs |
+| **`codemap`** | *(always available)* | A repo's `CODEMAP.md` (key definitions + line numbers, ranked like Aider's repo map, built in-process with tree-sitter and refreshed before every agent on that repo) and the rules for writing and keeping `ARCHITECTURE.md` current. **Map** button on each linked folder |
 | **`study`** | *(always available)* | Turn sources in `library/Learn/<Subject>/sources/` into FSRS study notes and flashcards |
 | **`google-drive`** | `@drive` | Upload files of any size to Google Drive using your own OAuth client (`workspace/secrets/google-oauth.json`) |
 | **`jira`** | `@jira` | Pull Jira boards and issues into local Markdown, sync due dates to Priorities, and transition/comment on tickets |

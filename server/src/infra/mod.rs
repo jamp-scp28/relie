@@ -2,6 +2,7 @@
 pub mod acp;
 pub mod checks;
 pub mod cli;
+pub mod codemap;
 pub mod db;
 pub mod dpapi;
 pub mod google_drive;

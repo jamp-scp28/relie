@@ -1007,16 +1007,18 @@ export default function CanvasDashboard() {
                           archived ? 'opacity-70 border-dashed' : ''
                         }`}
                       >
-                        {/* 1. Header: Project Name on left, Category badge + action icons on right in the same row */}
-                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        {/* 1. Header: Project Name on left, Category badge + action icons on the right. The name keeps its
+                            full width (basis auto); when it doesn't fit beside the actions, they wrap below instead of
+                            squeezing the name down to "R…". */}
+                        <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-2 min-w-0">
                           <h2
-                            className="text-sm sm:text-base font-extrabold text-ink tracking-tight truncate min-w-0 flex-1"
+                            className="text-sm sm:text-base font-extrabold text-ink tracking-tight truncate min-w-0 max-w-full flex-[1_1_auto]"
                             title={name}
                           >
                             {name}
                           </h2>
 
-                          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 ml-auto" onClick={(e) => e.stopPropagation()}>
                             {!isGeneral ? (
                               <CategoryBadge
                                 category={cat}

@@ -322,19 +322,23 @@ export default function ProjectsPanel({
                     const visibleItems = showAllItems ? p.items : p.items.slice(0, 3);
                     return (
                       <li key={p.name} className="p-3 space-y-2 hover:bg-paper/40 transition">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className={`text-sm font-bold truncate ${p.archived ? 'text-muted line-through' : 'text-ink'}`}>
+                        {/* Name keeps its full width; the actions wrap below it on narrow drawers instead of squeezing it. */}
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                          <div className="flex items-center gap-2 min-w-0 max-w-full flex-[1_1_auto]">
+                            <span
+                              title={p.name}
+                              className={`text-sm font-bold truncate ${p.archived ? 'text-muted line-through' : 'text-ink'}`}
+                            >
                               {p.name}
                             </span>
                             {p.archived && (
-                              <span className="text-[9px] font-mono uppercase px-1.5 py-0.2 rounded bg-paper border border-line text-muted">
+                              <span className="text-[9px] font-mono uppercase px-1.5 py-0.2 rounded bg-paper border border-line text-muted shrink-0">
                                 Archived
                               </span>
                             )}
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 max-w-full ml-auto">
                             <CategoryBadge
                               category={p.category}
                               onSet={(c) => saveProject(p.name, { category: c })}

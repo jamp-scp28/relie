@@ -29,9 +29,10 @@ const CLAUDE_DISALLOWED: [&str; 8] = [
 /// Session-only settings (the SDK's flag tier; ~/.claude/settings.json is untouched).
 /// Long skill descriptions are the largest piece of the per-request floor (~5k tokens at the
 /// default length); 250 chars keeps each skill's trigger phrases. claude.ai connectors
-/// (Claude Docs, Gmail, Calendar) are never used from Relie.
-fn claude_session_settings() -> Value {
-    json!({ "skillListingMaxDescChars": 250, "disableClaudeAiConnectors": true })
+/// (Claude Docs, Gmail, Calendar, Atlassian Rovo) stay off unless the turn was granted one: this setting
+/// overrides `ENABLE_CLAUDEAI_MCP_SERVERS`, so leaving it on would block a granted connector.
+fn claude_session_settings(claude_ai_connectors: bool) -> Value {
+    json!({ "skillListingMaxDescChars": 250, "disableClaudeAiConnectors": !claude_ai_connectors })
 }
 
 /// Configuration for a single ACP turn.
@@ -425,7 +426,7 @@ pub async fn run_turn_with_cmd(
                         "strictMcpConfig": !cfg.claude_ai_connectors,
                         // An extra model call over the whole cached context at the end of each turn; Relie never shows it.
                         "promptSuggestions": false,
-                        "settings": claude_session_settings(),
+                        "settings": claude_session_settings(cfg.claude_ai_connectors),
                         "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": if cfg.claude_ai_connectors { "true" } else { "false" } },
                     }
                 }
@@ -819,6 +820,13 @@ async fn wait_for_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_ai_connectors_only_disabled_when_not_granted() {
+        assert_eq!(claude_session_settings(false)["disableClaudeAiConnectors"], json!(true));
+        // A granted connector (e.g. "claude.ai Atlassian Rovo") must not be blocked by the setting.
+        assert_eq!(claude_session_settings(true)["disableClaudeAiConnectors"], json!(false));
+    }
 
     #[test]
     fn strips_mcp_for_retry() {

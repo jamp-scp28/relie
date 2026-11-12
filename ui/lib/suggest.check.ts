@@ -17,6 +17,11 @@ assert.deepEqual(labels('fix it p:red'), ['Redhuellas']);
 assert.deepEqual(labels('@we'), ['@web', 'notes/web.md']);
 assert.deepEqual(labels('@'), ['@web', '@school', '@jira', '@drive']); // no file dump on a bare @
 assert.deepEqual(labels('read @bank'), ['taxes/bank 2025.pdf']);
+{
+  // A bare @ isn't capped: many links must not push every service out of the list.
+  const many = { ...src, links: ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'], services: ['gmail', 'jira', 'atlassian', 'drive'] };
+  assert.deepEqual(suggest('@', many).items.map((i) => i.label).slice(-4), ['@gmail', '@jira', '@atlassian', '@drive']);
+}
 assert.equal(suggest('read @bank', src).items[0].insert, '"library/taxes/bank 2025.pdf"');
 assert.deepEqual(labels('@web/app'), ['src/app.ts']);
 assert.equal(suggest('@web/my', src).items[0].insert, '@web "docs/my notes.md"');

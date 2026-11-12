@@ -43,7 +43,8 @@ export function suggest(query: string, src: Sources): { start: number; items: Su
     ...src.services.filter((s) => has(s, q)).map((s) => ({ label: `@${s}`, hint: 'service', insert: `@${s}` })),
     ...(q ? src.files.filter((f) => has(f, q)).map((f) => ({ label: f, hint: 'library', insert: quote(`library/${f}`) })) : []),
   ];
-  return { start, items: items.slice(0, MAX) };
+  // A bare @ lists every link and service (no files): capping it hid most MCPs behind the links.
+  return { start, items: q ? items.slice(0, MAX) : items };
 }
 
 /** GET /api/skills → /name suggestions ("only you" marks skills the agent can't load by itself). */

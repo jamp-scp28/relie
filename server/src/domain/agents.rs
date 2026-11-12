@@ -11,7 +11,7 @@ use std::path::Path;
 /// ("mcp__<server>"), claude rejects a global "mcp__*" wildcard. `tools`: plugin tool commands this session may run.
 /// `read`: folders outside the workspace the agent may read (built-in plugins' skills).
 pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<String> {
-    // Web research, Claude in Chrome (--chrome), and claude's own file/skill tools.
+    // Web research and claude's own file/skill tools. Claude in Chrome is only allowed when granted (it's in `mcp`).
     let mut t: Vec<String> = [
         "WebSearch",
         "WebFetch",
@@ -20,7 +20,6 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
         "TodoWrite",
         "Skill",
         "ToolSearch",
-        "mcp__claude-in-chrome",
     ]
     .map(String::from)
     .to_vec();
@@ -256,6 +255,29 @@ pub fn mentions(prompt: &str) -> Vec<String> {
     out
 }
 
+/// Whether a prompt clearly asks for a real browser (so Claude in Chrome is worth its ~6k-token system-prompt block).
+/// Deliberately narrow: bare URLs don't count (PDF links, docs), since WebFetch/tools cover those.
+pub fn browser_intent(prompt: &str) -> bool {
+    const CUES: [&str; 14] = [
+        "navegador",
+        "browser",
+        "chrome",
+        "página web",
+        "pagina web",
+        "sitio web",
+        "website",
+        "web page",
+        "webpage",
+        "captura de pantalla",
+        "screenshot",
+        "localhost",
+        "127.0.0.1",
+        "devtools",
+    ];
+    let p = prompt.to_lowercase();
+    CUES.iter().any(|c| p.contains(c))
+}
+
 /// Extracts a project tag from prompt: "p:ProjectName", "P:ProjectName", or "project:ProjectName".
 /// Returns (Option<project>, cleaned_prompt).
 /// Only the first whole-word tag is taken out; the rest of the prompt (newlines, code) stays as typed.
@@ -466,6 +488,22 @@ pub fn add_handoff_step(md: &str, step_text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_intent_is_narrow() {
+        assert!(browser_intent("abre el navegador y revisa el login"));
+        assert!(browser_intent("Take a screenshot of http://localhost:5173"));
+        assert!(browser_intent("revisa la Página Web del cliente"));
+        assert!(!browser_intent("resume este PDF https://example.com/paper.pdf"));
+        assert!(!browser_intent("refactoriza el módulo de pagos y corre cargo test"));
+    }
+
+    #[test]
+    fn claude_tools_only_allows_chrome_when_granted() {
+        assert!(!claude_tools(&[], &[], &[]).iter().any(|t| t.contains("claude-in-chrome")));
+        let granted = claude_tools(&["claude-in-chrome".into()], &[], &[]);
+        assert!(granted.contains(&"mcp__claude-in-chrome".to_string()));
+    }
 
     #[test]
     fn next_steps_leave_the_reply() {

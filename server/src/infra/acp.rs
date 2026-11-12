@@ -13,6 +13,27 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+/// Claude Code tools a Relie turn can't use (no wakeups after the turn, no review UI, no cron, no
+/// cross-session messaging); their schemas cost ~2.9k tokens on every request.
+const CLAUDE_DISALLOWED: [&str; 8] = [
+    "ScheduleWakeup",
+    "ReportFindings",
+    "ListAgents",
+    "RemoteTrigger",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "PushNotification",
+];
+
+/// Session-only settings (the SDK's flag tier; ~/.claude/settings.json is untouched).
+/// Long skill descriptions are the largest piece of the per-request floor (~5k tokens at the
+/// default length); 250 chars keeps each skill's trigger phrases. claude.ai connectors
+/// (Claude Docs, Gmail, Calendar) are never used from Relie.
+fn claude_session_settings() -> Value {
+    json!({ "skillListingMaxDescChars": 250, "disableClaudeAiConnectors": true })
+}
+
 /// Configuration for a single ACP turn.
 pub struct AcpTurnConfig<'a> {
     pub engine: &'a str,
@@ -373,10 +394,12 @@ pub async fn run_turn_with_cmd(
     let new_params = if cfg.engine == "claude" {
         let allowed = claude_tools(&cfg.grants.mcp, &cfg.grants.tools, &cfg.grants.read);
         let mut extra_args = serde_json::Map::new();
-        // Always enable Claude in Chrome (`--chrome`). Its tools (`mcp__claude-in-chrome__*`) are deferred
-        // (zero token cost unless loaded via ToolSearch), so browser tasks work without needing `@chrome`.
-        let _ = CHROME;
-        extra_args.insert("chrome".into(), Value::Null);
+        // Claude in Chrome (`--chrome`) only when granted (@chrome, or a prompt with clear browser intent).
+        // Its tools are deferred, but `--chrome` still injects ~25 KB (~6k tokens) of instructions into every
+        // system prompt, so it must not be on by default.
+        if cfg.grants.mcp.iter().any(|m| m == CHROME) {
+            extra_args.insert("chrome".into(), Value::Null);
+        }
         json!({
             "cwd": s.ws.display().to_string(),
             "mcpServers": cfg.mcp_servers,
@@ -387,6 +410,14 @@ pub async fn run_turn_with_cmd(
                         "allowedTools": allowed,
                         "additionalDirectories": cfg.dirs,
                         "extraArgs": extra_args,
+                        "disallowedTools": CLAUDE_DISALLOWED,
+                        // Only the servers Relie granted (cfg.mcp_servers): user-level ones from ~/.claude.json
+                        // (stitch, jira, meta-ads…) otherwise load in every session (~2.3k tokens).
+                        "strictMcpConfig": true,
+                        // An extra model call over the whole cached context at the end of each turn; Relie never shows it.
+                        "promptSuggestions": false,
+                        "settings": claude_session_settings(),
+                        "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": "false" },
                     }
                 }
             }

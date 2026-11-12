@@ -1,7 +1,7 @@
 //! Agent sessions: many can run at once, each starts a fresh ACP session per turn with compact local context
 //! (`next/<Project>.md` + recent chat turns), and every status change / progress line is broadcast for the Office view.
 use super::{e500, emit, plugins, AppState, Error, Result};
-use crate::domain::agents::{mentions, prompt_for, service_alias, services_mentioned};
+use crate::domain::agents::{browser_intent, mentions, prompt_for, service_alias, services_mentioned};
 use crate::infra::{
     acp::{self, AcpTurnConfig},
     cli, db,
@@ -602,6 +602,15 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         if !new_services.contains(&t) {
             new_services.push(t);
         }
+    }
+    // Claude in Chrome costs ~6k tokens of system prompt per turn, so it's only on when asked for: @chrome, or a
+    // prompt that clearly needs a real browser. agy has no Claude in Chrome at all, so it never gets it.
+    if engine == "claude" {
+        if !new_services.iter().any(|m| m == cli::CHROME) && browser_intent(&prompt) {
+            new_services.push(cli::CHROME.into());
+        }
+    } else {
+        new_services.retain(|m| m != cli::CHROME);
     }
     new_services.retain(|m| !services.contains(m));
     services.extend(new_services.iter().cloned());

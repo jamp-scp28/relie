@@ -274,7 +274,18 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
 pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explicit_proj: Option<String>) -> Result<Value> {
     plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, before a session exists
-    create_with(s, prompt, engine, explicit_proj, &[], &[]).await
+    // `goal: ...` (+ `done when:` / `out of scope:` lines) in the prompt starts a goal this session works toward.
+    let lineage = Lineage { new_goal: crate::domain::agents::goal_spec(&prompt), ..Default::default() };
+    create_with(s, prompt, engine, explicit_proj, &[], &[], lineage).await
+}
+
+/// Where a new session sits: its goal (an existing one, or one to create from the prompt), who proposed it, its depth.
+#[derive(Default)]
+struct Lineage {
+    goal: Option<i64>,
+    new_goal: Option<(String, String, String)>,
+    parent: Option<String>,
+    depth: i64,
 }
 
 /// `create`, starting with these linked folders and MCP servers already granted (an approved next step keeps its
@@ -286,6 +297,7 @@ async fn create_with(
     explicit_proj: Option<String>,
     dirs: &[String],
     mcp: &[String],
+    lineage: Lineage,
 ) -> Result<Value> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let engine = engine.unwrap_or_else(|| s.settings.read().unwrap().engine.clone());
@@ -307,6 +319,14 @@ async fn create_with(
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
         db::set_dirs(&c, &id, dirs).map_err(e500)?;
         db::set_mcp(&c, &id, mcp).map_err(e500)?;
+        let goal = match &lineage.new_goal {
+            Some((t, d, n)) => Some(db::add_goal(&c, project.as_deref(), t, d, n, &now.to_rfc3339()).map_err(e500)?),
+            None => lineage.goal,
+        };
+        db::set_lineage(&c, &id, goal, lineage.parent.as_deref(), lineage.depth).map_err(e500)?;
+        if lineage.new_goal.is_some() {
+            emit(s, json!({ "type": "goals" }));
+        }
         if let Some(ref p) = project {
             if !p.eq_ignore_ascii_case("general") {
                 let exists: bool = c.query_row("SELECT 1 FROM projects WHERE name = ?1 COLLATE NOCASE", [p], |_| Ok(true)).unwrap_or(false);
@@ -333,9 +353,12 @@ pub fn proposals(s: &AppState) -> Result<Value> {
 pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
     {
         let c = s.db.lock().unwrap();
-        if let Some((from, text)) = db::take_proposal(&c, pid).map_err(e500)? {
-            if let Some(project) = db::session_meta(&c, &from).ok().and_then(|m| m.project) {
-                db::add_declined(&c, &project, &text, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+        if let Some(t) = db::take_proposal(&c, pid).map_err(e500)? {
+            // A dismissed review / "goal met?" isn't an idea to remember as declined.
+            if t.kind == "step" {
+                if let Some(project) = db::session_meta(&c, &t.session).ok().and_then(|m| m.project) {
+                    db::add_declined(&c, &project, &t.text, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+                }
             }
         }
     }
@@ -343,23 +366,67 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
     Ok(json!({ "ok": true }))
 }
 
-/// Approves a proposed next step: a new session on the same project takes it over, with what it needs to continue:
-/// the step, optional user custom instructions, optional engine override (claude/agy), the previous agent's last reply, its folders and services (the project's handoff file comes with the project).
-pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>) -> Result<Value> {
-    let (from, step) =
+/// Approves a proposed next step.
+/// - `[Done]` (kind done): the goal is marked done and its other proposals go; no agent starts.
+/// - In a goal, the step continues in the goal's live session on the same repo (queued if it's busy) instead of
+///   spawning a parallel one, unless `fresh` or another engine is asked for.
+/// - Otherwise a new session on the same project takes it over with what it needs: the step, the user's optional
+///   instructions, the previous agent's last reply, its folders and services (the handoff comes with the project).
+///   `[Review]` (kind review) continues the goal with a fresh chain budget.
+pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>, fresh: bool) -> Result<Value> {
+    let taken =
         db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
     emit(s, json!({ "type": "proposals" }));
-    let (meta, title, last) = {
+    let from = taken.session.clone();
+    if taken.kind == "done" {
+        if let Some(g) = taken.goal {
+            db::close_goal(&s.db.lock().unwrap(), g, "done", &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+            emit(s, json!({ "type": "goals" }));
+            emit(s, json!({ "type": "proposals" }));
+        }
+        return Ok(json!({ "goalDone": taken.goal }));
+    }
+    let (meta, title, last, (from_goal, _, from_depth)) = {
         let c = s.db.lock().unwrap();
         let meta = db::session_meta(&c, &from).map_err(|_| Error::NotFound("The session that proposed it is gone".into()))?;
         let title: String = c.query_row("SELECT title FROM sessions WHERE id = ?1", [&from], |r| r.get(0)).unwrap_or_default();
         let turns = db::get_turns(&c, &from).unwrap_or_default();
         // ponytail: last reply only (3000 chars); the full conversation stays in that session's history
         let last: String = turns.iter().rev().find(|t| t["role"] == "agent").and_then(|t| t["text"].as_str()).unwrap_or("").chars().take(3000).collect();
-        (meta, title, last)
+        (meta, title, last, db::session_lineage(&c, &from).unwrap_or((None, None, 0)))
     };
-    let target_engine = engine.filter(|e| !e.trim().is_empty()).unwrap_or(meta.engine);
-    let prompt = if let Some(d) = details.map(str::trim).filter(|d| !d.is_empty()) {
+    let review = taken.kind == "review";
+    let goal = taken.goal.or(from_goal);
+    let step = if review {
+        "The user reviewed this chain of work and chose to continue it. Check where it stands (handoff, last reply, git \
+         status) and do the next most important thing toward the goal's DONE WHEN."
+            .to_string()
+    } else {
+        taken.text.clone()
+    };
+    let details = details.map(str::trim).filter(|d| !d.is_empty());
+    let engine = engine.filter(|e| !e.trim().is_empty());
+    let same_engine = engine.as_deref().is_none_or(|e| e == meta.engine);
+
+    // Continue, don't spawn: the goal's live session on this repo already has the context and owns its edits.
+    if let (Some(g), false, true) = (goal, fresh, same_engine) {
+        let target = db::live_goal_session(&s.db.lock().unwrap(), g, &meta.dirs).map_err(e500)?;
+        if let Some(target) = target {
+            let extra = details.map(|d| format!("\n\n[User's additional instructions / details:]\n{d}")).unwrap_or_default();
+            let prompt = format!("{step}{extra}\n\n[An approved next step for this goal, continued in this session.]");
+            {
+                let c = s.db.lock().unwrap();
+                if review { db::reset_depth(&c, &target) } else { db::bump_depth(&c, &target) }.map_err(e500)?;
+            }
+            let busy = s.procs.lock().unwrap().contains_key(&target);
+            let mut out = send(s, &target, prompt, None, Some(busy)).await?;
+            out["continued"] = json!(target);
+            return Ok(out);
+        }
+    }
+
+    let target_engine = engine.unwrap_or(meta.engine);
+    let prompt = if let Some(d) = details {
         format!(
             "{step}\n\n[User's additional instructions / details:]\n{d}\n\n[This is a next step the user approved with custom instructions. The agent of the session \"{title}\" proposed it when it finished; its last reply, for context:]\n{last}"
         )
@@ -369,7 +436,8 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
              finished; its last reply, for context:]\n{last}"
         )
     };
-    create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp).await
+    let lineage = Lineage { goal, new_goal: None, parent: Some(from), depth: if review { 0 } else { from_depth + 1 } };
+    create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp, lineage).await
 }
 
 /// More orders for an existing session (also reopens a closed one).
@@ -427,7 +495,11 @@ pub fn close(s: &AppState, id: &str) {
     if let Some(list) = q.get_mut(id) {
         list.clear();
     }
-    let _ = db::set_status(&s.db.lock().unwrap(), id, "closed", &chrono::Utc::now().to_rfc3339());
+    {
+        let c = s.db.lock().unwrap();
+        let _ = db::set_status(&c, id, "closed", &chrono::Utc::now().to_rfc3339());
+        let _ = db::release_claims(&c, id);
+    }
     emit_session(s, id);
 }
 
@@ -689,7 +761,10 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     // Skills this message asks for with /name (this message only; checked in create/send already).
     note += &plugins::skill_note(&s.ws, &prompt).unwrap_or_default();
     // Every turn: end-of-turn continuation steps ("Next up"), kept apart from mid-task AskUserQuestion.
-    note += crate::domain::agents::NEXT_STEPS_RULE;
+    // ...or, when it works toward a goal, the goal's scope and caps (enforced again in Rust when the turn ends).
+    note += &super::goals::turn_rule(&s.db.lock().unwrap(), id);
+    // Parallel sessions on the same repo: what the others have uncommitted edits in.
+    note += &super::goals::claims_note(&s.db.lock().unwrap(), id, &dirs);
     if let Some(proj) = &project {
         // ponytail: declines expire after 30 days so an idea can come back; exact text only, the agent judges rewordings
         let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
@@ -716,6 +791,21 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
 
     // If this session has prior turns in SQLite, attach a compact summary of recent turns (and dump full history
     // to disk if there are older turns) so follow-ups in the same chat keep full conversational continuity with minimal tokens.
+    // Autocompact: a long chat gets archived to disk and restarted from a short digest, so the context sent with
+    // every turn stays small however long the session runs.
+    let turns = if !prompt.trim_start().starts_with("/compact") && compaction_due(&turns) {
+        let hist_rel = archive_turns_for_rollover(s, id);
+        let now = chrono::Utc::now().to_rfc3339();
+        let c = s.db.lock().unwrap();
+        db::add_turn(&c, id, "agent", &format!("{COMPACTED} automatically (it grew long; full transcript at `{hist_rel}`)."), &now)
+            .map_err(e500)?;
+        let turns = db::get_turns(&c, id).unwrap_or_default();
+        drop(c);
+        emit(s, json!({ "type": "log", "session": id, "text": format!("🗜 Auto-compacted this chat (history saved to {hist_rel})") }));
+        turns
+    } else {
+        turns
+    };
     let prior_context = format_prior_turns(s, id, &turns);
     if !prior_context.is_empty() {
         note += &prior_context;
@@ -731,7 +821,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             &c,
             id,
             "agent",
-            &format!("Conversation compacted (fresh ACP sessions run per turn; full transcript saved at `{hist_rel}`)."),
+            &format!("{COMPACTED} (full transcript saved at `{hist_rel}`)."),
             &now,
         )
         .map_err(e500)?;
@@ -764,6 +854,9 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         return Err(Error::Bad("Unknown engine".into()));
     }
 
+    // What's already uncommitted in the repos, so the files this turn touches can be told apart afterwards.
+    let git_before = super::goals::snapshot(&dirs).await;
+    let started = std::time::SystemTime::now();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
         let mut procs = s.procs.lock().unwrap();
@@ -849,6 +942,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 Ok(out) => crate::domain::agents::split_next_steps(out),
                 Err(_) => (String::new(), Vec::new()),
             };
+            let (reply, parked) = crate::domain::agents::split_parked(&reply);
             let (role, text, status) = match &outcome {
                 Ok(_) => ("agent", reply.as_str(), "idle"),
                 Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),
@@ -873,16 +967,15 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                     })
                     .unwrap_or_default();
 
-                match db::replace_proposals(&c, &id, &steps, &handoff_steps, &now) {
+                match super::goals::save_steps(&c, &id, &steps, &parked, &handoff_steps, &now) {
                     Ok(saved) => {
-                        if steps.len() > saved.len() {
-                            println!(
-                                "[relie] {id}: saved {} next steps (filtered {} duplicate(s) from pending list)",
-                                saved.len(),
-                                steps.len() - saved.len()
-                            );
+                        if steps.len() > saved {
+                            println!("[relie] {id}: saved {saved} of {} next steps (duplicates, goal cap or chain limit)", steps.len());
                         }
                         emit(&s, json!({ "type": "proposals" }));
+                        if !parked.is_empty() {
+                            emit(&s, json!({ "type": "goals" }));
+                        }
                     }
                     Err(e) => eprintln!("[relie] failed to save next steps for {id}: {e}"),
                 }
@@ -898,6 +991,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 }
             }
         }
+        super::goals::record_claims(&s, &id, git_before, started).await;
         s.procs.lock().unwrap().remove(&id);
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);
@@ -916,6 +1010,45 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
 
 /// What a turn records when a redirect stops it.
 const REDIRECTED: &str = "↷ Redirected by user mid-turn.";
+/// The turn a compaction (/compact or automatic) records; only what comes after it is sent with later turns.
+const COMPACTED: &str = "🗜 Conversation compacted";
+/// Autocompact once this many user/agent turns, or this many characters, piled up since the last compaction.
+const AUTO_COMPACT_TURNS: usize = 16;
+const AUTO_COMPACT_CHARS: usize = 40_000;
+
+fn is_compaction(t: &Value) -> bool {
+    t["role"] == "agent" && t["text"].as_str().is_some_and(|x| x.starts_with(COMPACTED) || x.starts_with("Conversation compacted"))
+}
+
+/// Turns after the last compaction, and (when there was one) a digest of what came before: the session's first order
+/// and the last reply before compacting.
+fn since_compaction(turns: &[Value]) -> (Option<String>, &[Value]) {
+    let Some(i) = turns.iter().rposition(is_compaction) else {
+        return (None, turns);
+    };
+    let usable = |t: &&Value| {
+        !is_compaction(t) && t["text"] != REDIRECTED && t["text"].as_str().is_some_and(|x| !x.trim().is_empty() && !x.trim_start().starts_with("/compact"))
+    };
+    let before = &turns[..i];
+    let first = before.iter().filter(|t| t["role"] == "user").find(usable);
+    let last = before.iter().rev().filter(|t| t["role"] == "agent").find(usable);
+    let mut d = String::new();
+    if let Some(t) = first.and_then(|t| t["text"].as_str()) {
+        d += &format!("**First order**: {}\n", t.chars().take(600).collect::<String>());
+    }
+    if let Some(t) = last.and_then(|t| t["text"].as_str()) {
+        d += &format!("**Last reply before compacting**: {}\n", t.chars().take(1500).collect::<String>());
+    }
+    (Some(d), &turns[i + 1..])
+}
+
+/// Whether the chat since its last compaction is long enough to compact before this turn.
+fn compaction_due(turns: &[Value]) -> bool {
+    let (_, recent) = since_compaction(turns);
+    let talk: Vec<&str> =
+        recent.iter().filter(|t| t["role"] == "user" || t["role"] == "agent").filter_map(|t| t["text"].as_str()).collect();
+    talk.len() > AUTO_COMPACT_TURNS || talk.iter().map(|t| t.chars().count()).sum::<usize>() > AUTO_COMPACT_CHARS
+}
 
 /// The order the agent was working on when the user redirected it: set only when the last turn is a redirect stop.
 fn interrupted_order(turns: &[Value]) -> Option<String> {
@@ -983,6 +1116,7 @@ fn prepare_prompt_payload(ws: &std::path::Path, session_id: &str, prompt: &str) 
 /// Formats a compact summary of recent user/agent messages in the current Relie chat session so each fresh ACP
 /// session (`session/new`) retains full conversational continuity without reloading 100k+ tokens of tool-call outputs.
 fn format_prior_turns(s: &AppState, session_id: &str, turns: &[Value]) -> String {
+    let (digest, turns) = since_compaction(turns);
     let meaningful: Vec<(&str, &str)> = turns
         .iter()
         .filter_map(|t| {
@@ -996,7 +1130,7 @@ fn format_prior_turns(s: &AppState, session_id: &str, turns: &[Value]) -> String
         })
         .collect();
 
-    if meaningful.is_empty() {
+    if meaningful.is_empty() && digest.is_none() {
         return String::new();
     }
 
@@ -1024,6 +1158,10 @@ fn format_prior_turns(s: &AppState, session_id: &str, turns: &[Value]) -> String
         "\n\nPrior conversation in this chat session (fresh ACP session started for token efficiency):\n{}",
         lines.join("\n\n")
     );
+    if let Some(d) = digest {
+        out = format!("\n\nThis chat was compacted. Before that:\n{d}{}", if lines.is_empty() { String::new() } else { out });
+        any_truncated = true;
+    }
     if any_truncated {
         let hist_rel = archive_turns_for_rollover(s, session_id);
         out.push_str(&format!(
@@ -1208,6 +1346,26 @@ mod tests {
 
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn autocompact_triggers_and_keeps_a_digest() {
+        let turn = |role: &str, text: &str| json!({ "role": role, "text": text });
+        let mut turns: Vec<Value> = (0..8).flat_map(|i| [turn("user", &format!("order {i}")), turn("agent", &format!("reply {i}"))]).collect();
+        assert!(!compaction_due(&turns), "16 short turns is not long yet");
+        turns.push(turn("user", "order 8"));
+        assert!(compaction_due(&turns));
+        assert!(compaction_due(&[turn("user", &"x".repeat(AUTO_COMPACT_CHARS + 1))]), "one huge paste counts too");
+        turns.push(turn("agent", &format!("{COMPACTED} automatically (…)")));
+        turns.push(turn("user", "after"));
+        assert!(!compaction_due(&turns), "only what came after the last compaction counts");
+        let (digest, rest) = since_compaction(&turns);
+        let digest = digest.unwrap();
+        assert!(digest.contains("order 0") && digest.contains("reply 7"), "{digest}");
+        assert_eq!(rest.len(), 1);
+        // legacy /compact marker still counts
+        let legacy = [turn("user", "first"), turn("user", "/compact"), turn("agent", "Conversation compacted (old)")];
+        assert!(since_compaction(&legacy).0.unwrap().contains("first"));
     }
 
     #[test]

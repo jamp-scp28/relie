@@ -3,6 +3,7 @@ pub mod approvals;
 pub mod clock;
 pub mod connections;
 pub mod files;
+pub mod goals;
 pub mod jobs;
 pub mod launchpad;
 pub mod library;

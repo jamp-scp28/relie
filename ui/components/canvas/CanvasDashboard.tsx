@@ -340,7 +340,7 @@ export default function CanvasDashboard() {
       ) {
         if (msg.type === 'settings') loadSettings();
         refreshHubs();
-      } else if (msg.type === 'tasks' || msg.type === 'proposals') {
+      } else if (msg.type === 'tasks' || msg.type === 'proposals' || msg.type === 'goals') {
         setTasksVersion((v) => v + 1);
       } else if (msg.type === 'approvals') {
         const list: Approval[] = msg.approvals;

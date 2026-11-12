@@ -156,6 +156,84 @@ pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
     (clean.trim().to_string(), steps)
 }
 
+/// A reply's `<parked>` block: ideas off the current goal (reply without it, the ideas). At most 5 of 300 chars.
+pub fn split_parked(reply: &str) -> (String, Vec<String>) {
+    let (Some(start), Some(end)) = (reply.rfind("<parked>"), reply.rfind("</parked>")) else {
+        return (reply.to_string(), Vec::new());
+    };
+    if end < start {
+        return (reply.to_string(), Vec::new());
+    }
+    let ideas = reply[start + "<parked>".len()..end]
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
+        .filter(|l| !l.is_empty())
+        .take(5)
+        .map(|l| l.chars().take(300).collect())
+        .collect();
+    let clean = format!("{}{}", &reply[..start], &reply[end + "</parked>".len()..]);
+    (clean.trim().to_string(), ideas)
+}
+
+/// `[Done] <evidence>` among the steps: the agent says the goal's done-when is met.
+pub fn done_step(steps: &[String]) -> Option<String> {
+    steps.iter().find_map(|s| {
+        let t = s.trim();
+        let rest = t.strip_prefix("[Done]").or_else(|| t.strip_prefix("[done]")).or_else(|| t.strip_prefix("[DONE]"))?;
+        Some(rest.trim().trim_start_matches([':', '-']).trim().to_string())
+    })
+}
+
+/// A goal set from the prompt: a line `goal: <title>`, optionally followed by `done when: ...` and
+/// `out of scope: ...` lines (any order). (title, done_when, non_goals).
+pub fn goal_spec(prompt: &str) -> Option<(String, String, String)> {
+    let mut title = None;
+    let (mut done, mut non) = (String::new(), String::new());
+    for line in prompt.lines() {
+        let t = line.trim();
+        let lower = t.to_lowercase();
+        let after = |p: &str| t[p.len()..].trim().to_string();
+        if lower.starts_with("goal:") {
+            title = Some(after("goal:"));
+        } else if lower.starts_with("done when:") {
+            done = after("done when:");
+        } else if lower.starts_with("out of scope:") {
+            non = after("out of scope:");
+        } else if lower.starts_with("non-goals:") {
+            non = after("non-goals:");
+        }
+    }
+    title.filter(|t| !t.is_empty()).map(|t| (t.chars().take(200).collect(), done, non))
+}
+
+/// Replaces NEXT_STEPS_RULE when the session works toward a goal. `depth` = approved steps in this chain so far.
+pub fn goal_rule(title: &str, done_when: &str, non_goals: &str, depth: i64, max_depth: i64, room: i64) -> String {
+    let done_when = if done_when.trim().is_empty() { "(not written yet: judge from the goal title; say what you assumed)" } else { done_when };
+    let non_goals = if non_goals.trim().is_empty() { "anything the goal doesn't need" } else { non_goals };
+    let mut out = format!(
+        "\n\nGOAL (the scope of this work; Relie enforces it): {title}\nDONE WHEN: {done_when}\nOUT OF SCOPE: {non_goals}\n\
+         Chain: step {} of at most {max_depth} before the user reviews the goal.",
+        depth + 1
+    );
+    if depth + 1 >= max_depth || room <= 0 {
+        out += "\nThis chain is at its limit: do NOT propose next steps. Finish what you're doing, then end with \
+                <next-steps>\n- [Done] <evidence>\n</next-steps> if DONE WHEN is met, or nothing at all (Relie asks the user to \
+                continue, close or re-scope the goal).";
+    } else {
+        out += &format!(
+            "\nWhen you end this turn, close your reply with a <next-steps> block of at most {} step(s) that move THIS goal \
+             toward DONE WHEN, one per line, prefixed [Immediate] / [Next] / [Verify], each a self-contained instruction for an \
+             autonomous agent. Critical/high bugs you found that block the goal count; polish, refactors and new features \
+             don't.\nIf DONE WHEN is met, the block holds exactly one line: `- [Done] <evidence: tests run, files, commit>`.",
+            room.min(2)
+        );
+    }
+    out += "\nIdeas outside this goal (nice-to-haves, other features, cleanups) go in a <parked> block, one per line; the user \
+            reviews them later and they never become steps:\n<parked>\n- Add telemetry for failed restores\n</parked>\n\
+            Questions you need answered to finish go to AskUserQuestion while working, not here.";
+    out
+}
+
 /// Normalizes a step or task string for duplicate comparison:
 /// strips leading markdown bullets, numbering, checkboxes, category tags like [Immediate]/[Next], trailing punctuation, and normalizes case/whitespace.
 pub fn normalize_step(s: &str) -> String {
@@ -517,6 +595,22 @@ mod tests {
         assert!(!claude_tools(&[], &[], &[]).iter().any(|t| t.contains("claude-in-chrome")));
         let granted = claude_tools(&["claude-in-chrome".into()], &[], &[]);
         assert!(granted.contains(&"mcp__claude-in-chrome".to_string()));
+    }
+
+    #[test]
+    fn goal_blocks_parse() {
+        let (clean, ideas) = split_parked("Did it.\n<parked>\n- Try worktrees\n* Add telemetry\n</parked>\n<next-steps>\n- [Done] tests pass\n</next-steps>");
+        assert_eq!(ideas, vec!["Try worktrees", "Add telemetry"]);
+        let (_, steps) = split_next_steps(&clean);
+        assert_eq!(done_step(&steps).as_deref(), Some("tests pass"));
+        assert_eq!(done_step(&["[Next] go on".into()]), None);
+        let spec = goal_spec("p:relie fix it\nGoal: Ship goals\nDone when: tests pass\nOut of scope: worktrees").unwrap();
+        assert_eq!(spec, ("Ship goals".into(), "tests pass".into(), "worktrees".into()));
+        assert!(goal_spec("no goal here, goalkeeper: x").is_none());
+        let open = goal_rule("G", "", "", 0, 4, 3);
+        assert!(open.contains("at most 2 step(s)") && open.contains("step 1 of at most 4"));
+        assert!(goal_rule("G", "x", "y", 3, 4, 3).contains("do NOT propose"));
+        assert!(goal_rule("G", "x", "y", 0, 4, 0).contains("do NOT propose"), "no room left under the goal's cap");
     }
 
     #[test]

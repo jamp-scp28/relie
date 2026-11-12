@@ -59,6 +59,7 @@ pub fn list_pending_items(c: &Connection, project: Option<&str>) -> rusqlite::Re
 
 /// A session's proposals after a new turn: filters out duplicates against already pending tasks,
 /// other open proposals, workspace handoff items, and declined steps before inserting.
+#[cfg(test)]
 pub fn replace_proposals(
     c: &Connection,
     session: &str,
@@ -66,7 +67,24 @@ pub fn replace_proposals(
     extra_existing: &[String],
     now: &str,
 ) -> rusqlite::Result<Vec<String>> {
+    replace_proposals_in_goal(c, session, steps, extra_existing, None, i64::MAX, now)
+}
+
+/// `replace_proposals` under a goal: the goal's open proposals (from all its sessions) stay at most `max_open`.
+pub fn replace_proposals_in_goal(
+    c: &Connection,
+    session: &str,
+    steps: &[String],
+    extra_existing: &[String],
+    goal: Option<i64>,
+    max_open: i64,
+    now: &str,
+) -> rusqlite::Result<Vec<String>> {
     c.execute("DELETE FROM proposals WHERE session_id = ?1", [session])?;
+    let room = match goal {
+        Some(g) => (max_open - crate::infra::db::open_proposals_for_goal(c, g, session)?).max(0),
+        None => max_open,
+    };
 
     // Gather existing pending items to check against
     let project: Option<String> = c
@@ -97,13 +115,16 @@ pub fn replace_proposals(
         if clean.is_empty() {
             continue;
         }
+        if saved.len() as i64 >= room {
+            break;
+        }
         // Check against existing items AND against steps already saved in this turn
         if crate::domain::agents::is_duplicate_step(clean, &existing) || crate::domain::agents::is_duplicate_step(clean, &saved) {
             continue;
         }
         c.execute(
-            "INSERT INTO proposals (session_id, text, created_at) VALUES (?1, ?2, ?3)",
-            params![session, clean, now],
+            "INSERT INTO proposals (session_id, text, created_at, goal_id) VALUES (?1, ?2, ?3, ?4)",
+            params![session, clean, now, goal],
         )?;
         saved.push(clean.to_string());
     }
@@ -111,30 +132,48 @@ pub fn replace_proposals(
     Ok(saved)
 }
 
-/// Every open proposal, newest session first, with its session's title and project.
+/// Every open proposal, newest session first, with its session's title and project and its goal.
 pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut st = c.prepare(
-        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine FROM proposals p
-         JOIN sessions s ON s.id = p.session_id WHERE s.status != 'closed' ORDER BY p.created_at DESC, p.id",
+        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine, p.goal_id, g.title, p.kind, s.depth
+         FROM proposals p JOIN sessions s ON s.id = p.session_id LEFT JOIN goals g ON g.id = p.goal_id
+         WHERE s.status != 'closed' ORDER BY p.created_at DESC, p.id",
     )?;
     let rows = st.query_map([], |r| {
         Ok(json!({
             "id": r.get::<_, i64>(0)?, "session": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)?,
             "createdAt": r.get::<_, String>(3)?, "title": r.get::<_, String>(4)?, "project": r.get::<_, Option<String>>(5)?,
-            "engine": r.get::<_, Option<String>>(6)?,
+            "engine": r.get::<_, Option<String>>(6)?, "goal": r.get::<_, Option<i64>>(7)?, "goalTitle": r.get::<_, Option<String>>(8)?,
+            "kind": r.get::<_, String>(9)?, "depth": r.get::<_, i64>(10)?,
         }))
     })?;
     rows.collect()
 }
 
-/// Removes one proposal; (session, text) when it existed.
-pub fn take_proposal(c: &Connection, id: i64) -> rusqlite::Result<Option<(String, String)>> {
+/// A proposal taken off the board.
+pub struct Taken {
+    pub session: String,
+    pub text: String,
+    pub goal: Option<i64>,
+    /// step | done | review
+    pub kind: String,
+}
+
+/// Removes one proposal, returning it when it existed.
+pub fn take_proposal(c: &Connection, id: i64) -> rusqlite::Result<Option<Taken>> {
     let found = c
-        .query_row("SELECT session_id, text FROM proposals WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT session_id, text, goal_id, kind FROM proposals WHERE id = ?1", [id], |r| {
+            Ok(Taken { session: r.get(0)?, text: r.get(1)?, goal: r.get(2)?, kind: r.get(3)? })
+        })
         .map(Some)
         .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
     c.execute("DELETE FROM proposals WHERE id = ?1", [id])?;
     Ok(found)
+}
+
+/// Puts a proposal under a goal (promoting a Decision to a goal).
+pub fn set_proposal_goal(c: &Connection, id: i64, goal: i64) -> rusqlite::Result<bool> {
+    Ok(c.execute("UPDATE proposals SET goal_id = ?2 WHERE id = ?1", rusqlite::params![id, goal])? == 1)
 }
 
 /// Remembers a dismissed next step for its project.

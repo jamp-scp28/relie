@@ -3,6 +3,7 @@
 mod cards;
 mod clock;
 mod documents;
+mod goals;
 mod jobs;
 mod links;
 mod sessions;
@@ -14,6 +15,7 @@ mod tasks;
 pub use cards::*;
 pub use clock::*;
 pub use documents::*;
+pub use goals::*;
 pub use jobs::*;
 pub use links::*;
 pub use sessions::*;
@@ -98,6 +100,19 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            out_dir TEXT, enabled INTEGER NOT NULL DEFAULT 1, approved INTEGER NOT NULL DEFAULT 0,
            created_by TEXT NOT NULL DEFAULT 'user', last_run_at TEXT, next_run_at INTEGER, last_status TEXT,
            last_output TEXT, last_session TEXT, created_at TEXT NOT NULL);
+         -- Goals: the scope approved next steps must serve. Rust caps open proposals (max_open) and chain depth (max_depth).
+         CREATE TABLE IF NOT EXISTS goals (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, title TEXT NOT NULL, done_when TEXT NOT NULL DEFAULT '',
+           non_goals TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', max_open INTEGER NOT NULL DEFAULT 3,
+           max_depth INTEGER NOT NULL DEFAULT 4, created_at TEXT NOT NULL, closed_at TEXT);
+         -- Ideas an agent had off its goal (<parked>): kept for the user to look at, never turned into Decisions.
+         CREATE TABLE IF NOT EXISTS parked (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, goal_id INTEGER, session_id TEXT NOT NULL,
+           text TEXT NOT NULL, created_at TEXT NOT NULL);
+         -- Uncommitted files a session edited in a repo (git status after its turns), shown to other sessions on that repo.
+         CREATE TABLE IF NOT EXISTS claims (
+           session_id TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, at TEXT NOT NULL,
+           PRIMARY KEY (session_id, repo, path));
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
          UPDATE sessions SET status = 'idle' WHERE status = 'running';",
     )?;
@@ -106,6 +121,11 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "sessions", "mcp", "TEXT NOT NULL DEFAULT '[]'")?; // MCP servers given via @mention (JSON)
     add_column(&c, "sessions", "project", "TEXT")?; // project tag (e.g. Redhuellas)
     add_column(&c, "sessions", "permission_mode", "TEXT")?; // permission mode: acceptEdits | bypassPermissions
+    add_column(&c, "sessions", "goal_id", "INTEGER")?; // the goal it works toward (goals.id)
+    add_column(&c, "sessions", "parent_id", "TEXT")?; // the session whose approved next step started it
+    add_column(&c, "sessions", "depth", "INTEGER NOT NULL DEFAULT 0")?; // approved steps in its chain
+    add_column(&c, "proposals", "goal_id", "INTEGER")?;
+    add_column(&c, "proposals", "kind", "TEXT NOT NULL DEFAULT 'step'")?; // step | done (goal met?) | review (depth cap)
     add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires
 
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out

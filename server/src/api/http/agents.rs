@@ -179,6 +179,9 @@ pub async fn proposals(State(s): State<AppState>) -> Answer {
 pub struct ApproveProposalReq {
     pub details: Option<String>,
     pub engine: Option<String>,
+    /// Start a new session even when the goal has a live one on the same repo.
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 /// POST /proposals/{id}/approve: a new session takes the step over (optionally with custom user instructions and an engine override).
@@ -188,10 +191,59 @@ pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>, bo
     } else {
         ApproveProposalReq::default()
     };
-    sessions::approve_proposal(&s, id, req.details.as_deref(), req.engine).await.map(Json)
+    sessions::approve_proposal(&s, id, req.details.as_deref(), req.engine, req.fresh).await.map(Json)
 }
 
 /// DELETE /proposals/{id}
 pub async fn dismiss_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
     sessions::dismiss_proposal(&s, id).map(Json)
+}
+
+// ---------- goals ----------
+
+/// GET /goals: goals with progress, and parked ideas.
+pub async fn goals(State(s): State<AppState>) -> Answer {
+    crate::app::goals::list(&s).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewGoal {
+    pub title: String,
+    pub project: Option<String>,
+    #[serde(default)]
+    pub done_when: String,
+    #[serde(default)]
+    pub non_goals: String,
+    /// A session that works toward it from now on.
+    pub session: Option<String>,
+}
+
+pub async fn create_goal(State(s): State<AppState>, Json(r): Json<NewGoal>) -> Answer {
+    crate::app::goals::create(&s, r.project.as_deref(), &r.title, &r.done_when, &r.non_goals, r.session.as_deref()).map(Json)
+}
+
+/// PATCH /goals/{id}: {title?, doneWhen?, nonGoals?, maxOpen?, status? (done | dropped | open)}
+pub async fn update_goal(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<serde_json::Value>) -> Answer {
+    crate::app::goals::update(&s, id, &r).map(Json)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteReq {
+    #[serde(default)]
+    pub done_when: String,
+    #[serde(default)]
+    pub non_goals: String,
+}
+
+/// POST /proposals/{id}/goal: make this Decision a goal (it stays as the goal's first step).
+pub async fn promote_proposal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
+    let r: PromoteReq = serde_json::from_slice(&body).unwrap_or_default();
+    crate::app::goals::promote_proposal(&s, id, &r.done_when, &r.non_goals).map(Json)
+}
+
+/// DELETE /parked/{id}
+pub async fn dismiss_parked(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    crate::app::goals::dismiss_parked(&s, id).map(Json)
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus } from 'lucide-react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus, Target, Lightbulb } from 'lucide-react';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
@@ -9,7 +9,14 @@ import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
 // A next step an agent proposed when it finished (its reply's <next-steps>), waiting for a go.
-type Proposal = { id: number; session: string; text: string; title: string; project: string | null; engine?: string };
+// kind: 'step' | 'done' (the agent says the goal is met) | 'review' (the chain hit its depth cap).
+type Proposal = {
+  id: number; session: string; text: string; title: string; project: string | null; engine?: string;
+  goal?: number | null; goalTitle?: string | null; kind?: 'step' | 'done' | 'review'; depth?: number;
+};
+// An off-goal idea an agent parked (<parked>): never a Decision, just kept for the user to look at.
+type Parked = { id: number; project: string | null; goal: number | null; session: string; text: string };
+type Goal = { id: number; title: string; status: string; doneWhen: string; sessions: number; depth: number; maxDepth: number; openProposals: number };
 
 type Data = {
   version: number; // bumped by the workspace on every "tasks" / "proposals" SSE event
@@ -66,6 +73,9 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [proposalEngines, setProposalEngines] = useState<Record<number, 'claude' | 'agy'>>({});
   const [expandedProposalTexts, setExpandedProposalTexts] = useState<Record<number, boolean>>({});
   const [expandedProjectSteps, setExpandedProjectSteps] = useState<Record<string, boolean>>({});
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [parked, setParked] = useState<Parked[]>([]);
+  const [showParked, setShowParked] = useState(false);
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -120,6 +130,13 @@ export default function PriorityNode({ data }: { data: Data }) {
     fetch('/api/proposals')
       .then((r) => r.json())
       .then((d) => setProposals(d.proposals ?? []))
+      .catch(() => {});
+    fetch('/api/goals')
+      .then((r) => r.json())
+      .then((d) => {
+        setGoals(d.goals ?? []);
+        setParked(d.parked ?? []);
+      })
       .catch(() => {});
   }, [data.version]);
 
@@ -190,11 +207,23 @@ export default function PriorityNode({ data }: { data: Data }) {
         const res = await r.json();
         const id = res?.session?.id;
         if (id) data.openSession(id);
+        if (res?.continued) setError(null);
       })
       .catch((e) => setError(e.message))
       .finally(() => setBusyProposal(null));
   };
   const dismissProposal = (p: Proposal) => run(call('DELETE', `/api/proposals/${p.id}`));
+  // Scope: a step becomes a goal (its later steps must serve it, capped and reviewed); closing a goal clears its steps.
+  const makeGoal = (p: Proposal) => {
+    const doneWhen = window.prompt('Goal: ' + parseStepCategory(p.text).cleanText + '\n\nDone when? (e.g. "tests pass and it is pushed")', '');
+    if (doneWhen === null) return;
+    run(call('POST', `/api/proposals/${p.id}/goal`, { doneWhen }));
+  };
+  const closeGoal = (goal: number, title: string) => {
+    if (!window.confirm(`Close goal "${title}"? Its pending steps are dropped; running agents keep going.`)) return;
+    run(call('PATCH', `/api/goals/${goal}`, { status: 'dropped' }));
+  };
+  const goalOf = (id?: number | null) => goals.find((g) => g.id === id);
 
   const add = (e: React.FormEvent) => {
     e.preventDefault();
@@ -424,6 +453,18 @@ export default function PriorityNode({ data }: { data: Data }) {
                               <span className="shrink-0">{first.project || 'General'}</span>
                               <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
                             </button>
+                            {first.goal && (
+                              <button
+                                type="button"
+                                onClick={() => closeGoal(first.goal!, first.goalTitle ?? '')}
+                                title={`Goal: ${first.goalTitle}${goalOf(first.goal)?.doneWhen ? ` · done when: ${goalOf(first.goal)?.doneWhen}` : ''} · step ${(first.depth ?? 0) + 1}/${goalOf(first.goal)?.maxDepth ?? 4}. Click to close the goal.`}
+                                className="inline-flex items-center gap-1 max-w-[45%] text-[9.5px] font-mono text-apricot bg-apricot-soft border border-apricot-line px-1.5 py-0.5 rounded-md hover:bg-apricot/25 cursor-pointer shrink-0"
+                              >
+                                <Target className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{first.goalTitle}</span>
+                                <span className="shrink-0 opacity-70">{(first.depth ?? 0) + 1}/{goalOf(first.goal)?.maxDepth ?? 4}</span>
+                              </button>
+                            )}
                             {group.length > 1 && (
                               <button
                                 type="button"
@@ -537,8 +578,28 @@ export default function PriorityNode({ data }: { data: Data }) {
                                         title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
                                         className="inline-flex items-center gap-1 px-2.5 py-0.5 sm:py-1 rounded-lg bg-azure text-white text-[10.5px] sm:text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
                                       >
-                                        <Play className="w-3 h-3 shrink-0" /> <span>{busyProposal === p.id ? 'Starting…' : 'Go'}</span>
+                                        <Play className="w-3 h-3 shrink-0" />{' '}
+                                        <span>
+                                          {busyProposal === p.id
+                                            ? 'Starting…'
+                                            : p.kind === 'done'
+                                              ? 'Mark goal done'
+                                              : p.kind === 'review'
+                                                ? 'Continue'
+                                                : 'Go'}
+                                        </span>
                                       </button>
+                                      {!p.goal && (p.kind ?? 'step') === 'step' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => makeGoal(p)}
+                                          title="Make this a goal: later steps must serve it, at most 3 open and a review after 4 in a row"
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border text-muted border-line/60 hover:text-apricot hover:bg-apricot-soft hover:border-apricot-line transition cursor-pointer whitespace-nowrap shrink-0"
+                                        >
+                                          <Target className="w-3 h-3 shrink-0" />
+                                          <span>Goal</span>
+                                        </button>
+                                      )}
                                     </div>
                                   </div>
 
@@ -631,6 +692,50 @@ export default function PriorityNode({ data }: { data: Data }) {
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {/* Ideas agents parked because they were off their goal: never Decisions, reviewed when you want */}
+                {parked.length > 0 && (
+                  <div className="pt-2 border-t border-line/60 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowParked((v) => !v)}
+                      className="w-full flex items-center gap-1.5 px-1 text-[10px] font-mono uppercase tracking-wider text-muted hover:text-ink cursor-pointer"
+                    >
+                      <Lightbulb className="w-3 h-3" /> Parked ideas ({parked.length}) {showParked ? '▾' : '▸'}
+                    </button>
+                    {showParked && (
+                      <ul className="space-y-1">
+                        {parked.map((i) => (
+                          <li key={i.id} className="flex items-start gap-1.5 rounded-lg bg-card border border-line px-2 py-1.5 text-[11px] text-ink">
+                            <span className="flex-1 break-words">
+                              {i.project && <span className="font-mono text-[9.5px] text-muted mr-1">{i.project}</span>}
+                              {i.text}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => data.hire(`${i.project ? `p:${i.project} ` : ''}${i.text}`).then((id) => {
+                                data.openSession(id);
+                                return call('DELETE', `/api/parked/${i.id}`);
+                              })}
+                              title="Start an agent on this idea"
+                              className="text-azure hover:bg-azure-soft rounded p-0.5 cursor-pointer shrink-0"
+                            >
+                              <Play className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => run(call('DELETE', `/api/parked/${i.id}`))}
+                              title="Forget this idea"
+                              className="text-muted hover:text-red-600 rounded p-0.5 cursor-pointer shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>

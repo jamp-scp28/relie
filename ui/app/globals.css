@@ -603,3 +603,14 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 [data-theme="midnight-day"] .stroke-red-600 {
   stroke: #FD6E6E;
 }
+
+/* Goal dialog (Decisions panel): backdrop fade + card pop, and the panel's goal drill-in slide */
+@keyframes backdropIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes dialogIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes paneIn { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: translateX(0); } }
+.animate-backdropIn { animation: backdropIn 0.16s ease-out both; }
+.animate-dialogIn { animation: dialogIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.animate-paneIn { animation: paneIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both; }

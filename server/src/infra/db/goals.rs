@@ -107,6 +107,16 @@ pub fn reset_depth(c: &Connection, session: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Puts a session under `goal` (its chain starts over); with `claim_open`, also the steps it has open that no goal
+/// claims yet.
+pub fn join_goal(c: &Connection, session: &str, goal: i64, claim_open: bool) -> rusqlite::Result<()> {
+    c.execute("UPDATE sessions SET goal_id = ?2, depth = 0 WHERE id = ?1", params![session, goal])?;
+    if claim_open {
+        c.execute("UPDATE proposals SET goal_id = ?2 WHERE session_id = ?1 AND goal_id IS NULL", params![session, goal])?;
+    }
+    Ok(())
+}
+
 /// Open proposals under a goal from sessions other than `except`.
 pub fn open_proposals_for_goal(c: &Connection, goal: i64, except: &str) -> rusqlite::Result<i64> {
     c.query_row(
@@ -237,6 +247,23 @@ mod tests {
     }
     fn rand_tag() -> u128 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    }
+
+    #[test]
+    fn joining_a_goal_claims_open_steps_and_resets_the_chain() {
+        let (c, ws) = db();
+        create_session(&c, "s", "t", "claude", Some("relie"), "now").unwrap();
+        set_lineage(&c, "s", None, Some("p"), 3).unwrap();
+        let steps: Vec<String> = ["Add goals table", "Write UI badge"].iter().map(|s| s.to_string()).collect();
+        replace_proposals_in_goal(&c, "s", &steps, &[], None, 3, "now").unwrap();
+        let g = add_goal(&c, Some("relie"), "Ship goals", "", "", "now").unwrap();
+        join_goal(&c, "s", g, false).unwrap();
+        assert_eq!(session_lineage(&c, "s").unwrap(), (Some(g), Some("p".into()), 0));
+        let loose: i64 = c.query_row("SELECT COUNT(*) FROM proposals WHERE goal_id IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(loose, 2, "without claim_open the open steps stay as they were");
+        join_goal(&c, "s", g, true).unwrap();
+        assert_eq!(open_proposals_for_goal(&c, g, "other").unwrap(), 2);
+        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]

@@ -28,7 +28,8 @@ pub fn list(s: &AppState) -> Result<Value> {
     Ok(json!({ "goals": db::list_goals(&c).map_err(e500)?, "parked": db::list_parked(&c).map_err(e500)? }))
 }
 
-/// POST /goals: a new goal; with `session`, that session (and the steps it proposes from now on) works toward it.
+/// POST /goals: a new goal; with `session`, that session works toward it: the steps it has open and the ones it
+/// proposes from now on belong to the goal. (Also what a `goal:` line in a follow-up message does.)
 pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str, non_goals: &str, session: Option<&str>) -> Result<Value> {
     if title.trim().is_empty() {
         return Err(Error::Bad("A goal needs a title".into()));
@@ -40,7 +41,7 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
     });
     let id = db::add_goal(&c, project.as_deref(), title, done_when, non_goals, &now).map_err(e500)?;
     if let Some(sid) = session {
-        db::set_lineage(&c, sid, Some(id), None, 0).map_err(e500)?;
+        db::join_goal(&c, sid, id, true).map_err(e500)?;
     }
     drop(c);
     changed(s);
@@ -81,6 +82,12 @@ pub fn promote_proposal(s: &AppState, pid: i64, done_when: &str, non_goals: &str
     let title = strip_category(&text);
     let id = db::add_goal(&c, project.as_deref(), &title, done_when, non_goals, &now).map_err(e500)?;
     db::set_proposal_goal(&c, pid, id).map_err(e500)?;
+    // The session that proposed it works toward the goal from now on (unless it already serves another open one),
+    // so its next steps land under the goal instead of asking to be made goals again.
+    let current = db::session_lineage(&c, &session).ok().and_then(|l| l.0);
+    if current.and_then(|g| db::get_goal(&c, g).ok().flatten()).is_none_or(|g| g.status != "open") {
+        db::join_goal(&c, &session, id, false).map_err(e500)?;
+    }
     drop(c);
     changed(s);
     Ok(json!({ "id": id }))

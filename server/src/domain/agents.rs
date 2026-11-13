@@ -185,25 +185,52 @@ pub fn done_step(steps: &[String]) -> Option<String> {
 }
 
 /// A goal set from the prompt: a line `goal: <title>`, optionally followed by `done when: ...` and
-/// `out of scope: ...` lines (any order). (title, done_when, non_goals).
+/// `out of scope: ...` lines (any order, or on the goal's own line). The line may start with a bullet, bold markers
+/// or `p:<project>` / `@link` tokens (`p:relie goal: X`, `- **Goal:** X`). (title, done_when, non_goals).
 pub fn goal_spec(prompt: &str) -> Option<(String, String, String)> {
-    let mut title = None;
-    let (mut done, mut non) = (String::new(), String::new());
+    const KEYS: [(&str, u8); 4] = [("goal:", 0), ("done when:", 1), ("out of scope:", 2), ("non-goals:", 2)];
+    let mut fields: [Option<String>; 3] = [None, None, None];
     for line in prompt.lines() {
-        let t = line.trim();
-        let lower = t.to_lowercase();
-        let after = |p: &str| t[p.len()..].trim().to_string();
-        if lower.starts_with("goal:") {
-            title = Some(after("goal:"));
-        } else if lower.starts_with("done when:") {
-            done = after("done when:");
-        } else if lower.starts_with("out of scope:") {
-            non = after("out of scope:");
-        } else if lower.starts_with("non-goals:") {
-            non = after("non-goals:");
+        // Drop bullets/quotes/headings, bold, then any leading p:project / @mention tokens.
+        let mut t = line.trim().trim_start_matches(['-', '*', '>', '#', ' ']).replace("**", "");
+        loop {
+            let tl = t.trim_start();
+            let first = tl.split_whitespace().next().unwrap_or("");
+            let is_tag = (first.len() > 2 && first.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("p:"))) || (first.len() > 1 && first.starts_with('@'));
+            if !is_tag {
+                t = tl.to_string();
+                break;
+            }
+            t = tl[first.len()..].to_string();
+        }
+        // ASCII-only lowercasing keeps byte offsets equal to `t`'s (accented titles stay intact).
+        let lower = t.to_ascii_lowercase();
+        if !KEYS.iter().any(|(k, _)| lower.starts_with(k)) {
+            continue;
+        }
+        // Split the line at every key it contains: `goal: X done when: Y` sets both.
+        let mut marks: Vec<(usize, usize, u8)> = Vec::new();
+        for (k, s) in KEYS {
+            let mut from = 0;
+            while let Some(i) = lower[from..].find(k) {
+                let at = from + i;
+                if at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace() || matches!(lower.as_bytes()[at - 1], b'.' | b',' | b';') {
+                    marks.push((at, at + k.len(), s));
+                }
+                from = at + k.len();
+            }
+        }
+        marks.sort();
+        for (i, &(_, end, s)) in marks.iter().enumerate() {
+            let stop = marks.get(i + 1).map_or(t.len(), |m| m.0);
+            let v = t[end..stop].trim().trim_end_matches([',', ';']).trim().to_string();
+            if !v.is_empty() || fields[s as usize].is_none() {
+                fields[s as usize] = Some(v);
+            }
         }
     }
-    title.filter(|t| !t.is_empty()).map(|t| (t.chars().take(200).collect(), done, non))
+    let [title, done, non] = fields;
+    title.filter(|t| !t.is_empty()).map(|t| (t.chars().take(200).collect(), done.unwrap_or_default(), non.unwrap_or_default()))
 }
 
 /// Replaces NEXT_STEPS_RULE when the session works toward a goal. `depth` = approved steps in this chain so far.
@@ -607,6 +634,13 @@ mod tests {
         let spec = goal_spec("p:relie fix it\nGoal: Ship goals\nDone when: tests pass\nOut of scope: worktrees").unwrap();
         assert_eq!(spec, ("Ship goals".into(), "tests pass".into(), "worktrees".into()));
         assert!(goal_spec("no goal here, goalkeeper: x").is_none());
+        // Prefixes, bullets, bold and a same-line done-when.
+        let spec = goal_spec("p:relie goal: Ship goals done when: tests pass").unwrap();
+        assert_eq!(spec, ("Ship goals".into(), "tests pass".into(), String::new()));
+        assert_eq!(goal_spec("- **Goal:** Arreglar acción").unwrap().0, "Arreglar acción");
+        assert_eq!(goal_spec("@relie @drive goal: X\nout of scope: Y").unwrap(), ("X".into(), String::new(), "Y".into()));
+        assert!(goal_spec("the goal: is not at the start").is_none());
+        assert!(goal_spec("goal:").is_none());
         let open = goal_rule("G", "", "", 0, 4, 3);
         assert!(open.contains("at most 2 step(s)") && open.contains("step 1 of at most 4"));
         assert!(goal_rule("G", "x", "y", 3, 4, 3).contains("do NOT propose"));

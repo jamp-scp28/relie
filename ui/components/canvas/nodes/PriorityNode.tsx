@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus, Target, Lightbulb } from 'lucide-react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus, Target, Lightbulb, ChevronLeft, ChevronRight, Pencil, CheckCircle2, Layers } from 'lucide-react';
+import GoalDialog, { type GoalDialogState, type GoalDialogResult } from '../GoalDialog';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
@@ -16,7 +17,15 @@ type Proposal = {
 };
 // An off-goal idea an agent parked (<parked>): never a Decision, just kept for the user to look at.
 type Parked = { id: number; project: string | null; goal: number | null; session: string; text: string };
-type Goal = { id: number; title: string; status: string; doneWhen: string; sessions: number; depth: number; maxDepth: number; openProposals: number };
+type Goal = {
+  id: number; project: string | null; title: string; status: string; doneWhen: string; nonGoals: string;
+  sessions: number; liveSessions: number; depth: number; maxDepth: number; maxOpen: number; openProposals: number;
+};
+// What the Next up list shows: one bucket per open goal, plus the steps no goal claims.
+type Bucket = {
+  key: number | 'loose'; goal?: Goal; title: string; project: string | null; steps: Proposal[];
+  needsDone: boolean; needsReview: boolean; live: number; sessions: number;
+};
 
 type Data = {
   version: number; // bumped by the workspace on every "tasks" / "proposals" SSE event
@@ -76,6 +85,10 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [goals, setGoals] = useState<Goal[]>([]);
   const [parked, setParked] = useState<Parked[]>([]);
   const [showParked, setShowParked] = useState(false);
+  const [goalView, setGoalView] = useState<number | 'loose' | null>(null);
+  const [dialog, setDialog] = useState<GoalDialogState | null>(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -108,12 +121,36 @@ export default function PriorityNode({ data }: { data: Data }) {
     () => proposals.filter((p) => showArchived || !(p.project && archivedSet.has(p.project.toLowerCase()))),
     [proposals, showArchived, archivedSet]
   );
-  // One group per agent that proposed steps, in the order they arrived.
-  const proposalGroups = useMemo(() => {
-    const m = new Map<string, Proposal[]>();
-    for (const p of visibleProposals) m.set(p.session, [...(m.get(p.session) ?? []), p]);
-    return [...m.values()];
-  }, [visibleProposals]);
+  const buckets = useMemo<Bucket[]>(() => {
+    const isArch = (proj: string | null | undefined) => !!proj && archivedSet.has(proj.toLowerCase());
+    const out: Bucket[] = [];
+    const seen = new Set<number>();
+    const mk = (key: number | 'loose', title: string, project: string | null, steps: Proposal[], goal?: Goal): Bucket => ({
+      key, goal, title, project, steps,
+      needsDone: steps.some((p) => p.kind === 'done'),
+      needsReview: steps.some((p) => p.kind === 'review'),
+      live: goal?.liveSessions ?? 0,
+      sessions: new Set(steps.map((p) => p.session)).size,
+    });
+    for (const g of goals) {
+      if (g.status !== 'open' || (isArch(g.project) && !showArchived)) continue;
+      seen.add(g.id);
+      out.push(mk(g.id, g.title, g.project, visibleProposals.filter((p) => p.goal === g.id), g));
+    }
+    // Steps whose goal isn't in the list (closed meanwhile, or the list hasn't caught up): a bucket of their own.
+    for (const p of visibleProposals) {
+      if (!p.goal || seen.has(p.goal)) continue;
+      seen.add(p.goal);
+      out.push(mk(p.goal, p.goalTitle || `Goal #${p.goal}`, p.project, visibleProposals.filter((q) => q.goal === p.goal)));
+    }
+    const rank = (b: Bucket) => (b.needsDone || b.needsReview ? 0 : b.steps.length > 0 ? 1 : 2);
+    out.sort((a, b) => rank(a) - rank(b) || b.steps.length - a.steps.length);
+    const loose = visibleProposals.filter((p) => !p.goal);
+    if (loose.length > 0) out.push(mk('loose', 'Without a goal', null, loose));
+    return out;
+  }, [goals, visibleProposals, archivedSet, showArchived]);
+  // A goal that was closed (or a bucket that emptied) falls back to the list.
+  const openBucket = goalView === null ? null : buckets.find((b) => b.key === goalView) ?? null;
   const decisionsCount = visibleApprovals.length + visibleProposals.length;
   const activeDecisions = activeApprovalsCount + visibleProposals.length;
   const prevDecisions = useRef(0);
@@ -214,16 +251,51 @@ export default function PriorityNode({ data }: { data: Data }) {
   };
   const dismissProposal = (p: Proposal) => run(call('DELETE', `/api/proposals/${p.id}`));
   // Scope: a step becomes a goal (its later steps must serve it, capped and reviewed); closing a goal clears its steps.
-  const makeGoal = (p: Proposal) => {
-    const doneWhen = window.prompt('Goal: ' + parseStepCategory(p.text).cleanText + '\n\nDone when? (e.g. "tests pass and it is pushed")', '');
-    if (doneWhen === null) return;
-    run(call('POST', `/api/proposals/${p.id}/goal`, { doneWhen }));
+  const openDialog = (d: GoalDialogState) => {
+    setDialogError(null);
+    setDialog(d);
   };
-  const closeGoal = (goal: number, title: string) => {
-    if (!window.confirm(`Close goal "${title}"? Its pending steps are dropped; running agents keep going.`)) return;
-    run(call('PATCH', `/api/goals/${goal}`, { status: 'dropped' }));
+  const makeGoal = (p: Proposal) =>
+    openDialog({ mode: 'create', proposalId: p.id, title: parseStepCategory(p.text).cleanText, project: p.project });
+  const editGoal = (g: Goal) =>
+    openDialog({ mode: 'edit', goalId: g.id, title: g.title, doneWhen: g.doneWhen, nonGoals: g.nonGoals ?? '', project: g.project });
+  const closeGoal = (b: Bucket) => {
+    if (typeof b.key !== 'number') return;
+    openDialog({ mode: 'close', goalId: b.key, title: b.title, doneWhen: b.goal?.doneWhen, openSteps: b.steps.length, project: b.project });
   };
-  const goalOf = (id?: number | null) => goals.find((g) => g.id === id);
+  const submitDialog = async (r: GoalDialogResult) => {
+    if (!dialog) return;
+    setDialogBusy(true);
+    setDialogError(null);
+    try {
+      if (r.mode === 'create' && dialog.mode === 'create') {
+        const res = await fetch(`/api/proposals/${dialog.proposalId}/goal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ doneWhen: r.doneWhen, nonGoals: r.nonGoals }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+        const id = (await res.json())?.id;
+        if (typeof id === 'number') setGoalView(id);
+      } else if (r.mode === 'edit' && dialog.mode === 'edit') {
+        await call('PATCH', `/api/goals/${dialog.goalId}`, { title: r.title, doneWhen: r.doneWhen, nonGoals: r.nonGoals });
+      } else if (r.mode === 'close' && dialog.mode === 'close') {
+        await call('PATCH', `/api/goals/${dialog.goalId}`, { status: r.status });
+        setGoalView(null);
+      }
+      setDialog(null);
+    } catch (e) {
+      setDialogError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDialogBusy(false);
+    }
+  };
+  // Within a bucket, steps stay grouped by the agent that proposed them.
+  const bySession = (steps: Proposal[]) => {
+    const m = new Map<string, Proposal[]>();
+    for (const p of steps) m.set(p.session, [...(m.get(p.session) ?? []), p]);
+    return [...m.values()];
+  };
 
   const add = (e: React.FormEvent) => {
     e.preventDefault();
@@ -259,6 +331,508 @@ export default function PriorityNode({ data }: { data: Data }) {
         data.onRefreshProjects?.();
       })
     );
+
+  const renderProposal = (p: Proposal) => {
+    const parsed = parseStepCategory(p.text);
+    const isEditing = editingProposalId === p.id;
+    const customText = proposalDetails[p.id] ?? '';
+    const hasCustom = customText.trim().length > 0;
+    const currentEngine = proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
+    const isLong = parsed.cleanText.length > PROPOSAL_CHAR_LIMIT;
+    const isExpanded = !!expandedProposalTexts[p.id];
+    const { truncated } = truncateAtWord(parsed.cleanText, PROPOSAL_CHAR_LIMIT);
+    return (
+      <li key={p.id} className="rounded-xl bg-card border border-line p-2.5 space-y-2 shadow-2xs">
+        {/* Step text and badge: tag smaller at top right, step text taking full available width */}
+        <div className="space-y-1">
+          {parsed.label && (
+            <div className="flex items-center justify-end">
+              <span
+                className={`inline-flex items-center text-[8.5px] font-mono uppercase px-1.5 py-0.2 rounded-md border tracking-wider shrink-0 leading-tight ${parsed.badgeClass}`}
+              >
+                {parsed.label}
+              </span>
+            </div>
+          )}
+          <p className="text-xs leading-relaxed text-ink w-full break-words">
+            {isExpanded || !isLong ? parsed.cleanText : truncated}
+            {isLong && (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedProposalTexts((prev) => ({
+                    ...prev,
+                    [p.id]: !prev[p.id],
+                  }))
+                }
+                className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
+              >
+                {isExpanded ? 'See less' : 'See more'}
+              </button>
+            )}
+          </p>
+          {hasCustom && !isEditing && (
+            <button
+              type="button"
+              onClick={() => setEditingProposalId(p.id)}
+              title="Click to edit instructions"
+              className="inline-flex items-center gap-1 text-[10px] font-mono text-azure bg-azure-soft border border-azure-line px-1.5 py-0.5 rounded cursor-pointer hover:underline text-left max-w-full truncate"
+            >
+              <MessageSquarePlus className="w-3 h-3 shrink-0" />
+              <span className="truncate">Instructions: {customText.trim()}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Action bar: responsive flex layout, prevent any overflow */}
+        <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-line/50 flex-wrap">
+          <button
+            type="button"
+            onClick={() => dismissProposal(p)}
+            title="Dismiss suggestion"
+            aria-label="Dismiss suggestion"
+            className="inline-flex items-center gap-1 text-[10px] font-mono text-muted hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
+          >
+            <X className="w-3 h-3 shrink-0" />
+            <span>Dismiss</span>
+          </button>
+          <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap ml-auto">
+            <button
+              type="button"
+              onClick={() => toggleProposalEngine(p)}
+              title={`Agent: ${currentEngine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch to ${currentEngine === 'claude' ? 'agy' : 'claude'})`}
+              className={`px-1.5 sm:px-2 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono font-bold border transition cursor-pointer inline-flex items-center gap-1 select-none whitespace-nowrap shrink-0 ${
+                currentEngine === 'agy'
+                  ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure/25'
+                  : 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot/25'
+              }`}
+            >
+              <span className="shrink-0">{currentEngine === 'claude' ? '⚡' : '🌀'}</span>
+              <span>{currentEngine}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingProposalId(isEditing ? null : p.id)}
+              title={isEditing ? 'Hide custom context' : 'Add custom context / instructions for agent'}
+              aria-label="Add custom context"
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                isEditing || hasCustom
+                  ? 'text-azure bg-azure-soft border-azure-line'
+                  : 'text-muted border-line/60 hover:text-azure hover:bg-azure-soft hover:border-azure-line/50'
+              }`}
+            >
+              <MessageSquarePlus className="w-3 h-3 shrink-0" />
+              <span>{hasCustom ? 'Context' : '+ Context'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => approveProposal(p, customText, currentEngine)}
+              disabled={busyProposal !== null}
+              title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 sm:py-1 rounded-lg bg-azure text-white text-[10.5px] sm:text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3 h-3 shrink-0" />{' '}
+              <span>
+                {busyProposal === p.id
+                  ? 'Starting…'
+                  : p.kind === 'done'
+                    ? 'Mark goal done'
+                    : p.kind === 'review'
+                      ? 'Continue'
+                      : 'Go'}
+              </span>
+            </button>
+            {!p.goal && (p.kind ?? 'step') === 'step' && (
+              <button
+                type="button"
+                onClick={() => makeGoal(p)}
+                title="Turn this step into a goal: its chat works toward it from now on (at most 3 open steps, a review after 4 in a row)"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border text-muted border-line/60 hover:text-apricot hover:bg-apricot-soft hover:border-apricot-line transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Target className="w-3 h-3 shrink-0" />
+                <span>Goal</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isEditing && (
+          <div className="pt-2 border-t border-line/60 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] text-muted font-mono flex-wrap gap-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span>Agent:</span>
+                <div className="inline-flex items-center p-0.5 rounded-lg bg-paper border border-line">
+                  <button
+                    type="button"
+                    onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'claude' }))}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                      currentEngine === 'claude'
+                        ? 'bg-apricot text-white shadow-2xs'
+                        : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    ⚡ claude
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'agy' }))}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                      currentEngine === 'agy'
+                        ? 'bg-azure text-white shadow-2xs'
+                        : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    🌀 agy
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingProposalId(null)}
+                className="text-faint hover:text-ink cursor-pointer ml-auto"
+              >
+                Done
+              </button>
+            </div>
+            <textarea
+              value={customText}
+              onChange={(e) => setProposalDetails((prev) => ({ ...prev, [p.id]: e.target.value }))}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  approveProposal(p, customText, currentEngine);
+                }
+              }}
+              rows={2}
+              placeholder="Add instructions, constraints, or specifics for the agent (Ctrl+Enter to Go)..."
+              className="w-full text-xs rounded-lg border border-line bg-paper/70 px-2.5 py-1.5 text-ink placeholder:text-faint focus:outline-none focus:border-azure focus:ring-1 focus:ring-azure resize-y"
+              autoFocus
+            />
+            <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
+              <span className="text-[10px] font-mono text-faint">Ctrl+Enter to Go</span>
+              <div className="flex items-center gap-1.5 flex-wrap ml-auto">
+                {hasCustom && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProposalDetails((prev) => {
+                        const next = { ...prev };
+                        delete next[p.id];
+                        return next;
+                      });
+                    }}
+                    className="text-[10px] text-red-600 hover:underline px-1 py-0.5 cursor-pointer"
+                  >
+                    Clear note
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => approveProposal(p, customText, currentEngine)}
+                  disabled={busyProposal !== null}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-3 h-3 shrink-0" /> <span>{busyProposal === p.id ? 'Starting…' : hasCustom ? `Go with ${currentEngine}` : 'Go'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </li>
+    );
+  };
+
+  // How far a goal's chain got (sessions run in a row) against its review cap.
+  const chainOf = (g: Goal) => ({ done: g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0, max: g.maxDepth || 4 });
+  const chainBar = (g: Goal) => {
+    const { done, max } = chainOf(g);
+    return (
+      <span className="flex items-center gap-0.5 w-full" title={`Chain ${done}/${max}: a review comes after ${max} steps in a row`}>
+        {Array.from({ length: max }, (_, i) => (
+          <span key={i} className={`h-1 flex-1 rounded-full ${i < done ? (done >= max ? 'bg-sun' : 'bg-apricot') : 'bg-line'}`} />
+        ))}
+      </span>
+    );
+  };
+  const statusChips = (b: Bucket) => (
+    <>
+      {b.needsDone && (
+        <span className="inline-flex items-center gap-0.5 px-1.5 rounded-md bg-ok-soft border border-ok-line text-emerald-700 shrink-0">
+          <CheckCircle2 className="w-2.5 h-2.5" /> met?
+        </span>
+      )}
+      {b.needsReview && <span className="px-1.5 rounded-md bg-apricot-soft border border-apricot-line text-apricot shrink-0">review</span>}
+      {b.live > 0 && (
+        <span className="inline-flex items-center gap-1 shrink-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-sun animate-pulse" /> {b.live} running
+        </span>
+      )}
+      {b.key !== 'loose' && b.steps.length === 0 && b.live === 0 && <span className="text-faint shrink-0">idle</span>}
+      {b.key === 'loose' && <span className="shrink-0">{b.sessions} agent{b.sessions === 1 ? '' : 's'}</span>}
+    </>
+  );
+
+  const renderParked = (items: Parked[], collapsible: boolean) => (
+    <div className="pt-2 border-t border-line/60 space-y-1">
+      <button
+        type="button"
+        onClick={() => collapsible && setShowParked((v) => !v)}
+        className={`w-full flex items-center gap-1.5 px-1 text-[10px] font-mono uppercase tracking-wider text-muted ${collapsible ? 'hover:text-ink cursor-pointer' : 'cursor-default'}`}
+        title="Off-goal ideas agents set aside instead of proposing them"
+      >
+        <Lightbulb className="w-3 h-3" /> Parked ideas ({items.length}) {collapsible && (showParked ? '▾' : '▸')}
+      </button>
+      {(!collapsible || showParked) && (
+        <ul className="space-y-1">
+          {items.map((i) => (
+            <li key={i.id} className="flex items-start gap-1.5 rounded-lg bg-card border border-line px-2 py-1.5 text-[11px] text-ink">
+              <span className="flex-1 break-words">
+                {i.project && <span className="font-mono text-[9.5px] text-muted mr-1">{i.project}</span>}
+                {i.text}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  run(
+                    data.hire(`${i.project ? `p:${i.project} ` : ''}${i.text}`).then((id) => {
+                      data.openSession(id);
+                      return call('DELETE', `/api/parked/${i.id}`);
+                    })
+                  )
+                }
+                title="Start an agent on this idea"
+                className="text-azure hover:bg-azure-soft rounded p-0.5 cursor-pointer shrink-0"
+              >
+                <Play className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => run(call('DELETE', `/api/parked/${i.id}`))}
+                title="Forget this idea"
+                className="text-muted hover:text-red-600 rounded p-0.5 cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+
+  const renderGoalList = () => {
+    const goalCount = buckets.filter((b) => b.key !== 'loose').length;
+    return (
+      <>
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-azure font-semibold">
+            Next up · {goalCount} goal{goalCount === 1 ? '' : 's'}
+          </span>
+          {visibleProposals.length > 0 && (
+            <span className="text-[10px] font-mono text-muted">
+              {visibleProposals.length} step{visibleProposals.length === 1 ? '' : 's'} waiting
+            </span>
+          )}
+        </div>
+        <ul className="space-y-1.5">
+          {buckets.map((b) => {
+            const loose = b.key === 'loose';
+            const has = b.steps.length > 0;
+            return (
+              <li key={String(b.key)}>
+                <button
+                  type="button"
+                  onClick={() => setGoalView(b.key)}
+                  title={b.goal?.doneWhen ? `Done when: ${b.goal.doneWhen}` : undefined}
+                  className={`group w-full text-left rounded-2xl border p-2.5 flex items-center gap-2.5 transition cursor-pointer ${
+                    has
+                      ? 'bg-card border-line hover:border-azure-line shadow-2xs hover:shadow-[0_6px_16px_-10px_color-mix(in_srgb,var(--color-shadow)_50%,transparent)]'
+                      : 'bg-paper/40 border-line/70 hover:bg-card hover:border-line'
+                  }`}
+                >
+                  <span
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
+                      loose ? 'bg-paper text-muted border-line' : has ? 'bg-apricot-soft text-apricot border-apricot-line' : 'bg-paper text-faint border-line'
+                    }`}
+                  >
+                    {loose ? <Layers className="w-4 h-4" /> : <Target className="w-4 h-4" />}
+                  </span>
+                  <span className="flex-1 min-w-0 space-y-1">
+                    <span className={`block text-xs font-bold leading-snug line-clamp-2 break-words ${has ? 'text-ink' : 'text-muted'}`}>{b.title}</span>
+                    <span className="flex items-center gap-1.5 text-[10px] font-mono text-muted min-w-0 overflow-hidden">
+                      {b.project && <span className="truncate min-w-0">{b.project}</span>}
+                      {statusChips(b)}
+                    </span>
+                    {b.goal && chainBar(b.goal)}
+                  </span>
+                  <span
+                    className={`min-w-6 h-6 px-1.5 rounded-full text-[11px] font-mono font-bold flex items-center justify-center shrink-0 ${
+                      has ? 'bg-azure text-white shadow-2xs' : 'bg-paper text-faint border border-line'
+                    }`}
+                    title={`${b.steps.length} step${b.steps.length === 1 ? '' : 's'} waiting`}
+                  >
+                    {b.steps.length}
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-faint group-hover:text-azure group-hover:translate-x-0.5 transition shrink-0" />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </>
+    );
+  };
+
+  const renderBucketDetail = (b: Bucket) => {
+    const idx = buckets.findIndex((x) => x.key === b.key);
+    const n = buckets.length;
+    const go = (d: number) => setGoalView(buckets[(idx + d + n) % n].key);
+    const g = b.goal;
+    const loose = b.key === 'loose';
+    const goalParked = loose ? [] : parked.filter((i) => i.goal === b.key);
+    const navBtn = 'p-1 rounded-lg text-muted hover:text-ink hover:bg-paper disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition';
+    return (
+      <div key={String(b.key)} className="space-y-2.5 animate-paneIn">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setGoalView(null)}
+            className="inline-flex items-center gap-0.5 pl-0.5 pr-2 py-1 rounded-lg text-[11px] font-semibold text-azure hover:bg-azure-soft cursor-pointer transition"
+          >
+            <ChevronLeft className="w-4 h-4" /> All goals
+          </button>
+          <span className="ml-auto text-[10px] font-mono text-faint tabular-nums">
+            {idx + 1}/{n}
+          </span>
+          <button type="button" disabled={n < 2} onClick={() => go(-1)} title="Previous goal" aria-label="Previous goal" className={navBtn}>
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <button type="button" disabled={n < 2} onClick={() => go(1)} title="Next goal" aria-label="Next goal" className={navBtn}>
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* The goal itself: what it is, when it's met, how far the chain got */}
+        <div className={`rounded-2xl border p-3 space-y-2.5 ${loose ? 'bg-paper/55 border-line' : 'bg-apricot-soft/45 border-apricot-line'}`}>
+          <div className="flex items-start gap-2.5">
+            <span
+              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
+                loose ? 'bg-card text-muted border-line' : 'bg-card text-apricot border-apricot-line'
+              }`}
+            >
+              {loose ? <Layers className="w-4 h-4" /> : <Target className="w-4 h-4" />}
+            </span>
+            <div className="flex-1 min-w-0 space-y-0.5">
+              <p className="text-[13px] font-bold text-ink leading-snug break-words">{b.title}</p>
+              <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono text-muted">
+                {b.project && <span className="px-1.5 rounded-md bg-card border border-line">{b.project}</span>}
+                {g && (
+                  <span>
+                    {g.sessions} session{g.sessions === 1 ? '' : 's'}
+                  </span>
+                )}
+                {statusChips(b)}
+              </div>
+            </div>
+          </div>
+          {loose ? (
+            <p className="text-[11px] text-muted leading-relaxed">
+              Steps from chats started without a goal. A chat started with <code className="font-mono">goal: …</code> (or told so
+              later) keeps its steps under that goal. To scope one of these, press <b>Goal</b>: its chat works toward it from then on.
+            </p>
+          ) : (
+            <>
+              {g?.doneWhen && (
+                <div className="rounded-xl bg-card/80 border border-line/80 px-2.5 py-1.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-muted">Done when</div>
+                  <p className="text-[11.5px] text-ink break-words">{g.doneWhen}</p>
+                </div>
+              )}
+              {g?.nonGoals && (
+                <div className="rounded-xl bg-card/80 border border-line/80 px-2.5 py-1.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-muted">Out of scope</div>
+                  <p className="text-[11.5px] text-ink break-words">{g.nonGoals}</p>
+                </div>
+              )}
+              {g && (
+                <div className="space-y-1">
+                  {chainBar(g)}
+                  <div className="flex justify-between text-[9.5px] font-mono text-muted">
+                    <span>
+                      chain {chainOf(g).done}/{chainOf(g).max}
+                    </span>
+                    <span>
+                      {b.steps.length}/{g.maxOpen} open
+                    </span>
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center gap-1.5 pt-0.5">
+                {g && (
+                  <button
+                    type="button"
+                    onClick={() => editGoal(g)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold text-muted bg-card border border-line hover:text-ink hover:border-azure-line cursor-pointer transition"
+                  >
+                    <Pencil className="w-3 h-3" /> Edit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => closeGoal(b)}
+                  className="ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold text-emerald-700 bg-card border border-line hover:bg-ok-soft hover:border-ok-line cursor-pointer transition"
+                >
+                  <CheckCircle2 className="w-3 h-3" /> Close goal
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {b.steps.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-line p-4 text-center text-[11px] text-muted leading-relaxed">
+            No steps waiting. {b.live > 0 ? 'An agent is on it; its next steps land here.' : 'Close the goal once it is met.'}
+          </div>
+        ) : (
+          bySession(b.steps).map((group) => {
+            const first = group[0];
+            return (
+              <div key={first.session} className="space-y-1.5">
+                <div className="flex items-center gap-1.5 px-1">
+                  <button
+                    type="button"
+                    onClick={() => data.openSession(first.session)}
+                    title="Open the agent that proposed these"
+                    className="flex-1 min-w-0 flex items-center gap-1.5 text-left text-[10.5px] text-muted hover:text-azure cursor-pointer"
+                  >
+                    <Bot className="w-3.5 h-3.5 shrink-0" />
+                    {loose && <span className="font-bold shrink-0">{first.project || 'General'}</span>}
+                    <span className="truncate">{first.title}</span>
+                    <span className="shrink-0">↗</span>
+                  </button>
+                  {group.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const p of group) dismissProposal(p);
+                      }}
+                      title="Dismiss all steps from this agent"
+                      className="text-[10px] font-mono text-muted hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/20 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
+                    >
+                      Skip all
+                    </button>
+                  )}
+                </div>
+                <ul className="space-y-1.5">{group.map((p) => renderProposal(p))}</ul>
+              </div>
+            );
+          })
+        )}
+
+        {goalParked.length > 0 && renderParked(goalParked, false)}
+      </div>
+    );
+  };
 
   const isDecisions = tab === 'decisions';
   const totalPriorities = pending.length + projectNextSteps.length;
@@ -340,14 +914,9 @@ export default function PriorityNode({ data }: { data: Data }) {
           <>
             <div className="flex items-center justify-between px-1">
               <span className="text-[11px] font-mono text-muted">
-                {decisionsCount === 0
-                  ? 'All agents unblocked'
-                  : [
-                      visibleApprovals.length > 0 && `${visibleApprovals.length} waiting on you`,
-                      visibleProposals.length > 0 && `${visibleProposals.length} next up`,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
+                {visibleApprovals.length > 0
+                  ? `${visibleApprovals.length} waiting on you`
+                  : 'No agent is waiting on you'}
               </span>
               <button
                 type="button"
@@ -358,7 +927,7 @@ export default function PriorityNode({ data }: { data: Data }) {
               </button>
             </div>
 
-            {decisionsCount === 0 ? (
+            {decisionsCount === 0 && buckets.length === 0 && parked.length === 0 ? (
               <div className="rounded-2xl bg-paper/55 border border-line p-5 text-center space-y-2">
                 <p className="text-xs font-semibold text-ink">No pending decisions</p>
                 <p className="text-[11px] text-muted leading-relaxed">
@@ -432,312 +1001,13 @@ export default function PriorityNode({ data }: { data: Data }) {
                   );
                 })}
 
-                {/* Next steps agents proposed when they finished: go (a new agent takes it over) or dismiss */}
-                {proposalGroups.length > 0 && (
-                  <div className="space-y-2">
-                    <div className={`px-1 text-[10px] font-mono uppercase tracking-wider text-azure font-semibold ${visibleApprovals.length > 0 ? 'pt-2 border-t border-line/60' : ''}`}>
-                      Next up · continuation after a finished turn
-                    </div>
-                    {proposalGroups.map((group) => {
-                      const first = group[0];
-                      return (
-                        <div key={first.session} className="rounded-2xl bg-paper/60 border border-azure-line p-2.5 space-y-1.5 shadow-2xs">
-                          <div className="flex items-center justify-between gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => data.openSession(first.session)}
-                              title="Open the agent that proposed these"
-                              className="flex-1 flex items-center gap-1.5 text-left text-[11px] font-bold text-azure hover:underline cursor-pointer min-w-0 truncate"
-                            >
-                              <Bot className="w-3.5 h-3.5 shrink-0" />
-                              <span className="shrink-0">{first.project || 'General'}</span>
-                              <span className="text-[10px] font-normal text-muted truncate">· {first.title}</span>
-                            </button>
-                            {first.goal && (
-                              <button
-                                type="button"
-                                onClick={() => closeGoal(first.goal!, first.goalTitle ?? '')}
-                                title={`Goal: ${first.goalTitle}${goalOf(first.goal)?.doneWhen ? ` · done when: ${goalOf(first.goal)?.doneWhen}` : ''} · step ${(first.depth ?? 0) + 1}/${goalOf(first.goal)?.maxDepth ?? 4}. Click to close the goal.`}
-                                className="inline-flex items-center gap-1 max-w-[45%] text-[9.5px] font-mono text-apricot bg-apricot-soft border border-apricot-line px-1.5 py-0.5 rounded-md hover:bg-apricot/25 cursor-pointer shrink-0"
-                              >
-                                <Target className="w-3 h-3 shrink-0" />
-                                <span className="truncate">{first.goalTitle}</span>
-                                <span className="shrink-0 opacity-70">{(first.depth ?? 0) + 1}/{goalOf(first.goal)?.maxDepth ?? 4}</span>
-                              </button>
-                            )}
-                            {group.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  for (const p of group) dismissProposal(p);
-                                }}
-                                title="Dismiss all continuation suggestions from this agent"
-                                className="text-[10px] font-mono text-muted hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/20 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
-                              >
-                                Skip all
-                              </button>
-                            )}
-                          </div>
-                          <ul className="space-y-1.5">
-                            {group.map((p) => {
-                              const parsed = parseStepCategory(p.text);
-                              const isEditing = editingProposalId === p.id;
-                              const customText = proposalDetails[p.id] ?? '';
-                              const hasCustom = customText.trim().length > 0;
-                              const currentEngine = proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : 'claude');
-                              const isLong = parsed.cleanText.length > PROPOSAL_CHAR_LIMIT;
-                              const isExpanded = !!expandedProposalTexts[p.id];
-                              const { truncated } = truncateAtWord(parsed.cleanText, PROPOSAL_CHAR_LIMIT);
-                              return (
-                                <li key={p.id} className="rounded-xl bg-card border border-line p-2.5 space-y-2 shadow-2xs">
-                                  {/* Step text and badge: tag smaller at top right, step text taking full available width */}
-                                  <div className="space-y-1">
-                                    {parsed.label && (
-                                      <div className="flex items-center justify-end">
-                                        <span
-                                          className={`inline-flex items-center text-[8.5px] font-mono uppercase px-1.5 py-0.2 rounded-md border tracking-wider shrink-0 leading-tight ${parsed.badgeClass}`}
-                                        >
-                                          {parsed.label}
-                                        </span>
-                                      </div>
-                                    )}
-                                    <p className="text-xs leading-relaxed text-ink w-full break-words">
-                                      {isExpanded || !isLong ? parsed.cleanText : truncated}
-                                      {isLong && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setExpandedProposalTexts((prev) => ({
-                                              ...prev,
-                                              [p.id]: !prev[p.id],
-                                            }))
-                                          }
-                                          className="ml-1.5 text-[11px] font-semibold text-azure hover:underline cursor-pointer select-none inline"
-                                        >
-                                          {isExpanded ? 'See less' : 'See more'}
-                                        </button>
-                                      )}
-                                    </p>
-                                    {hasCustom && !isEditing && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setEditingProposalId(p.id)}
-                                        title="Click to edit instructions"
-                                        className="inline-flex items-center gap-1 text-[10px] font-mono text-azure bg-azure-soft border border-azure-line px-1.5 py-0.5 rounded cursor-pointer hover:underline text-left max-w-full truncate"
-                                      >
-                                        <MessageSquarePlus className="w-3 h-3 shrink-0" />
-                                        <span className="truncate">Instructions: {customText.trim()}</span>
-                                      </button>
-                                    )}
-                                  </div>
-
-                                  {/* Action bar: responsive flex layout, prevent any overflow */}
-                                  <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-line/50 flex-wrap">
-                                    <button
-                                      type="button"
-                                      onClick={() => dismissProposal(p)}
-                                      title="Dismiss suggestion"
-                                      aria-label="Dismiss suggestion"
-                                      className="inline-flex items-center gap-1 text-[10px] font-mono text-muted hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 px-1.5 py-0.5 rounded transition cursor-pointer shrink-0"
-                                    >
-                                      <X className="w-3 h-3 shrink-0" />
-                                      <span>Dismiss</span>
-                                    </button>
-                                    <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap ml-auto">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleProposalEngine(p)}
-                                        title={`Agent: ${currentEngine === 'claude' ? 'Claude' : 'Antigravity (agy)'} (click to switch to ${currentEngine === 'claude' ? 'agy' : 'claude'})`}
-                                        className={`px-1.5 sm:px-2 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono font-bold border transition cursor-pointer inline-flex items-center gap-1 select-none whitespace-nowrap shrink-0 ${
-                                          currentEngine === 'agy'
-                                            ? 'bg-azure-soft text-azure border-azure-line hover:bg-azure/25'
-                                            : 'bg-apricot-soft text-apricot border-apricot-line hover:bg-apricot/25'
-                                        }`}
-                                      >
-                                        <span className="shrink-0">{currentEngine === 'claude' ? '⚡' : '🌀'}</span>
-                                        <span>{currentEngine}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setEditingProposalId(isEditing ? null : p.id)}
-                                        title={isEditing ? 'Hide custom context' : 'Add custom context / instructions for agent'}
-                                        aria-label="Add custom context"
-                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border transition cursor-pointer whitespace-nowrap shrink-0 ${
-                                          isEditing || hasCustom
-                                            ? 'text-azure bg-azure-soft border-azure-line'
-                                            : 'text-muted border-line/60 hover:text-azure hover:bg-azure-soft hover:border-azure-line/50'
-                                        }`}
-                                      >
-                                        <MessageSquarePlus className="w-3 h-3 shrink-0" />
-                                        <span>{hasCustom ? 'Context' : '+ Context'}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => approveProposal(p, customText, currentEngine)}
-                                        disabled={busyProposal !== null}
-                                        title={hasCustom ? `Go with ${currentEngine} & custom instructions` : `Go: a new ${currentEngine} agent takes this step over`}
-                                        className="inline-flex items-center gap-1 px-2.5 py-0.5 sm:py-1 rounded-lg bg-azure text-white text-[10.5px] sm:text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
-                                      >
-                                        <Play className="w-3 h-3 shrink-0" />{' '}
-                                        <span>
-                                          {busyProposal === p.id
-                                            ? 'Starting…'
-                                            : p.kind === 'done'
-                                              ? 'Mark goal done'
-                                              : p.kind === 'review'
-                                                ? 'Continue'
-                                                : 'Go'}
-                                        </span>
-                                      </button>
-                                      {!p.goal && (p.kind ?? 'step') === 'step' && (
-                                        <button
-                                          type="button"
-                                          onClick={() => makeGoal(p)}
-                                          title="Make this a goal: later steps must serve it, at most 3 open and a review after 4 in a row"
-                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9.5px] sm:text-[10px] font-mono border text-muted border-line/60 hover:text-apricot hover:bg-apricot-soft hover:border-apricot-line transition cursor-pointer whitespace-nowrap shrink-0"
-                                        >
-                                          <Target className="w-3 h-3 shrink-0" />
-                                          <span>Goal</span>
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  {isEditing && (
-                                    <div className="pt-2 border-t border-line/60 space-y-1.5">
-                                      <div className="flex items-center justify-between text-[10px] text-muted font-mono flex-wrap gap-1">
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                          <span>Agent:</span>
-                                          <div className="inline-flex items-center p-0.5 rounded-lg bg-paper border border-line">
-                                            <button
-                                              type="button"
-                                              onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'claude' }))}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
-                                                currentEngine === 'claude'
-                                                  ? 'bg-apricot text-white shadow-2xs'
-                                                  : 'text-muted hover:text-ink'
-                                              }`}
-                                            >
-                                              ⚡ claude
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => setProposalEngines((prev) => ({ ...prev, [p.id]: 'agy' }))}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
-                                                currentEngine === 'agy'
-                                                  ? 'bg-azure text-white shadow-2xs'
-                                                  : 'text-muted hover:text-ink'
-                                              }`}
-                                            >
-                                              🌀 agy
-                                            </button>
-                                          </div>
-                                        </div>
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditingProposalId(null)}
-                                          className="text-faint hover:text-ink cursor-pointer ml-auto"
-                                        >
-                                          Done
-                                        </button>
-                                      </div>
-                                      <textarea
-                                        value={customText}
-                                        onChange={(e) => setProposalDetails((prev) => ({ ...prev, [p.id]: e.target.value }))}
-                                        onKeyDown={(e) => {
-                                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                                            e.preventDefault();
-                                            approveProposal(p, customText, currentEngine);
-                                          }
-                                        }}
-                                        rows={2}
-                                        placeholder="Add instructions, constraints, or specifics for the agent (Ctrl+Enter to Go)..."
-                                        className="w-full text-xs rounded-lg border border-line bg-paper/70 px-2.5 py-1.5 text-ink placeholder:text-faint focus:outline-none focus:border-azure focus:ring-1 focus:ring-azure resize-y"
-                                        autoFocus
-                                      />
-                                      <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
-                                        <span className="text-[10px] font-mono text-faint">Ctrl+Enter to Go</span>
-                                        <div className="flex items-center gap-1.5 flex-wrap ml-auto">
-                                          {hasCustom && (
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setProposalDetails((prev) => {
-                                                  const next = { ...prev };
-                                                  delete next[p.id];
-                                                  return next;
-                                                });
-                                              }}
-                                              className="text-[10px] text-red-600 hover:underline px-1 py-0.5 cursor-pointer"
-                                            >
-                                              Clear note
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            onClick={() => approveProposal(p, customText, currentEngine)}
-                                            disabled={busyProposal !== null}
-                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-azure text-white text-[11px] font-semibold hover:bg-azure/85 disabled:opacity-50 cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
-                                          >
-                                            <Play className="w-3 h-3 shrink-0" /> <span>{busyProposal === p.id ? 'Starting…' : hasCustom ? `Go with ${currentEngine}` : 'Go'}</span>
-                                          </button>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  )}
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        </div>
-                      );
-                    })}
+                {/* Next up, grouped by goal: the list, or one goal drilled into */}
+                {buckets.length > 0 && (
+                  <div className={`space-y-2 ${visibleApprovals.length > 0 ? 'pt-2 border-t border-line/60' : ''}`}>
+                    {openBucket ? renderBucketDetail(openBucket) : renderGoalList()}
                   </div>
                 )}
-
-                {/* Ideas agents parked because they were off their goal: never Decisions, reviewed when you want */}
-                {parked.length > 0 && (
-                  <div className="pt-2 border-t border-line/60 space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => setShowParked((v) => !v)}
-                      className="w-full flex items-center gap-1.5 px-1 text-[10px] font-mono uppercase tracking-wider text-muted hover:text-ink cursor-pointer"
-                    >
-                      <Lightbulb className="w-3 h-3" /> Parked ideas ({parked.length}) {showParked ? '▾' : '▸'}
-                    </button>
-                    {showParked && (
-                      <ul className="space-y-1">
-                        {parked.map((i) => (
-                          <li key={i.id} className="flex items-start gap-1.5 rounded-lg bg-card border border-line px-2 py-1.5 text-[11px] text-ink">
-                            <span className="flex-1 break-words">
-                              {i.project && <span className="font-mono text-[9.5px] text-muted mr-1">{i.project}</span>}
-                              {i.text}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => data.hire(`${i.project ? `p:${i.project} ` : ''}${i.text}`).then((id) => {
-                                data.openSession(id);
-                                return call('DELETE', `/api/parked/${i.id}`);
-                              })}
-                              title="Start an agent on this idea"
-                              className="text-azure hover:bg-azure-soft rounded p-0.5 cursor-pointer shrink-0"
-                            >
-                              <Play className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => run(call('DELETE', `/api/parked/${i.id}`))}
-                              title="Forget this idea"
-                              className="text-muted hover:text-red-600 rounded p-0.5 cursor-pointer shrink-0"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
+                {!openBucket && parked.length > 0 && renderParked(parked, true)}
               </div>
             )}
           </>
@@ -927,6 +1197,16 @@ export default function PriorityNode({ data }: { data: Data }) {
           )}
         </div>
       </div>
+      {dialog && (
+        <GoalDialog
+          key={dialog.mode + ('goalId' in dialog ? dialog.goalId : dialog.proposalId)}
+          state={dialog}
+          busy={dialogBusy}
+          error={dialogError}
+          onSubmit={submitDialog}
+          onCancel={() => !dialogBusy && setDialog(null)}
+        />
+      )}
     </aside>
   );
 }

@@ -450,6 +450,32 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
         return Err(Error::Bad("Prompt is required".into()));
     }
     plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, also before it's queued
+    // `goal: ...` in a follow-up scopes this session from now on, like it does in a first prompt: its open steps and
+    // the ones it proposes next belong to the goal. Re-stating the session's current goal only refreshes its text.
+    if let Some((title, done, non)) = crate::domain::agents::goal_spec(&prompt) {
+        let current = {
+            let c = s.db.lock().unwrap();
+            let g = db::session_lineage(&c, id).ok().and_then(|l| l.0);
+            g.and_then(|g| db::get_goal(&c, g).ok().flatten()).filter(|g| g.status == "open")
+        };
+        match current {
+            Some(g) if g.title.eq_ignore_ascii_case(title.trim()) => {
+                let mut patch = serde_json::Map::new();
+                if !done.is_empty() {
+                    patch.insert("doneWhen".into(), json!(done));
+                }
+                if !non.is_empty() {
+                    patch.insert("nonGoals".into(), json!(non));
+                }
+                if !patch.is_empty() {
+                    super::goals::update(s, g.id, &Value::Object(patch))?;
+                }
+            }
+            _ => {
+                super::goals::create(s, None, &title, &done, &non, Some(id))?;
+            }
+        }
+    }
     if queue.unwrap_or(false) {
         let mut q = s.queues.lock().unwrap();
         q.entry(id.to_string()).or_default().push_back(prompt.clone());

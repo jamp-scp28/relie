@@ -440,6 +440,59 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp, lineage).await
 }
 
+/// POST /goals/{id}/start: a new chat on an open goal, e.g. after its steps were all dismissed and its chats closed.
+/// It gets the goal's last chat's folders, services and engine (unless another is asked for), that chat's last reply
+/// for context, and a fresh chain budget. `instructions` says what to do; empty means "the next thing toward DONE WHEN".
+pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engine: Option<String>) -> Result<Value> {
+    let (goal, goal_project, prev) = {
+        let c = s.db.lock().unwrap();
+        let g = db::get_goal(&c, goal_id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+        let project: Option<String> = c.query_row("SELECT project FROM goals WHERE id = ?1", [goal_id], |r| r.get(0)).map_err(e500)?;
+        let prev: Option<String> = c
+            .query_row("SELECT id FROM sessions WHERE goal_id = ?1 ORDER BY updated_at DESC LIMIT 1", [goal_id], |r| r.get(0))
+            .ok();
+        let prev = prev.and_then(|id| {
+            let meta = db::session_meta(&c, &id).ok()?;
+            let title: String = c.query_row("SELECT title FROM sessions WHERE id = ?1", [&id], |r| r.get(0)).unwrap_or_default();
+            let turns = db::get_turns(&c, &id).unwrap_or_default();
+            let last: String =
+                turns.iter().rev().find(|t| t["role"] == "agent").and_then(|t| t["text"].as_str()).unwrap_or("").chars().take(3000).collect();
+            Some((id, meta, title, last))
+        });
+        (g, project, prev)
+    };
+    if goal.status != "open" {
+        return Err(Error::Bad("That goal is closed; reopen it first".into()));
+    }
+    let ask = instructions.trim();
+    let mut prompt = if ask.is_empty() {
+        "Check where this goal stands (handoff, git status, what earlier chats left) and do the next most important thing \
+         toward its DONE WHEN."
+            .to_string()
+    } else {
+        ask.to_string()
+    };
+    prompt += &format!("\n\n[A new chat the user started for the goal \"{}\".", goal.title);
+    if !goal.done_when.is_empty() {
+        prompt += &format!(" Done when: {}.", goal.done_when);
+    }
+    match &prev {
+        Some((_, _, title, last)) if !last.is_empty() => {
+            prompt += &format!(" Earlier steps were dismissed or their chats closed. The last chat on it, \"{title}\", ended with:]\n{last}");
+        }
+        _ => prompt += "]",
+    }
+    let pick = engine.filter(|e| !e.trim().is_empty());
+    let (engine, project, dirs, mcp, parent) = match prev {
+        Some((id, meta, _, _)) => (pick.or(Some(meta.engine)), meta.project.or(goal_project), meta.dirs, meta.mcp, Some(id)),
+        None => (pick, goal_project, Vec::new(), Vec::new(), None),
+    };
+    let lineage = Lineage { goal: Some(goal_id), new_goal: None, parent, depth: 0 };
+    let out = create_with(s, prompt, engine, project, &dirs, &mcp, lineage).await?;
+    emit(s, json!({ "type": "goals" }));
+    Ok(out)
+}
+
 /// More orders for an existing session (also reopens a closed one).
 /// If `queue` is true, queues the message to run when the current turn finishes.
 /// If the agent is currently working and not queued, it stops the current turn and immediately

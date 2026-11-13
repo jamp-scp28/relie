@@ -89,6 +89,9 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [dialog, setDialog] = useState<GoalDialogState | null>(null);
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
+  // "New chat" on a goal: what to tell the new agent (empty = do the next thing toward DONE WHEN).
+  const [goalChat, setGoalChat] = useState<{ goal: number; text: string } | null>(null);
+  const [goalChatBusy, setGoalChatBusy] = useState(false);
   const [tab, setTab] = useState<'decisions' | 'priorities'>('priorities');
   const [title, setTitle] = useState('');
   const [due, setDue] = useState('');
@@ -248,6 +251,25 @@ export default function PriorityNode({ data }: { data: Data }) {
       })
       .catch((e) => setError(e.message))
       .finally(() => setBusyProposal(null));
+  };
+  // A goal whose steps were all dismissed (and chats closed) is still open: start a fresh chat on it.
+  const startGoalChat = (goalId: number, text: string) => {
+    setGoalChatBusy(true);
+    fetch(`/api/goals/${goalId}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: text.trim() }),
+    })
+      .then(async (r) => {
+        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        const res = await r.json();
+        const id = res?.session?.id ?? res?.id;
+        setGoalChat(null);
+        setError(null);
+        if (id) data.openSession(id);
+      })
+      .catch((e) => setError(e.message))
+      .finally(() => setGoalChatBusy(false));
   };
   const dismissProposal = (p: Proposal) => run(call('DELETE', `/api/proposals/${p.id}`));
   // Scope: a step becomes a goal (its later steps must serve it, capped and reviewed); closing a goal clears its steps.
@@ -777,6 +799,16 @@ export default function PriorityNode({ data }: { data: Data }) {
                     <Pencil className="w-3 h-3" /> Edit
                   </button>
                 )}
+                {g && (
+                  <button
+                    type="button"
+                    onClick={() => setGoalChat(goalChat?.goal === g.id ? null : { goal: g.id, text: '' })}
+                    title="Start a new chat that works toward this goal (it gets the last goal chat's folders and services)"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold text-azure bg-card border border-line hover:border-azure-line cursor-pointer transition"
+                  >
+                    <MessageSquarePlus className="w-3 h-3" /> New chat
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => closeGoal(b)}
@@ -789,9 +821,58 @@ export default function PriorityNode({ data }: { data: Data }) {
           )}
         </div>
 
+        {g && goalChat?.goal === g.id && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              startGoalChat(g.id, goalChat.text);
+            }}
+            className="rounded-2xl border border-azure-line bg-card p-2.5 space-y-2"
+          >
+            <textarea
+              autoFocus
+              rows={3}
+              value={goalChat.text}
+              onChange={(e) => setGoalChat({ goal: g.id, text: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  startGoalChat(g.id, goalChat.text);
+                }
+              }}
+              placeholder="What should the new chat do for this goal? Leave empty to let it pick the next step toward Done when."
+              className="w-full resize-none rounded-xl border border-line bg-paper/60 px-2.5 py-1.5 text-[11.5px] text-ink placeholder:text-muted focus:outline-none focus:border-azure-line"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setGoalChat(null)}
+                className="px-2 py-1 rounded-lg text-[10.5px] font-semibold text-muted hover:text-ink cursor-pointer transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={goalChatBusy}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-semibold text-white bg-azure hover:opacity-90 disabled:opacity-50 cursor-pointer transition"
+              >
+                <Play className="w-3 h-3" /> {goalChatBusy ? 'Starting…' : 'Start chat'}
+              </button>
+            </div>
+          </form>
+        )}
         {b.steps.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-line p-4 text-center text-[11px] text-muted leading-relaxed">
-            No steps waiting. {b.live > 0 ? 'An agent is on it; its next steps land here.' : 'Close the goal once it is met.'}
+          <div className="rounded-2xl border border-dashed border-line p-4 text-center text-[11px] text-muted leading-relaxed space-y-2">
+            <p>No steps waiting. {b.live > 0 ? 'An agent is on it; its next steps land here.' : 'Start a new chat to keep going, or close the goal once it is met.'}</p>
+            {g && goalChat?.goal !== g.id && (
+              <button
+                type="button"
+                onClick={() => setGoalChat({ goal: g.id, text: '' })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-semibold text-azure bg-card border border-azure-line hover:bg-azure-soft cursor-pointer transition"
+              >
+                <MessageSquarePlus className="w-3 h-3" /> New chat for this goal
+              </button>
+            )}
           </div>
         ) : (
           bySession(b.steps).map((group) => {

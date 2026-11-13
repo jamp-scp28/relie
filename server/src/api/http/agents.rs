@@ -194,6 +194,19 @@ pub async fn approve_proposal(State(s): State<AppState>, Path(id): Path<i64>, bo
     sessions::approve_proposal(&s, id, req.details.as_deref(), req.engine, req.fresh).await.map(Json)
 }
 
+#[derive(Deserialize, Default)]
+pub struct StartForGoalReq {
+    #[serde(default)]
+    pub prompt: String,
+    pub engine: Option<String>,
+}
+
+/// POST /goals/{id}/start: a new chat working toward this open goal.
+pub async fn start_for_goal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
+    let req = if body.is_empty() { StartForGoalReq::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
+    sessions::start_for_goal(&s, id, &req.prompt, req.engine).await.map(Json)
+}
+
 /// DELETE /proposals/{id}
 pub async fn dismiss_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
     sessions::dismiss_proposal(&s, id).map(Json)

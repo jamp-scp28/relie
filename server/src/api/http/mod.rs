@@ -101,6 +101,7 @@ fn api() -> Router<AppState> {
         .route("/proposals/{id}/goal", post(agents::promote_proposal))
         .route("/goals", get(agents::goals).post(agents::create_goal))
         .route("/goals/{id}", axum::routing::patch(agents::update_goal))
+        .route("/goals/{id}/start", post(agents::start_for_goal))
         .route("/parked/{id}", delete(agents::dismiss_parked))
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))

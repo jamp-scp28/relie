@@ -205,20 +205,21 @@ pub fn goal_spec(prompt: &str) -> Option<(String, String, String)> {
         }
         // ASCII-only lowercasing keeps byte offsets equal to `t`'s (accented titles stay intact).
         let lower = t.to_ascii_lowercase();
-        if !KEYS.iter().any(|(k, _)| lower.starts_with(k)) {
-            continue;
-        }
-        // Split the line at every key it contains: `goal: X done when: Y` sets both.
+        // Split the line at every key it contains, wherever it starts (`goal: X done when: Y` sets both, and so does
+        // `we need to keep improving this, goal: X`); text before the first key isn't part of any field.
         let mut marks: Vec<(usize, usize, u8)> = Vec::new();
         for (k, s) in KEYS {
             let mut from = 0;
             while let Some(i) = lower[from..].find(k) {
                 let at = from + i;
-                if at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace() || matches!(lower.as_bytes()[at - 1], b'.' | b',' | b';') {
+                if at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace() || matches!(lower.as_bytes()[at - 1], b'.' | b',' | b';' | b'(') {
                     marks.push((at, at + k.len(), s));
                 }
                 from = at + k.len();
             }
+        }
+        if marks.is_empty() {
+            continue;
         }
         marks.sort();
         for (i, &(_, end, s)) in marks.iter().enumerate() {
@@ -639,7 +640,9 @@ mod tests {
         assert_eq!(spec, ("Ship goals".into(), "tests pass".into(), String::new()));
         assert_eq!(goal_spec("- **Goal:** Arreglar acción").unwrap().0, "Arreglar acción");
         assert_eq!(goal_spec("@relie @drive goal: X\nout of scope: Y").unwrap(), ("X".into(), String::new(), "Y".into()));
-        assert!(goal_spec("the goal: is not at the start").is_none());
+        let spec = goal_spec("we need to keep improving this, goal: think of new ideas for the shelters done when: 20 ideas").unwrap();
+        assert_eq!(spec, ("think of new ideas for the shelters".into(), "20 ideas".into(), String::new()));
+        assert!(goal_spec("track each subgoal: one per line").is_none());
         assert!(goal_spec("goal:").is_none());
         let open = goal_rule("G", "", "", 0, 4, 3);
         assert!(open.contains("at most 2 step(s)") && open.contains("step 1 of at most 4"));

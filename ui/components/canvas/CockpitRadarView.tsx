@@ -2,37 +2,23 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  AlertTriangle,
   ArrowUpRight,
-  Check,
-  CheckCircle2,
-  ChevronRight,
-  Compass,
-  Crosshair,
-  Eye,
-  EyeOff,
-  Flame,
-  HelpCircle,
-  Layers,
+  Command,
   Maximize2,
   Minimize2,
   Play,
   Plus,
-  Radio,
+  RotateCcw,
   Send,
-  ShieldAlert,
   Sparkles,
-  Target,
-  Terminal,
-  Zap,
+  X,
 } from 'lucide-react';
 import type { Session } from './nodes/DeskNode';
 import type { Approval } from '../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../drawer/ProjectTag';
 import { postJson } from '../drawer/shared';
-import { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
-import { sortTasks, today, type Task } from '@/lib/priorities';
+import { addToOmnibar } from '../bars/Omnibar';
+import { sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
 import { plain } from '@/lib/markdown';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
@@ -45,8 +31,10 @@ type Proposal = {
   engine?: string;
   goal?: number | null;
   goalTitle?: string | null;
-  kind?: 'step' | 'done' | 'review';
+  kind?: 'step' | 'done' | 'review' | 'gate';
   depth?: number;
+  group?: number | null;
+  groupTitle?: string | null;
 };
 
 type Goal = {
@@ -62,10 +50,23 @@ type Goal = {
   maxDepth: number;
   maxOpen: number;
   openProposals: number;
+  kind?: 'goal' | 'group';
+  reopenCount?: number;
+  tasks?: number;
+  parked?: number;
+  gates?: number;
+};
+
+type GoalEvent = {
+  id: number;
+  at: string;
+  kind: string;
+  session: string | null;
+  data: string;
 };
 
 export type OrbitRing = 'now' | 'run' | 'idle';
-export type TargetKind = 'drift' | 'ask' | 'steps' | 'deadline' | 'running' | 'goal' | 'idle';
+export type TargetKind = 'drift' | 'ask' | 'gate' | 'steps' | 'deadline' | 'running' | 'goal' | 'idle';
 
 export type PrescriptionChip = {
   label: string;
@@ -82,8 +83,12 @@ export type RadarTarget = {
   signal: string;
   diagnosis: string;
   goalTitle?: string;
+  goalStatus?: string;
   doneWhen?: string;
+  nonGoals?: string;
+  depthInfo?: string;
   chips: PrescriptionChip[];
+  proposalsList?: Proposal[];
   evidence: string[];
   diffStat?: string;
   meter: ('f' | 'r' | 'x' | '.')[];
@@ -111,23 +116,24 @@ type Props = {
   hyperfocus: boolean;
   onToggleHyperfocus: () => void;
   onSwitchToOffice: () => void;
-  onExpandRightDrawer?: () => void;
+  onOpenOmnibarModal?: (prefill?: string) => void;
 };
 
 const RING_RADIUS: Record<OrbitRing, number> = {
-  now: 168,
-  run: 268,
-  idle: 364,
+  now: 170,
+  run: 274,
+  idle: 372,
 };
 
 const KIND_PRIORITY: Record<TargetKind, number> = {
   drift: 0,
   ask: 1,
-  steps: 2,
-  deadline: 3,
-  running: 4,
-  goal: 5,
-  idle: 6,
+  gate: 2,
+  steps: 3,
+  deadline: 4,
+  running: 5,
+  goal: 6,
+  idle: 7,
 };
 
 const KIND_COLOR: Record<
@@ -136,17 +142,24 @@ const KIND_COLOR: Record<
 > = {
   drift: {
     hex: '#FD6E6E',
-    glow: 'rgba(253, 110, 110, 0.55)',
+    glow: 'rgba(253, 110, 110, 0.58)',
     badge: 'bg-[#FD6E6E]/20 text-[#FE8585] border-[#FD6E6E]/50',
     text: 'text-[#FE8585]',
     border: 'border-[#FD6E6E]/50',
   },
   ask: {
     hex: '#FBBF24',
-    glow: 'rgba(251, 191, 36, 0.55)',
+    glow: 'rgba(251, 191, 36, 0.58)',
     badge: 'bg-amber-500/20 text-amber-300 border-amber-400/50',
     text: 'text-amber-300',
     border: 'border-amber-400/50',
+  },
+  gate: {
+    hex: '#F472B6',
+    glow: 'rgba(244, 114, 182, 0.58)',
+    badge: 'bg-pink-500/20 text-pink-300 border-pink-400/50',
+    text: 'text-pink-300',
+    border: 'border-pink-400/50',
   },
   steps: {
     hex: '#34D399',
@@ -157,29 +170,29 @@ const KIND_COLOR: Record<
   },
   deadline: {
     hex: '#FB923C',
-    glow: 'rgba(251, 146, 60, 0.5)',
+    glow: 'rgba(251, 146, 60, 0.52)',
     badge: 'bg-orange-500/20 text-orange-300 border-orange-400/50',
     text: 'text-orange-300',
     border: 'border-orange-400/50',
   },
   running: {
     hex: '#38BDF8',
-    glow: 'rgba(56, 189, 248, 0.5)',
+    glow: 'rgba(56, 189, 248, 0.52)',
     badge: 'bg-sky-500/20 text-sky-300 border-sky-400/50',
     text: 'text-sky-300',
     border: 'border-sky-400/50',
   },
   goal: {
     hex: '#8ABFD3',
-    glow: 'rgba(138, 191, 211, 0.35)',
-    badge: 'bg-[#0A3D5C]/80 text-[#B6DFED] border-[#8ABFD3]/40',
+    glow: 'rgba(138, 191, 211, 0.38)',
+    badge: 'bg-[#0A3D5C]/60 text-[#B6DFED] border-[#8ABFD3]/40',
     text: 'text-[#B6DFED]',
     border: 'border-[#8ABFD3]/40',
   },
   idle: {
     hex: '#4E7790',
-    glow: 'rgba(78, 119, 144, 0.25)',
-    badge: 'bg-[#002941]/80 text-[#8ABFD3] border-[#0A3D5C]',
+    glow: 'rgba(78, 119, 144, 0.28)',
+    badge: 'bg-[#002941]/60 text-[#8ABFD3] border-[#0A3D5C]',
     text: 'text-[#8ABFD3]',
     border: 'border-[#0A3D5C]',
   },
@@ -204,7 +217,6 @@ export default function CockpitRadarView({
   approvals,
   projectContexts,
   allProjectsList,
-  byProject,
   archivedProjects,
   engine,
   actions,
@@ -213,13 +225,14 @@ export default function CockpitRadarView({
   onRefreshProjects,
   hyperfocus,
   onToggleHyperfocus,
-  onSwitchToOffice,
-  onExpandRightDrawer,
+  onOpenOmnibarModal,
 }: Props) {
   const [goals, setGoals] = useState<Goal[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [goalEvents, setGoalEvents] = useState<GoalEvent[]>([]);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const [cardDismissed, setCardDismissed] = useState(false);
   const [snoozedIds, setSnoozedIds] = useState<Set<string>>(new Set());
   const [handledIds, setHandledIds] = useState<Set<string>>(new Set());
   const [orbitFilter, setOrbitFilter] = useState<'all' | 'now' | 'run' | 'idle'>('all');
@@ -401,7 +414,7 @@ export default function CockpitRadarView({
             `Session: ${sess?.title ?? a.session}`,
             ...(logs[a.session]?.slice(-3) ?? ['Waiting for user response']),
           ],
-          chips: opts.slice(0, 3).map((o) => ({
+          chips: opts.slice(0, 4).map((o) => ({
             label: o.label,
             source: 'agent option',
             action: async () => {
@@ -534,11 +547,11 @@ export default function CockpitRadarView({
       });
     }
 
-    // 3. Open Proposals (<next-steps> grouped by session/goal) -> Inner Ring ('now' / 'steps')
+    // 3. Open Proposals (<next-steps> and Gates grouped by goal/session) -> Inner Ring ('now')
     const proposalsByGroup = new Map<string, Proposal[]>();
     for (const p of proposals) {
       if (p.project && archivedSet.has(p.project.toLowerCase())) continue;
-      const key = p.goal ? `goal-${p.goal}` : `sess-${p.session || p.id}`;
+      const key = p.goal ? `goal-${p.goal}` : p.group ? `group-${p.group}` : `sess-${p.session || p.id}`;
       const list = proposalsByGroup.get(key) ?? [];
       list.push(p);
       proposalsByGroup.set(key, list);
@@ -548,29 +561,41 @@ export default function CockpitRadarView({
       const targetId = `prop-${groupKey}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const first = groupProps[0];
+      const hasGate = groupProps.some((p) => p.kind === 'gate');
+      const hasDone = groupProps.some((p) => p.kind === 'done');
       const proj = matchSector(first.project, first.title || first.text);
       const linkedGoal = first.goal ? goals.find((g) => g.id === first.goal) : undefined;
       out.push({
         id: targetId,
-        title: linkedGoal?.title || first.goalTitle || first.title || plain(first.text).slice(0, 48),
+        title:
+          linkedGoal?.title ||
+          first.goalTitle ||
+          first.groupTitle ||
+          first.title ||
+          plain(first.text).slice(0, 48),
         project: proj,
         ring: 'now',
-        kind: 'steps',
-        signal:
-          first.kind === 'done'
+        kind: hasGate ? 'gate' : 'steps',
+        signal: hasGate
+          ? `GATE · APPROVAL REQUIRED`
+          : hasDone
             ? 'GOAL MET · READY TO CLOSE'
             : `PROPOSES ${groupProps.length} NEXT STEP${groupProps.length > 1 ? 'S' : ''}`,
         diagnosis: plain(first.text),
         goalTitle: linkedGoal?.title || first.goalTitle || `Next up in ${proj}`,
+        goalStatus: linkedGoal?.status,
         doneWhen: linkedGoal?.doneWhen || 'Select a proposed step to launch an autonomous agent',
+        nonGoals: linkedGoal?.nonGoals,
+        depthInfo: linkedGoal ? `Depth ${linkedGoal.depth}/${linkedGoal.maxDepth}` : undefined,
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: first.session,
         proposalId: first.id,
         goalId: first.goal ?? undefined,
-        evidence: groupProps.map((p, i) => `Proposal ${i + 1}: ${plain(p.text)}`),
+        proposalsList: groupProps,
+        evidence: groupProps.map((p, i) => `${p.kind === 'gate' ? '[GATE]' : `Step ${i + 1}`}: ${plain(p.text)}`),
         chips: groupProps.slice(0, 3).map((p) => ({
           label: plain(p.text),
-          source: p.kind === 'done' ? 'goal done' : 'next-steps',
+          source: p.kind === 'gate' ? 'gate' : p.kind === 'done' ? 'goal done' : 'next-steps',
           action: async () => {
             setBusyAction(true);
             try {
@@ -589,12 +614,12 @@ export default function CockpitRadarView({
       });
     }
 
-    // 4. Urgent / Due-Today Priorities (e.g. UNAD deadlines!) -> Inner Ring ('now' / 'deadline')
+    // 4. Urgent / Pending Priorities (e.g. UNAD deadlines!) -> Inner Ring if urgent, else Outer Ring
     const sortedPendingTasks = sortTasks(
       tasks.filter((t) => !t.doneAt),
       nowDate
     );
-    for (const t of sortedPendingTasks.slice(0, 6)) {
+    for (const t of sortedPendingTasks.slice(0, 8)) {
       const targetId = `task-${t.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const isUrgent = (t.due && t.due <= nowDate) || t.priority === 1;
@@ -691,7 +716,7 @@ export default function CockpitRadarView({
             label: 'Queue a follow-up instruction for when this turn ends',
             source: 'queue',
             action: () => {
-              setSteerInput('After finishing this turn, verify tests pass and update next/' + proj + '.md');
+              setSteerInput(`After finishing this turn, verify tests pass and update handoff for ${proj}`);
               steerInputRef.current?.focus();
             },
           },
@@ -712,43 +737,55 @@ export default function CockpitRadarView({
       });
     }
 
-    // 6. Open Goals (from /api/goals) -> Middle Ring if liveSessions > 0, else Outer Ring ('idle' / 'goal')
+    // 6. Active Goals (from /api/goals — open, working, waiting, blocked, reopened)
     for (const g of goals) {
-      if (g.status !== 'open') continue;
+      if (g.kind === 'group') continue;
+      if (g.status === 'done' || g.status === 'dropped') continue;
+      // Avoid duplicating if already represented by a proposal group for this goal on the inner ring
+      if (proposals.some((p) => p.goal === g.id)) continue;
       const targetId = `goal-${g.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(g.project, g.title);
-      const isWorking = g.liveSessions > 0;
+      const isBlockedOrWaiting = g.status === 'blocked' || g.status === 'waiting' || (g.gates ?? 0) > 0;
+      const isWorking = g.status === 'working' || g.liveSessions > 0;
+      const ring: OrbitRing = isBlockedOrWaiting ? 'now' : isWorking ? 'run' : 'idle';
       out.push({
         id: targetId,
         title: g.title,
         project: proj,
-        ring: isWorking ? 'run' : 'idle',
-        kind: 'goal',
-        signal: isWorking ? `GOAL · ${g.liveSessions} WORKING` : `OPEN GOAL · DEPTH ${g.depth}/${g.maxDepth}`,
+        ring,
+        kind: isBlockedOrWaiting ? 'ask' : isWorking ? 'running' : 'goal',
+        signal: `${g.status.toUpperCase()} GOAL · DEPTH ${g.depth}/${g.maxDepth}`,
         diagnosis: g.doneWhen || 'Active goal tracked in Relie.',
         goalTitle: g.title,
+        goalStatus: g.status,
         doneWhen: g.doneWhen || 'Goal criteria satisfied',
+        nonGoals: g.nonGoals || undefined,
+        depthInfo: `Depth ${g.depth}/${g.maxDepth}${g.reopenCount ? ` · Reopened ${g.reopenCount}×` : ''}`,
         meter: isWorking ? ['f', 'f', 'f', '.', '.'] : ['f', 'f', '.', '.', '.'],
         goalId: g.id,
         evidence: [
-          `Goal #${g.id}: ${g.title}`,
+          `Goal #${g.id} (${g.status}): ${g.title}`,
           `Done when: ${g.doneWhen || 'not specified'}`,
           ...(g.nonGoals ? [`Out of scope: ${g.nonGoals}`] : []),
         ],
         chips: [
           {
-            label: `Start next agent turn toward "${g.title.slice(0, 48)}"`,
+            label: `Start next agent chat toward "${g.title.slice(0, 48)}"`,
             source: 'goal',
             action: async () => {
               setBusyAction(true);
               try {
-                await fetch(`/api/goals/${g.id}/run`, {
+                const res = await fetch(`/api/goals/${g.id}/start`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ engine }),
+                  body: JSON.stringify({ prompt: '' }),
                 });
+                if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+                const data = await res.json();
                 markHandled(targetId, `Started agent on Goal #${g.id}`);
+                const sessId = data?.session?.id ?? data?.id;
+                if (sessId) onOpenSession(sessId);
               } finally {
                 setBusyAction(false);
               }
@@ -886,14 +923,28 @@ export default function CockpitRadarView({
     [visibleTargets]
   );
 
-  // Currently locked target: either pinned by user click/J/K, or top of Needs You queue, or top running/goal target
+  // Currently locked target: either pinned by user click/J/K, or (if not dismissed) top of Needs You queue
   const currentTarget = useMemo<RadarTarget | null>(() => {
     if (pinnedId) {
       const found = visibleTargets.find((t) => t.id === pinnedId);
       if (found) return found;
     }
+    if (cardDismissed) return null;
     return needsYouQueue[0] ?? runningTargets[0] ?? visibleTargets[0] ?? null;
-  }, [pinnedId, visibleTargets, needsYouQueue, runningTargets]);
+  }, [pinnedId, cardDismissed, visibleTargets, needsYouQueue, runningTargets]);
+
+  // Load goal events when currentTarget has a goalId
+  useEffect(() => {
+    const gid = currentTarget?.goalId;
+    if (!gid) {
+      setGoalEvents([]);
+      return;
+    }
+    fetch(`/api/goals/${gid}/events`)
+      .then((r) => r.json())
+      .then((d) => setGoalEvents(Array.isArray(d.events) ? d.events.slice(-6) : []))
+      .catch(() => setGoalEvents([]));
+  }, [currentTarget?.goalId, version]);
 
   // Compute spatial coordinates for each target inside its fixed project sector
   const positionedTargets = useMemo(() => {
@@ -944,6 +995,14 @@ export default function CockpitRadarView({
             currentTarget.id,
             `Steered ${currentTarget.title} → delivered to session`
           );
+        } else if (currentTarget.goalId) {
+          const res = await fetch(`/api/goals/${currentTarget.goalId}/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: trimmed }),
+          });
+          if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+          markHandled(currentTarget.id, `Started agent on Goal #${currentTarget.goalId}`);
         } else {
           await actions.create(`p:${currentTarget.project} ${trimmed}`);
           markHandled(
@@ -972,9 +1031,35 @@ export default function CockpitRadarView({
         return;
       }
 
-      if (e.key === 'f' || e.key === 'F') {
+      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         onToggleHyperfocus();
+        return;
+      }
+
+      if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (visibleTargets.length === 0) return;
+        setCardDismissed(false);
+        const curIdx = currentTarget
+          ? visibleTargets.findIndex((t) => t.id === currentTarget.id)
+          : -1;
+        const next = visibleTargets[(curIdx + 1) % visibleTargets.length];
+        if (next) setPinnedId(next.id);
+        return;
+      }
+
+      if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
+        if (e.ctrlKey || e.metaKey) return; // let Ctrl+K / Cmd+K open the Omnibar Modal
+        e.preventDefault();
+        if (visibleTargets.length === 0) return;
+        setCardDismissed(false);
+        const curIdx = currentTarget
+          ? visibleTargets.findIndex((t) => t.id === currentTarget.id)
+          : 0;
+        const prev =
+          visibleTargets[(curIdx - 1 + visibleTargets.length) % visibleTargets.length];
+        if (prev) setPinnedId(prev.id);
         return;
       }
 
@@ -1019,25 +1104,6 @@ export default function CockpitRadarView({
         else onFocusProject(currentTarget.project);
         return;
       }
-
-      if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
-        e.preventDefault();
-        if (visibleTargets.length === 0) return;
-        const curIdx = visibleTargets.findIndex((t) => t.id === currentTarget.id);
-        const next = visibleTargets[(curIdx + 1) % visibleTargets.length];
-        if (next) setPinnedId(next.id);
-        return;
-      }
-
-      if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        if (visibleTargets.length === 0) return;
-        const curIdx = visibleTargets.findIndex((t) => t.id === currentTarget.id);
-        const prev =
-          visibleTargets[(curIdx - 1 + visibleTargets.length) % visibleTargets.length];
-        if (prev) setPinnedId(prev.id);
-        return;
-      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -1052,7 +1118,7 @@ export default function CockpitRadarView({
     visibleTargets,
   ]);
 
-  // System Focus / Readiness percentage (100% when 0 items need you, scales cleanly)
+  // System Focus / Readiness percentage
   const focusIntegrity = useMemo(() => {
     const urgent = needsYouQueue.length;
     if (urgent === 0) return 100;
@@ -1062,14 +1128,14 @@ export default function CockpitRadarView({
   const sectorSpan = 360 / Math.max(1, activeSectors.length);
 
   return (
-    <div className="cockpit-universe-bg text-white w-full h-full flex-1 min-h-0 rounded-3xl border border-[#8ABFD3]/25 relative overflow-hidden flex flex-col select-none shadow-[0_24px_70px_-20px_rgba(0,0,0,0.85)]">
+    <div className="cockpit-universe-bg text-white w-full h-full flex-1 min-h-0 relative overflow-hidden flex flex-col select-none">
       {/* ================================================================= */}
-      {/* TOP FUTURISTIC SPECTO+ TELEMETRY BAR                              */}
+      {/* FLOATING TOP TELEMETRY & ORBIT FILTER PILLS (Translucent Glass)   */}
       {/* ================================================================= */}
-      <div className="px-4 sm:px-6 pt-3 pb-2 border-b border-[#8ABFD3]/15 bg-[#001421]/65 backdrop-blur-md flex items-center justify-between gap-3 flex-wrap shrink-0 z-20">
-        {/* Left: System Status & Radar Telemetry */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-[#002941]/90 border border-[#38BDF8]/35 text-[11px] font-mono tracking-wider text-[#B6DFED]">
+      <div className="absolute top-3 left-4 right-4 z-20 flex items-center justify-between gap-3 flex-wrap pointer-events-none">
+        {/* Left: Live Orbit Status + Active Sector Filter Pills */}
+        <div className="flex items-center gap-2 flex-wrap pointer-events-auto">
+          <div className="cockpit-glass-card flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-mono tracking-wider text-[#B6DFED]">
             <span
               className={`w-2 h-2 rounded-full ${
                 needsYouQueue.length > 0
@@ -1077,699 +1143,654 @@ export default function CockpitRadarView({
                   : 'bg-emerald-400 animate-pulse'
               }`}
             />
-            <span className="font-bold text-white">STATUS:</span>
-            <span className={needsYouQueue.length > 0 ? 'text-[#FE8585]' : 'text-emerald-300'}>
+            <span className="font-bold text-white">ORBIT:</span>
+            <span className={needsYouQueue.length > 0 ? 'text-[#FE8585] font-semibold' : 'text-emerald-300 font-semibold'}>
               {needsYouQueue.length > 0
-                ? `/STEERING ACTIVE (${needsYouQueue.length} NEED YOU)`
-                : '/ORBIT NOMINAL · ALL CLEAR'}
+                ? `${needsYouQueue.length} NEED YOU`
+                : 'NOMINAL · ALL CLEAR'}
             </span>
           </div>
 
-          {!hyperfocus && (
-            <div className="hidden md:flex items-center gap-2 text-[11px] font-mono text-[#8ABFD3]">
-              <span>ACTIVE ORBIT:</span>
-              <b className="text-sky-300">{runningTargets.length}</b>
-              <span className="text-[#0A3D5C]">|</span>
-              <span>SECTORS:</span>
-              <b className="text-white">{activeSectors.length}</b>
-            </div>
+          {!hyperfocus && sectorFilter && (
+            <button
+              type="button"
+              onClick={() => setSectorFilter(null)}
+              className="cockpit-glass-card px-2.5 py-1 rounded-full text-[11px] font-mono text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>Sector: {sectorFilter}</span>
+              <X className="w-3 h-3 text-[#FE8585]" />
+            </button>
           )}
         </div>
 
-        {/* Center: Distance / Orbit Filter Pills (Winky-inspired human-friendly filter bar) */}
-        <div className="flex items-center gap-1 bg-[#001B2B]/90 border border-[#8ABFD3]/20 rounded-full p-1 text-[11px] font-mono">
-          {(
-            [
-              { id: 'all', label: 'All Orbits', count: allTargets.length },
-              { id: 'now', label: 'Needs You', count: allTargets.filter((t) => t.ring === 'now').length },
-              { id: 'run', label: 'Working', count: allTargets.filter((t) => t.ring === 'run').length },
-              { id: 'idle', label: 'Goals & Next', count: allTargets.filter((t) => t.ring === 'idle').length },
-            ] as const
-          ).map((tab) => {
-            const active = orbitFilter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setOrbitFilter(tab.id)}
-                className={`px-2.5 py-0.5 rounded-full transition flex items-center gap-1.5 cursor-pointer ${
-                  active
-                    ? 'bg-gradient-to-r from-[#0A3D5C] to-[#155E75] text-white font-semibold border border-[#38BDF8]/50 shadow-[0_0_14px_rgba(56,189,248,0.25)]'
-                    : 'text-[#8ABFD3] hover:text-white'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                    active ? 'bg-[#001B2B]/80 text-sky-300' : 'bg-[#002941] text-[#8ABFD3]'
+        {/* Center: Distance / Orbit Filter Pills */}
+        {!hyperfocus && (
+          <div className="cockpit-glass-card flex items-center gap-1 rounded-full p-1 text-[11px] font-mono pointer-events-auto">
+            {(
+              [
+                { id: 'all', label: 'All Orbits', count: allTargets.length },
+                { id: 'now', label: 'Needs You', count: allTargets.filter((t) => t.ring === 'now').length },
+                { id: 'run', label: 'Working', count: allTargets.filter((t) => t.ring === 'run').length },
+                { id: 'idle', label: 'Goals & Queue', count: allTargets.filter((t) => t.ring === 'idle').length },
+              ] as const
+            ).map((tab) => {
+              const active = orbitFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setOrbitFilter(tab.id)}
+                  className={`px-2.5 py-1 rounded-full transition flex items-center gap-1.5 cursor-pointer ${
+                    active
+                      ? 'bg-sky-500/25 text-white font-semibold border border-sky-400/50 shadow-[0_0_16px_rgba(56,189,248,0.28)]'
+                      : 'text-[#8ABFD3] hover:text-white'
                   }`}
                 >
-                  {tab.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <span>{tab.label}</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                      active ? 'bg-[#001B2B]/80 text-sky-300' : 'bg-[#002941]/70 text-[#8ABFD3]'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
-        {/* Right: Simulate Drift + Hyperfocus Mode Toggle */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setHandledIds((prev) => {
-                const next = new Set(prev);
-                next.delete('sim-drift-1');
-                return next;
-              });
-              setSnoozedIds((prev) => {
-                const next = new Set(prev);
-                next.delete('sim-drift-1');
-                return next;
-              });
-              setSimulatedDrift((v) => {
-                const next = !v;
-                if (next) {
-                  setPinnedId('sim-drift-1');
-                  showToast('Simulated watcher drift → glided onto Inner Ring (#1)');
-                } else {
-                  showToast('Cleared simulated drift');
-                }
-                return next;
-              });
-            }}
-            title="Simulate a looping agent caught by the Drift Watcher"
-            className={`px-2.5 py-1 rounded-full border text-[11px] font-mono inline-flex items-center gap-1.5 transition cursor-pointer ${
-              simulatedDrift
-                ? 'bg-[#FD6E6E]/20 border-[#FD6E6E]/60 text-[#FE8585]'
-                : 'bg-[#002941]/70 border-[#8ABFD3]/25 text-[#8ABFD3] hover:text-white hover:border-[#8ABFD3]/50'
-            }`}
-          >
-            <Sparkles className="w-3 h-3 text-[#FD6E6E]" />
-            <span>{simulatedDrift ? 'Drift Sim Active' : 'Simulate Drift'}</span>
-          </button>
+        {/* Right: Simulate Drift + Hyperfocus Toggle */}
+        <div className="flex items-center gap-2 pointer-events-auto">
+          {!hyperfocus && (
+            <button
+              type="button"
+              onClick={() => {
+                setHandledIds((prev) => {
+                  const next = new Set(prev);
+                  next.delete('sim-drift-1');
+                  return next;
+                });
+                setSnoozedIds((prev) => {
+                  const next = new Set(prev);
+                  next.delete('sim-drift-1');
+                  return next;
+                });
+                setSimulatedDrift((v) => {
+                  const next = !v;
+                  if (next) {
+                    setCardDismissed(false);
+                    setPinnedId('sim-drift-1');
+                    showToast('Simulated watcher drift → glided onto Inner Ring (#1)');
+                  } else {
+                    showToast('Cleared simulated drift');
+                  }
+                  return next;
+                });
+              }}
+              title="Simulate a looping agent caught by the Drift Watcher"
+              className={`cockpit-glass-card px-2.5 py-1.5 rounded-full text-[11px] font-mono inline-flex items-center gap-1.5 transition cursor-pointer ${
+                simulatedDrift
+                  ? 'border-[#FD6E6E]/60 text-[#FE8585]'
+                  : 'text-[#8ABFD3] hover:text-white'
+              }`}
+            >
+              <Sparkles className="w-3 h-3 text-[#FD6E6E]" />
+              <span>{simulatedDrift ? 'Drift Sim Active' : 'Simulate Drift'}</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onToggleHyperfocus}
-            title="Toggle Hyperfocus Mode (F) — hides side telemetry wings for pure focus"
-            className={`px-3 py-1 rounded-full border text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+            title="Toggle Hyperfocus Mode (F) — pure full-screen radar"
+            className={`px-3 py-1.5 rounded-full border text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 transition cursor-pointer backdrop-blur-xl ${
               hyperfocus
-                ? 'bg-[#FD6E6E] text-[#001B2B] border-[#FD6E6E] shadow-[0_0_20px_rgba(253,110,110,0.45)]'
-                : 'bg-[#002941]/90 text-[#B6DFED] border-[#38BDF8]/40 hover:border-[#38BDF8]'
+                ? 'bg-[#FD6E6E]/90 text-[#001B2B] border-[#FD6E6E] shadow-[0_0_24px_rgba(253,110,110,0.5)]'
+                : 'cockpit-glass-card text-[#B6DFED] hover:text-white'
             }`}
           >
             {hyperfocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-            <span>{hyperfocus ? 'Exit Hyperfocus' : 'Hyperfocus'}</span>
+            <span>{hyperfocus ? 'Exit Focus' : 'Focus'}</span>
             <kbd className="text-[9px] opacity-80 px-1 rounded bg-black/20">F</kbd>
           </button>
         </div>
       </div>
 
       {/* ================================================================= */}
-      {/* MAIN 3-COLUMN UNIVERSE STAGE (Collapses to Pure Center on Focus)  */}
+      {/* FULL-SCREEN UNIVERSE RADAR STAGE                                  */}
       {/* ================================================================= */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 sm:p-4 overflow-hidden items-stretch">
-        {/* --------------------------------------------------------------- */}
-        {/* LEFT TACTICAL WING: SECTOR TELEMETRY & GOALS (Hidden in Focus)  */}
-        {/* --------------------------------------------------------------- */}
-        {!hyperfocus && (
-          <aside className="hidden lg:flex lg:col-span-3 flex-col gap-3 min-h-0 overflow-hidden">
-            {/* Sector Load & Spatial Filter Card (Vortex + Specto+ inspired) */}
-            <div className="cockpit-glass rounded-2xl p-3.5 flex flex-col gap-2.5 shrink-0">
-              <div className="flex items-center justify-between border-b border-[#8ABFD3]/15 pb-2">
-                <div className="flex items-center gap-2">
-                  <span className="w-1.5 h-4 rounded-sm bg-sky-400" />
-                  <h2 className="text-xs font-mono font-bold tracking-wider uppercase text-white">
-                    Sector Stats // Projects
-                  </h2>
-                </div>
-                {sectorFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setSectorFilter(null)}
-                    className="text-[10px] font-mono text-[#FE8585] hover:underline cursor-pointer"
+      <div
+        className="relative flex-1 min-h-0 w-full h-full flex items-center justify-center overflow-hidden p-2 sm:p-6"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            setPinnedId(null);
+            setCardDismissed(true);
+          }
+        }}
+      >
+        <div
+          className={`relative w-full h-full max-w-[min(94vw,88vh)] max-h-[min(94vw,88vh)] aspect-square flex items-center justify-center transition-transform duration-500 ${
+            currentTarget ? 'lg:-translate-x-[12%]' : ''
+          }`}
+        >
+          <svg
+            viewBox="-490 -460 980 920"
+            className="w-full h-full overflow-visible select-none"
+          >
+            <defs>
+              <radialGradient id="cockpitCoreAura" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.28" />
+                <stop offset="45%" stopColor="#0E7490" stopOpacity="0.12" />
+                <stop offset="100%" stopColor="#00121E" stopOpacity="0" />
+              </radialGradient>
+              <radialGradient id="needsYouAura" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#FD6E6E" stopOpacity="0.18" />
+                <stop offset="70%" stopColor="#FD6E6E" stopOpacity="0.05" />
+                <stop offset="100%" stopColor="#FD6E6E" stopOpacity="0" />
+              </radialGradient>
+              <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.22" />
+                <stop offset="50%" stopColor="#38BDF8" stopOpacity="0.04" />
+                <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+              </linearGradient>
+            </defs>
+
+            {/* 1. Ambient Concentric Glows */}
+            <circle r={RING_RADIUS.idle + 32} fill="url(#cockpitCoreAura)" />
+            <circle
+              r={RING_RADIUS.now + 14}
+              fill="url(#needsYouAura)"
+              className="animate-radar-aura"
+            />
+
+            {/* 2. Specto+ Technical Outer Reticle Brackets */}
+            <g stroke="#38BDF8" strokeOpacity="0.36" strokeWidth="1.5" fill="none">
+              <path d="M -440 -160 L -462 -138 L -462 138 L -440 160" />
+              <path d="M 440 -160 L 462 -138 L 462 138 L 440 160" />
+              <path d="M -170 -422 L -142 -440 L 142 -440 L 170 -422" />
+              <path d="M -185 420 L -154 440 L 154 440 L 185 420" />
+              <path d="M -425 -375 L -398 -375 M -411.5 -388.5 L -411.5 -361.5" strokeOpacity="0.25" />
+              <path d="M 398 -375 L 425 -375 M 411.5 -388.5 L 411.5 -361.5" strokeOpacity="0.25" />
+            </g>
+
+            {/* 3. Subtle Slow Radar Sweep Wedge */}
+            <g className="animate-radar-sweep">
+              <path
+                d={`M 0 0 L ${RING_RADIUS.idle} 0 A ${RING_RADIUS.idle} ${RING_RADIUS.idle} 0 0 1 ${
+                  Math.cos(Math.PI / 5) * RING_RADIUS.idle
+                } ${Math.sin(Math.PI / 5) * RING_RADIUS.idle} Z`}
+                fill="url(#sweepGrad)"
+              />
+            </g>
+
+            {/* 4. Concentric Orbit Rings */}
+            <circle
+              r={RING_RADIUS.idle}
+              fill="none"
+              stroke="#8ABFD3"
+              strokeOpacity={orbitFilter === 'now' ? 0.14 : 0.28}
+              strokeWidth="1.35"
+            />
+            <circle
+              r={RING_RADIUS.run}
+              fill="none"
+              stroke="#38BDF8"
+              strokeOpacity={orbitFilter === 'now' ? 0.18 : 0.42}
+              strokeWidth="1.6"
+              strokeDasharray="8 6"
+            />
+            <circle
+              r={RING_RADIUS.now}
+              fill="none"
+              stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
+              strokeOpacity="0.82"
+              strokeWidth="2.4"
+              strokeDasharray="3 9"
+              strokeLinecap="round"
+            />
+
+            {/* Orbit Labels */}
+            <g className="font-mono text-[10px] uppercase tracking-widest" fill="#8ABFD3" fillOpacity="0.7">
+              <text x="-8" y={-RING_RADIUS.now - 8} textAnchor="end" fill="#FE8585">
+                NEEDS YOU ({needsYouQueue.length})
+              </text>
+              <text x="-8" y={-RING_RADIUS.run - 8} textAnchor="end" fill="#7DD3FC">
+                ACTIVE ORBIT ({runningTargets.length})
+              </text>
+              <text x="-8" y={-RING_RADIUS.idle - 8} textAnchor="end">
+                GOALS & QUEUE
+              </text>
+            </g>
+
+            {/* 5. Fixed Project Sectors & Perimeter Labels */}
+            {activeSectors.map((sec, idx) => {
+              const startAngle = -90 + idx * sectorSpan;
+              const midAngle = startAngle + sectorSpan / 2;
+              const [x0, y0] = polarToCartesian(startAngle, 86);
+              const [x1, y1] = polarToCartesian(startAngle, RING_RADIUS.idle + 18);
+              const [lx, ly] = polarToCartesian(midAngle, RING_RADIUS.idle + 46);
+              const isSecSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
+
+              return (
+                <g key={sec}>
+                  <line
+                    x1={x0}
+                    y1={y0}
+                    x2={x1}
+                    y2={y1}
+                    stroke="#8ABFD3"
+                    strokeOpacity="0.2"
+                    strokeWidth="1"
+                  />
+                  <g
+                    onClick={() => setSectorFilter(isSecSelected ? null : sec)}
+                    className="cursor-pointer group"
                   >
-                    Reset filter
-                  </button>
+                    <text
+                      x={lx}
+                      y={ly}
+                      textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
+                      dominantBaseline="middle"
+                      fill={isSecSelected ? '#38BDF8' : '#B6DFED'}
+                      className="text-[13px] font-bold tracking-wide transition-colors"
+                    >
+                      {sec}
+                    </text>
+                    <text
+                      x={lx}
+                      y={ly + 15}
+                      textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
+                      dominantBaseline="middle"
+                      fill="#8ABFD3"
+                      fillOpacity="0.55"
+                      className="font-mono text-[9.5px]"
+                    >
+                      {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
+                    </text>
+                  </g>
+                </g>
+              );
+            })}
+
+            {/* 6. Tether Beam from Central Eye to Selected Blip */}
+            {lockedPosition && (
+              <g>
+                <line
+                  x1={0}
+                  y1={0}
+                  x2={lockedPosition.x}
+                  y2={lockedPosition.y}
+                  stroke={KIND_COLOR[lockedPosition.target.kind].hex}
+                  strokeWidth="2.4"
+                  strokeDasharray="6 6"
+                  className="animate-tether"
+                />
+                <circle
+                  cx={lockedPosition.x}
+                  cy={lockedPosition.y}
+                  r={lockedPosition.target.ring === 'now' ? 34 : 28}
+                  fill="none"
+                  stroke={KIND_COLOR[lockedPosition.target.kind].hex}
+                  strokeWidth="1.85"
+                  strokeOpacity="0.7"
+                />
+              </g>
+            )}
+
+            {/* 7. CENTRAL SPECTO+ IRIS / EYE CORE */}
+            <g
+              onClick={() => {
+                setCardDismissed(false);
+                if (needsYouQueue.length > 0) setPinnedId(needsYouQueue[0].id);
+                else if (visibleTargets.length > 0) setPinnedId(visibleTargets[0].id);
+                else onOpenOmnibarModal?.();
+              }}
+              className="cursor-pointer"
+            >
+              <circle
+                r="76"
+                fill="#001421"
+                fillOpacity="0.82"
+                stroke="#38BDF8"
+                strokeOpacity="0.5"
+                strokeWidth="1.75"
+              />
+              <circle
+                r="64"
+                fill="none"
+                stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
+                strokeOpacity="0.72"
+                strokeWidth="2.5"
+                strokeDasharray="18 10 6 10"
+              />
+              <circle
+                r="50"
+                fill={needsYouQueue.length > 0 ? 'rgba(253, 110, 110, 0.16)' : 'rgba(56, 189, 248, 0.16)'}
+                stroke="#B6DFED"
+                strokeOpacity="0.3"
+                strokeWidth="1"
+              />
+
+              <text
+                x="0"
+                y="-14"
+                textAnchor="middle"
+                fill="#8ABFD3"
+                className="font-mono text-[9px] uppercase tracking-widest"
+              >
+                RELIE CORE
+              </text>
+              <text
+                x="0"
+                y="9"
+                textAnchor="middle"
+                fill="#FFFFFF"
+                className="font-mono text-[23px] font-extrabold"
+              >
+                {needsYouQueue.length > 0 ? needsYouQueue.length : `${focusIntegrity}%`}
+              </text>
+              <text
+                x="0"
+                y="25"
+                textAnchor="middle"
+                fill={needsYouQueue.length > 0 ? '#FE8585' : '#34D399'}
+                className="font-mono text-[9px] font-bold uppercase tracking-wider"
+              >
+                {needsYouQueue.length > 0 ? 'NEED YOU' : 'NOMINAL'}
+              </text>
+            </g>
+
+            {/* 8. RADAR BLIPS (Click any blip to open its translucent inspector card) */}
+            {positionedTargets.map(({ target, x, y, queueRank }) => {
+              const isLocked = currentTarget?.id === target.id;
+              const isUrgent = target.ring === 'now';
+              const palette = KIND_COLOR[target.kind];
+              const coreR = isUrgent ? 15 : target.ring === 'run' ? 12 : 9.5;
+              const arcR = isUrgent ? 22 : 17;
+
+              return (
+                <g
+                  key={target.id}
+                  style={{
+                    transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
+                    transition: 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCardDismissed(false);
+                    setPinnedId(target.id);
+                    setShowEvidence(false);
+                    setHotChipIndex(-1);
+                  }}
+                  className="cursor-pointer group"
+                >
+                  {/* Soft Aura Halo */}
+                  <circle
+                    r={isLocked ? coreR + 16 : coreR + 9}
+                    fill={palette.glow}
+                    opacity={isLocked ? 0.62 : isUrgent ? 0.38 : 0.22}
+                  />
+
+                  {/* 5-Segment Action Health Arc around the Blip */}
+                  {target.meter.map((seg, i) => {
+                    const a0 = -90 + i * 72 + 7;
+                    const segStroke =
+                      seg === 'f'
+                        ? '#34D399'
+                        : seg === 'r'
+                          ? '#FBBF24'
+                          : seg === 'x'
+                            ? '#FD6E6E'
+                            : 'rgba(138, 191, 211, 0.22)';
+                    return (
+                      <path
+                        key={i}
+                        d={describeArc(arcR, a0, a0 + 56)}
+                        fill="none"
+                        stroke={segStroke}
+                        strokeWidth={isUrgent ? 3.2 : 2.4}
+                        strokeLinecap="round"
+                      />
+                    );
+                  })}
+
+                  {/* Core Node Circle */}
+                  <circle
+                    r={coreR}
+                    fill={palette.hex}
+                    stroke="#001421"
+                    strokeWidth="2"
+                  />
+
+                  {/* Queue Rank Number on Inner Ring */}
+                  {queueRank !== null && (
+                    <text
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill="#001421"
+                      className="font-mono text-[11px] font-extrabold pointer-events-none"
+                    >
+                      {queueRank}
+                    </text>
+                  )}
+
+                  {/* Translucent Floating Label Pill */}
+                  <g
+                    transform={`translate(0, ${y >= 0 ? arcR + 16 : -(arcR + 14)})`}
+                    className={`transition-opacity ${
+                      isLocked || isUrgent ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
+                    }`}
+                  >
+                    <rect
+                      x="-84"
+                      y="-11"
+                      width="168"
+                      height="22"
+                      rx="11"
+                      fill="#001829"
+                      fillOpacity={isLocked ? '0.82' : '0.58'}
+                      stroke={isLocked ? palette.hex : 'rgba(138, 191, 211, 0.32)'}
+                      strokeWidth={isLocked ? '1.5' : '0.9'}
+                    />
+                    <text
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill={isLocked ? '#FFFFFF' : '#B6DFED'}
+                      className="text-[10.5px] font-semibold pointer-events-none"
+                    >
+                      {target.title.length > 23
+                        ? `${target.title.slice(0, 22)}…`
+                        : target.title}
+                    </text>
+                  </g>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+
+        {/* =============================================================== */}
+        {/* FLOATING TRANSLUCENT RADAR ITEM INSPECTOR & STEERING CARD       */}
+        {/* =============================================================== */}
+        {currentTarget && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="cockpit-glass rounded-3xl p-4 sm:p-5 w-full max-w-[440px] max-h-[calc(100vh-120px)] overflow-y-auto z-30 lg:absolute lg:right-6 lg:top-1/2 lg:-translate-y-1/2 animate-dialogIn space-y-3.5"
+          >
+            {/* 1. Signal Badge + Project Tag + Open Desk & Close Buttons */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span
+                  className={`px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-bold uppercase tracking-wider ${
+                    KIND_COLOR[currentTarget.kind].badge
+                  }`}
+                >
+                  {currentTarget.signal}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onFocusProject(currentTarget.project)}
+                  title={`Open ${currentTarget.project} desk`}
+                  className="px-2.5 py-0.5 rounded-full bg-white/8 hover:bg-white/15 border border-[#8ABFD3]/30 text-[10px] font-mono font-semibold text-[#B6DFED] hover:text-white transition cursor-pointer"
+                >
+                  {currentTarget.project} ↗
+                </button>
+                {currentTarget.depthInfo && (
+                  <span className="text-[10px] font-mono text-sky-300/90">
+                    {currentTarget.depthInfo}
+                  </span>
                 )}
               </div>
 
-              <div className="space-y-2 max-h-[210px] overflow-y-auto pr-1">
-                {activeSectors.map((sec) => {
-                  const secTargets = allTargets.filter(
-                    (t) => t.project.toLowerCase() === sec.toLowerCase()
-                  );
-                  const urgentCount = secTargets.filter((t) => t.ring === 'now').length;
-                  const runCount = secTargets.filter((t) => t.ring === 'run').length;
-                  const isSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
-                  const totalBars = 14;
-                  const activeBars = Math.min(
-                    totalBars,
-                    Math.max(2, urgentCount * 4 + runCount * 3 + secTargets.length)
-                  );
-
-                  return (
-                    <div
-                      key={sec}
-                      onClick={() => setSectorFilter(isSelected ? null : sec)}
-                      className={`p-2 rounded-xl border transition cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#0A3D5C]/80 border-sky-400/60 shadow-[0_0_16px_rgba(56,189,248,0.2)]'
-                          : 'bg-[#001829]/65 border-[#8ABFD3]/15 hover:border-[#8ABFD3]/40'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between text-xs mb-1.5">
-                        <span className="font-bold text-white truncate">{sec}</span>
-                        <div className="flex items-center gap-1.5 font-mono text-[10px]">
-                          {urgentCount > 0 && (
-                            <span className="px-1.5 py-0.2 rounded bg-[#FD6E6E]/20 text-[#FE8585] border border-[#FD6E6E]/40">
-                              {urgentCount} alert
-                            </span>
-                          )}
-                          {runCount > 0 && (
-                            <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 border border-sky-400/40">
-                              {runCount} run
-                            </span>
-                          )}
-                          <span className="text-[#8ABFD3]">{secTargets.length} blips</span>
-                        </div>
-                      </div>
-
-                      {/* Vortex-style segmented energy bar */}
-                      <div className="grid grid-cols-14 gap-0.5 h-2">
-                        {Array.from({ length: totalBars }).map((_, idx) => {
-                          const lit = idx < activeBars;
-                          const barColor = !lit
-                            ? 'bg-[#0A3D5C]/45'
-                            : urgentCount > 0 && idx < urgentCount * 3
-                              ? 'bg-[#FD6E6E]'
-                              : runCount > 0
-                                ? 'bg-sky-400'
-                                : 'bg-emerald-400/80';
-                          return <span key={idx} className={`rounded-[1px] ${barColor}`} />;
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Active Goals & Living Context Deck */}
-            <div className="cockpit-glass rounded-2xl p-3.5 flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[#8ABFD3]/15 pb-2 shrink-0">
-                <div className="flex items-center gap-2">
-                  <span className="w-1.5 h-4 rounded-sm bg-[#FD6E6E]" />
-                  <h2 className="text-xs font-mono font-bold tracking-wider uppercase text-white">
-                    Active Goals & Handoffs
-                  </h2>
-                </div>
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
-                    const sec = sectorFilter ?? activeSectors[0] ?? 'relie';
-                    addToOmnibar(`p:${sec} `);
-                    focusOmnibar();
+                    if (currentTarget.sessionId) onOpenSession(currentTarget.sessionId);
+                    else onFocusProject(currentTarget.project);
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#FD6E6E]/20 border border-[#FD6E6E]/40 text-[#FE8585] text-[10px] font-mono hover:bg-[#FD6E6E]/30 cursor-pointer"
+                  className="px-2.5 py-1 rounded-full bg-sky-500/20 border border-sky-400/45 text-[10px] font-mono font-semibold text-sky-200 hover:bg-sky-500/35 inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Plus className="w-3 h-3" /> Launch
+                  <kbd className="text-white">O</kbd>
+                  <span>Open Desk</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinnedId(null);
+                    setCardDismissed(true);
+                  }}
+                  title="Close card (Esc)"
+                  className="p-1 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[#8ABFD3] hover:text-white transition cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1">
-                {allTargets
-                  .filter((t) => t.kind === 'goal' || t.kind === 'steps')
-                  .slice(0, 8)
-                  .map((g) => {
-                    const isPinned = currentTarget?.id === g.id;
-                    return (
-                      <button
-                        key={g.id}
-                        type="button"
-                        onClick={() => setPinnedId(g.id)}
-                        className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
-                          isPinned
-                            ? 'bg-[#0A3D5C]/85 border-sky-400/60'
-                            : 'bg-[#001829]/60 border-[#8ABFD3]/15 hover:border-[#8ABFD3]/40'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[#8ABFD3] mb-1">
-                          <span className="px-1.5 py-0.2 rounded bg-[#002941] border border-[#8ABFD3]/25 text-[#B6DFED]">
-                            {g.project}
-                          </span>
-                          <span className="text-emerald-300">{g.ring === 'now' ? 'NEEDS YOU' : 'QUEUED'}</span>
-                        </div>
-                        <p className="text-xs font-semibold text-white line-clamp-2 leading-snug">
-                          {g.title}
-                        </p>
-                        {g.doneWhen && (
-                          <p className="text-[10.5px] text-[#8ABFD3] line-clamp-1 mt-1">
-                            {g.doneWhen}
-                          </p>
-                        )}
-                      </button>
-                    );
-                  })}
-              </div>
             </div>
-          </aside>
-        )}
 
-        {/* --------------------------------------------------------------- */}
-        {/* CENTER MODULE: SPECTO+ / WINKY UNIVERSE RADAR + STEERING DECK   */}
-        {/* --------------------------------------------------------------- */}
-        <section
-          className={`${
-            hyperfocus ? 'lg:col-span-12' : 'lg:col-span-6'
-          } flex flex-col items-center justify-between min-h-0 h-full gap-2.5 overflow-hidden relative`}
-        >
-          {/* RADAR VIEWPORT */}
-          <div className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
-            <div className="relative h-full max-h-[540px] aspect-square flex items-center justify-center">
-              <svg
-                viewBox="-470 -440 940 880"
-                className="w-full h-full overflow-visible select-none"
-              >
-                <defs>
-                  {/* Winky-inspired soft concentric aura gradients */}
-                  <radialGradient id="cockpitCoreAura" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.28" />
-                    <stop offset="45%" stopColor="#0E7490" stopOpacity="0.12" />
-                    <stop offset="100%" stopColor="#00121E" stopOpacity="0" />
-                  </radialGradient>
-                  <radialGradient id="needsYouAura" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stopColor="#FD6E6E" stopOpacity="0.16" />
-                    <stop offset="70%" stopColor="#FD6E6E" stopOpacity="0.05" />
-                    <stop offset="100%" stopColor="#FD6E6E" stopOpacity="0" />
-                  </radialGradient>
-                  <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.22" />
-                    <stop offset="50%" stopColor="#38BDF8" stopOpacity="0.04" />
-                    <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
-                  </linearGradient>
-                </defs>
+            {/* 2. Selected Item Title, Diagnosis & Goal Criteria */}
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-white leading-snug">
+                {currentTarget.title}
+              </h3>
+              <p className="text-xs text-[#E2F1F8]/95 leading-relaxed">
+                {currentTarget.diagnosis}
+              </p>
 
-                {/* 1. Ambient Winky Concentric Glows */}
-                <circle r={RING_RADIUS.idle + 24} fill="url(#cockpitCoreAura)" />
-                <circle
-                  r={RING_RADIUS.now + 12}
-                  fill="url(#needsYouAura)"
-                  className="animate-radar-aura"
-                />
-
-                {/* 2. Specto+ Technical Outer Reticle Brackets (Left / Right / Top / Bottom) */}
-                <g stroke="#38BDF8" strokeOpacity="0.38" strokeWidth="1.5" fill="none">
-                  {/* Left & Right Specto+ Wing Brackets */}
-                  <path d="M -425 -150 L -445 -130 L -445 130 L -425 150" />
-                  <path d="M 425 -150 L 445 -130 L 445 130 L 425 150" />
-                  {/* Top & Bottom Technical Callout Frames */}
-                  <path d="M -160 -410 L -135 -426 L 135 -426 L 160 -410" />
-                  <path d="M -180 405 L -150 424 L 150 424 L 180 405" />
-                  {/* Corner Crosshairs */}
-                  <path d="M -410 -360 L -385 -360 M -397 -372 L -397 -348" strokeOpacity="0.25" />
-                  <path d="M 385 -360 L 410 -360 M 397 -372 L 397 -348" strokeOpacity="0.25" />
-                </g>
-
-                {/* 3. Subtle Slow Radar Sweep Wedge */}
-                <g className="animate-radar-sweep">
-                  <path
-                    d={`M 0 0 L ${ RING_RADIUS.idle } 0 A ${ RING_RADIUS.idle } ${ RING_RADIUS.idle } 0 0 1 ${
-                      Math.cos(Math.PI / 5) * RING_RADIUS.idle
-                    } ${Math.sin(Math.PI / 5) * RING_RADIUS.idle} Z`}
-                    fill="url(#sweepGrad)"
-                  />
-                </g>
-
-                {/* 4. Concentric Orbit Rings */}
-                {/* Outer Ring: Deep Space / Queued */}
-                <circle
-                  r={RING_RADIUS.idle}
-                  fill="none"
-                  stroke="#8ABFD3"
-                  strokeOpacity={orbitFilter === 'now' ? 0.12 : 0.25}
-                  strokeWidth="1.25"
-                />
-                {/* Middle Ring: Active Orbit / Running */}
-                <circle
-                  r={RING_RADIUS.run}
-                  fill="none"
-                  stroke="#38BDF8"
-                  strokeOpacity={orbitFilter === 'now' ? 0.18 : 0.38}
-                  strokeWidth="1.5"
-                  strokeDasharray="8 6"
-                />
-                {/* Inner Ring: Needs You Now (Dotted High-Visibility Ring) */}
-                <circle
-                  r={RING_RADIUS.now}
-                  fill="none"
-                  stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
-                  strokeOpacity="0.75"
-                  strokeWidth="2.2"
-                  strokeDasharray="3 9"
-                  strokeLinecap="round"
-                />
-
-                {/* Orbit Labels */}
-                <g className="font-mono text-[10px] uppercase tracking-widest" fill="#8ABFD3" fillOpacity="0.65">
-                  <text x="-8" y={-RING_RADIUS.now - 7} textAnchor="end" fill="#FE8585">
-                    NEEDS YOU ({needsYouQueue.length})
-                  </text>
-                  <text x="-8" y={-RING_RADIUS.run - 7} textAnchor="end" fill="#7DD3FC">
-                    ACTIVE ORBIT ({runningTargets.length})
-                  </text>
-                  <text x="-8" y={-RING_RADIUS.idle - 7} textAnchor="end">
-                    GOALS & QUEUE
-                  </text>
-                </g>
-
-                {/* 5. Fixed Project Sectors & Perimeter Labels */}
-                {activeSectors.map((sec, idx) => {
-                  const startAngle = -90 + idx * sectorSpan;
-                  const midAngle = startAngle + sectorSpan / 2;
-                  const [x0, y0] = polarToCartesian(startAngle, 86);
-                  const [x1, y1] = polarToCartesian(startAngle, RING_RADIUS.idle + 18);
-                  const [lx, ly] = polarToCartesian(midAngle, RING_RADIUS.idle + 44);
-                  const isSecSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
-
-                  return (
-                    <g key={sec}>
-                      <line
-                        x1={x0}
-                        y1={y0}
-                        x2={x1}
-                        y2={y1}
-                        stroke="#8ABFD3"
-                        strokeOpacity="0.2"
-                        strokeWidth="1"
-                      />
-                      <g
-                        onClick={() => setSectorFilter(isSecSelected ? null : sec)}
-                        className="cursor-pointer group"
-                      >
-                        <text
-                          x={lx}
-                          y={ly}
-                          textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                          dominantBaseline="middle"
-                          fill={isSecSelected ? '#38BDF8' : '#B6DFED'}
-                          className="text-[13px] font-bold tracking-wide transition-colors"
-                        >
-                          {sec}
-                        </text>
-                        <text
-                          x={lx}
-                          y={ly + 15}
-                          textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                          dominantBaseline="middle"
-                          fill="#8ABFD3"
-                          fillOpacity="0.55"
-                          className="font-mono text-[9.5px]"
-                        >
-                          {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
-                        </text>
-                      </g>
-                    </g>
-                  );
-                })}
-
-                {/* 6. Tether Beam from Central Eye to Locked Blip */}
-                {lockedPosition && (
-                  <g>
-                    <line
-                      x1={0}
-                      y1={0}
-                      x2={lockedPosition.x}
-                      y2={lockedPosition.y}
-                      stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                      strokeWidth="2.2"
-                      strokeDasharray="6 6"
-                      className="animate-tether"
-                    />
-                    <circle
-                      cx={lockedPosition.x}
-                      cy={lockedPosition.y}
-                      r={lockedPosition.target.ring === 'now' ? 32 : 26}
-                      fill="none"
-                      stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                      strokeWidth="1.75"
-                      strokeOpacity="0.65"
-                    />
-                  </g>
-                )}
-
-                {/* 7. CENTRAL SPECTO+ IRIS / EYE CORE */}
-                <g
-                  onClick={() => {
-                    if (needsYouQueue.length > 0) setPinnedId(needsYouQueue[0].id);
-                  }}
-                  className="cursor-pointer"
-                >
-                  {/* Outer Iris Tech Frame */}
-                  <circle
-                    r="76"
-                    fill="#001421"
-                    fillOpacity="0.92"
-                    stroke="#38BDF8"
-                    strokeOpacity="0.45"
-                    strokeWidth="1.75"
-                  />
-                  <circle
-                    r="64"
-                    fill="none"
-                    stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
-                    strokeOpacity="0.65"
-                    strokeWidth="2.5"
-                    strokeDasharray="18 10 6 10"
-                  />
-                  <circle
-                    r="50"
-                    fill={needsYouQueue.length > 0 ? 'rgba(253, 110, 110, 0.14)' : 'rgba(56, 189, 248, 0.14)'}
-                    stroke="#B6DFED"
-                    strokeOpacity="0.25"
-                    strokeWidth="1"
-                  />
-
-                  {/* Center Readout inside the Radar Eye */}
-                  <text
-                    x="0"
-                    y="-14"
-                    textAnchor="middle"
-                    fill="#8ABFD3"
-                    className="font-mono text-[9px] uppercase tracking-widest"
-                  >
-                    RELIE CORE
-                  </text>
-                  <text
-                    x="0"
-                    y="9"
-                    textAnchor="middle"
-                    fill="#FFFFFF"
-                    className="font-mono text-[22px] font-extrabold"
-                  >
-                    {needsYouQueue.length > 0 ? needsYouQueue.length : `${focusIntegrity}%`}
-                  </text>
-                  <text
-                    x="0"
-                    y="25"
-                    textAnchor="middle"
-                    fill={needsYouQueue.length > 0 ? '#FE8585' : '#34D399'}
-                    className="font-mono text-[9px] font-bold uppercase tracking-wider"
-                  >
-                    {needsYouQueue.length > 0 ? 'NEED YOU' : 'NOMINAL'}
-                  </text>
-                </g>
-
-                {/* 8. RADAR BLIPS (Goals, Sessions, Approvals, Proposals, Deadlines) */}
-                {positionedTargets.map(({ target, x, y, queueRank }) => {
-                  const isLocked = currentTarget?.id === target.id;
-                  const isUrgent = target.ring === 'now';
-                  const palette = KIND_COLOR[target.kind];
-                  const coreR = isUrgent ? 14 : target.ring === 'run' ? 11 : 8.5;
-                  const arcR = isUrgent ? 21 : 16;
-
-                  return (
-                    <g
-                      key={target.id}
-                      style={{
-                        transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
-                        transition: 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
-                      }}
-                      onClick={() => {
-                        setPinnedId(target.id);
-                        setShowEvidence(false);
-                        setHotChipIndex(-1);
-                      }}
-                      className="cursor-pointer group"
-                    >
-                      {/* Soft Aura Halo */}
-                      <circle
-                        r={isLocked ? coreR + 14 : coreR + 8}
-                        fill={palette.glow}
-                        opacity={isLocked ? 0.55 : isUrgent ? 0.35 : 0.18}
-                      />
-
-                      {/* 5-Segment Action Health Arc around the Blip */}
-                      {target.meter.map((seg, i) => {
-                        const a0 = -90 + i * 72 + 7;
-                        const segStroke =
-                          seg === 'f'
-                            ? '#34D399'
-                            : seg === 'r'
-                              ? '#FBBF24'
-                              : seg === 'x'
-                                ? '#FD6E6E'
-                                : 'rgba(138, 191, 211, 0.22)';
-                        return (
-                          <path
-                            key={i}
-                            d={describeArc(arcR, a0, a0 + 56)}
-                            fill="none"
-                            stroke={segStroke}
-                            strokeWidth={isUrgent ? 3.2 : 2.4}
-                            strokeLinecap="round"
-                          />
-                        );
-                      })}
-
-                      {/* Core Node Circle */}
-                      <circle
-                        r={coreR}
-                        fill={palette.hex}
-                        stroke="#001421"
-                        strokeWidth="2"
-                      />
-
-                      {/* Queue Rank Number on Inner Ring */}
-                      {queueRank !== null && (
-                        <text
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fill="#001421"
-                          className="font-mono text-[11px] font-extrabold pointer-events-none"
-                        >
-                          {queueRank}
-                        </text>
-                      )}
-
-                      {/* Floating Label Pill */}
-                      <g
-                        transform={`translate(0, ${y >= 0 ? arcR + 16 : -(arcR + 14)})`}
-                        className={`transition-opacity ${
-                          isLocked || isUrgent ? 'opacity-100' : 'opacity-75 group-hover:opacity-100'
-                        }`}
-                      >
-                        <rect
-                          x="-78"
-                          y="-10"
-                          width="156"
-                          height="20"
-                          rx="10"
-                          fill="#001829"
-                          fillOpacity="0.88"
-                          stroke={isLocked ? palette.hex : 'rgba(138, 191, 211, 0.3)'}
-                          strokeWidth={isLocked ? '1.4' : '0.8'}
-                        />
-                        <text
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fill={isLocked ? '#FFFFFF' : '#B6DFED'}
-                          className="text-[10.5px] font-semibold pointer-events-none"
-                        >
-                          {target.title.length > 22
-                            ? `${target.title.slice(0, 21)}…`
-                            : target.title}
-                        </text>
-                      </g>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
-          </div>
-
-          {/* =============================================================== */}
-          {/* DOCKED HYPERFOCUS STEERING CONSOLE (Translucent Glass HUD)      */}
-          {/* =============================================================== */}
-          <div className="w-full max-w-2xl cockpit-glass rounded-2xl p-3.5 sm:p-4 shrink-0 z-20 transition-all">
-            {currentTarget ? (
-              <div className="space-y-2.5">
-                {/* 1. Signal Header + Project + Open Desk Button */}
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold uppercase tracking-wider ${
-                        KIND_COLOR[currentTarget.kind].badge
-                      }`}
-                    >
-                      {currentTarget.signal}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md bg-[#001829] border border-[#8ABFD3]/25 text-[10px] font-mono text-[#B6DFED]">
-                      {currentTarget.project}
-                    </span>
-                    <span className="text-xs font-bold text-white truncate">
-                      {currentTarget.title}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setShowEvidence((v) => !v)}
-                      className="px-2 py-0.5 rounded-lg bg-[#001829]/80 border border-[#8ABFD3]/25 text-[10px] font-mono text-[#B6DFED] hover:text-white cursor-pointer"
-                    >
-                      <kbd className="mr-1 text-sky-300">E</kbd>
-                      {showEvidence ? 'Hide evidence' : 'Evidence'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSnoozedIds((prev) => new Set(prev).add(currentTarget.id));
-                        setPinnedId(null);
-                        showToast(`Snoozed "${currentTarget.title}"`);
-                      }}
-                      className="px-2 py-0.5 rounded-lg bg-[#001829]/80 border border-[#8ABFD3]/25 text-[10px] font-mono text-[#B6DFED] hover:text-white cursor-pointer"
-                    >
-                      <kbd className="mr-1 text-sky-300">S</kbd>Later
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (currentTarget.sessionId) onOpenSession(currentTarget.sessionId);
-                        else onFocusProject(currentTarget.project);
-                      }}
-                      className="px-2.5 py-0.5 rounded-lg bg-sky-500/20 border border-sky-400/40 text-[10px] font-mono font-semibold text-sky-300 hover:bg-sky-500/30 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <kbd className="text-white">O</kbd>
-                      <span>Open Desk</span>
-                      <ArrowUpRight className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* 2. Diagnosis & Goal Line */}
-                <div>
-                  <p className="text-sm font-semibold text-white leading-snug">
-                    {currentTarget.diagnosis}
-                  </p>
-                  {(currentTarget.goalTitle || currentTarget.doneWhen) && (
-                    <p className="text-[11px] text-[#8ABFD3] mt-0.5 truncate">
-                      {currentTarget.goalTitle && (
-                        <>
-                          Goal: <b className="text-[#B6DFED]">{currentTarget.goalTitle}</b>
-                        </>
-                      )}
-                      {currentTarget.doneWhen && (
-                        <span className="ml-2 text-[#8ABFD3]/80">
-                          · Done when: {currentTarget.doneWhen}
-                        </span>
-                      )}
-                    </p>
+              {(currentTarget.goalTitle || currentTarget.doneWhen || currentTarget.nonGoals) && (
+                <div className="cockpit-glass-card rounded-2xl p-2.5 space-y-1 text-[11px]">
+                  {currentTarget.goalTitle && (
+                    <div className="text-[#B6DFED]">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#8ABFD3]">
+                        Goal:{' '}
+                      </span>
+                      <b className="text-white">{currentTarget.goalTitle}</b>
+                    </div>
+                  )}
+                  {currentTarget.doneWhen && (
+                    <div className="text-[#8ABFD3]">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300/90">
+                        Done when:{' '}
+                      </span>
+                      <span>{currentTarget.doneWhen}</span>
+                    </div>
+                  )}
+                  {currentTarget.nonGoals && (
+                    <div className="text-[#8ABFD3]/80">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#FE8585]/90">
+                        Out of scope:{' '}
+                      </span>
+                      <span>{currentTarget.nonGoals}</span>
+                    </div>
                   )}
                 </div>
+              )}
+            </div>
 
-                {/* 3. One-Tap Prescription Chips (1 / 2 / 3) */}
-                {currentTarget.chips.length > 0 && (
+            {/* 3. Proposed Steps / Gates List (with individual Approve & Dismiss buttons) */}
+            {currentTarget.proposalsList && currentTarget.proposalsList.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#8ABFD3]">
+                  <span>Proposed steps & gates ({currentTarget.proposalsList.length})</span>
+                  <span>1–3 to launch</span>
+                </div>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                  {currentTarget.proposalsList.map((prop, idx) => {
+                    const parsed = parseStepCategory(plain(prop.text));
+                    const isGate = prop.kind === 'gate';
+                    return (
+                      <div
+                        key={prop.id}
+                        className="cockpit-glass-card rounded-2xl p-2.5 flex items-start gap-2 transition hover:border-sky-400/50"
+                      >
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={async () => {
+                            setBusyAction(true);
+                            try {
+                              const res = await fetch(`/api/proposals/${prop.id}/approve`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ engine: prop.engine === 'agy' ? 'agy' : engine }),
+                              });
+                              if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+                              markHandled(
+                                currentTarget.id,
+                                `Approved & launched: ${parsed.cleanText.slice(0, 42)}…`
+                              );
+                            } finally {
+                              setBusyAction(false);
+                            }
+                          }}
+                          className="flex-1 text-left flex items-start gap-2 min-w-0 cursor-pointer"
+                        >
+                          <kbd className="px-1.5 py-0.5 rounded-md bg-[#002941]/90 border border-sky-400/40 font-mono text-[10px] font-bold text-sky-300 shrink-0 mt-0.5">
+                            {idx < 3 ? idx + 1 : '▶'}
+                          </kbd>
+                          <div className="min-w-0 flex-1">
+                            {isGate && (
+                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-pink-500/25 border border-pink-400/50 text-pink-200 font-mono text-[9px] font-bold uppercase">
+                                GATE
+                              </span>
+                            )}
+                            {parsed.category && !isGate && (
+                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-mono text-[9px] font-semibold">
+                                {parsed.category}
+                              </span>
+                            )}
+                            <span className="text-xs text-white font-medium leading-snug break-words">
+                              {parsed.cleanText}
+                            </span>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          title="Dismiss proposed step"
+                          onClick={async () => {
+                            await fetch(`/api/proposals/${prop.id}`, { method: 'DELETE' });
+                            fetchRadarData();
+                          }}
+                          className="p-1 rounded-lg text-[#8ABFD3] hover:text-[#FE8585] hover:bg-white/10 transition cursor-pointer shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 4. One-Tap Prescription Chips (when not already rendered as proposalsList) */}
+            {(!currentTarget.proposalsList || currentTarget.proposalsList.length === 0) &&
+              currentTarget.chips.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[#8ABFD3]">
+                    Quick Actions (press 1–3 or Tab to edit)
+                  </div>
                   <div className="grid grid-cols-1 gap-1.5">
                     {currentTarget.chips.map((chip, idx) => {
                       const isHot = idx === hotChipIndex;
@@ -1779,13 +1800,13 @@ export default function CockpitRadarView({
                           type="button"
                           disabled={busyAction}
                           onClick={() => chip.action()}
-                          className={`w-full text-left px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50 ${
+                          className={`w-full text-left px-3 py-2 rounded-2xl border text-xs flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50 ${
                             isHot
-                              ? 'bg-[#0A3D5C] border-sky-400 text-white shadow-[0_0_15px_rgba(56,189,248,0.25)]'
-                              : 'bg-[#001421]/75 border-[#8ABFD3]/20 text-[#E2F1F8] hover:border-sky-400/60 hover:bg-[#0A3D5C]/60'
+                              ? 'bg-sky-500/25 border-sky-400 text-white shadow-[0_0_18px_rgba(56,189,248,0.3)]'
+                              : 'cockpit-glass-card text-[#E2F1F8] hover:border-sky-400/60 hover:bg-white/10'
                           }`}
                         >
-                          <kbd className="px-1.5 py-0.2 rounded bg-[#002941] border border-[#8ABFD3]/35 font-mono text-[10px] font-bold text-sky-300 shrink-0">
+                          <kbd className="px-1.5 py-0.2 rounded bg-[#002941]/90 border border-[#8ABFD3]/35 font-mono text-[10px] font-bold text-sky-300 shrink-0">
                             {idx + 1}
                           </kbd>
                           <span className="truncate flex-1 font-medium">{chip.label}</span>
@@ -1796,143 +1817,146 @@ export default function CockpitRadarView({
                       );
                     })}
                   </div>
-                )}
+                </div>
+              )}
 
-                {/* 4. Direct Steer Input */}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    submitDirectSteer(steerInput);
-                  }}
-                  className="flex items-center gap-2"
+            {/* 5. Direct Steer / Prompt Input */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitDirectSteer(steerInput);
+              }}
+              className="flex items-center gap-2 pt-0.5"
+            >
+              <input
+                ref={steerInputRef}
+                value={steerInput}
+                onChange={(e) => setSteerInput(e.target.value)}
+                placeholder={`Steer ${currentTarget.project} directly…`}
+                className="flex-1 bg-[#00121E]/65 backdrop-blur-md border border-[#8ABFD3]/30 rounded-2xl px-3 py-2 text-xs text-white placeholder-[#8ABFD3]/60 focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={busyAction || !steerInput.trim()}
+                className="px-3.5 py-2 rounded-2xl bg-[#FD6E6E] hover:bg-[#FE8585] disabled:opacity-40 text-[#00121E] font-mono text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+              >
+                <Send className="w-3 h-3" />
+                <span>Send</span>
+              </button>
+            </form>
+
+            {/* 6. Evidence & Goal Events Toggle Row */}
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10 text-[10px] font-mono text-[#8ABFD3]">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowEvidence((v) => !v)}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/12 border border-white/10 text-[#B6DFED] hover:text-white cursor-pointer"
                 >
-                  <input
-                    ref={steerInputRef}
-                    value={steerInput}
-                    onChange={(e) => setSteerInput(e.target.value)}
-                    placeholder={`Steer ${currentTarget.project} directly, or press Tab to edit a chip…`}
-                    className="flex-1 bg-[#00121E]/90 border border-[#8ABFD3]/25 rounded-xl px-3 py-1.5 text-xs text-white placeholder-[#8ABFD3]/60 focus:outline-none focus:border-sky-400"
-                  />
-                  <button
-                    type="submit"
-                    disabled={busyAction || !steerInput.trim()}
-                    className="px-3 py-1.5 rounded-xl bg-[#FD6E6E] hover:bg-[#FE8585] disabled:opacity-40 text-[#00121E] font-mono text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
-                  >
-                    <Send className="w-3 h-3" />
-                    <span>Steer</span>
-                  </button>
-                </form>
+                  <kbd className="mr-1 text-sky-300">E</kbd>
+                  {showEvidence ? 'Hide details' : 'Evidence & Logs'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSnoozedIds((prev) => new Set(prev).add(currentTarget.id));
+                    setPinnedId(null);
+                    showToast(`Snoozed "${currentTarget.title}"`);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/12 border border-white/10 text-[#B6DFED] hover:text-white cursor-pointer"
+                >
+                  <kbd className="mr-1 text-sky-300">S</kbd>Snooze
+                </button>
+              </div>
+              <span>
+                <kbd className="text-[#B6DFED]">J/K</kbd> cycle ·{' '}
+                <kbd className="text-[#B6DFED]">Ctrl+K</kbd> omnibar
+              </span>
+            </div>
 
-                {/* 5. Foldable Evidence Drawer (E) */}
-                {showEvidence && (
-                  <div className="pt-2 border-t border-dashed border-[#8ABFD3]/25 text-[11px] font-mono text-[#B6DFED] space-y-1 max-h-28 overflow-y-auto">
-                    {currentTarget.diffStat && (
-                      <div className="text-emerald-300 font-semibold">{currentTarget.diffStat}</div>
-                    )}
-                    {currentTarget.evidence.map((line, i) => (
-                      <div key={i} className="truncate text-[#8ABFD3]">
-                        • {line}
+            {/* 7. Expanded Evidence & Goal Events Log */}
+            {showEvidence && (
+              <div className="cockpit-glass-card rounded-2xl p-2.5 text-[11px] font-mono text-[#B6DFED] space-y-1.5 max-h-40 overflow-y-auto">
+                {currentTarget.diffStat && (
+                  <div className="text-emerald-300 font-semibold">{currentTarget.diffStat}</div>
+                )}
+                {currentTarget.evidence.map((line, i) => (
+                  <div key={i} className="text-[#8ABFD3] break-words">
+                    • {line}
+                  </div>
+                ))}
+                {goalEvents.length > 0 && (
+                  <div className="pt-1.5 border-t border-white/10 space-y-1">
+                    <div className="text-[10px] uppercase tracking-wider text-sky-300">
+                      Goal Events History
+                    </div>
+                    {goalEvents.map((ev) => (
+                      <div key={ev.id} className="text-[10px] text-[#B6DFED] flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300">
+                          {ev.kind}
+                        </span>
+                        <span className="truncate opacity-85">{ev.data}</span>
                       </div>
                     ))}
                   </div>
                 )}
-
-                {/* 6. Keyboard Hint Footer */}
-                <div className="flex items-center justify-between text-[10px] font-mono text-[#8ABFD3]/75 pt-0.5">
-                  <span>
-                    <kbd className="text-[#B6DFED]">1–3</kbd> pick chip ·{' '}
-                    <kbd className="text-[#B6DFED]">Tab</kbd> edit ·{' '}
-                    <kbd className="text-[#B6DFED]">J/K</kbd> cycle targets
-                  </span>
-                  <span>
-                    <kbd className="text-[#B6DFED]">F</kbd> hyperfocus ·{' '}
-                    <kbd className="text-[#B6DFED]">C</kbd> office view
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <div className="py-4 text-center space-y-1">
-                <p className="text-sm font-bold text-emerald-300">
-                  Inner ring is clear — no agents or goals need steering right now.
-                </p>
-                <p className="text-xs text-[#8ABFD3]">
-                  Use the Omnibar above to launch a new goal, or click &ldquo;Simulate Drift&rdquo; to test radar alerts.
-                </p>
               </div>
             )}
           </div>
-        </section>
-
-        {/* --------------------------------------------------------------- */}
-        {/* RIGHT TACTICAL WING: STEERING QUEUE & PRIORITIES (Hidden Focus) */}
-        {/* --------------------------------------------------------------- */}
-        {!hyperfocus && (
-          <aside className="hidden lg:flex lg:col-span-3 flex-col gap-3 min-h-0 overflow-hidden">
-            {/* Focus Integrity & Radar Queue */}
-            <div className="cockpit-glass rounded-2xl p-3.5 flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[#8ABFD3]/15 pb-2 shrink-0">
-                <div className="flex items-center gap-2">
-                  <span className="w-1.5 h-4 rounded-sm bg-amber-400" />
-                  <h2 className="text-xs font-mono font-bold tracking-wider uppercase text-white">
-                    Steering Queue ({visibleTargets.length})
-                  </h2>
-                </div>
-                {onExpandRightDrawer && (
-                  <button
-                    type="button"
-                    onClick={onExpandRightDrawer}
-                    className="text-[10px] font-mono text-sky-300 hover:underline cursor-pointer"
-                  >
-                    Full board →
-                  </button>
-                )}
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1">
-                {visibleTargets.map((item, i) => {
-                  const isSelected = currentTarget?.id === item.id;
-                  const palette = KIND_COLOR[item.kind];
-                  const qRank = needsYouQueue.indexOf(item);
-                  return (
-                    <div
-                      key={item.id}
-                      onClick={() => {
-                        setPinnedId(item.id);
-                        setShowEvidence(false);
-                      }}
-                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#0A3D5C]/90 border-sky-400 shadow-[0_0_18px_rgba(56,189,248,0.2)]'
-                          : 'bg-[#001829]/65 border-[#8ABFD3]/15 hover:border-[#8ABFD3]/40'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5 mb-1">
-                        <span
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[9.5px] font-mono font-bold uppercase border ${palette.badge}`}
-                        >
-                          {qRank >= 0 ? `#${qRank + 1} · ` : ''}
-                          {item.kind.toUpperCase()}
-                        </span>
-                        <span className="text-[10px] font-mono text-[#8ABFD3] truncate">
-                          {item.project}
-                        </span>
-                      </div>
-                      <p className="text-xs font-semibold text-white truncate">{item.title}</p>
-                      <p className="text-[11px] text-[#8ABFD3] line-clamp-2 mt-0.5 leading-snug">
-                        {item.diagnosis}
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </aside>
         )}
       </div>
 
+      {/* ================================================================= */}
+      {/* FLOATING BOTTOM HUD PILL: QUICK TARGET SWITCHER + OMNIBAR HOTKEY  */}
+      {/* ================================================================= */}
+      {!hyperfocus && (
+        <div className="absolute bottom-4 left-4 right-4 z-20 flex items-center justify-between gap-3 pointer-events-none flex-wrap">
+          {/* Bottom-Left: Quick Blip Selector Pills */}
+          <div className="cockpit-glass-card rounded-full px-3 py-1.5 flex items-center gap-2 text-[11px] font-mono text-[#B6DFED] pointer-events-auto max-w-full overflow-x-auto">
+            <span className="text-[#8ABFD3] shrink-0">BLIPS ({visibleTargets.length}):</span>
+            {visibleTargets.slice(0, 5).map((t) => {
+              const active = currentTarget?.id === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setCardDismissed(false);
+                    setPinnedId(t.id);
+                  }}
+                  className={`px-2.5 py-0.5 rounded-full text-[10.5px] truncate max-w-[150px] transition cursor-pointer ${
+                    active
+                      ? 'bg-sky-500/30 text-white border border-sky-400/60 font-semibold'
+                      : 'bg-white/5 text-[#8ABFD3] hover:text-white border border-transparent'
+                  }`}
+                >
+                  {t.title}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Bottom-Right: Quick Omnibar Modal Trigger */}
+          <button
+            type="button"
+            onClick={() => onOpenOmnibarModal?.()}
+            className="cockpit-glass-card px-3.5 py-1.5 rounded-full text-xs font-mono text-[#B6DFED] hover:text-white hover:border-sky-400/60 inline-flex items-center gap-2 transition cursor-pointer pointer-events-auto"
+          >
+            <Command className="w-3.5 h-3.5 text-sky-300" />
+            <span>Open Omnibar</span>
+            <kbd className="px-1.5 py-0.2 rounded bg-black/30 border border-white/15 text-[10px] text-sky-300">
+              Ctrl+K
+            </kbd>
+            <kbd className="px-1.5 py-0.2 rounded bg-black/30 border border-white/15 text-[10px] text-sky-300">
+              /
+            </kbd>
+          </button>
+        </div>
+      )}
+
       {/* Toast Feedback Banner */}
       {statusToast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#002941] border border-sky-400/60 text-white text-xs font-mono shadow-[0_12px_30px_rgba(0,0,0,0.65)] flex items-center gap-2 animate-pop">
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full cockpit-glass text-white text-xs font-mono flex items-center gap-2 animate-pop">
           <Sparkles className="w-3.5 h-3.5 text-sky-300" />
           <span>{statusToast}</span>
         </div>

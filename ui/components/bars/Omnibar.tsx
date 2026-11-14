@@ -23,10 +23,19 @@ interface OmnibarProps {
   onModelChange: (model: string) => void;
   /** Extra button after Send (the Relie menu). */
   menu?: React.ReactNode;
+  /** Auto-focus the textarea when mounted (e.g. inside the Omnibar modal). */
+  autoFocus?: boolean;
+  /** Called after a prompt or reminder is submitted (e.g. to close the modal). */
+  onSubmitted?: () => void;
+  /** Called when the user presses Escape with no open suggestion list. */
+  onClose?: () => void;
 }
+
+let pendingOmnibarText: string | null = null;
 
 // Other panels (e.g. a file's "Add to task bar") append text to the task bar with this.
 export function addToOmnibar(text: string) {
+  pendingOmnibarText = text;
   window.dispatchEvent(new CustomEvent('relie:omnibar-add', { detail: text }));
 }
 
@@ -37,8 +46,25 @@ export function focusOmnibar() {
 }
 
 // Each send hires a new agent in the Office and returns right away, so several can work at once.
-export default function Omnibar({ onRun, engine, onEngineChange, model, onModelChange, menu }: OmnibarProps) {
-  const [query, setQuery] = useState('');
+export default function Omnibar({
+  onRun,
+  engine,
+  onEngineChange,
+  model,
+  onModelChange,
+  menu,
+  autoFocus,
+  onSubmitted,
+  onClose,
+}: OmnibarProps) {
+  const [query, setQuery] = useState(() => {
+    if (pendingOmnibarText) {
+      const initial = `${pendingOmnibarText} `;
+      pendingOmnibarText = null;
+      return initial;
+    }
+    return '';
+  });
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
@@ -93,7 +119,19 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
   }, []);
 
   useEffect(() => {
+    if (autoFocus) {
+      const id = requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        const len = inputRef.current?.value.length ?? 0;
+        inputRef.current?.setSelectionRange(len, len);
+      });
+      return () => cancelAnimationFrame(id);
+    }
+  }, [autoFocus]);
+
+  useEffect(() => {
     const add = (e: Event) => {
+      pendingOmnibarText = null;
       const text = (e as CustomEvent<string>).detail;
       setQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
       inputRef.current?.focus();
@@ -220,6 +258,7 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
       const text = query.trim();
       await (/^\/(remind|recordar)\b/i.test(text) ? remind(text) : onRun(text));
       setQuery('');
+      onSubmitted?.();
     } catch (err: unknown) {
       setError((err as Error).message);
     } finally {
@@ -245,6 +284,11 @@ export default function Omnibar({ onRun, engine, onEngineChange, model, onModelC
         setDismissed(query);
         return;
       }
+    }
+    if (e.key === 'Escape' && onClose) {
+      e.preventDefault();
+      onClose();
+      return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();

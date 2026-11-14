@@ -6,16 +6,14 @@ import {
   ArchiveRestore,
   ArrowLeft,
   ArrowUpDown,
+  Bot,
+  Command,
   Edit3,
   FileText,
-  Flag,
-  HelpCircle,
   Home,
   Link2,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Plus,
   Radar,
   Search,
@@ -36,7 +34,6 @@ import {
   type ProjectMeta,
 } from '../drawer/ProjectTag';
 import { Scene, deskStatus, BULB, type Session } from './nodes/DeskNode';
-import PriorityNode from './nodes/PriorityNode';
 import HoldButton from './HoldButton';
 import { ResizeHandle, useResizable } from './Resizable';
 import NotesButton from './NotesButton';
@@ -110,21 +107,18 @@ export default function CanvasDashboard() {
   const [editingRawHandoff, setEditingRawHandoff] = useState(false);
   const [rawHandoffDraft, setRawHandoffDraft] = useState('');
 
-  // Collapsible panels: Right tab (Decisions/Priorities) and Left sub-column (Living Context inside Focused Project)
-  const [rightCollapsed, setRightCollapsed] = useState(false);
+  // Collapsible Left sub-column (Living Context inside Focused Project)
   const [contextCollapsed, setContextCollapsed] = useState(false);
   // Primary workspace view mode: 'office' (Bento project desks) vs 'cockpit' (Universe Radar hyperfocus view)
   const [viewMode, setViewMode] = useState<'office' | 'cockpit'>('cockpit');
   const [hyperfocus, setHyperfocus] = useState(false);
-  // Side panel widths on wide screens (drag the strip between columns). Below lg everything stacks.
-  const rightPanel = useResizable('relie_right_w', 400, 300, 640, 'right');
+  // Omnibar Command Modal (triggered with Ctrl+K, Cmd+K, /, or clicking the top bar trigger)
+  const [omnibarOpen, setOmnibarOpen] = useState(false);
+  // Side panel width on wide screens (drag the strip between columns). Below lg everything stacks.
   const contextPanel = useResizable('relie_context_w', 340, 240, 600, 'left');
 
   useEffect(() => {
     try {
-      if (localStorage.getItem('relie_right_collapsed') === '1') {
-        setRightCollapsed(true);
-      }
       if (localStorage.getItem('relie_context_collapsed') === '1') {
         setContextCollapsed(true);
       }
@@ -138,6 +132,21 @@ export default function CanvasDashboard() {
     } catch {
       // ignore
     }
+  }, []);
+
+  const openOmnibarModal = useCallback((prefill?: string) => {
+    if (prefill) addToOmnibar(prefill);
+    setOmnibarOpen(true);
+  }, []);
+
+  useEffect(() => {
+    const onAddOrFocus = () => setOmnibarOpen(true);
+    window.addEventListener('relie:omnibar-add', onAddOrFocus);
+    window.addEventListener('relie:omnibar-focus', onAddOrFocus);
+    return () => {
+      window.removeEventListener('relie:omnibar-add', onAddOrFocus);
+      window.removeEventListener('relie:omnibar-focus', onAddOrFocus);
+    };
   }, []);
 
   const switchViewMode = useCallback((nextMode: 'office' | 'cockpit') => {
@@ -160,18 +169,6 @@ export default function CanvasDashboard() {
         // ignore
       }
       return next;
-    });
-  }, []);
-
-  const toggleRightPanel = useCallback((next?: boolean) => {
-    setRightCollapsed((prev) => {
-      const val = next !== undefined ? next : !prev;
-      try {
-        localStorage.setItem('relie_right_collapsed', val ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return val;
     });
   }, []);
 
@@ -465,11 +462,33 @@ export default function CanvasDashboard() {
     [engine, upsert, focusSession, refreshHubs]
   );
 
-  // Escape closes the Brain drawer first, then returns from Focused Project View to the Bento Grid; C toggles Office/Cockpit
+  // Hotkeys: Ctrl+K / Cmd+K or / opens Omnibar modal; Escape closes modal/drawer/desk; C toggles Office/Cockpit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        setOmnibarOpen((v) => !v);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      const inInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (e.key === 'Escape' && omnibarOpen) {
+        e.preventDefault();
+        setOmnibarOpen(false);
+        return;
+      }
+
+      if (inInput) return;
+
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setOmnibarOpen(true);
+        return;
+      }
+
       if (e.key === 'Escape') {
         if (selectedId) {
           setSelectedId(null);
@@ -485,7 +504,7 @@ export default function CanvasDashboard() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedId, focusedProject, viewMode, switchViewMode]);
+  }, [omnibarOpen, selectedId, focusedProject, viewMode, switchViewMode]);
 
   // Active approvals: decisions waiting on user input, excluding those belonging to archived projects
   const activeApprovals = useMemo(() => {
@@ -733,15 +752,27 @@ export default function CanvasDashboard() {
     </button>
   );
 
+  const isFullCockpit = !focusedProject && viewMode === 'cockpit';
+
   return (
-    <div className="w-full h-full relie-dots-bg flex flex-col relative overflow-hidden">
+    <div
+      className={`w-full h-full ${
+        isFullCockpit ? 'cockpit-universe-bg' : 'relie-dots-bg'
+      } flex flex-col relative overflow-hidden`}
+    >
       {/* ================================================================= */}
-      {/* TOP HEADER BAR: Back/ClockBar + Omnibar (with Brain Menu) + Right */}
+      {/* TOP HEADER BAR: ClockBar + Omnibar Modal Trigger + View Switcher  */}
       {/* ================================================================= */}
-      <header className="pt-3 pb-2.5 px-6 shrink-0 relative z-30">
-        <div className="max-w-[1600px] mx-auto flex items-center justify-between gap-4">
+      <header
+        className={`shrink-0 relative z-30 transition-colors ${
+          isFullCockpit
+            ? 'px-4 sm:px-6 py-2 bg-[#00121E]/60 backdrop-blur-xl border-b border-[#8ABFD3]/15'
+            : 'pt-2.5 pb-2 px-6'
+        }`}
+      >
+        <div className={`${isFullCockpit ? 'w-full' : 'max-w-[1680px] mx-auto'} flex items-center justify-between gap-4`}>
           {/* Left: Back to All Projects (when focused) + ClockBar */}
-          <div className="flex items-center gap-2.5 min-w-[220px]">
+          <div className="flex items-center gap-2.5 min-w-[200px]">
             {focusedProject && (
               <button
                 type="button"
@@ -750,7 +781,7 @@ export default function CanvasDashboard() {
                   setFocusedSessionId(null);
                   setEditingRawHandoff(false);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-card border border-line hover:border-azure-line text-xs font-semibold text-ink transition cursor-pointer shadow-2xs"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-card/75 backdrop-blur-md border border-line hover:border-azure-line text-xs font-semibold text-ink transition cursor-pointer shadow-2xs"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>All projects</span>
@@ -760,27 +791,58 @@ export default function CanvasDashboard() {
             <ClockBar clock={clock} />
           </div>
 
-          {/* Center: Authentic Relie Omnibar + Brain Menu (CoreMenu) */}
-          <div className="flex-1 max-w-2xl">
-            <Omnibar
-              onRun={(prompt) => {
-                const scopedPrompt =
-                  focusedProject && !/(?:^|\s)(?:p|project):/i.test(prompt) ? `p:${focusedProject} ${prompt}` : prompt;
-                return actions.create(scopedPrompt);
-              }}
-              engine={engine}
-              onEngineChange={changeEngine}
-              model={engine === 'claude' ? claudeModel : agyModel}
-              onModelChange={changeModel}
-              menu={<CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />}
-            />
+          {/* Center: Sleek Omnibar Modal Trigger + Brain Menu (CoreMenu) */}
+          <div className="flex-1 max-w-xl flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOmnibarOpen(true)}
+              title="Open Omnibar Command Modal (Ctrl+K or /)"
+              className={`flex-1 max-w-md px-3.5 py-1.5 rounded-full border text-xs flex items-center justify-between gap-3 transition cursor-pointer backdrop-blur-xl ${
+                isFullCockpit
+                  ? 'bg-[#002941]/45 hover:bg-[#002941]/70 border-[#8ABFD3]/25 hover:border-sky-400/60 text-[#B6DFED] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.65)]'
+                  : 'bg-card/65 hover:bg-card/90 border-line hover:border-azure-line text-muted hover:text-ink shadow-2xs'
+              }`}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Bot className={`w-3.5 h-3.5 shrink-0 ${isFullCockpit ? 'text-sky-300' : 'text-apricot'}`} />
+                <span className="truncate">
+                  {focusedProject
+                    ? `Ask Relie in ${focusedProject} or run /command…`
+                    : 'Ask Relie, launch a goal, or run /command…'}
+                </span>
+              </span>
+              <span className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
+                <kbd
+                  className={`px-1.5 py-0.2 rounded border ${
+                    isFullCockpit
+                      ? 'bg-[#00121E]/80 border-[#8ABFD3]/25 text-sky-300'
+                      : 'bg-paper/80 border-line text-faint'
+                  }`}
+                >
+                  Ctrl+K
+                </kbd>
+                <kbd
+                  className={`px-1.5 py-0.2 rounded border ${
+                    isFullCockpit
+                      ? 'bg-[#00121E]/80 border-[#8ABFD3]/25 text-sky-300'
+                      : 'bg-paper/80 border-line text-faint'
+                  }`}
+                >
+                  /
+                </kbd>
+              </span>
+            </button>
+            <CoreMenu counts={hubData} selectedId={selectedId} onOpen={setSelectedId} />
           </div>
 
-          {/* Right: Office / Cockpit Switcher + Toggle Decisions & Priorities Right Panel */}
-          <div className="flex items-center justify-end gap-2 min-w-[220px]">
-            {/* View Switcher: Office vs Cockpit (Universe Radar) */}
+          {/* Right: Office / Cockpit Switcher */}
+          <div className="flex items-center justify-end gap-2 min-w-[200px]">
             <div
-              className="inline-flex items-center rounded-full bg-card/95 border border-line p-0.5 text-xs font-semibold shadow-2xs"
+              className={`inline-flex items-center rounded-full p-0.5 text-xs font-semibold backdrop-blur-xl border ${
+                isFullCockpit
+                  ? 'bg-[#002941]/55 border-[#8ABFD3]/25'
+                  : 'bg-card/75 border-line shadow-2xs'
+              }`}
               role="group"
               aria-label="Workspace view switcher"
             >
@@ -791,7 +853,9 @@ export default function CanvasDashboard() {
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
                   viewMode === 'office'
                     ? 'bg-ink text-card shadow-2xs'
-                    : 'text-muted hover:text-ink'
+                    : isFullCockpit
+                      ? 'text-[#8ABFD3] hover:text-white'
+                      : 'text-muted hover:text-ink'
                 }`}
               >
                 <Home className="w-3.5 h-3.5" />
@@ -822,47 +886,6 @@ export default function CanvasDashboard() {
                 )}
               </button>
             </div>
-
-            {(!hyperfocus || viewMode === 'office' || focusedProject) && (
-              <button
-                type="button"
-                onClick={() => toggleRightPanel()}
-                title={
-                  rightCollapsed
-                    ? 'Expand Decisions & Priorities panel'
-                    : 'Minimize Decisions & Priorities panel so cards and conversation take full width'
-                }
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-medium transition shadow-2xs cursor-pointer ${
-                  rightCollapsed
-                    ? activeApprovals.length > 0
-                      ? 'bg-sun text-ink border-apricot font-bold'
-                      : 'bg-card/95 text-ink border-line hover:border-azure-line'
-                    : 'bg-card/85 text-muted hover:text-ink border-line hover:border-apricot-line'
-                }`}
-              >
-                {rightCollapsed ? (
-                  <>
-                    <PanelRightOpen className="w-3.5 h-3.5 text-apricot" />
-                    <span className="hidden xl:inline">Decisions & Priorities</span>
-                    {activeApprovals.length > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full bg-ink text-card font-mono text-[10px] font-bold">
-                        {activeApprovals.length}
-                      </span>
-                    )}
-                    {activeApprovals.length === 0 && totalNextStepsCount > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full bg-apricot-soft text-apricot border border-apricot-line font-mono text-[10px] font-semibold">
-                        {totalNextStepsCount}
-                      </span>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <span className="hidden xl:inline">Hide right panel</span>
-                    <PanelRightClose className="w-3.5 h-3.5" />
-                  </>
-                )}
-              </button>
-            )}
           </div>
         </div>
       </header>
@@ -875,13 +898,69 @@ export default function CanvasDashboard() {
       )}
 
       {/* ================================================================= */}
-      {/* MAIN WORKSPACE GRID: Expands to 12 Cols when Right Panel Minimized*/}
+      {/* OMNIBAR COMMAND MODAL (Hotkeys: Ctrl+K, Cmd+K, or /)              */}
       {/* ================================================================= */}
-      <main className="flex-1 min-h-0 px-3 sm:px-6 pb-3 pt-0.5 flex flex-col overflow-hidden">
-        <div className="max-w-[1600px] w-full mx-auto flex-1 min-h-0 flex flex-col lg:flex-row gap-3.5 lg:gap-1.5 items-stretch overflow-hidden">
-          {/* LEFT WORKSPACE: takes whatever the right panel leaves */}
+      {omnibarOpen && (
+        <div
+          onClick={() => setOmnibarOpen(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-md flex items-start justify-center pt-[13vh] px-4 animate-backdropIn"
+        >
           <div
-            className={`lg:flex-1 min-w-0 w-full h-full min-h-0 flex flex-col ${
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-[28px] p-3 cockpit-glass animate-dialogIn space-y-2"
+          >
+            <div className="flex items-center justify-between px-2 text-[11px] font-mono text-[#B6DFED]">
+              <span className="flex items-center gap-1.5">
+                <Command className="w-3.5 h-3.5 text-sky-300" />
+                <span className="font-bold text-white">RELIE OMNIBAR</span>
+                {focusedProject && (
+                  <span className="px-2 py-0.2 rounded-full bg-sky-500/20 border border-sky-400/40 text-sky-200 text-[10px]">
+                    Scoped to p:{focusedProject}
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => setOmnibarOpen(false)}
+                className="inline-flex items-center gap-1 text-[#8ABFD3] hover:text-white cursor-pointer"
+              >
+                <kbd className="px-1.5 py-0.2 rounded bg-black/30 border border-white/15 text-[10px]">Esc</kbd>
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <Omnibar
+              autoFocus
+              onSubmitted={() => setOmnibarOpen(false)}
+              onClose={() => setOmnibarOpen(false)}
+              onRun={(prompt) => {
+                const scopedPrompt =
+                  focusedProject && !/(?:^|\s)(?:p|project):/i.test(prompt) ? `p:${focusedProject} ${prompt}` : prompt;
+                return actions.create(scopedPrompt);
+              }}
+              engine={engine}
+              onEngineChange={changeEngine}
+              model={engine === 'claude' ? claudeModel : agyModel}
+              onModelChange={changeModel}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MAIN WORKSPACE: Full-Screen Cockpit Radar OR Full-Width Office    */}
+      {/* ================================================================= */}
+      <main
+        className={`flex-1 min-h-0 flex flex-col overflow-hidden ${
+          isFullCockpit ? 'p-0 w-full h-full' : 'px-3 sm:px-6 pb-3 pt-0.5'
+        }`}
+      >
+        <div
+          className={`${
+            isFullCockpit ? 'w-full h-full' : 'max-w-[1680px] w-full mx-auto'
+          } flex-1 min-h-0 flex flex-col items-stretch overflow-hidden`}
+        >
+          <div
+            className={`flex-1 min-w-0 w-full h-full min-h-0 flex flex-col ${
               focusedProject || viewMode === 'cockpit'
                 ? 'overflow-hidden'
                 : 'overflow-y-auto pr-1 pb-4 space-y-4'
@@ -905,15 +984,15 @@ export default function CanvasDashboard() {
                 hyperfocus={hyperfocus}
                 onToggleHyperfocus={toggleHyperfocus}
                 onSwitchToOffice={() => switchViewMode('office')}
-                onExpandRightDrawer={() => toggleRightPanel(false)}
+                onOpenOmnibarModal={openOmnibarModal}
               />
             ) : !focusedProject ? (
               /* =========================================================== */
               /* LAYER 1: MACRO BENTO GRID                                   */
               /* =========================================================== */
               <>
-                {/* Warm Office Desks Header Bar */}
-                <div className="rounded-2xl bg-card/95 backdrop-blur border-2 border-apricot-line shadow-[0_8px_24px_-14px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] px-4 py-2.5 space-y-2.5">
+                {/* Warm Office Desks Header Bar (Translucent Modern Glass) */}
+                <div className="rounded-2xl bg-card/65 backdrop-blur-xl border-2 border-apricot-line/80 shadow-[0_8px_24px_-14px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] px-4 py-2.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-3 flex-wrap">
                     <div className="flex items-center gap-2.5">
                       <div className="p-1.5 bg-gradient-to-tr from-sun to-amber-300 text-ink rounded-xl shrink-0">
@@ -1076,12 +1155,8 @@ export default function CanvasDashboard() {
                   )}
                 </div>
 
-                {/* Crafted Bento Grid of Project Cards — Expands to 4 cols when right panel is minimized */}
-                <div
-                  className={`grid grid-cols-1 md:grid-cols-2 ${
-                    rightCollapsed ? 'lg:grid-cols-3 xl:grid-cols-4' : 'xl:grid-cols-3'
-                  } gap-4`}
-                >
+                {/* Crafted Bento Grid of Project Cards — Full-Width 4 Columns */}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                   {visibleProjects.map((name) => {
                     const list = byProject[name] ?? [];
                     // Always prefer the running session so the robot animates whenever any session is working!
@@ -1639,55 +1714,8 @@ export default function CanvasDashboard() {
               </div>
             )}
           </div>
-
-          {/* RIGHT 4 COLUMNS: 90% Height Scrollable Window with Decisions / Priorities Tabs (Hidden when Minimized or in Cockpit Hyperfocus) */}
-          {!rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
-            <ResizeHandle label="Decisions & Priorities width" {...rightPanel.handle} />
-          )}
-          {!rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
-            <div
-              className="w-full lg:w-(--right-w) lg:max-w-[45vw] shrink-0 h-full min-h-0 flex flex-col overflow-hidden"
-              style={{ '--right-w': `${rightPanel.width}px` } as React.CSSProperties}
-            >
-              <PriorityNode
-                data={{
-                  version: tasksVersion,
-                  sessions,
-                  approvals,
-                  archivedProjects: archivedProjectNames,
-                  projectContexts,
-                  hire: actions.create,
-                  openSession: openSessionById,
-                  onFocusProject: openProjectDesk,
-                  onRefreshProjects: refreshHubs,
-                  onCollapse: () => toggleRightPanel(true),
-                }}
-              />
-            </div>
-          )}
         </div>
       </main>
-
-      {/* Docked Right-Edge Quick-Restore Handle when Right Panel is Minimized */}
-      {rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
-        <button
-          type="button"
-          onClick={() => toggleRightPanel(false)}
-          title="Expand Decisions & Priorities panel"
-          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 rounded-l-2xl bg-card/95 hover:bg-card border-2 border-r-0 border-apricot-line px-2 py-3 shadow-[0_8px_24px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] flex flex-col items-center gap-2 transition cursor-pointer"
-        >
-          <PanelRightOpen className="w-4 h-4 text-apricot" />
-          {activeApprovals.length > 0 && (
-            <span className="w-5 h-5 rounded-full bg-sun text-ink font-mono text-[10px] font-bold flex items-center justify-center animate-pulse">
-              {activeApprovals.length}
-            </span>
-          )}
-          <div className="flex flex-col items-center gap-1 text-[10px] font-mono text-muted">
-            <HelpCircle className="w-3.5 h-3.5" />
-            <Flag className="w-3.5 h-3.5 text-apricot" />
-          </div>
-        </button>
-      )}
 
       {/* Floating Quick Notes Button (Bottom-Right) */}
       {!(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (

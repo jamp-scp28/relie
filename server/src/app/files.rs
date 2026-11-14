@@ -143,9 +143,48 @@ pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
     !private_to_relie(&s)
 }
 
+/// Days a session's scratch folder (scratch/<session-id>/) outlives its last write.
+pub const SCRATCH_DAYS: u64 = 7;
+
+/// Deletes every scratch/<session-id>/ whose newest file is older than `max_age` (run at startup). Scratch is the
+/// agents' throwaway space, so nothing there needs filing; what's worth keeping goes to library/.
+pub fn sweep_scratch(ws: &Path, max_age: std::time::Duration) -> usize {
+    fn newest(dir: &Path) -> Option<std::time::SystemTime> {
+        let mut best = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let t = if e.path().is_dir() { newest(&e.path()) } else { e.metadata().and_then(|m| m.modified()).ok() };
+            best = best.max(t);
+        }
+        best
+    }
+    let Ok(entries) = std::fs::read_dir(ws.join("scratch")) else { return 0 };
+    let cutoff = std::time::SystemTime::now() - max_age;
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir() && newest(&e.path()).is_some_and(|t| t < cutoff))
+        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_scratch_drops_only_stale_session_folders() {
+        let ws = std::env::temp_dir().join(format!("relie-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("scratch/old/sub")).unwrap();
+        std::fs::create_dir_all(ws.join("scratch/new")).unwrap();
+        std::fs::write(ws.join("scratch/old/sub/a.log"), "x").unwrap();
+        std::fs::write(ws.join("scratch/new/b.log"), "x").unwrap();
+        assert_eq!(sweep_scratch(&ws, std::time::Duration::from_secs(3600)), 0, "fresh folders stay");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(ws.join("scratch/new/b.log"), "y").unwrap();
+        assert_eq!(sweep_scratch(&ws, std::time::Duration::from_millis(700)), 1);
+        assert!(!ws.join("scratch/old").exists() && ws.join("scratch/new").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn previews_stay_in_the_workspace_and_links() {

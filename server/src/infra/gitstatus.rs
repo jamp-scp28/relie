@@ -1,8 +1,28 @@
 //! Which files a session changed in a git repo: `git status` before and after its turn, so parallel sessions on one
 //! repo can be told which files another one has uncommitted edits in.
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// The git repo a folder belongs to: the folder itself or the nearest parent holding `.git` (a dir, or a file for
+/// worktrees). A session's folder may be a repo's subfolder, so claims are keyed by the root, where `git status`
+/// paths are relative to. None outside a repo.
+pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// Each folder's repo root, once (folders outside a repo are dropped).
+pub fn repo_roots(dirs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        if let Some(r) = repo_root(Path::new(d)).map(|r| r.display().to_string()) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
 
 /// Uncommitted paths (modified, staged, untracked, deleted; repo-relative, forward slashes). None outside a git repo.
 pub fn dirty(repo: &Path) -> Option<Vec<String>> {
@@ -52,6 +72,17 @@ pub fn touched(repo: &Path, before: &HashSet<String>, now: &[String], started: S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_root_walks_up_to_the_git_folder() {
+        let dir = std::env::temp_dir().join(format!("relie-root-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("ui/lib")).unwrap();
+        assert_eq!(repo_root(&dir.join("ui/lib")), Some(dir.clone()));
+        let dirs = [dir.join("ui").display().to_string(), dir.display().to_string()];
+        assert_eq!(repo_roots(&dirs), vec![dir.display().to_string()], "a repo and its subfolder are one repo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn porcelain_paths_and_renames() {

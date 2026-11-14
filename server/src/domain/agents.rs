@@ -68,21 +68,25 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
 }
 
 /// The briefing an agent gets on its first turn. `plugins`: the skills and tools list (app::plugins::briefing).
-pub fn prompt_for(ws: &Path, plugins: &str, user: &str) -> String {
+/// `session` names the agent's own scratch folder (scratch/<session>/, deleted a week after it goes idle).
+pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String {
     let d = |p: &str| ws.join(p).display().to_string();
+    let scratch = format!("scratch/{session}");
     format!(
         // ponytail: `\n\` continuations so the indentation doesn't ship as spaces in every briefing
         "You are the Relie Autonomous Engine.\n\
          Workspace: \"{}\" (your working folder; run tools from here).\n\
          {plugins}\
          Downloads: \"{}\".\n\
-         Output folder: \"{}\".\n\
-         Library (organized documents): \"{}\".\n\
-         Library projects: every top-level folder in library/ is a project with its own wiki (the project-wiki skill): \
-         README.md = brief + index of every file, log.md = history, wiki/ = pages you write. When a task is about a \
-         project, read its README.md first and follow its index. If you file, move or trash a document in a project as \
-         part of your task, add or fix its Index line and a log.md entry while you're at it. Don't re-ingest or reindex \
-         a project unless the user asks (the Library's Index button does that).\n\
+         Scratch folder: \"{scratch}\" (yours for this session: logs, test output, dumps, one-off scripts. Relie deletes \
+         it 7 days after the session goes idle, so nothing worth keeping belongs there).\n\
+         Library: \"{}\". Every file worth keeping (reports, research, specs, summaries) goes in a library/ folder, never \
+         in the workspace root. Each top-level library folder keeps its own wiki (the project-wiki skill): README.md = \
+         brief + index of every file, log.md = history, wiki/ = pages you write. A library folder is not a project: \
+         projects are tags that group folders, repos and sessions. When a task is about a folder, read its README.md \
+         first and follow its index. If you file, move or trash a document in a folder as part of your task, add or fix \
+         its Index line and a log.md entry while you're at it. Don't re-ingest or reindex a folder unless the user asks \
+         (the Library's Index button does that).\n\
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it \
          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.\n\
          Tools & Access: all installed plugin tools listed above are approved and globally available for you to execute anytime—never ask the user to @mention a tool that is in your Tools list. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly—never ask the user to re-mention them. Only unlinked folders or unconfigured external services require an @mention. Never write your own script for what a tool does. Never send the user to Claude Code permission settings: a call that needs approval is asked to the user in Relie, so make the call instead of asking for access in your reply. If it's denied, don't retry it.\n\
@@ -102,12 +106,12 @@ pub fn prompt_for(ws: &Path, plugins: &str, user: &str) -> String {
          Never run `cat` or print entire source files to stdout; use targeted tools (Read with line ranges, grep, head, tail). \
          Run test suites and builds quietly where possible (e.g. `cargo test -q`, `npm test --silent`). \
          If a command generates large output (e.g. build logs, full test runs, schema dumps), redirect stdout to a log file \
-         in `output/` (e.g. `cmd > output/run.log 2>&1`), then grep or tail errors/summary into context. Only bring the relevant \
+         in your scratch folder (e.g. `cmd > {scratch}/run.log 2>&1`), then grep or tail errors/summary into context. Only bring the relevant \
          error lines and status code into the conversation.\n\
          \n\
          User instruction:\n\
          {user}",
-        ws.display(), d("downloads"), d("output"), d("library"),
+        ws.display(), d("downloads"), d("library"),
     )
 }
 
@@ -662,8 +666,9 @@ mod tests {
 
     #[test]
     fn briefing_has_no_indentation_runs() {
-        let p = prompt_for(Path::new("C:/ws"), "Skills:\n- a\nTools:\n- b\n", "do it");
+        let p = prompt_for(Path::new("C:/ws"), "s1", "Skills:\n- a\nTools:\n- b\n", "do it");
         assert!(!p.contains("  "), "{p}");
+        assert!(p.contains("\"scratch/s1\"") && !p.contains("output/"), "{p}");
         assert!(p.contains("- b\nDownloads: ") && p.ends_with("User instruction:\ndo it"), "{p}");
         assert!(!NEXT_STEPS_RULE.contains("  "));
     }

@@ -920,7 +920,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         plugins.push(crate::infra::plugins::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
     }
     let briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
-    let full = prompt_for(&s.ws, &briefing_str, &format!("{cli_user_prompt}{note}"));
+    let full = prompt_for(&s.ws, id, &briefing_str, &format!("{cli_user_prompt}{note}"));
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = plugins::allowed_tools(&plugins, &services);
     let read_dirs = plugins::read_dirs(&plugins);
@@ -935,6 +935,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
 
     // What's already uncommitted in the repos, so the files this turn touches can be told apart afterwards.
     let git_before = super::goals::snapshot(&dirs).await;
+    let _ = std::fs::create_dir_all(s.ws.join("scratch").join(id)); // the agent's throwaway space (prompt_for)
     let started = std::time::SystemTime::now();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {

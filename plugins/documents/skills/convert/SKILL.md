@@ -9,7 +9,7 @@ Convert **only** through this tool, from the workspace root:
 | User says | Command |
 |---|---|
 | "convert the file "2026-2/big-data/3/report.typ" in @school to docx" | `"2026-2/big-data/3/report.typ" docx school` |
-| "pass output/notes.md to Word" (workspace file) | `"output/notes.md" docx` |
+| "pass library/Unad/notes.md to Word" (workspace file) | `"library/Unad/notes.md" docx` |
 
 - The result is saved next to the source with the new extension (`report.docx`).
 - If that file already exists the tool refuses: ask the user before re-running with `-Overwrite` (it may be their own edited copy).

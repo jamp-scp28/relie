@@ -3,15 +3,24 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Where a PDF's extracted text lives: `<pdf dir>/.text/<stem>.txt` (tools/pdf_extractor.py writes it there), so it
+/// moves and trashes with the PDF instead of piling up in a shared folder.
+pub fn text_of(pdf: &Path) -> std::path::PathBuf {
+    let stem = pdf.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    pdf.parent().unwrap_or(Path::new("")).join(TEXT_DIR).join(format!("{stem}.txt"))
+}
+pub const TEXT_DIR: &str = ".text";
+
 /// What `rescan_library` reads, hashed cheaply: path, size and mtime of every library/ file (hidden ones skipped,
-/// as rescan does) plus the top of output/ (PDFs' extracted text). Equal hashes mean a rescan would rebuild the
+/// as rescan does, except the `.text/` folders holding PDFs' extracted text). Equal hashes mean a rescan would rebuild the
 /// same index. Paths catch moves and renames, which keep a file's own mtime.
 pub fn library_fingerprint(ws: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     fn walk(dir: &Path, h: &mut impl Hasher, recurse: bool) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with('.') {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && name != TEXT_DIR {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
@@ -28,13 +37,13 @@ pub fn library_fingerprint(ws: &Path) -> u64 {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     walk(&ws.join("library"), &mut h, true);
-    walk(&ws.join("output"), &mut h, false);
+    walk(&ws.join("downloads").join(TEXT_DIR), &mut h, false);
     h.finish()
 }
 
 /// Rebuild the documents index from library/ on disk (the files are the source of truth). Every file is listed,
-/// except a .md next to a same-named PDF: that's the PDF's summary. Search text: a PDF's output/<stem>.txt
-/// (from tools/pdf_extractor.py) plus its summary; a .md/.txt/.csv note's own content.
+/// except a .md next to a same-named PDF: that's the PDF's summary. Search text: a PDF's `.text/<stem>.txt`
+/// (text_of) plus its summary; a .md/.txt/.csv note's own content.
 /// ponytail: full rebuild each call, O(library size); diff by mtime if it gets slow.
 pub fn rescan_library(c: &mut Connection, ws: &Path) -> rusqlite::Result<usize> {
     let lib = ws.join("library");
@@ -54,10 +63,9 @@ pub fn rescan_library(c: &mut Connection, ws: &Path) -> rusqlite::Result<usize> 
             .and_then(|m| m.modified().ok())
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_default();
-        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let (body, summary) = if is_pdf(p) {
             // The summary the agent files next to the PDF: library/<category>/<stem>.md
-            let txt = std::fs::read_to_string(ws.join("output").join(format!("{stem}.txt"))).unwrap_or_default();
+            let txt = std::fs::read_to_string(adopt_text(ws, p)).unwrap_or_default();
             (txt, std::fs::read_to_string(p.with_extension("md")).ok())
         } else if is_text(p) {
             (std::fs::read_to_string(p).unwrap_or_default(), None)
@@ -77,6 +85,19 @@ pub fn rescan_library(c: &mut Connection, ws: &Path) -> rusqlite::Result<usize> 
     }
     tx.commit()?;
     Ok(pdfs.len())
+}
+
+/// A PDF's text file. Extracted while the PDF was still in downloads/ and then filed into the library, its text
+/// was left behind in downloads/.text/: it's moved next to the PDF the first time the PDF is indexed.
+fn adopt_text(ws: &Path, pdf: &Path) -> std::path::PathBuf {
+    let txt = text_of(pdf);
+    if !txt.exists() {
+        let stray = ws.join("downloads").join(TEXT_DIR).join(txt.file_name().unwrap_or_default());
+        if stray.exists() && txt.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) {
+            let _ = std::fs::rename(&stray, &txt);
+        }
+    }
+    txt
 }
 
 pub fn has_ext(p: &Path, exts: &[&str]) -> bool {
@@ -169,8 +190,8 @@ mod tests {
         std::fs::write(ws.join("library/B/note.md"), "hello").unwrap();
         let c = fp();
         assert_ne!(b, c, "an edit");
-        std::fs::create_dir_all(ws.join("output")).unwrap();
-        std::fs::write(ws.join("output/doc.txt"), "pdf text").unwrap();
+        std::fs::create_dir_all(ws.join("library/B/.text")).unwrap();
+        std::fs::write(ws.join("library/B/.text/doc.txt"), "pdf text").unwrap();
         assert_ne!(c, fp(), "a PDF's extracted text");
         let _ = std::fs::remove_dir_all(&ws);
     }

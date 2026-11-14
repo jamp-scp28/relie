@@ -161,8 +161,9 @@ fn strip_category(step: &str) -> String {
 // ---------- file claims ----------
 
 /// `git status` of each repo folder before a turn (folders that aren't git repos are left out).
+/// Keyed by repo root, so a session opened on a repo's subfolder still claims its files.
 pub async fn snapshot(dirs: &[String]) -> HashMap<String, HashSet<String>> {
-    let dirs = dirs.to_vec();
+    let dirs = gitstatus::repo_roots(dirs);
     tokio::task::spawn_blocking(move || {
         dirs.into_iter()
             .filter_map(|d| gitstatus::dirty(Path::new(&d)).map(|v| (d, v.into_iter().collect())))
@@ -174,30 +175,34 @@ pub async fn snapshot(dirs: &[String]) -> HashMap<String, HashSet<String>> {
 
 /// After a turn: what it touched in each repo joins the session's claims; claims no longer dirty (committed) go.
 pub async fn record_claims(s: &AppState, session: &str, before: HashMap<String, HashSet<String>>, started: SystemTime) {
-    let found = tokio::task::spawn_blocking(move || {
-        before
-            .into_iter()
-            .filter_map(|(repo, was)| {
-                let now = gitstatus::dirty(Path::new(&repo))?;
-                let touched = gitstatus::touched(Path::new(&repo), &was, &now, started);
-                Some((repo, now, touched))
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let found = tokio::task::spawn_blocking(move || changes_since(before, started)).await.unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    save_claims(&s.db.lock().unwrap(), session, found, &now);
+}
+
+/// Per repo of the snapshot: (repo, dirty now, touched by this turn).
+fn changes_since(before: HashMap<String, HashSet<String>>, started: SystemTime) -> Vec<(String, Vec<String>, Vec<String>)> {
+    before
+        .into_iter()
+        .filter_map(|(repo, was)| {
+            let now = gitstatus::dirty(Path::new(&repo))?;
+            let touched = gitstatus::touched(Path::new(&repo), &was, &now, started);
+            Some((repo, now, touched))
+        })
+        .collect()
+}
+
+fn save_claims(c: &rusqlite::Connection, session: &str, found: Vec<(String, Vec<String>, Vec<String>)>, now: &str) {
     for (repo, dirty, touched) in found {
         let dirty: HashSet<String> = dirty.into_iter().collect();
-        let mut keep: Vec<String> = db::claimed_paths(&c, session, &repo).unwrap_or_default().into_iter().filter(|p| dirty.contains(p)).collect();
+        let mut keep: Vec<String> = db::claimed_paths(c, session, &repo).unwrap_or_default().into_iter().filter(|p| dirty.contains(p)).collect();
         for t in touched {
             if !keep.contains(&t) {
                 keep.push(t);
             }
         }
         keep.truncate(200);
-        if let Err(e) = db::set_claims(&c, session, &repo, &keep, &now) {
+        if let Err(e) = db::set_claims(c, session, &repo, &keep, now) {
             eprintln!("[relie] claims for {session}: {e}");
         }
     }
@@ -207,7 +212,7 @@ pub async fn record_claims(s: &AppState, session: &str, before: HashMap<String, 
 pub fn claims_note(c: &rusqlite::Connection, session: &str, dirs: &[String]) -> String {
     let since = (chrono::Utc::now() - chrono::Duration::hours(CLAIM_TTL_HOURS)).to_rfc3339();
     let mut lines = Vec::new();
-    for repo in dirs {
+    for repo in &gitstatus::repo_roots(dirs) {
         for (_, title, goal, paths) in db::claims_by_others(c, session, repo, &since).unwrap_or_default() {
             let goal = goal.map(|g| format!(", goal \"{g}\"")).unwrap_or_default();
             let more = if paths.len() > 15 { format!(" (+{} more)", paths.len() - 15) } else { String::new() };
@@ -223,4 +228,47 @@ pub fn claims_note(c: &rusqlite::Connection, session: &str, dirs: &[String]) -> 
          your own paths, never `git add -A`). If your task needs one of them, say which and why and stop before touching it.",
         lines.join("\n")
     )
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// One turn editing a file in a repo leaves a claims row, also when the session was opened on a subfolder
+    /// (the old snapshot keyed by the folder itself saw no repo there and recorded nothing).
+    #[tokio::test]
+    async fn a_turn_that_edits_a_file_leaves_a_claim() {
+        let ws = std::env::temp_dir().join(format!("relie-claims-{}", std::process::id()));
+        let repo = ws.join("repo");
+        std::fs::create_dir_all(repo.join("ui")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("ui/old.ts"), "x").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let c = db::open(&ws).unwrap();
+        db::create_session(&c, "s1", "Edit UI", "claude", None, "now").unwrap();
+
+        let before = snapshot(&[repo.join("ui").display().to_string()]).await;
+        let started = SystemTime::now() - std::time::Duration::from_secs(1);
+        std::fs::write(repo.join("ui/old.ts"), "y").unwrap();
+        std::fs::write(repo.join("ui/new.ts"), "z").unwrap();
+        save_claims(&c, "s1", changes_since(before, started), "now");
+
+        let root = repo.display().to_string();
+        assert_eq!(db::claimed_paths(&c, "s1", &root).unwrap(), vec!["ui/new.ts", "ui/old.ts"]);
+
+        // committed files stop being claimed
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "edit"]);
+        let before = snapshot(&[root.clone()]).await;
+        save_claims(&c, "s1", changes_since(before, SystemTime::now()), "later");
+        assert!(db::claimed_paths(&c, "s1", &root).unwrap().is_empty());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

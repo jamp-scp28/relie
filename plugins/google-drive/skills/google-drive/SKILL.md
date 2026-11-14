@@ -9,7 +9,7 @@ Upload **only** through this tool, from the workspace root. Never base64-encode 
 | User says | Command |
 |---|---|
 | "upload the file "2026-2/big-data/3/slides.pptx" in @school to Courses/2026-2/Big-Data/3" | `upload "2026-2/big-data/3/slides.pptx" "Courses/2026-2/Big-Data/3" school` |
-| "upload output/report.pdf to my Drive" (workspace file) | `upload "output/report.pdf" ""` (My Drive root) |
+| "upload library/Unad/report.pdf to my Drive" (workspace file) | `upload "library/Unad/report.pdf" ""` (My Drive root) |
 | "is Drive connected?" | `status` |
 
 - `<path>` is relative to the linked folder named by `link` (`@school` → `school`), or to the workspace when no link.

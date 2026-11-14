@@ -71,7 +71,7 @@ pub fn reindex(s: &AppState) -> Result<()> {
 }
 
 /// Moves/renames a document; both paths relative to library/ (e.g. "courses/big-data/guide.pdf"); the extension stays.
-/// A PDF carries its summary .md along and copies its extracted text if the file name changed.
+/// A PDF carries its summary .md and its extracted text along.
 pub fn move_doc(s: &AppState, from_rel: &str, to_rel: &str) -> Result<Value> {
     let lib = s.ws.join("library");
     let (from, to) = (inside(&lib, from_rel).map_err(Error::Bad)?, inside(&lib, to_rel).map_err(Error::Bad)?);
@@ -99,14 +99,11 @@ pub fn move_doc(s: &AppState, from_rel: &str, to_rel: &str) -> Result<Value> {
     if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && md.exists() {
         let _ = std::fs::rename(&md, to.with_extension("md"));
     }
-    // Extracted text is keyed by file stem (output/<stem>.txt). Copy, don't move: other PDFs may share the stem.
-    let (old_stem, new_stem) = (from.file_stem().unwrap_or_default(), to.file_stem().unwrap_or_default());
-    if old_stem != new_stem {
-        let out = s.ws.join("output");
-        let (old_txt, new_txt) = (out.join(old_stem).with_extension("txt"), out.join(new_stem).with_extension("txt"));
-        if old_txt.exists() && !new_txt.exists() {
-            let _ = std::fs::copy(&old_txt, &new_txt);
-        }
+    // and so does its extracted text (<dir>/.text/<stem>.txt)
+    let (old_txt, new_txt) = (db::text_of(&from), db::text_of(&to));
+    if old_txt.exists() && !new_txt.exists() && new_txt.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) {
+        let _ = std::fs::rename(&old_txt, &new_txt);
+        prune_empty(&lib, old_txt.parent());
     }
     prune_empty(&lib, from.parent());
     reindex(s)?;
@@ -131,6 +128,11 @@ pub fn trash_doc(s: &AppState, rel: &str) -> Result<Value> {
     let md = from.with_extension("md");
     if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && md.exists() {
         let _ = std::fs::rename(&md, to.with_extension("md"));
+    }
+    let txt = db::text_of(&from);
+    if txt.exists() {
+        let _ = std::fs::rename(&txt, to.with_extension("txt"));
+        prune_empty(&lib, txt.parent());
     }
     prune_empty(&lib, from.parent());
     reindex(s)?;

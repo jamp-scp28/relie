@@ -1,4 +1,7 @@
-"""Extracts a PDF's text (a local path or a URL) to output/<name>.txt, page by page.
+"""Extracts a PDF's text (a local path or a URL) to .text/<name>.txt next to the PDF, page by page.
+
+The text lives beside its PDF (library/<folder>/.text/, or downloads/.text/ for a fresh download) so it moves with
+it; Relie indexes it for Library search and adopts downloads/.text/ files once their PDF is filed.
 
 Usage (from the workspace root):  python pdf_extractor.py <url_or_path>
 """
@@ -10,7 +13,6 @@ import json
 
 def process_pdf(source, output_name=None):
     os.makedirs("downloads", exist_ok=True)
-    os.makedirs("output", exist_ok=True)
     
     # 1. Obtain PDF (from URL or local path)
     if source.startswith("http://") or source.startswith("https://"):
@@ -43,7 +45,12 @@ def process_pdf(source, output_name=None):
         
     full_text = "\n\n".join(extracted_text)
     txt_filename = os.path.splitext(filename)[0] + ".txt"
-    txt_path = os.path.join("output", txt_filename)
+    # beside the PDF when it's in the workspace; a PDF elsewhere on disk keeps its folder clean (downloads/.text/)
+    pdf_dir = os.path.dirname(os.path.abspath(local_pdf_path))
+    inside = os.path.commonpath([pdf_dir, os.getcwd()]) == os.getcwd() if os.path.splitdrive(pdf_dir)[0].lower() == os.path.splitdrive(os.getcwd())[0].lower() else False
+    text_dir = os.path.join(pdf_dir if inside else "downloads", ".text")
+    os.makedirs(text_dir, exist_ok=True)
+    txt_path = os.path.join(text_dir, txt_filename)
     
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write(full_text)

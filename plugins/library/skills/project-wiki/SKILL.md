@@ -1,5 +1,5 @@
 # Skill: Project wiki (library projects)
-**Description:** Every top-level folder in `library/` is a **project** that keeps its own small wiki, maintained by you (the agent), so any later agent can find its way in seconds: `README.md` is the brief and the index, `log.md` is the history, `wiki/` holds pages you write. The pattern is Andrej Karpathy's "LLM Wiki": raw sources stay as they are; the wiki on top of them is yours to keep current.
+**Description:** Every top-level folder in `library/` keeps its own small wiki (a library folder is not a Relie project: projects are tags that group folders, repos and sessions), maintained by you (the agent), so any later agent can find its way in seconds: `README.md` is the brief and the index, `log.md` is the history, `wiki/` holds pages you write. The pattern is Andrej Karpathy's "LLM Wiki": raw sources stay as they are; the wiki on top of them is yours to keep current.
 
 ## Layout of a project
 ```
@@ -9,7 +9,7 @@ library/<Project>/
   wiki/<topic>.md  pages you synthesize (summaries, facts across documents, answers worth keeping)
   <sources...>     PDFs, statements, notes, images: the raw material. Read them; don't rewrite them.
 ```
-Subfolders are fine (e.g. `library/courses/big-data/`); a project is the top-level folder.
+Subfolders are fine (e.g. `library/courses/big-data/`); the wiki belongs to the top-level folder. Hidden `.text/` folders hold PDFs' extracted text: never index them.
 
 ## README.md format
 Keep the user's own wording at the top; you own the sections below it. Keep it short, an agent should read it in one go.
@@ -49,7 +49,7 @@ When asked to "index", "create an index of" or "set up the wiki for" a folder wi
 1. **List** every file (Glob/ls), skipping `README.md`, `log.md`, `wiki/`. Files already in the Index are done: skip them, so a stopped run resumes where it left off.
 2. **Skim, don't read**, the cheapest way that says what a file is:
    - `.md`, `.txt`, `.csv`, code: the first ~40 lines;
-   - PDF: `pdf_extractor.py "<path>"`, then only page 1 of the `output/<name>.txt` it writes;
+   - PDF: `pdf_extractor.py "<path>"`, then only page 1 of the `.text/<name>.txt` it writes beside the PDF;
    - images, audio, video, Office files: name, folder and size are enough unless the name says nothing.
 3. **Write the Index in batches of ~25**: after each batch, add those lines to the README (grouped under `### <subfolder>` headings when there are subfolders), so progress is saved as you go.
 4. **Then** write the brief and Key facts from what you saw. Add wiki pages only for topics that clearly span several files.

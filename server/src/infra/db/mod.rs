@@ -165,9 +165,10 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("relie-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join("library/courses/big-data")).unwrap();
-        std::fs::create_dir_all(ws.join("output")).unwrap();
+        // extracted while the PDF sat in downloads/: the text is adopted next to the filed PDF
+        std::fs::create_dir_all(ws.join("downloads/.text")).unwrap();
         std::fs::write(ws.join("library/courses/big-data/guia.pdf"), b"%PDF").unwrap();
-        std::fs::write(ws.join("output/guia.txt"), "--- PAGE 1 of 17 ---\nApache Kafka streaming").unwrap();
+        std::fs::write(ws.join("downloads/.text/guia.txt"), "--- PAGE 1 of 17 ---\nApache Kafka streaming").unwrap();
         std::fs::write(ws.join("library/courses/big-data/guia.md"), "# Guia\nDeadline friday").unwrap();
         // a standalone note is a document of its own, searchable by its content; hidden files are skipped
         std::fs::create_dir_all(ws.join("library/taxes")).unwrap();
@@ -180,6 +181,7 @@ mod tests {
         let guia = docs.iter().find(|d| d["name"] == "guia.pdf").unwrap();
         assert_eq!(guia["category"], "courses/big-data");
         assert_eq!(guia["pages"], 17);
+        assert!(ws.join("library/courses/big-data/.text/guia.txt").exists() && !ws.join("downloads/.text/guia.txt").exists());
         assert_eq!(guia["summary"], "# Guia\nDeadline friday");
         assert!(docs.iter().any(|d| d["path"] == "taxes/bank.md") && !docs.iter().any(|d| d["name"] == "guia.md"));
         assert_eq!(search(&c, "kafka").unwrap().len(), 1);

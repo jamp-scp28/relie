@@ -50,6 +50,10 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     let token = infra::secrets::write_api_access(&ws, port).expect("write secrets/api.json");
     let mut conn = infra::db::open(&ws).expect("open relie.db");
     let docs = infra::db::rescan_library(&mut conn, &ws).expect("index library");
+    let swept = app::files::sweep_scratch(&ws, std::time::Duration::from_secs(app::files::SCRATCH_DAYS * 86_400));
+    if swept > 0 {
+        println!("[relie] removed {swept} stale scratch folder(s)");
+    }
     let state = AppState {
         ws: ws.clone(),
         db: Arc::new(Mutex::new(conn)),

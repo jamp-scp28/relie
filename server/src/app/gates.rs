@@ -1,0 +1,359 @@
+//! Gates: the git moments that always need the user's tap, detected in code at the end of a goal's turn (never left
+//! to the agent, never run on autopilot). They join the goal's steps as kind 'gate' proposals, so the goal still
+//! shows as one Decision:
+//! - commit: files this goal's sessions edited are still uncommitted in a repo;
+//! - push: the branch is ahead of its upstream after this goal committed;
+//! - promote: `maps/<link>/repo.toml` says `prod = true` and files pushed since the last promote match `api_paths`.
+//!
+//! The same pass logs `commit` / `push` events (HEAD and the ahead count before vs after the turn) and settles the
+//! goal's status (waiting while a Decision is open).
+use super::{emit, AppState};
+use crate::infra::{db, gitstatus};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// A repo's state before a turn: (HEAD, the upstream's commit).
+pub type Heads = HashMap<String, (Option<String>, Option<String>)>;
+
+/// `maps/<link>/repo.toml`. No file means not prod, so no promote gate.
+#[derive(Debug, Default, PartialEq)]
+pub struct RepoConfig {
+    pub prod: bool,
+    pub api_paths: Vec<String>,
+    /// Free text shown on the Decision; `tag <pattern>` also says how a release is marked (e.g. `tag v*`).
+    pub promote: String,
+}
+
+/// The few keys repo.toml has: `prod = true`, `api_paths = ["a/**", "b.rs"]` (may span lines), `promote = "tag v*"`.
+pub fn parse_repo_toml(text: &str) -> RepoConfig {
+    let mut cfg = RepoConfig::default();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let mut value = value.trim().to_string();
+        if key == "api_paths" && value.starts_with('[') {
+            while !value.contains(']') {
+                match lines.next() {
+                    Some(more) => value += more,
+                    None => break,
+                }
+            }
+        }
+        match key {
+            "prod" => cfg.prod = value.split('#').next().unwrap_or("").trim() == "true",
+            "api_paths" => cfg.api_paths = quoted(&value),
+            "promote" => cfg.promote = quoted(&value).into_iter().next().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// The "..." strings in a value.
+fn quoted(v: &str) -> Vec<String> {
+    v.split('"').skip(1).step_by(2).map(String::from).collect()
+}
+
+fn repo_config(ws: &Path, link: Option<&str>) -> RepoConfig {
+    link.and_then(|l| std::fs::read_to_string(ws.join("maps").join(l).join("repo.toml")).ok())
+        .map(|t| parse_repo_toml(&t))
+        .unwrap_or_default()
+}
+
+/// HEAD and the upstream's commit of each repo among `dirs`, before a turn.
+pub async fn heads(dirs: &[String]) -> Heads {
+    let roots = gitstatus::repo_roots(dirs);
+    tokio::task::spawn_blocking(move || {
+        roots
+            .into_iter()
+            .map(|r| {
+                let p = Path::new(&r);
+                let v = (gitstatus::head(p), gitstatus::upstream(p));
+                (r, v)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// What the db knows about one repo of the goal, gathered before the git calls.
+struct RepoAsk {
+    root: String,
+    name: String,
+    claims: Vec<String>,
+    config: RepoConfig,
+    /// `tag <pattern>` → the pattern; else the time of the last promote (or the goal's start).
+    tag: Option<String>,
+    since: String,
+}
+
+/// What git says about it after the turn.
+struct RepoNow {
+    ask: RepoAsk,
+    head: Option<String>,
+    upstream: Option<String>,
+    ahead: Option<(i64, String)>,
+    dirty: Vec<String>,
+    api_files: Vec<String>,
+}
+
+/// After a turn in a goal: commit/push events, gates, and the goal's settled status.
+pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let asks = {
+        let c = s.db.lock().unwrap();
+        match gather(&c, &s.ws, session) {
+            Some(a) => a,
+            None => return,
+        }
+    };
+    let (goal, asks) = asks;
+    let found: Vec<RepoNow> = tokio::task::spawn_blocking(move || asks.into_iter().map(look).collect()).await.unwrap_or_default();
+    let c = s.db.lock().unwrap();
+    if let Err(e) = record(&c, session, goal, &before, &found, &now) {
+        eprintln!("[relie] gates for {session}: {e}");
+    }
+    drop(c);
+    emit(s, json!({ "type": "goals" }));
+    emit(s, json!({ "type": "proposals" }));
+}
+
+/// The session's open goal and, per repo among its folders, what the gate checks need from the db.
+fn gather(c: &Connection, ws: &Path, session: &str) -> Option<(i64, Vec<RepoAsk>)> {
+    let (goal_id, _, _) = db::session_lineage(c, session).ok()?;
+    let goal = db::get_goal(c, goal_id?).ok().flatten().filter(|g| g.is_open())?;
+    let dirs = db::session_meta(c, session).ok()?.dirs;
+    let links: Vec<(String, PathBuf)> = db::list_links(c)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|l| Some((l["name"].as_str()?.to_string(), PathBuf::from(l["path"].as_str()?))))
+        .collect();
+    let created: String = c.query_row("SELECT created_at FROM goals WHERE id = ?1", [goal.id], |r| r.get(0)).ok()?;
+    let mut asks = Vec::new();
+    for root in gitstatus::repo_roots(&dirs) {
+        let link = links.iter().find(|(_, p)| gitstatus::repo_root(p).is_some_and(|r| r.display().to_string() == root)).map(|(n, _)| n.clone());
+        let name = link.clone().unwrap_or_else(|| Path::new(&root).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| root.clone()));
+        let config = repo_config(ws, link.as_deref());
+        let tag = config.promote.strip_prefix("tag ").map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        let since = last_event_at(c, goal.id, "promote", &name).unwrap_or_else(|| created.clone());
+        asks.push(RepoAsk { claims: goal_claims(c, goal.id, &root), root, name, config, tag, since });
+    }
+    Some((goal.id, asks))
+}
+
+fn look(ask: RepoAsk) -> RepoNow {
+    let p = Path::new(&ask.root);
+    let head = gitstatus::head(p);
+    let upstream = gitstatus::upstream(p);
+    let ahead = gitstatus::ahead(p);
+    let dirty = gitstatus::dirty(p).unwrap_or_default();
+    let api_files = if ask.config.prod && ahead.is_some() {
+        let base = ask.tag.as_deref().and_then(|t| gitstatus::last_tag(p, t));
+        gitstatus::pushed_files(p, base.as_deref(), &ask.since)
+            .into_iter()
+            .filter(|f| ask.config.api_paths.iter().any(|g| gitstatus::glob_match(g, f)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    RepoNow { ask, head, upstream, ahead, dirty, api_files }
+}
+
+/// Files the goal's sessions claimed (edited, uncommitted) in a repo.
+fn goal_claims(c: &Connection, goal: i64, repo: &str) -> Vec<String> {
+    let mut st = match c.prepare(
+        "SELECT DISTINCT cl.path FROM claims cl JOIN sessions s ON s.id = cl.session_id WHERE s.goal_id = ?1 AND cl.repo = ?2 ORDER BY cl.path",
+    ) {
+        Ok(st) => st,
+        Err(_) => return Vec::new(),
+    };
+    st.query_map(params![goal, repo], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
+
+/// When the goal last logged a `kind` event for repo `name`.
+fn last_event_at(c: &Connection, goal: i64, kind: &str, name: &str) -> Option<String> {
+    c.query_row(
+        "SELECT at FROM goal_events WHERE goal_id = ?1 AND kind = ?2 AND data LIKE ?3 ORDER BY id DESC LIMIT 1",
+        params![goal, kind, format!("repo: {name}%")],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn list_some(files: &[String]) -> String {
+    let more = if files.len() > 5 { format!(" (+{} more)", files.len() - 5) } else { String::new() };
+    format!("{}{more}", files[..files.len().min(5)].join(", "))
+}
+
+/// The gate Decisions for one repo, from git's answers. (kind word, proposal text)
+fn gates_for(r: &RepoNow, committed_since_push: bool, pushed_since_promote: bool) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let name = &r.ask.name;
+    let mine: Vec<String> = r.ask.claims.iter().filter(|p| r.dirty.contains(p)).cloned().collect();
+    if !mine.is_empty() {
+        out.push((
+            "commit",
+            format!(
+                "[Gate] Commit the {} file(s) this goal changed in {name}: {}. Stage only those paths (never `git add -A`) and follow the repo's commit rules.",
+                mine.len(),
+                list_some(&mine)
+            ),
+        ));
+    }
+    if let Some((n, up)) = &r.ahead {
+        if *n > 0 && committed_since_push {
+            out.push(("push", format!("[Gate] Push {name}: {n} commit(s) ahead of {up}.")));
+        }
+    }
+    if !r.api_files.is_empty() && pushed_since_promote {
+        let how = if r.ask.config.promote.is_empty() { "release".to_string() } else { r.ask.config.promote.clone() };
+        out.push(("promote", format!("[Gate] Promote {name} ({how}): API files pushed since the last release: {}.", list_some(&r.api_files))));
+    }
+    out
+}
+
+/// Logs commit/push events, replaces the goal's gate Decisions and settles its status.
+fn record(c: &Connection, session: &str, goal: i64, before: &Heads, found: &[RepoNow], now: &str) -> rusqlite::Result<()> {
+    for r in found {
+        let (head0, up0) = before.get(&r.ask.root).cloned().unwrap_or((None, None));
+        let name = &r.ask.name;
+        if let (Some(h), true) = (&r.head, r.head != head0) {
+            let n = head0.as_deref().map_or(1, |h0| gitstatus::count_between(Path::new(&r.ask.root), h0, h).max(1));
+            db::add_event(c, goal, "commit", Some(session), &format!("repo: {name} sha: {} commits: {n}", &h[..h.len().min(7)]), now)?;
+        }
+        // The upstream moved during the turn: it pushed (pulls don't move @{u}; a fetch would, rarely mid-turn).
+        if let (Some(u0), Some(u1)) = (&up0, &r.upstream) {
+            if u0 != u1 {
+                let n = gitstatus::count_between(Path::new(&r.ask.root), u0, u1).max(1);
+                let to = r.ahead.as_ref().map(|a| a.1.as_str()).unwrap_or("upstream");
+                db::add_event(c, goal, "push", Some(session), &format!("repo: {name} to: {to} commits: {n}"), now)?;
+            }
+        }
+    }
+    c.execute("DELETE FROM proposals WHERE goal_id = ?1 AND kind = 'gate'", [goal])?;
+    let mut kinds = Vec::new();
+    for r in found {
+        let name = &r.ask.name;
+        let last_push = last_event_at(c, goal, "push", name);
+        let last_commit = last_event_at(c, goal, "commit", name);
+        let last_promote = last_event_at(c, goal, "promote", name);
+        let committed_since_push = last_commit.as_deref() > last_push.as_deref();
+        let pushed_since_promote = last_push.is_some() && last_push.as_deref() > last_promote.as_deref();
+        for (kind, text) in gates_for(r, committed_since_push, pushed_since_promote) {
+            c.execute(
+                "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'gate')",
+                params![session, text, now, goal],
+            )?;
+            kinds.push(format!("{kind} {name}"));
+        }
+    }
+    if !kinds.is_empty() {
+        db::add_event(c, goal, "decision", Some(session), &format!("gates: {}", kinds.join(", ")), now)?;
+    }
+    db::settle_status(c, goal, Some(session), now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_toml_parses_the_three_keys() {
+        let cfg = parse_repo_toml("prod = true # live\napi_paths = [\n  \"server/src/app/**\",\n  \"server/src/main.rs\"\n]\npromote = \"tag v*\"\n");
+        assert_eq!(
+            cfg,
+            RepoConfig { prod: true, api_paths: vec!["server/src/app/**".into(), "server/src/main.rs".into()], promote: "tag v*".into() }
+        );
+        assert_eq!(parse_repo_toml(""), RepoConfig::default());
+        assert!(!parse_repo_toml("prod = false").prod);
+    }
+
+    fn now_of(ask: RepoAsk) -> RepoNow {
+        RepoNow { ask, head: None, upstream: None, ahead: None, dirty: Vec::new(), api_files: Vec::new() }
+    }
+
+    #[test]
+    fn gates_need_the_goals_own_dirty_files_commits_and_api_pushes() {
+        let ask = RepoAsk {
+            root: "C:/r".into(),
+            name: "relie".into(),
+            claims: vec!["a.rs".into(), "b.rs".into()],
+            config: RepoConfig { prod: true, api_paths: vec!["server/**".into()], promote: "tag v*".into() },
+            tag: Some("v*".into()),
+            since: String::new(),
+        };
+        let mut r = now_of(ask);
+        assert!(gates_for(&r, false, false).is_empty(), "clean repo, nothing pushed: no gate");
+        r.dirty = vec!["b.rs".into(), "other.rs".into()];
+        r.ahead = Some((2, "origin/main".into()));
+        r.api_files = vec!["server/src/main.rs".into()];
+        let g = gates_for(&r, true, true);
+        let kinds: Vec<&str> = g.iter().map(|x| x.0).collect();
+        assert_eq!(kinds, vec!["commit", "push", "promote"]);
+        assert!(g[0].1.contains("1 file(s)") && g[0].1.contains("b.rs") && !g[0].1.contains("other.rs"));
+        assert!(g[2].1.contains("tag v*"));
+        // ahead because of someone else's commits: no push gate for this goal
+        assert_eq!(gates_for(&r, false, false).len(), 1);
+    }
+
+    /// A goal's turn that commits logs a commit event, raises a push gate (the branch is ahead) and leaves the goal
+    /// waiting on that Decision.
+    #[test]
+    fn a_commit_in_a_goal_logs_an_event_and_raises_the_push_gate() {
+        let ws = std::env::temp_dir().join(format!("relie-gates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let (origin, repo) = (ws.join("origin.git"), ws.join("repo"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&ws, &["init", "-q", "--bare", "origin.git"]);
+        git(&ws, &["clone", "-q", &origin.display().to_string(), "repo"]);
+        std::fs::write(repo.join("a.rs"), "x").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        git(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+
+        let c = db::open(&ws).unwrap();
+        let g = db::add_goal(&c, Some("relie"), "Ship it", "", "", "2026-01-01T00:00:00Z").unwrap();
+        db::create_session(&c, "s", "t", "claude", Some("relie"), "now").unwrap();
+        db::set_lineage(&c, "s", Some(g), None, 0).unwrap();
+        let root = repo.display().to_string();
+        db::set_dirs(&c, "s", &[root.clone()]).unwrap();
+        let p = Path::new(&root);
+        let before: Heads = [(root.clone(), (gitstatus::head(p), gitstatus::upstream(p)))].into();
+
+        std::fs::write(repo.join("a.rs"), "y").unwrap();
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit"]);
+        let (goal, asks) = gather(&c, &ws, "s").unwrap();
+        let found: Vec<RepoNow> = asks.into_iter().map(look).collect();
+        record(&c, "s", goal, &before, &found, "2026-01-02T00:00:00Z").unwrap();
+
+        let kinds: Vec<String> = db::goal_events(&c, g, None, 10).unwrap().into_iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&"commit".to_string()), "{kinds:?}");
+        let gate: String = c.query_row("SELECT text FROM proposals WHERE goal_id = ?1 AND kind = 'gate'", [g], |r| r.get(0)).unwrap();
+        assert!(gate.starts_with("[Gate] Push") && gate.contains("1 commit"), "{gate}");
+        assert_eq!(db::get_goal(&c, g).unwrap().unwrap().status, "waiting");
+
+        // after the push: a push event, no gate, the goal settles back to open
+        let before: Heads = [(root.clone(), (gitstatus::head(p), gitstatus::upstream(p)))].into();
+        git(&repo, &["push", "-q"]);
+        let (goal, asks) = gather(&c, &ws, "s").unwrap();
+        let found: Vec<RepoNow> = asks.into_iter().map(look).collect();
+        record(&c, "s", goal, &before, &found, "2026-01-03T00:00:00Z").unwrap();
+        assert_eq!(db::goal_events(&c, g, None, 1).unwrap()[0].kind, "status");
+        assert!(db::goal_events(&c, g, None, 10).unwrap().iter().any(|e| e.kind == "push"));
+        let gates: i64 = c.query_row("SELECT COUNT(*) FROM proposals WHERE kind = 'gate'", [], |r| r.get(0)).unwrap();
+        assert_eq!(gates, 0);
+        assert_eq!(db::get_goal(&c, g).unwrap().unwrap().status, "open");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

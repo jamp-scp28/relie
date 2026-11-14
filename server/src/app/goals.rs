@@ -3,7 +3,7 @@
 //! goal, `[Done]` closes it once the user confirms, and off-goal ideas are parked instead of becoming Decisions.
 //! Also file claims: which uncommitted files each live session edited in a shared repo.
 use super::{e500, emit, AppState, Error, Result};
-use crate::domain::agents::{done_step, goal_rule, NEXT_STEPS_RULE};
+use crate::domain::agents::{done_step, goal_rule, GoalStatus, NEXT_STEPS_RULE};
 use crate::infra::{db, gitstatus};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -22,10 +22,17 @@ fn changed(s: &AppState) {
     emit(s, json!({ "type": "proposals" }));
 }
 
-/// GET /goals: goals with progress, and the parked ideas.
+/// GET /goals: goals and groups with progress, and the parked ideas.
 pub fn list(s: &AppState) -> Result<Value> {
     let c = s.db.lock().unwrap();
     Ok(json!({ "goals": db::list_goals(&c).map_err(e500)?, "parked": db::list_parked(&c).map_err(e500)? }))
+}
+
+/// GET /goals/{id}/events: the goal's log, oldest first.
+pub fn events(s: &AppState, id: i64) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+    Ok(json!({ "events": db::goal_events_json(&c, id).map_err(e500)? }))
 }
 
 /// POST /goals: a new goal; with `session`, that session works toward it: the steps it has open and the ones it
@@ -48,26 +55,71 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
     Ok(json!({ "id": id }))
 }
 
-/// PATCH /goals/{id}: edit the text or cap, or close it (status done | dropped), which clears its open proposals.
+/// POST /goals with kind "group": a bucket for loose things in a project (e.g. "UNAD deadlines").
+pub fn create_group(s: &AppState, project: Option<&str>, title: &str) -> Result<Value> {
+    if title.trim().is_empty() {
+        return Err(Error::Bad("A group needs a name".into()));
+    }
+    let project = project.map(str::trim).filter(|p| !p.is_empty());
+    let id = db::group(&s.db.lock().unwrap(), project, title, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+    changed(s);
+    Ok(json!({ "id": id }))
+}
+
+/// PATCH /goals/{id}: edit the text, cap or autopilot, or set a status the user may set: done | dropped (closes it and
+/// clears its open proposals), blocked, or open/reopened (brings a closed goal back, like POST /goals/{id}/reopen).
+/// working and waiting are Rust's to set.
 pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     let now = chrono::Utc::now().to_rfc3339();
     let c = s.db.lock().unwrap();
-    db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+    let g = db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
     let str_of = |k: &str| r[k].as_str();
-    db::update_goal(&c, id, str_of("title"), str_of("doneWhen"), str_of("nonGoals"), r["maxOpen"].as_i64().map(|n| n.clamp(1, 10)))
+    db::update_goal(&c, id, str_of("title"), str_of("doneWhen"), str_of("nonGoals"), r["maxOpen"].as_i64().map(|n| n.clamp(1, 10)), r["autopilot"].as_bool())
         .map_err(e500)?;
+    let reason = str_of("reason").unwrap_or("");
     match str_of("status") {
         Some(st @ ("done" | "dropped")) => {
             db::close_goal(&c, id, st, &now).map_err(e500)?;
         }
-        Some("open") => {
-            c.execute("UPDATE goals SET status = 'open', closed_at = NULL WHERE id = ?1", [id]).map_err(e500)?;
+        Some("open" | "reopened") if db::is_closed(&g.status) => {
+            db::reopen_goal(&c, id, reason, None, &now).map_err(e500)?;
         }
+        Some("open" | "reopened") => {}
+        Some("blocked") => {
+            db::set_goal_status(&c, id, "blocked", None, reason, &now).map_err(e500)?;
+        }
+        Some(st @ ("working" | "waiting")) => return Err(Error::Bad(format!("Relie sets \"{st}\" itself"))),
         Some(other) => return Err(Error::Bad(format!("Unknown goal status \"{other}\""))),
         None => {}
     }
     drop(c);
     changed(s);
+    Ok(json!({ "ok": true }))
+}
+
+/// POST /goals/{id}/reopen {reason}: a bug after done brings the same goal back (its history stays in one row).
+pub fn reopen(s: &AppState, id: i64, reason: &str) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    let g = db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+    if g.kind != "goal" {
+        return Err(Error::Bad("Groups don't close, so they can't be reopened".into()));
+    }
+    db::reopen_goal(&c, id, reason, None, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+    drop(c);
+    changed(s);
+    Ok(json!({ "ok": true }))
+}
+
+/// POST /goals/{id}/items {kind: task|proposal|parked, id}: moves an item into this goal or group.
+pub fn move_into(s: &AppState, goal: i64, kind: &str, item: i64) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    db::get_goal(&c, goal).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+    if !db::move_item(&c, kind, item, goal, &chrono::Utc::now().to_rfc3339()).map_err(e500)? {
+        return Err(Error::NotFound(format!("No such {kind}")));
+    }
+    drop(c);
+    changed(s);
+    emit(s, json!({ "type": "tasks" }));
     Ok(json!({ "ok": true }))
 }
 
@@ -85,9 +137,10 @@ pub fn promote_proposal(s: &AppState, pid: i64, done_when: &str, non_goals: &str
     // The session that proposed it works toward the goal from now on (unless it already serves another open one),
     // so its next steps land under the goal instead of asking to be made goals again.
     let current = db::session_lineage(&c, &session).ok().and_then(|l| l.0);
-    if current.and_then(|g| db::get_goal(&c, g).ok().flatten()).is_none_or(|g| g.status != "open") {
+    if current.and_then(|g| db::get_goal(&c, g).ok().flatten()).is_none_or(|g| !g.is_open()) {
         db::join_goal(&c, &session, id, false).map_err(e500)?;
     }
+    db::settle_status(&c, id, None, &now).map_err(e500)?;
     drop(c);
     changed(s);
     Ok(json!({ "id": id }))
@@ -103,9 +156,13 @@ pub fn dismiss_parked(s: &AppState, id: i64) -> Result<Value> {
 /// The end-of-turn rule for this session: its goal's block, or the generic next-steps rule (with the chain cap).
 pub fn turn_rule(c: &rusqlite::Connection, session: &str) -> String {
     let (goal, _, depth) = db::session_lineage(c, session).unwrap_or((None, None, 0));
-    if let Some(g) = goal.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.status == "open") {
+    if let Some(g) = goal.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.is_open()) {
         let room = g.max_open - db::open_proposals_for_goal(c, g.id, session).unwrap_or(0);
-        return goal_rule(&g.title, &g.done_when, &g.non_goals, depth, g.max_depth, room);
+        let mut rule = goal_rule(&g.title, &g.done_when, &g.non_goals, depth, g.max_depth, room);
+        if g.status == "reopened" {
+            rule += &postmortem_note(c, &g);
+        }
+        return rule;
     }
     let mut rule = NEXT_STEPS_RULE.to_string();
     if depth + 1 >= MAX_DEPTH_NO_GOAL {
@@ -115,39 +172,106 @@ pub fn turn_rule(c: &rusqlite::Connection, session: &str) -> String {
     rule
 }
 
-/// After a finished turn: the steps become Decisions within the session's caps. `[Done]` turns into a "goal met?"
-/// Decision, a chain at its depth limit into a "review the goal" one, and `parked` ideas go to the Ideas list.
-/// Returns how many steps were saved.
-pub fn save_steps(c: &rusqlite::Connection, session: &str, steps: &[String], parked: &[String], handoff: &[String], now: &str) -> rusqlite::Result<usize> {
+/// A reopened goal: why it came back, and the postmortem + lesson the agent owes.
+fn postmortem_note(c: &rusqlite::Connection, g: &db::Goal) -> String {
+    let reason = db::goal_events(c, g.id, None, 50)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| e.kind == "reopen")
+        .map(|e| e.data.trim_start_matches("reason:").trim().to_string())
+        .unwrap_or_default();
+    let project = g.project.as_deref().unwrap_or("Relie");
+    format!(
+        "\nThis goal was marked done and came back (reopened {} time(s)): {reason}. Fix it, then write \
+         library/{project}/wiki/postmortems/{}.md (at most 15 lines: what broke, why it got past done, what would have \
+         caught it) and end with one line <lesson>the takeaway for future work</lesson>.",
+        g.reopen_count, g.id
+    )
+}
+
+/// What a finished turn said: its `<next-steps>`, `<parked>` ideas, `<goal-status>` and `<lesson>`.
+#[derive(Default)]
+pub struct TurnEnd {
+    pub steps: Vec<String>,
+    pub parked: Vec<String>,
+    pub status: Option<GoalStatus>,
+    pub lesson: Option<String>,
+}
+
+/// After a finished turn: the steps become Decisions within the session's caps. A done status (or a `[Done]` step)
+/// turns into a "goal met?" Decision, a chain at its depth limit into a "review the goal" one, and `parked` ideas go
+/// to the Ideas list. `blocked` / `reopen` move the goal and a `<lesson>` is logged on it. Whatever has no goal lands
+/// in the project's Loose group. Returns how many steps were saved.
+pub fn save_steps(c: &rusqlite::Connection, session: &str, end: &TurnEnd, handoff: &[String], now: &str) -> rusqlite::Result<usize> {
     let (goal_id, _, depth) = db::session_lineage(c, session)?;
-    let goal = goal_id.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.status == "open");
-    let project = db::session_meta(c, session).ok().and_then(|m| m.project);
-    for idea in parked {
-        db::add_parked(c, project.as_deref(), goal.as_ref().map(|g| g.id), session, idea, now)?;
+    // A reopen works on the session's goal even when it's closed: that's the point of it.
+    if let (Some(GoalStatus::Reopen(why)), Some(g)) = (&end.status, goal_id) {
+        db::reopen_goal(c, g, why, Some(session), now)?;
     }
-    if let Some(g) = &goal {
-        if let Some(evidence) = done_step(steps) {
+    if let (Some(lesson), Some(g)) = (&end.lesson, goal_id) {
+        db::add_event(c, g, "lesson", Some(session), &format!("lesson: {lesson}"), now)?;
+    }
+    let goal = goal_id.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.is_open());
+    if let (Some(GoalStatus::Blocked(why)), Some(g)) = (&end.status, &goal) {
+        db::set_goal_status(c, g.id, "blocked", Some(session), why, now)?;
+    }
+    let project = db::session_meta(c, session).ok().and_then(|m| m.project);
+    let home = match &goal {
+        Some(g) => g.id,
+        None => db::loose_group(c, project.as_deref(), now)?,
+    };
+    for idea in &end.parked {
+        db::add_parked(c, project.as_deref(), Some(home), session, idea, now)?;
+    }
+    let saved = place_steps(c, session, goal.as_ref(), depth, end, handoff, now)?;
+    // Steps without a goal belong to the Loose group (nothing floats without a parent).
+    c.execute("UPDATE proposals SET goal_id = ?2 WHERE session_id = ?1 AND goal_id IS NULL", rusqlite::params![session, home])?;
+    Ok(saved)
+}
+
+fn place_steps(
+    c: &rusqlite::Connection,
+    session: &str,
+    goal: Option<&db::Goal>,
+    depth: i64,
+    end: &TurnEnd,
+    handoff: &[String],
+    now: &str,
+) -> rusqlite::Result<usize> {
+    if let Some(g) = goal {
+        let declared = match &end.status {
+            Some(GoalStatus::Done(ev)) => Some(ev.clone()),
+            _ => done_step(&end.steps),
+        };
+        if let Some(evidence) = declared {
             let ev = if evidence.is_empty() { "the agent says it's met".to_string() } else { evidence };
             db::put_special_proposal(c, session, Some(g.id), "done", &format!("[Done] Goal \"{}\": {ev}", g.title), now)?;
+            db::add_event(c, g.id, "decision", Some(session), &format!("done proposed: {ev}"), now)?;
             return Ok(1);
         }
     }
-    let steps: Vec<String> = steps.iter().filter(|s| !s.trim_start().to_lowercase().starts_with("[done]")).cloned().collect();
-    let max_depth = goal.as_ref().map_or(MAX_DEPTH_NO_GOAL, |g| g.max_depth);
+    let steps: Vec<String> = end.steps.iter().filter(|s| !s.trim_start().to_lowercase().starts_with("[done]")).cloned().collect();
+    let max_depth = goal.map_or(MAX_DEPTH_NO_GOAL, |g| g.max_depth);
     if depth + 1 >= max_depth && (goal.is_some() || !steps.is_empty()) {
-        let what = match &goal {
+        let what = match goal {
             Some(g) => format!("Goal \"{}\"", g.title),
             None => "This chain of approved steps".to_string(),
         };
         let first = steps.first().map(|s| format!(" The agent would go on with: {s}")).unwrap_or_default();
         let text = format!("[Review] {what} ran {} steps. Approve to continue it, dismiss to stop here, or close the goal.{first}", depth + 1);
-        db::put_special_proposal(c, session, goal.as_ref().map(|g| g.id), "review", &text, now)?;
+        db::put_special_proposal(c, session, goal.map(|g| g.id), "review", &text, now)?;
+        if let Some(g) = goal {
+            db::add_event(c, g.id, "decision", Some(session), &format!("review: chain ran {} steps", depth + 1), now)?;
+        }
         return Ok(1);
     }
-    let cap = goal.as_ref().map_or(MAX_OPEN_NO_GOAL, |g| g.max_open);
-    Ok(db::replace_proposals_in_goal(c, session, &steps, handoff, goal.as_ref().map(|g| g.id), cap, now)?.len())
+    let cap = goal.map_or(MAX_OPEN_NO_GOAL, |g| g.max_open);
+    let saved = db::replace_proposals_in_goal(c, session, &steps, handoff, goal.map(|g| g.id), cap, now)?;
+    if let (Some(g), false) = (goal, saved.is_empty()) {
+        db::add_event(c, g.id, "decision", Some(session), &format!("steps: {}", saved.len()), now)?;
+    }
+    Ok(saved.len())
 }
-
 /// "[Next] Do x" → "Do x".
 fn strip_category(step: &str) -> String {
     let t = step.trim();
@@ -237,6 +361,66 @@ mod claim_tests {
     fn git(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// The status rules: Rust sets working/waiting, the agent declares blocked/reopen/done, every change is an event,
+    /// and steps without a goal land in the Loose group.
+    #[test]
+    fn turn_ends_move_the_goal_and_log_events() {
+        let ws = std::env::temp_dir().join(format!("relie-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let c = db::open(&ws).unwrap();
+        let g = db::add_goal(&c, Some("relie"), "Login", "refresh keeps you in", "", "t0").unwrap();
+        db::create_session(&c, "s", "t", "claude", Some("relie"), "t0").unwrap();
+        db::set_lineage(&c, "s", Some(g), None, 0).unwrap();
+        let status = |c: &rusqlite::Connection| db::get_goal(c, g).unwrap().unwrap().status;
+
+        assert!(db::auto_status(&c, g, "working", Some("s"), "t1").unwrap());
+        let end = TurnEnd { steps: vec!["[Next] Add the refresh test".into()], ..Default::default() };
+        assert_eq!(save_steps(&c, "s", &end, &[], "t2").unwrap(), 1);
+        db::settle_status(&c, g, Some("s"), "t2").unwrap();
+        assert_eq!(status(&c), "waiting", "an open Decision");
+
+        let end = TurnEnd { status: Some(GoalStatus::Blocked("needs the staging password".into())), ..Default::default() };
+        save_steps(&c, "s", &end, &[], "t3").unwrap();
+        assert_eq!(status(&c), "blocked");
+        db::settle_status(&c, g, Some("s"), "t3").unwrap();
+        assert_eq!(status(&c), "blocked", "only a session picking it up moves a blocked goal");
+
+        let end = TurnEnd { status: Some(GoalStatus::Done("tests pass".into())), ..Default::default() };
+        save_steps(&c, "s", &end, &[], "t4").unwrap();
+        let kind: String = c.query_row("SELECT kind FROM proposals WHERE session_id = 's'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "done", "done is only proposed");
+        db::close_goal(&c, g, "done", "t5").unwrap();
+
+        // a bug after done reopens the same goal, with its lesson
+        let end = TurnEnd {
+            status: Some(GoalStatus::Reopen("refresh logs you out".into())),
+            lesson: Some("test refresh, not just login".into()),
+            ..Default::default()
+        };
+        save_steps(&c, "s", &end, &[], "t6").unwrap();
+        let goal = db::get_goal(&c, g).unwrap().unwrap();
+        assert_eq!((goal.status.as_str(), goal.reopen_count), ("reopened", 1));
+        let rule = turn_rule(&c, "s");
+        assert!(rule.contains("postmortems/") && rule.contains("refresh logs you out"), "{rule}");
+        assert_eq!(db::lessons(&c, Some("relie"), 5).unwrap(), vec!["lesson: test refresh, not just login".to_string()]);
+        let kinds: Vec<String> = db::goal_events(&c, g, None, 50).unwrap().into_iter().rev().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["created", "status", "decision", "status", "status", "decision", "status", "reopen", "status", "lesson"]);
+
+        // no goal: steps and parked ideas go to the project's Loose group, and approving one doesn't adopt the group
+        db::create_session(&c, "free", "t", "claude", Some("relie"), "t7").unwrap();
+        let end = TurnEnd { steps: vec!["[Next] Do x".into()], parked: vec!["Idea".into()], ..Default::default() };
+        save_steps(&c, "free", &end, &[], "t7").unwrap();
+        let loose = db::loose_group(&c, Some("relie"), "t7").unwrap();
+        let (pid, pg): (i64, i64) = c.query_row("SELECT id, goal_id FROM proposals WHERE session_id = 'free'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(pg, loose);
+        assert_eq!(db::list_parked(&c).unwrap()[0]["goal"], loose);
+        assert_eq!(db::take_proposal(&c, pid).unwrap().unwrap().goal, None);
+        assert!(!turn_rule(&c, "free").contains("GOAL"));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// One turn editing a file in a repo leaves a claims row, also when the session was opened on a subfolder

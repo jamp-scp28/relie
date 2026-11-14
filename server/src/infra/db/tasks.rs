@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 pub fn list_tasks(c: &Connection, include_archived: bool) -> rusqlite::Result<Vec<Value>> {
     let where_clause = if include_archived { "" } else { "WHERE archived = 0" };
     let sql = format!(
-        "SELECT id, title, due, priority, done_at, session_id, created_at, due_time, project, archived
+        "SELECT id, title, due, priority, done_at, session_id, created_at, due_time, project, archived, goal_id
          FROM tasks {where_clause} ORDER BY id"
     );
     let mut st = c.prepare(&sql)?;
@@ -24,6 +24,7 @@ pub fn task_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "dueTime": r.get::<_, Option<String>>(7)?,
         "project": r.get::<_, Option<String>>(8)?,
         "archived": r.get::<_, i64>(9)? != 0,
+        "goal": r.get::<_, Option<i64>>(10)?,
     }))
 }
 
@@ -40,9 +41,9 @@ pub fn add_task(
         .and_then(|p| c.query_row("SELECT archived != 0 FROM projects WHERE name = ?1 COLLATE NOCASE", [p], |r| r.get(0)).ok())
         .unwrap_or(false);
     c.execute(
-        "INSERT INTO tasks (title, due, due_time, priority, project, archived, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![title, due, due_time, priority, project, if is_arch { 1 } else { 0 }, now],
+        "INSERT INTO tasks (title, due, due_time, priority, project, archived, created_at, goal_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![title, due, due_time, priority, project, if is_arch { 1 } else { 0 }, now, super::loose_group(c, project, now)?],
     )?;
     Ok(c.last_insert_rowid())
 }
@@ -67,9 +68,9 @@ pub fn upsert_source_task(
                 .and_then(|p| c.query_row("SELECT archived != 0 FROM projects WHERE name = ?1 COLLATE NOCASE", [p], |r| r.get(0)).ok())
                 .unwrap_or(false);
             c.execute(
-                "INSERT INTO tasks (title, due, due_time, priority, project, archived, created_at, source)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)",
-                params![title, due, due_time, project, if is_arch { 1 } else { 0 }, now, source],
+                "INSERT INTO tasks (title, due, due_time, priority, project, archived, created_at, source, goal_id)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8)",
+                params![title, due, due_time, project, if is_arch { 1 } else { 0 }, now, source, super::loose_group(c, project, now)?],
             )?;
             "added"
         }
@@ -89,7 +90,7 @@ pub fn upsert_source_task(
 pub fn take_due_reminders(c: &Connection, now_local: &str) -> rusqlite::Result<Vec<Value>> {
     let due: Vec<Value> = {
         let mut st = c.prepare(
-            "SELECT id, title, due, priority, done_at, session_id, created_at, due_time, project, archived FROM tasks
+            "SELECT id, title, due, priority, done_at, session_id, created_at, due_time, project, archived, goal_id FROM tasks
              WHERE done_at IS NULL AND reminded_at IS NULL AND archived = 0 AND due IS NOT NULL AND due_time IS NOT NULL
                AND due || ' ' || due_time <= ?1",
         )?;

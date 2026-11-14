@@ -1,5 +1,5 @@
 //! Agent sessions: many can run at once, each starts a fresh ACP session per turn with compact local context
-//! (`next/<Project>.md` + recent chat turns), and every status change / progress line is broadcast for the Office view.
+//! (the brief built from the database + recent chat turns), and every status change / progress line is broadcast for the Office view.
 use super::{e500, emit, plugins, AppState, Error, Result};
 use crate::domain::agents::{browser_intent, mentions, prompt_for, service_alias, services_mentioned};
 use crate::infra::{
@@ -311,6 +311,26 @@ async fn create_with(
     let project = explicit_proj.filter(|p| !p.trim().is_empty()).or(parsed_proj);
     let run_prompt = if !clean_prompt.trim().is_empty() { clean_prompt } else { prompt.clone() };
 
+    // A fresh prompt (not an approved step, not a `goal:` line) may be work we already have a goal for.
+    let mut lineage = lineage;
+    let mut linked_note = None;
+    if lineage.goal.is_none() && lineage.new_goal.is_none() && lineage.parent.is_none() {
+        let (pick, _) = super::dedup::pick(&s.db, project.as_deref(), &run_prompt).await;
+        let when = chrono::Utc::now().to_rfc3339();
+        match pick {
+            super::dedup::Pick::Continue(g) => {
+                lineage.goal = Some(g);
+                linked_note = Some(format!("🔗 Continues goal #{g} (the prompt matches it)"));
+            }
+            super::dedup::Pick::Reopen(g) => {
+                let why = format!("a new prompt brought it back: {}", run_prompt.chars().take(120).collect::<String>());
+                db::reopen_goal(&s.db.lock().unwrap(), g, &why, None, &when).map_err(e500)?;
+                lineage.goal = Some(g);
+                linked_note = Some(format!("🔁 Reopened goal #{g} (the prompt reports a problem in it)"));
+            }
+            super::dedup::Pick::New => {}
+        }
+    }
     let now = chrono::Utc::now();
     let id = format!("sess-{}-{}", now.timestamp_millis(), SEQ.fetch_add(1, Ordering::Relaxed) % 1000);
     let title: String = run_prompt.trim().chars().take(120).collect();
@@ -324,7 +344,7 @@ async fn create_with(
             None => lineage.goal,
         };
         db::set_lineage(&c, &id, goal, lineage.parent.as_deref(), lineage.depth).map_err(e500)?;
-        if lineage.new_goal.is_some() {
+        if lineage.new_goal.is_some() || linked_note.is_some() {
             emit(s, json!({ "type": "goals" }));
         }
         if let Some(ref p) = project {
@@ -338,6 +358,9 @@ async fn create_with(
     }
     if project.is_some() {
         emit(s, json!({ "type": "projects" }));
+    }
+    if let Some(text) = linked_note {
+        emit(s, json!({ "type": "log", "session": id, "text": text }));
     }
     start_turn(s.clone(), id.clone(), run_prompt).await?;
     get(s, &id)
@@ -354,11 +377,17 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
     {
         let c = s.db.lock().unwrap();
         if let Some(t) = db::take_proposal(&c, pid).map_err(e500)? {
-            // A dismissed review / "goal met?" isn't an idea to remember as declined.
+            let now = chrono::Utc::now().to_rfc3339();
+            // A dismissed review / "goal met?" / gate isn't an idea to remember as declined.
             if t.kind == "step" {
                 if let Some(project) = db::session_meta(&c, &t.session).ok().and_then(|m| m.project) {
-                    db::add_declined(&c, &project, &t.text, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+                    db::add_declined(&c, &project, &t.text, &now).map_err(e500)?;
                 }
+            }
+            if let Some(g) = t.goal {
+                db::add_event(&c, g, "decision", None, &format!("dismissed {}: {}", t.kind, t.text), &now).map_err(e500)?;
+                db::settle_status(&c, g, None, &now).map_err(e500)?;
+                emit(s, json!({ "type": "goals" }));
             }
         }
     }
@@ -371,13 +400,23 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
 /// - In a goal, the step continues in the goal's live session on the same repo (queued if it's busy) instead of
 ///   spawning a parallel one, unless `fresh` or another engine is asked for.
 /// - Otherwise a new session on the same project takes it over with what it needs: the step, the user's optional
-///   instructions, the previous agent's last reply, its folders and services (the handoff comes with the project).
+///   instructions, the previous agent's last reply, its folders and services (the brief comes with the project).
 ///   `[Review]` (kind review) continues the goal with a fresh chain budget.
 pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>, fresh: bool) -> Result<Value> {
     let taken =
         db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
     emit(s, json!({ "type": "proposals" }));
     let from = taken.session.clone();
+    if let Some(g) = taken.goal {
+        let now = chrono::Utc::now().to_rfc3339();
+        let c = s.db.lock().unwrap();
+        db::add_event(&c, g, "decision", None, &format!("approved {}: {}", taken.kind, taken.text), &now).map_err(e500)?;
+        // Approving the promote gate is the release: later promote gates count from here.
+        if let Some(rest) = taken.text.strip_prefix("[Gate] Promote ") {
+            let repo = rest.split(" (").next().unwrap_or(rest);
+            db::add_event(&c, g, "promote", None, &format!("repo: {repo}"), &now).map_err(e500)?;
+        }
+    }
     if taken.kind == "done" {
         if let Some(g) = taken.goal {
             db::close_goal(&s.db.lock().unwrap(), g, "done", &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
@@ -396,9 +435,11 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
         (meta, title, last, db::session_lineage(&c, &from).unwrap_or((None, None, 0)))
     };
     let review = taken.kind == "review";
+    // A gate (commit/push/promote) isn't another step of the chain.
+    let gate = taken.kind == "gate";
     let goal = taken.goal.or(from_goal);
     let step = if review {
-        "The user reviewed this chain of work and chose to continue it. Check where it stands (handoff, last reply, git \
+        "The user reviewed this chain of work and chose to continue it. Check where it stands (the brief, last reply, git \
          status) and do the next most important thing toward the goal's DONE WHEN."
             .to_string()
     } else {
@@ -416,7 +457,11 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
             let prompt = format!("{step}{extra}\n\n[An approved next step for this goal, continued in this session.]");
             {
                 let c = s.db.lock().unwrap();
-                if review { db::reset_depth(&c, &target) } else { db::bump_depth(&c, &target) }.map_err(e500)?;
+                if review {
+                    db::reset_depth(&c, &target).map_err(e500)?;
+                } else if !gate {
+                    db::bump_depth(&c, &target).map_err(e500)?;
+                }
             }
             let busy = s.procs.lock().unwrap().contains_key(&target);
             let mut out = send(s, &target, prompt, None, Some(busy)).await?;
@@ -436,7 +481,8 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
              finished; its last reply, for context:]\n{last}"
         )
     };
-    let lineage = Lineage { goal, new_goal: None, parent: Some(from), depth: if review { 0 } else { from_depth + 1 } };
+    let depth = if review { 0 } else if gate { from_depth } else { from_depth + 1 };
+    let lineage = Lineage { goal, new_goal: None, parent: Some(from), depth };
     create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp, lineage).await
 }
 
@@ -461,12 +507,12 @@ pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engi
         });
         (g, project, prev)
     };
-    if goal.status != "open" {
-        return Err(Error::Bad("That goal is closed; reopen it first".into()));
+    if !goal.is_open() {
+        return Err(Error::Bad("That goal is closed (or is a group); reopen it first".into()));
     }
     let ask = instructions.trim();
     let mut prompt = if ask.is_empty() {
-        "Check where this goal stands (handoff, git status, what earlier chats left) and do the next most important thing \
+        "Check where this goal stands (the brief, git status, what earlier chats left) and do the next most important thing \
          toward its DONE WHEN."
             .to_string()
     } else {
@@ -509,7 +555,7 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
         let current = {
             let c = s.db.lock().unwrap();
             let g = db::session_lineage(&c, id).ok().and_then(|l| l.0);
-            g.and_then(|g| db::get_goal(&c, g).ok().flatten()).filter(|g| g.status == "open")
+            g.and_then(|g| db::get_goal(&c, g).ok().flatten()).filter(|g| g.is_open())
         };
         match current {
             Some(g) if g.title.eq_ignore_ascii_case(title.trim()) => {
@@ -705,9 +751,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 }
             }
 
-            let handoff_text = handoff_path(&s.ws, &ref_p)
-                .and_then(|hp| std::fs::read_to_string(hp).ok())
-                .map(|t| t.chars().take(2000).collect::<String>());
+            let handoff_text = Some(super::brief::build(&c, &super::brief::Opts { tldr: true, ..super::brief::Opts::for_project(Some(&ref_p)) }).unwrap_or_default())
+                .filter(|t| !t.is_empty());
 
             ref_projects.push((ref_p, is_arch, handoff_text));
         }
@@ -734,9 +779,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                     }
                 }
 
-                let handoff_text = handoff_path(&s.ws, ref_clean)
-                    .and_then(|hp| std::fs::read_to_string(hp).ok())
-                    .map(|t| t.chars().take(2000).collect::<String>());
+                let handoff_text = Some(super::brief::build(&c, &super::brief::Opts { tldr: true, ..super::brief::Opts::for_project(Some(ref_clean)) }).unwrap_or_default())
+                    .filter(|t| !t.is_empty());
 
                 ref_projects.push((ref_clean.to_string(), is_arch, handoff_text));
             }
@@ -814,27 +858,27 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 note += &format!(" documentation at library/{ref_name}/;");
             }
             if let Some(handoff) = handoff_text {
-                note += &format!("\n  Snapshot from next/{ref_name}.md:\n```markdown\n{handoff}\n```");
+                note += &format!("\n  Its goals (brief.ps1 -Project \"{ref_name}\" for more):\n{handoff}");
             }
         }
     }
 
-    // Handoff file: where the work on this project (or the first linked folder) left off.
-    // Every ACP turn starts a fresh session (`session/new`) to avoid multi-hundred-thousand-token history bloat,
-    // so we always attach the current project handoff (`next/<key>.md`) and compact recent chat turns.
-    let handoff_key = project.clone().or_else(|| linked.first().map(|(n, _)| n.clone()));
-    if let Some(key) = &handoff_key {
-        let rel = format!("next/{key}.md");
+    // The brief: where the work on this project stands, built from the database (goals, their last events, gates,
+    // claims, the Loose group, recent chats, lessons). It replaces the old next/<Project>.md handoff: Rust keeps the
+    // state, so there's no file for the agent to rewrite.
+    let brief_project = project.clone().or_else(|| linked.first().map(|(n, _)| n.clone()));
+    {
+        let c = s.db.lock().unwrap();
+        let brief = super::brief::build(&c, &super::brief::Opts::for_project(brief_project.as_deref())).unwrap_or_default();
+        let key = brief_project.as_deref().unwrap_or("(no project)");
         note += &format!(
-            "\n\nHandoff: {rel} in the workspace says where the work on \"{key}\" left off. After each turn that does work on \
-             it (skip pure questions or chat that changed nothing), rewrite it in under 20 lines: \"## Last done (YYYY-MM-DD)\" with 1-3 lines of \
-             what you did, \"## Next\" as a short checklist of 1-3 next concrete steps (keep them strictly relevant to \
-             what you worked on, plus any critical/high/medium findings or exceptions discovered), optionally \"## Notes\" for \
-             decisions, exceptions, or blockers worth remembering. Replace, don't append: it's a snapshot, not a log."
+            "\n\nState of \"{key}\" (Relie's brief, from its database; there is no handoff file to write, Relie records what \
+             happens). For more mid-turn, run the brief tool: brief.ps1 [-Goal N] [-Only goals,gates,events,claims,lessons,declined,recent,loose] [-Since 30d] [-All] [-Tldr]."
         );
-        if let Ok(text) = std::fs::read_to_string(s.ws.join(&rel)) {
-            let text: String = text.chars().take(4000).collect();
-            note += &format!("\nCurrent {rel}:\n{text}");
+        if brief.is_empty() {
+            note += "\n(no goals, open steps or recent chats yet)";
+        } else {
+            note += &format!("\n{brief}");
         }
     }
     // Skills this message asks for with /name (this message only; checked in create/send already).
@@ -844,26 +888,12 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     note += &super::goals::turn_rule(&s.db.lock().unwrap(), id);
     // Parallel sessions on the same repo: what the others have uncommitted edits in.
     note += &super::goals::claims_note(&s.db.lock().unwrap(), id, &dirs);
-    if let Some(proj) = &project {
-        // ponytail: declines expire after 30 days so an idea can come back; exact text only, the agent judges rewordings
-        let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
-        let declined = db::declined_since(&s.db.lock().unwrap(), proj, &since).unwrap_or_default();
-        if !declined.is_empty() {
-            let list: Vec<String> = declined.iter().map(|d| format!("- {d}")).collect();
-            note += &format!(
-                "\nThe user declined these next steps for \"{proj}\"; don't propose them (or rewordings of them) again unless \
-                 they ask, and drop them from the handoff's ## Next when you rewrite it:\n{}",
-                list.join("\n")
-            );
-        }
-    }
-
     // Pending priorities and open decisions so the agent avoids proposing duplicates
     let pending_items = db::list_pending_items(&s.db.lock().unwrap(), project.as_deref()).unwrap_or_default();
     if !pending_items.is_empty() {
         let list: Vec<String> = pending_items.iter().take(15).map(|item| format!("- {item}")).collect();
         note += &format!(
-            "\n\nAlready pending in the user's Priorities / Decisions board (do NOT duplicate or re-propose these in <next-steps> or in the handoff's ## Next):\n{}",
+            "\n\nAlready pending in the user's Priorities / Decisions board (do NOT duplicate or re-propose these in <next-steps>):\n{}",
             list.join("\n")
         );
     }
@@ -935,6 +965,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
 
     // What's already uncommitted in the repos, so the files this turn touches can be told apart afterwards.
     let git_before = super::goals::snapshot(&dirs).await;
+    let heads_before = super::gates::heads(&dirs).await;
     let _ = std::fs::create_dir_all(s.ws.join("scratch").join(id)); // the agent's throwaway space (prompt_for)
     let started = std::time::SystemTime::now();
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -952,6 +983,11 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         db::set_dirs(&c, id, &dirs).map_err(e500)?;
         db::set_mcp(&c, id, &services).map_err(e500)?;
         db::set_status(&c, id, "running", &now).map_err(e500)?;
+        if let Ok((Some(g), _, _)) = db::session_lineage(&c, id) {
+            if db::auto_status(&c, g, "working", Some(id), &now).unwrap_or(false) {
+                emit(s, json!({ "type": "goals" }));
+            }
+        }
     }
     emit_session(s, id);
     if let Some(ref rel_file) = saved_context_path {
@@ -1023,6 +1059,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 Err(_) => (String::new(), Vec::new()),
             };
             let (reply, parked) = crate::domain::agents::split_parked(&reply);
+            let (reply, goal_status) = crate::domain::agents::split_goal_status(&reply);
+            let (reply, lesson) = crate::domain::agents::split_lesson(&reply);
             let (role, text, status) = match &outcome {
                 Ok(_) => ("agent", reply.as_str(), "idle"),
                 Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),
@@ -1047,7 +1085,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                     })
                     .unwrap_or_default();
 
-                match super::goals::save_steps(&c, &id, &steps, &parked, &handoff_steps, &now) {
+                let end = super::goals::TurnEnd { steps: steps.clone(), parked: parked.clone(), status: goal_status, lesson };
+                match super::goals::save_steps(&c, &id, &end, &handoff_steps, &now) {
                     Ok(saved) => {
                         if steps.len() > saved {
                             println!("[relie] {id}: saved {saved} of {} next steps (duplicates, goal cap or chain limit)", steps.len());
@@ -1072,6 +1111,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             }
         }
         super::goals::record_claims(&s, &id, git_before, started).await;
+        // Commits/pushes become events, gates become Decisions, and the goal settles (waiting / open).
+        super::gates::after_turn(&s, &id, heads_before).await;
         s.procs.lock().unwrap().remove(&id);
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);

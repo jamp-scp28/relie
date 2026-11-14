@@ -129,7 +129,7 @@ When you end this turn (a project is never finished), close your reply with a <n
 - [Next] Implement session restore handler in engine
 - [Optional] Add log telemetry for failed restores
 </next-steps>
-Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the handoff. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
+Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
 /// (reply without the block, the steps). The last block counts; at most 5 steps of 300 chars.
@@ -177,6 +177,53 @@ pub fn split_parked(reply: &str) -> (String, Vec<String>) {
         .collect();
     let clean = format!("{}{}", &reply[..start], &reply[end + "</parked>".len()..]);
     (clean.trim().to_string(), ideas)
+}
+
+/// The agent's word on its goal, from `<goal-status>`: the only statuses it may declare (Rust sets the rest).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GoalStatus {
+    /// DONE WHEN is met (still only a proposal: the user taps [Done]).
+    Done(String),
+    Blocked(String),
+    /// A bug after done: the same goal comes back.
+    Reopen(String),
+}
+
+/// The inside of a reply's last `<tag>...</tag>` block, and the reply without it.
+fn split_tag(reply: &str, tag: &str) -> (String, Option<String>) {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let (Some(start), Some(end)) = (reply.rfind(&open), reply.rfind(&close)) else {
+        return (reply.to_string(), None);
+    };
+    if end < start {
+        return (reply.to_string(), None);
+    }
+    let inner = reply[start + open.len()..end].trim().to_string();
+    let clean = format!("{}{}", &reply[..start], &reply[end + close.len()..]);
+    (clean.trim().to_string(), Some(inner))
+}
+
+/// `<goal-status>done: evidence</goal-status>`, `blocked: reason` or `reopen: reason` (reply without it, the status).
+pub fn split_goal_status(reply: &str) -> (String, Option<GoalStatus>) {
+    let (clean, inner) = split_tag(reply, "goal-status");
+    let Some(inner) = inner else { return (clean, None) };
+    let (word, rest) = match inner.split_once(':') {
+        Some((w, r)) => (w.trim().to_ascii_lowercase(), r.trim().chars().take(300).collect::<String>()),
+        None => (inner.trim().to_ascii_lowercase(), String::new()),
+    };
+    let status = match word.as_str() {
+        "done" => Some(GoalStatus::Done(rest)),
+        "blocked" => Some(GoalStatus::Blocked(rest)),
+        "reopen" | "reopened" => Some(GoalStatus::Reopen(rest)),
+        _ => None,
+    };
+    (clean, status)
+}
+
+/// `<lesson>...</lesson>`: what a reopened goal taught (one line, saved as a `lesson` event later briefs show).
+pub fn split_lesson(reply: &str) -> (String, Option<String>) {
+    let (clean, inner) = split_tag(reply, "lesson");
+    (clean, inner.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()).filter(|l: &String| !l.is_empty()))
 }
 
 /// `[Done] <evidence>` among the steps: the agent says the goal's done-when is met.
@@ -262,6 +309,9 @@ pub fn goal_rule(title: &str, done_when: &str, non_goals: &str, depth: i64, max_
     }
     out += "\nIdeas outside this goal (nice-to-haves, other features, cleanups) go in a <parked> block, one per line; the user \
             reviews them later and they never become steps:\n<parked>\n- Add telemetry for failed restores\n</parked>\n\
+            Status: only if it applies, add one line `<goal-status>blocked: <reason></goal-status>` (you can't go on without \
+            the user or something outside your reach) or `<goal-status>reopen: <reason></goal-status>` (a bug in work this goal \
+            already finished). Relie sets every other status itself.\n\
             Questions you need answered to finish go to AskUserQuestion while working, not here.";
     out
 }
@@ -843,6 +893,19 @@ pub fn skill_body(md: &str) -> &str {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn goal_status_tag_declares_done_blocked_or_reopen() {
+        let (clean, st) = split_goal_status("Fixed it.\n<goal-status>reopen: login breaks on refresh</goal-status>\nBye");
+        assert_eq!(clean, "Fixed it.\n\nBye");
+        assert_eq!(st, Some(GoalStatus::Reopen("login breaks on refresh".into())));
+        assert_eq!(split_goal_status("<goal-status>Blocked: needs the VPN</goal-status>").1, Some(GoalStatus::Blocked("needs the VPN".into())));
+        assert_eq!(split_goal_status("<goal-status>done: 92 tests pass</goal-status>").1, Some(GoalStatus::Done("92 tests pass".into())));
+        assert_eq!(split_goal_status("<goal-status>working</goal-status>").1, None, "Rust's states can't be declared");
+        assert_eq!(split_goal_status("no tag").1, None);
+        let (clean, l) = split_lesson("x <lesson> zd tickets need\n the customer </lesson>");
+        assert_eq!((clean.as_str(), l.as_deref()), ("x", Some("zd tickets need the customer")));
+    }
 
     #[test]
     fn finds_slash_words_not_paths() {

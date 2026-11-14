@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus, Target, Lightbulb, ChevronLeft, ChevronRight, Pencil, CheckCircle2, Layers } from 'lucide-react';
+import { Flag, Plus, Bot, Check, X, CalendarDays, Clock, HelpCircle, PanelRightClose, Play, MessageSquarePlus, Target, Lightbulb, ChevronLeft, ChevronRight, Pencil, CheckCircle2, Layers, RotateCcw, History } from 'lucide-react';
+import GoalRadar from '../GoalRadar';
 import GoalDialog, { type GoalDialogState, type GoalDialogResult } from '../GoalDialog';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
@@ -10,21 +11,39 @@ import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
 // A next step an agent proposed when it finished (its reply's <next-steps>), waiting for a go.
-// kind: 'step' | 'done' (the agent says the goal is met) | 'review' (the chain hit its depth cap).
+// kind: 'step' | 'done' (the agent says the goal is met) | 'review' (the chain hit its depth cap)
+// | 'gate' (commit / push / promote, detected by Relie; always needs your tap).
+// goal = a real goal; group = the bucket (e.g. Loose) a step without a goal lands in.
 type Proposal = {
   id: number; session: string; text: string; title: string; project: string | null; engine?: string;
-  goal?: number | null; goalTitle?: string | null; kind?: 'step' | 'done' | 'review'; depth?: number;
+  goal?: number | null; goalTitle?: string | null; kind?: 'step' | 'done' | 'review' | 'gate'; depth?: number;
+  group?: number | null; groupTitle?: string | null;
 };
 // An off-goal idea an agent parked (<parked>): never a Decision, just kept for the user to look at.
 type Parked = { id: number; project: string | null; goal: number | null; session: string; text: string };
-type Goal = {
+// status: open | working | waiting | blocked | done | reopened | dropped (Rust sets most; see goal-lifecycle.md).
+export type Goal = {
   id: number; project: string | null; title: string; status: string; doneWhen: string; nonGoals: string;
   sessions: number; liveSessions: number; depth: number; maxDepth: number; maxOpen: number; openProposals: number;
+  kind?: 'goal' | 'group'; reopenCount?: number; tasks?: number; parked?: number; gates?: number;
+  closedAt?: string | null; lastEventAt?: string | null;
 };
-// What the Next up list shows: one bucket per open goal, plus the steps no goal claims.
+type GoalEvent = { id: number; at: string; kind: string; session: string | null; data: string };
+const isClosed = (status: string) => status === 'done' || status === 'dropped';
+// A goal's state as a small chip: what it's doing, or that it waits on you.
+export const STATUS_STYLE: Record<string, string> = {
+  open: 'bg-paper text-muted border-line',
+  working: 'bg-azure-soft text-azure border-azure-line',
+  waiting: 'bg-sun/25 text-ink border-sun',
+  blocked: 'bg-red-100 text-red-700 border-red-200',
+  reopened: 'bg-apricot-soft text-apricot border-apricot-line',
+  done: 'bg-ok-soft text-emerald-700 border-ok-line',
+  dropped: 'bg-paper text-faint border-line',
+};
+// What the Next up list shows: one bucket per open goal, one per group with steps (Loose...), plus stray steps.
 type Bucket = {
   key: number | 'loose'; goal?: Goal; title: string; project: string | null; steps: Proposal[];
-  needsDone: boolean; needsReview: boolean; live: number; sessions: number;
+  needsDone: boolean; needsReview: boolean; needsGate: boolean; live: number; sessions: number; isGroup: boolean;
 };
 
 type Data = {
@@ -128,15 +147,16 @@ export default function PriorityNode({ data }: { data: Data }) {
     const isArch = (proj: string | null | undefined) => !!proj && archivedSet.has(proj.toLowerCase());
     const out: Bucket[] = [];
     const seen = new Set<number>();
-    const mk = (key: number | 'loose', title: string, project: string | null, steps: Proposal[], goal?: Goal): Bucket => ({
-      key, goal, title, project, steps,
+    const mk = (key: number | 'loose', title: string, project: string | null, steps: Proposal[], goal?: Goal, isGroup = false): Bucket => ({
+      key, goal, title, project, steps, isGroup,
       needsDone: steps.some((p) => p.kind === 'done'),
       needsReview: steps.some((p) => p.kind === 'review'),
+      needsGate: steps.some((p) => p.kind === 'gate'),
       live: goal?.liveSessions ?? 0,
       sessions: new Set(steps.map((p) => p.session)).size,
     });
     for (const g of goals) {
-      if (g.status !== 'open' || (isArch(g.project) && !showArchived)) continue;
+      if (g.kind === 'group' || isClosed(g.status) || (isArch(g.project) && !showArchived)) continue;
       seen.add(g.id);
       out.push(mk(g.id, g.title, g.project, visibleProposals.filter((p) => p.goal === g.id), g));
     }
@@ -146,12 +166,43 @@ export default function PriorityNode({ data }: { data: Data }) {
       seen.add(p.goal);
       out.push(mk(p.goal, p.goalTitle || `Goal #${p.goal}`, p.project, visibleProposals.filter((q) => q.goal === p.goal)));
     }
-    const rank = (b: Bucket) => (b.needsDone || b.needsReview ? 0 : b.steps.length > 0 ? 1 : 2);
+    const rank = (b: Bucket) =>
+      b.needsDone || b.needsReview || b.needsGate || b.goal?.status === 'blocked' || b.goal?.status === 'reopened' ? 0 : b.steps.length > 0 ? 1 : 2;
     out.sort((a, b) => rank(a) - rank(b) || b.steps.length - a.steps.length);
-    const loose = visibleProposals.filter((p) => !p.goal);
-    if (loose.length > 0) out.push(mk('loose', 'Without a goal', null, loose));
+    // Groups (Loose, or ones the user made) only show while they hold steps; their deadlines live in Priorities.
+    const groupIds = new Set<number>();
+    for (const p of visibleProposals) {
+      if (p.goal || !p.group || groupIds.has(p.group)) continue;
+      groupIds.add(p.group);
+      const steps = visibleProposals.filter((q) => !q.goal && q.group === p.group);
+      const title = p.groupTitle || 'Loose';
+      out.push(mk(p.group, p.project ? `${title} · ${p.project}` : title, p.project, steps, undefined, true));
+    }
+    const loose = visibleProposals.filter((p) => !p.goal && !p.group);
+    if (loose.length > 0) out.push(mk('loose', 'Without a goal', null, loose, undefined, true));
     return out;
   }, [goals, visibleProposals, archivedSet, showArchived]);
+  const closedGoals = useMemo(
+    () => goals.filter((g) => g.kind !== 'group' && isClosed(g.status) && (showArchived || !(g.project && archivedSet.has(g.project.toLowerCase())))),
+    [goals, showArchived, archivedSet]
+  );
+  const [showClosed, setShowClosed] = useState(false);
+  const [reopening, setReopening] = useState<{ goal: number; reason: string } | null>(null);
+  const [history, setHistory] = useState<{ goal: number; events: GoalEvent[] } | null>(null);
+  const reopenGoal = (id: number, reason: string) =>
+    run(
+      call('POST', `/api/goals/${id}/reopen`, { reason }).then(() => {
+        setReopening(null);
+        setGoalView(id);
+      })
+    );
+  const loadHistory = (id: number) => {
+    if (history?.goal === id) return setHistory(null);
+    fetch(`/api/goals/${id}/events`)
+      .then((r) => r.json())
+      .then((d) => setHistory({ goal: id, events: d.events ?? [] }))
+      .catch(() => {});
+  };
   // A goal that was closed (or a bucket that emptied) falls back to the list.
   const openBucket = goalView === null ? null : buckets.find((b) => b.key === goalView) ?? null;
   const decisionsCount = visibleApprovals.length + visibleProposals.length;
@@ -461,7 +512,9 @@ export default function PriorityNode({ data }: { data: Data }) {
                     ? 'Mark goal done'
                     : p.kind === 'review'
                       ? 'Continue'
-                      : 'Go'}
+                      : p.kind === 'gate'
+                        ? 'Approve'
+                        : 'Go'}
               </span>
             </button>
             {!p.goal && (p.kind ?? 'step') === 'step' && (
@@ -578,6 +631,20 @@ export default function PriorityNode({ data }: { data: Data }) {
   };
   const statusChips = (b: Bucket) => (
     <>
+      {b.goal && (
+        <span
+          className={`px-1.5 rounded-md border shrink-0 ${STATUS_STYLE[b.goal.status] ?? STATUS_STYLE.open}`}
+          title={b.goal.status === 'reopened' ? `Came back after done (${b.goal.reopenCount ?? 1}×)` : `Status: ${b.goal.status}`}
+        >
+          {b.goal.status}
+          {(b.goal.reopenCount ?? 0) > 0 && b.goal.status !== 'reopened' ? ` ↺${b.goal.reopenCount}` : ''}
+        </span>
+      )}
+      {b.needsGate && (
+        <span className="px-1.5 rounded-md bg-sun/25 border border-sun text-ink shrink-0" title="Commit / push / promote waits on your tap">
+          gate
+        </span>
+      )}
       {b.needsDone && (
         <span className="inline-flex items-center gap-0.5 px-1.5 rounded-md bg-ok-soft border border-ok-line text-emerald-700 shrink-0">
           <CheckCircle2 className="w-2.5 h-2.5" /> met?
@@ -589,8 +656,8 @@ export default function PriorityNode({ data }: { data: Data }) {
           <span className="w-1.5 h-1.5 rounded-full bg-sun animate-pulse" /> {b.live} running
         </span>
       )}
-      {b.key !== 'loose' && b.steps.length === 0 && b.live === 0 && <span className="text-faint shrink-0">idle</span>}
-      {b.key === 'loose' && <span className="shrink-0">{b.sessions} agent{b.sessions === 1 ? '' : 's'}</span>}
+      {!b.isGroup && b.steps.length === 0 && b.live === 0 && !b.goal && <span className="text-faint shrink-0">idle</span>}
+      {b.isGroup && <span className="shrink-0">{b.sessions} agent{b.sessions === 1 ? '' : 's'}</span>}
     </>
   );
 
@@ -643,9 +710,15 @@ export default function PriorityNode({ data }: { data: Data }) {
   );
 
   const renderGoalList = () => {
-    const goalCount = buckets.filter((b) => b.key !== 'loose').length;
+    const goalCount = buckets.filter((b) => !b.isGroup).length;
     return (
       <>
+        {goalCount > 0 && (
+          <GoalRadar
+            goals={buckets.filter((b) => b.goal).map((b) => ({ ...b.goal!, openProposals: b.steps.length }))}
+            onPick={(id) => setGoalView(id)}
+          />
+        )}
         <div className="flex items-center justify-between px-1">
           <span className="text-[10px] font-mono uppercase tracking-wider text-azure font-semibold">
             Next up · {goalCount} goal{goalCount === 1 ? '' : 's'}
@@ -658,7 +731,7 @@ export default function PriorityNode({ data }: { data: Data }) {
         </div>
         <ul className="space-y-1.5">
           {buckets.map((b) => {
-            const loose = b.key === 'loose';
+            const loose = b.isGroup;
             const has = b.steps.length > 0;
             return (
               <li key={String(b.key)}>
@@ -701,6 +774,61 @@ export default function PriorityNode({ data }: { data: Data }) {
             );
           })}
         </ul>
+        {closedGoals.length > 0 && (
+          <div className="pt-1 space-y-1">
+            <button
+              type="button"
+              onClick={() => setShowClosed((v) => !v)}
+              className="w-full flex items-center gap-1.5 px-1 text-[10px] font-mono uppercase tracking-wider text-muted hover:text-ink cursor-pointer"
+              title="Goals closed lately. A bug in one? Reopen it: the same goal comes back with its history."
+            >
+              <CheckCircle2 className="w-3 h-3" /> Closed ({closedGoals.length}) {showClosed ? '▾' : '▸'}
+            </button>
+            {showClosed && (
+              <ul className="space-y-1">
+                {closedGoals.map((g) => (
+                  <li key={g.id} className="rounded-lg bg-card border border-line px-2 py-1.5 text-[11px] text-ink space-y-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`px-1.5 rounded-md border text-[9.5px] font-mono shrink-0 ${STATUS_STYLE[g.status] ?? STATUS_STYLE.open}`}>{g.status}</span>
+                      <span className="flex-1 min-w-0 truncate" title={g.doneWhen ? `Done when: ${g.doneWhen}` : undefined}>
+                        {g.project && <span className="font-mono text-[9.5px] text-muted mr-1">{g.project}</span>}
+                        {g.title}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReopening(reopening?.goal === g.id ? null : { goal: g.id, reason: '' })}
+                        title="Reopen: something about it broke or isn't really done"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold text-apricot hover:bg-apricot-soft cursor-pointer shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Reopen
+                      </button>
+                    </div>
+                    {reopening?.goal === g.id && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          reopenGoal(g.id, reopening.reason);
+                        }}
+                        className="flex items-center gap-1"
+                      >
+                        <input
+                          autoFocus
+                          value={reopening.reason}
+                          onChange={(e) => setReopening({ goal: g.id, reason: e.target.value })}
+                          placeholder="What's wrong? (the next agent gets it)"
+                          className="flex-1 min-w-0 rounded-md border border-line bg-paper/60 px-2 py-1 text-[11px] focus:outline-none focus:border-apricot-line"
+                        />
+                        <button type="submit" className="px-2 py-1 rounded-md bg-apricot text-white text-[10.5px] font-semibold cursor-pointer">
+                          Reopen
+                        </button>
+                      </form>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </>
     );
   };
@@ -710,8 +838,8 @@ export default function PriorityNode({ data }: { data: Data }) {
     const n = buckets.length;
     const go = (d: number) => setGoalView(buckets[(idx + d + n) % n].key);
     const g = b.goal;
-    const loose = b.key === 'loose';
-    const goalParked = loose ? [] : parked.filter((i) => i.goal === b.key);
+    const loose = b.isGroup;
+    const goalParked = b.key === 'loose' ? [] : parked.filter((i) => i.goal === b.key);
     const navBtn = 'p-1 rounded-lg text-muted hover:text-ink hover:bg-paper disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition';
     return (
       <div key={String(b.key)} className="space-y-2.5 animate-paneIn">
@@ -759,7 +887,7 @@ export default function PriorityNode({ data }: { data: Data }) {
           </div>
           {loose ? (
             <p className="text-[11px] text-muted leading-relaxed">
-              Steps from chats started without a goal. A chat started with <code className="font-mono">goal: …</code> (or told so
+              A group: steps, deadlines and ideas from chats without a goal. A chat started with <code className="font-mono">goal: …</code> (or told so
               later) keeps its steps under that goal. To scope one of these, press <b>Goal</b>: its chat works toward it from then on.
             </p>
           ) : (
@@ -802,6 +930,18 @@ export default function PriorityNode({ data }: { data: Data }) {
                 {g && (
                   <button
                     type="button"
+                    onClick={() => loadHistory(g.id)}
+                    title="What happened to this goal: status changes, decisions, commits, reopens, lessons"
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold bg-card border cursor-pointer transition ${
+                      history?.goal === g.id ? 'text-azure border-azure-line' : 'text-muted border-line hover:text-ink hover:border-azure-line'
+                    }`}
+                  >
+                    <History className="w-3 h-3" /> History
+                  </button>
+                )}
+                {g && (
+                  <button
+                    type="button"
                     onClick={() => setGoalChat(goalChat?.goal === g.id ? null : { goal: g.id, text: '' })}
                     title="Start a new chat that works toward this goal (it gets the last goal chat's folders and services)"
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold text-azure bg-card border border-line hover:border-azure-line cursor-pointer transition"
@@ -821,6 +961,18 @@ export default function PriorityNode({ data }: { data: Data }) {
           )}
         </div>
 
+        {g && history?.goal === g.id && (
+          <ol className="rounded-2xl border border-line bg-card p-2.5 space-y-1 max-h-56 overflow-y-auto">
+            {history.events.length === 0 && <li className="text-[11px] text-muted">Nothing logged yet.</li>}
+            {[...history.events].reverse().map((e) => (
+              <li key={e.id} className="flex items-baseline gap-2 text-[10.5px] leading-snug">
+                <span className="font-mono text-faint shrink-0 tabular-nums">{e.at.slice(5, 16).replace('T', ' ')}</span>
+                <span className="font-mono font-semibold text-muted shrink-0 w-14">{e.kind}</span>
+                <span className="text-ink break-words min-w-0">{e.data}</span>
+              </li>
+            ))}
+          </ol>
+        )}
         {g && goalChat?.goal === g.id && (
           <form
             onSubmit={(e) => {

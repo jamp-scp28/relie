@@ -135,7 +135,9 @@ pub fn replace_proposals_in_goal(
 /// Every open proposal, newest session first, with its session's title and project and its goal.
 pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut st = c.prepare(
-        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine, p.goal_id, g.title, p.kind, s.depth
+        "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine,
+           CASE WHEN g.kind = 'goal' THEN p.goal_id END, CASE WHEN g.kind = 'goal' THEN g.title END, p.kind, s.depth,
+           CASE WHEN g.kind = 'group' THEN p.goal_id END, CASE WHEN g.kind = 'group' THEN g.title END
          FROM proposals p JOIN sessions s ON s.id = p.session_id LEFT JOIN goals g ON g.id = p.goal_id
          WHERE s.status != 'closed' ORDER BY p.created_at DESC, p.id",
     )?;
@@ -145,6 +147,7 @@ pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             "createdAt": r.get::<_, String>(3)?, "title": r.get::<_, String>(4)?, "project": r.get::<_, Option<String>>(5)?,
             "engine": r.get::<_, Option<String>>(6)?, "goal": r.get::<_, Option<i64>>(7)?, "goalTitle": r.get::<_, Option<String>>(8)?,
             "kind": r.get::<_, String>(9)?, "depth": r.get::<_, i64>(10)?,
+            "group": r.get::<_, Option<i64>>(11)?, "groupTitle": r.get::<_, Option<String>>(12)?,
         }))
     })?;
     rows.collect()
@@ -155,16 +158,21 @@ pub struct Taken {
     pub session: String,
     pub text: String,
     pub goal: Option<i64>,
-    /// step | done | review
+    /// step | done | review | gate
     pub kind: String,
 }
 
 /// Removes one proposal, returning it when it existed.
 pub fn take_proposal(c: &Connection, id: i64) -> rusqlite::Result<Option<Taken>> {
     let found = c
-        .query_row("SELECT session_id, text, goal_id, kind FROM proposals WHERE id = ?1", [id], |r| {
-            Ok(Taken { session: r.get(0)?, text: r.get(1)?, goal: r.get(2)?, kind: r.get(3)? })
-        })
+        .query_row(
+            "SELECT p.session_id, p.text, CASE WHEN g.kind = 'goal' THEN p.goal_id END, p.kind
+             FROM proposals p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = ?1",
+            [id],
+            |r| {
+                Ok(Taken { session: r.get(0)?, text: r.get(1)?, goal: r.get(2)?, kind: r.get(3)? })
+            },
+        )
         .map(Some)
         .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
     c.execute("DELETE FROM proposals WHERE id = ?1", [id])?;

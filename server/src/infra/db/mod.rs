@@ -113,6 +113,14 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
          CREATE TABLE IF NOT EXISTS claims (
            session_id TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, at TEXT NOT NULL,
            PRIMARY KEY (session_id, repo, path));
+         -- The goal log: every status change, decision, commit, reopen, lesson... One short `key: value` line in data.
+         -- kind: created|status|decision|commit|push|promote|reopen|note|lesson|moved.
+         CREATE TABLE IF NOT EXISTS goal_events (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+           session_id TEXT, data TEXT NOT NULL DEFAULT '');
+         CREATE INDEX IF NOT EXISTS goal_events_goal ON goal_events(goal_id, id);
+         -- Dedup index of goal titles + done_when (trigram, so partial words and accents still match). Rebuilt on use.
+         CREATE VIRTUAL TABLE IF NOT EXISTS goals_fts USING fts5(title, done_when, tokenize = 'trigram');
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
          UPDATE sessions SET status = 'idle' WHERE status = 'running';",
     )?;
@@ -133,6 +141,11 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Redhuellas)
     add_column(&c, "tasks", "archived", "INTEGER NOT NULL DEFAULT 0")?; // whether task is archived alongside project
     add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / plugin mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
+    add_column(&c, "goals", "kind", "TEXT NOT NULL DEFAULT 'goal'")?; // goal | group (a bucket for loose things)
+    add_column(&c, "goals", "autopilot", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(&c, "goals", "reopen_count", "INTEGER NOT NULL DEFAULT 0")?; // times it came back after done
+    add_column(&c, "tasks", "goal_id", "INTEGER")?; // its goal or group (Loose when it has none)
+    migrate(&c, ws)?;
 
     // Migrate project_items to 3-column primary key (kind, ref, project) if it was created with (kind, ref)
     let pk_count: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('project_items') WHERE pk > 0", [], |r| r.get(0)).unwrap_or(0);
@@ -147,6 +160,36 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     Ok(c)
 }
 
+/// One-time data migrations, numbered by `PRAGMA user_version`.
+/// 1 (goal lifecycle): old agent state is cleaned up, not migrated. Done/archived tasks, every proposal and the
+/// declined list go; open tasks move into their project's `Loose` group. A copy of the db is kept first.
+fn migrate(c: &Connection, ws: &Path) -> rusqlite::Result<()> {
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        let backup = ws.join("relie.db.pre-goals.bak");
+        if !backup.exists() && c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))? > 0 {
+            c.execute("VACUUM INTO ?1", [backup.display().to_string()])?;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        c.execute_batch(
+            "DELETE FROM tasks WHERE done_at IS NOT NULL OR archived != 0;
+             DELETE FROM proposals;
+             DELETE FROM declined;",
+        )?;
+        let projects: Vec<Option<String>> = {
+            let mut st = c.prepare("SELECT DISTINCT project FROM tasks WHERE goal_id IS NULL")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for p in projects {
+            let g = loose_group(c, p.as_deref(), &now)?;
+            c.execute("UPDATE tasks SET goal_id = ?1 WHERE goal_id IS NULL AND project IS ?2", rusqlite::params![g, p])?;
+        }
+        c.execute_batch("PRAGMA user_version = 1")?;
+    }
+    Ok(())
+}
+
 pub fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
     let exists = c.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([col])?;
     if !exists {
@@ -159,6 +202,59 @@ pub fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> rusqlit
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The goal-lifecycle cleanup: only open tasks survive, inside their project's Loose group; proposals and the
+    /// declined list start fresh; a backup is kept; and it runs once.
+    #[test]
+    fn cleanup_migration_keeps_only_open_tasks_in_loose_groups() {
+        let ws = std::env::temp_dir().join(format!("relie-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let c = open(&ws).unwrap();
+        c.execute_batch(
+            "INSERT INTO tasks (title, created_at, source) VALUES ('Big Data Tarea 4', 'n', 'https://campus/1');
+             INSERT INTO tasks (title, created_at, project) VALUES ('Fix bug', 'n', 'Redhuellas');
+             INSERT INTO tasks (title, created_at, done_at) VALUES ('Old done', 'n', 'n');
+             INSERT INTO tasks (title, created_at, archived) VALUES ('Archived', 'n', 1);
+             INSERT INTO proposals (session_id, text, created_at) VALUES ('s', 'step', 'n');
+             INSERT INTO declined (project, text, created_at) VALUES ('relie', 'no', 'n');
+             UPDATE tasks SET goal_id = NULL;
+             DELETE FROM goals;
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        drop(c);
+        let c = open(&ws).unwrap();
+        let titles: Vec<(String, Option<String>, String)> = c
+            .prepare("SELECT t.title, g.project, g.title FROM tasks t JOIN goals g ON g.id = t.goal_id AND g.kind = 'group' ORDER BY t.id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            titles,
+            vec![("Big Data Tarea 4".into(), None, "Loose".into()), ("Fix bug".into(), Some("Redhuellas".into()), "Loose".into())]
+        );
+        let left: (i64, i64, i64) = c
+            .query_row("SELECT (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM proposals), (SELECT COUNT(*) FROM declined)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(left, (2, 0, 0));
+        assert!(ws.join("relie.db.pre-goals.bak").exists());
+        // runs once: later rows survive a restart
+        add_declined(&c, "relie", "again", "n").unwrap();
+        drop(c);
+        let c = open(&ws).unwrap();
+        assert_eq!(declined_since(&c, "relie", "").unwrap(), vec!["again".to_string()]);
+        // new tasks land in their Loose group too
+        let t = add_task(&c, "New", None, None, 2, Some("Redhuellas"), "n").unwrap();
+        let g: String = c.query_row("SELECT g.title FROM tasks t JOIN goals g ON g.id = t.goal_id WHERE t.id = ?1", [t], |r| r.get(0)).unwrap();
+        assert_eq!(g, "Loose");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn index_and_search_roundtrip() {
@@ -311,3 +407,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
+

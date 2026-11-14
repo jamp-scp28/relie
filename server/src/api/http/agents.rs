@@ -230,13 +230,57 @@ pub struct NewGoal {
     pub non_goals: String,
     /// A session that works toward it from now on.
     pub session: Option<String>,
+    /// goal (default) | group
+    pub kind: Option<String>,
 }
 
+/// POST /goals: a goal, or with `kind: "group"` a bucket for loose things.
 pub async fn create_goal(State(s): State<AppState>, Json(r): Json<NewGoal>) -> Answer {
+    if r.kind.as_deref() == Some("group") {
+        return crate::app::goals::create_group(&s, r.project.as_deref(), &r.title).map(Json);
+    }
     crate::app::goals::create(&s, r.project.as_deref(), &r.title, &r.done_when, &r.non_goals, r.session.as_deref()).map(Json)
 }
 
-/// PATCH /goals/{id}: {title?, doneWhen?, nonGoals?, maxOpen?, status? (done | dropped | open)}
+/// GET /goals/{id}/events: the goal's log.
+pub async fn goal_events(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    crate::app::goals::events(&s, id).map(Json)
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReopenReq {
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// POST /goals/{id}/reopen {reason}: a bug after done brings the goal back.
+pub async fn reopen_goal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
+    let r: ReopenReq = serde_json::from_slice(&body).unwrap_or_default();
+    crate::app::goals::reopen(&s, id, &r.reason).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct MoveReq {
+    /// task | proposal | parked
+    pub kind: String,
+    pub id: i64,
+}
+
+/// POST /goals/{id}/items {kind, id}: moves a task, step or parked idea into this goal or group.
+pub async fn move_into_goal(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<MoveReq>) -> Answer {
+    crate::app::goals::move_into(&s, id, &r.kind, r.id).map(Json)
+}
+
+/// GET /brief?project=&goal=&only=&since=&all=&tldr=: Relie's state as `key: value` text lines (for agents).
+pub async fn brief(State(s): State<AppState>, Query(q): Query<std::collections::HashMap<String, String>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match crate::app::brief::get(&s, &crate::app::brief::opts_from(&q)) {
+        Ok(text) => ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// PATCH /goals/{id}: {title?, doneWhen?, nonGoals?, maxOpen?, autopilot?, status? (done | dropped | blocked | open), reason?}
 pub async fn update_goal(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<serde_json::Value>) -> Answer {
     crate::app::goals::update(&s, id, &r).map(Json)
 }

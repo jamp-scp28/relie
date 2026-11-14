@@ -78,6 +78,14 @@ export function parseStepCategory(raw: string): ParsedStepCategory {
         cleanText,
       };
     }
+    if (rawTag === 'gate') {
+      return {
+        category: 'immediate',
+        label: 'Gate',
+        badgeClass: 'bg-sun/25 text-ink border-sun font-bold',
+        cleanText,
+      };
+    }
     if (['finding', 'findings', 'exception', 'exceptions'].includes(rawTag)) {
       return {
         category: 'immediate',

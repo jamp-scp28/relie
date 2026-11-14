@@ -614,3 +614,61 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 .animate-backdropIn { animation: backdropIn 0.16s ease-out both; }
 .animate-dialogIn { animation: dialogIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both; }
 .animate-paneIn { animation: paneIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* =====================================================================
+   COCKPIT UNIVERSE RADAR & FUTURISTIC GLASS HUD (Specto+ / Vortex / Winky)
+   ===================================================================== */
+.cockpit-universe-bg {
+  background-color: #00121E;
+  background-image:
+    radial-gradient(rgba(138, 191, 211, 0.22) 1px, transparent 1px),
+    radial-gradient(rgba(253, 110, 110, 0.18) 1.2px, transparent 1.2px),
+    radial-gradient(circle at 50% 44%, rgba(14, 116, 144, 0.24) 0%, rgba(10, 61, 92, 0.18) 36%, rgba(0, 18, 30, 0.96) 74%),
+    linear-gradient(180deg, #001726 0%, #000F1A 100%);
+  background-size: 28px 28px, 84px 84px, 100% 100%, 100% 100%;
+  background-position: 0 0, 14px 14px, 0 0, 0 0;
+}
+
+.cockpit-glass {
+  background: linear-gradient(145deg, rgba(0, 41, 65, 0.68) 0%, rgba(0, 24, 40, 0.82) 100%);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(138, 191, 211, 0.22);
+  box-shadow:
+    0 1px 0 rgba(182, 223, 237, 0.12) inset,
+    0 20px 50px -18px rgba(0, 8, 16, 0.85);
+}
+
+.cockpit-glass-Interactive:hover {
+  border-color: rgba(182, 223, 237, 0.45);
+  box-shadow:
+    0 1px 0 rgba(182, 223, 237, 0.2) inset,
+    0 0 24px -6px rgba(56, 189, 248, 0.25),
+    0 20px 50px -18px rgba(0, 8, 16, 0.9);
+}
+
+@keyframes radarSweep {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.animate-radar-sweep {
+  animation: radarSweep 18s linear infinite;
+  transform-origin: 0px 0px;
+}
+
+@keyframes radarRingPulse {
+  0%, 100% { opacity: 0.32; transform: scale(1); }
+  50% { opacity: 0.58; transform: scale(1.015); }
+}
+.animate-radar-aura {
+  animation: radarRingPulse 4.5s ease-in-out infinite;
+  transform-origin: 0px 0px;
+}
+
+@keyframes tetherFlow {
+  to { stroke-dashoffset: -24; }
+}
+.animate-tether {
+  animation: tetherFlow 1.2s linear infinite;
+}
+

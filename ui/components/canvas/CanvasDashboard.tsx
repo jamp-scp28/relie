@@ -17,12 +17,15 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  Radar,
   Search,
+  Sparkles,
   X,
   Zap,
 } from 'lucide-react';
 
 import CoreMenu, { HUBS } from './nodes/CoreNode';
+import CockpitRadarView from './CockpitRadarView';
 import {
   CategoryBadge,
   PROJECT_CATEGORIES,
@@ -110,6 +113,9 @@ export default function CanvasDashboard() {
   // Collapsible panels: Right tab (Decisions/Priorities) and Left sub-column (Living Context inside Focused Project)
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [contextCollapsed, setContextCollapsed] = useState(false);
+  // Primary workspace view mode: 'office' (Bento project desks) vs 'cockpit' (Universe Radar hyperfocus view)
+  const [viewMode, setViewMode] = useState<'office' | 'cockpit'>('cockpit');
+  const [hyperfocus, setHyperfocus] = useState(false);
   // Side panel widths on wide screens (drag the strip between columns). Below lg everything stacks.
   const rightPanel = useResizable('relie_right_w', 400, 300, 640, 'right');
   const contextPanel = useResizable('relie_context_w', 340, 240, 600, 'left');
@@ -122,9 +128,39 @@ export default function CanvasDashboard() {
       if (localStorage.getItem('relie_context_collapsed') === '1') {
         setContextCollapsed(true);
       }
+      const savedView = localStorage.getItem('relie_view_mode');
+      if (savedView === 'office' || savedView === 'cockpit') {
+        setViewMode(savedView);
+      }
+      if (localStorage.getItem('relie_hyperfocus') === '1') {
+        setHyperfocus(true);
+      }
     } catch {
       // ignore
     }
+  }, []);
+
+  const switchViewMode = useCallback((nextMode: 'office' | 'cockpit') => {
+    setViewMode(nextMode);
+    setFocusedProject(null);
+    setFocusedSessionId(null);
+    try {
+      localStorage.setItem('relie_view_mode', nextMode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleHyperfocus = useCallback(() => {
+    setHyperfocus((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('relie_hyperfocus', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   }, []);
 
   const toggleRightPanel = useCallback((next?: boolean) => {
@@ -429,11 +465,11 @@ export default function CanvasDashboard() {
     [engine, upsert, focusSession, refreshHubs]
   );
 
-  // Escape closes the Brain drawer first, then returns from Focused Project View to the Bento Grid
+  // Escape closes the Brain drawer first, then returns from Focused Project View to the Bento Grid; C toggles Office/Cockpit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
       if (e.key === 'Escape') {
         if (selectedId) {
           setSelectedId(null);
@@ -442,11 +478,14 @@ export default function CanvasDashboard() {
           setFocusedSessionId(null);
           setEditingRawHandoff(false);
         }
+      } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        switchViewMode(viewMode === 'cockpit' ? 'office' : 'cockpit');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedId, focusedProject]);
+  }, [selectedId, focusedProject, viewMode, switchViewMode]);
 
   // Active approvals: decisions waiting on user input, excluding those belonging to archived projects
   const activeApprovals = useMemo(() => {
@@ -737,46 +776,93 @@ export default function CanvasDashboard() {
             />
           </div>
 
-          {/* Right: Toggle Decisions & Priorities Right Panel */}
+          {/* Right: Office / Cockpit Switcher + Toggle Decisions & Priorities Right Panel */}
           <div className="flex items-center justify-end gap-2 min-w-[220px]">
-            <button
-              type="button"
-              onClick={() => toggleRightPanel()}
-              title={
-                rightCollapsed
-                  ? 'Expand Decisions & Priorities panel'
-                  : 'Minimize Decisions & Priorities panel so cards and conversation take full width'
-              }
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-medium transition shadow-2xs cursor-pointer ${
-                rightCollapsed
-                  ? activeApprovals.length > 0
-                    ? 'bg-sun text-ink border-apricot font-bold'
-                    : 'bg-card/95 text-ink border-line hover:border-azure-line'
-                  : 'bg-card/85 text-muted hover:text-ink border-line hover:border-apricot-line'
-              }`}
+            {/* View Switcher: Office vs Cockpit (Universe Radar) */}
+            <div
+              className="inline-flex items-center rounded-full bg-card/95 border border-line p-0.5 text-xs font-semibold shadow-2xs"
+              role="group"
+              aria-label="Workspace view switcher"
             >
-              {rightCollapsed ? (
-                <>
-                  <PanelRightOpen className="w-3.5 h-3.5 text-apricot" />
-                  <span>Decisions & Priorities</span>
-                  {activeApprovals.length > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-ink text-card font-mono text-[10px] font-bold">
-                      {activeApprovals.length}
-                    </span>
-                  )}
-                  {activeApprovals.length === 0 && totalNextStepsCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-apricot-soft text-apricot border border-apricot-line font-mono text-[10px] font-semibold">
-                      {totalNextStepsCount}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <>
-                  <span>Hide right panel</span>
-                  <PanelRightClose className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
+              <button
+                type="button"
+                onClick={() => switchViewMode('office')}
+                title="Office Desks view (press C to toggle)"
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  viewMode === 'office'
+                    ? 'bg-ink text-card shadow-2xs'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                <Home className="w-3.5 h-3.5" />
+                <span>Office</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchViewMode('cockpit')}
+                title="Cockpit Universe Radar view (press C to toggle)"
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  viewMode === 'cockpit'
+                    ? 'bg-[#002941] text-white border border-sky-400/50 shadow-[0_0_16px_rgba(56,189,248,0.3)]'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                <Radar className={`w-3.5 h-3.5 ${viewMode === 'cockpit' ? 'text-sky-300' : 'text-apricot'}`} />
+                <span>Cockpit</span>
+                {(activeApprovals.length > 0 || totalNextStepsCount > 0) && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full font-mono text-[10px] font-bold ${
+                      viewMode === 'cockpit'
+                        ? 'bg-[#FD6E6E] text-[#00121E]'
+                        : 'bg-apricot-soft text-apricot border border-apricot-line'
+                    }`}
+                  >
+                    {activeApprovals.length > 0 ? activeApprovals.length : totalNextStepsCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {(!hyperfocus || viewMode === 'office' || focusedProject) && (
+              <button
+                type="button"
+                onClick={() => toggleRightPanel()}
+                title={
+                  rightCollapsed
+                    ? 'Expand Decisions & Priorities panel'
+                    : 'Minimize Decisions & Priorities panel so cards and conversation take full width'
+                }
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-medium transition shadow-2xs cursor-pointer ${
+                  rightCollapsed
+                    ? activeApprovals.length > 0
+                      ? 'bg-sun text-ink border-apricot font-bold'
+                      : 'bg-card/95 text-ink border-line hover:border-azure-line'
+                    : 'bg-card/85 text-muted hover:text-ink border-line hover:border-apricot-line'
+                }`}
+              >
+                {rightCollapsed ? (
+                  <>
+                    <PanelRightOpen className="w-3.5 h-3.5 text-apricot" />
+                    <span className="hidden xl:inline">Decisions & Priorities</span>
+                    {activeApprovals.length > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-ink text-card font-mono text-[10px] font-bold">
+                        {activeApprovals.length}
+                      </span>
+                    )}
+                    {activeApprovals.length === 0 && totalNextStepsCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-apricot-soft text-apricot border border-apricot-line font-mono text-[10px] font-semibold">
+                        {totalNextStepsCount}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span className="hidden xl:inline">Hide right panel</span>
+                    <PanelRightClose className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -796,10 +882,32 @@ export default function CanvasDashboard() {
           {/* LEFT WORKSPACE: takes whatever the right panel leaves */}
           <div
             className={`lg:flex-1 min-w-0 w-full h-full min-h-0 flex flex-col ${
-              focusedProject ? 'overflow-hidden' : 'overflow-y-auto pr-1 pb-4 space-y-4'
+              focusedProject || viewMode === 'cockpit'
+                ? 'overflow-hidden'
+                : 'overflow-y-auto pr-1 pb-4 space-y-4'
             } transition-all`}
           >
-            {!focusedProject ? (
+            {!focusedProject && viewMode === 'cockpit' ? (
+              <CockpitRadarView
+                version={tasksVersion}
+                sessions={sessions}
+                logs={logs}
+                approvals={activeApprovals}
+                projectContexts={projectContexts}
+                allProjectsList={allProjectsList}
+                byProject={byProject}
+                archivedProjects={archivedProjectNames}
+                engine={engine}
+                actions={actions}
+                onOpenSession={openSessionById}
+                onFocusProject={openProjectDesk}
+                onRefreshProjects={refreshHubs}
+                hyperfocus={hyperfocus}
+                onToggleHyperfocus={toggleHyperfocus}
+                onSwitchToOffice={() => switchViewMode('office')}
+                onExpandRightDrawer={() => toggleRightPanel(false)}
+              />
+            ) : !focusedProject ? (
               /* =========================================================== */
               /* LAYER 1: MACRO BENTO GRID                                   */
               /* =========================================================== */
@@ -1532,9 +1640,11 @@ export default function CanvasDashboard() {
             )}
           </div>
 
-          {/* RIGHT 4 COLUMNS: 90% Height Scrollable Window with Decisions / Priorities Tabs (Hidden when Minimized) */}
-          {!rightCollapsed && <ResizeHandle label="Decisions & Priorities width" {...rightPanel.handle} />}
-          {!rightCollapsed && (
+          {/* RIGHT 4 COLUMNS: 90% Height Scrollable Window with Decisions / Priorities Tabs (Hidden when Minimized or in Cockpit Hyperfocus) */}
+          {!rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
+            <ResizeHandle label="Decisions & Priorities width" {...rightPanel.handle} />
+          )}
+          {!rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
             <div
               className="w-full lg:w-(--right-w) lg:max-w-[45vw] shrink-0 h-full min-h-0 flex flex-col overflow-hidden"
               style={{ '--right-w': `${rightPanel.width}px` } as React.CSSProperties}
@@ -1559,7 +1669,7 @@ export default function CanvasDashboard() {
       </main>
 
       {/* Docked Right-Edge Quick-Restore Handle when Right Panel is Minimized */}
-      {rightCollapsed && (
+      {rightCollapsed && !(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
         <button
           type="button"
           onClick={() => toggleRightPanel(false)}
@@ -1580,7 +1690,9 @@ export default function CanvasDashboard() {
       )}
 
       {/* Floating Quick Notes Button (Bottom-Right) */}
-      <NotesButton drawerOpen={!!selectedNode || isSessionDrawer} />
+      {!(viewMode === 'cockpit' && !focusedProject && hyperfocus) && (
+        <NotesButton drawerOpen={!!selectedNode || isSessionDrawer} />
+      )}
 
       {/* Slide-Over Detail Drawer (Brain Hubs or Standalone Session) */}
       <DetailDrawer

@@ -19,10 +19,12 @@ import {
   History,
   Home,
   Layers,
+  Inbox,
   Lightbulb,
   Maximize2,
   MessageSquarePlus,
   Minimize2,
+  Minus,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -42,8 +44,10 @@ import type { Approval } from '../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../drawer/ProjectTag';
 import { postJson } from '../drawer/shared';
 import GoalDialog, { type GoalDialogState, type GoalDialogResult } from './GoalDialog';
+import CockpitHud from './CockpitHud';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
 import { plain } from '@/lib/markdown';
+import { oneOf, usePersistedState } from '@/lib/persisted';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -167,18 +171,19 @@ type Props = {
   onToggleNotesModal?: () => void;
 };
 
-// Deterministic organic universe starfield (Halton / golden-ratio distribution — zero grid lines)
-const STAR_COLORS = ['#FFFFFF', '#E0F2FE', '#FED7AA', '#FDE68A', '#FECDD3', '#BAE6FD'];
-const UNIVERSE_STARS = Array.from({ length: 145 }, (_, i) => {
+// Calm, deterministic starfield: few dim white/cool stars so the radar markers stay the brightest
+// things on screen. Only 4 stars twinkle, slowly. No constellation lines, no glows.
+const STAR_COLORS = ['#FFFFFF', '#F1F5F9', '#E0F2FE'];
+const TWINKLE_STARS = new Set([5, 17, 29, 41]);
+const UNIVERSE_STARS = Array.from({ length: 45 }, (_, i) => {
   const gx = ((i * 0.61803398875 + 0.13) % 1) * 96 + 2;
   const gy = ((i * 0.38196601125 + ((i * 7) % 19) * 0.05263) % 1) * 96 + 2;
-  const r = i % 17 === 0 ? 1.8 : i % 7 === 0 ? 1.25 : i % 3 === 0 ? 0.9 : 0.6;
-  const opacity = i % 17 === 0 ? 0.85 : i % 5 === 0 ? 0.55 : 0.25 + (i % 4) * 0.08;
+  const r = i % 11 === 0 ? 1.05 : i % 4 === 0 ? 0.8 : 0.55;
+  const opacity = i % 11 === 0 ? 0.42 : 0.14 + (i % 4) * 0.05;
   const color = STAR_COLORS[i % STAR_COLORS.length];
-  const twinkle = i % 8 === 0;
-  const delay = ((i * 0.37) % 4.2).toFixed(2);
-  const flare = i % 23 === 0;
-  return { id: i, x: gx.toFixed(2), y: gy.toFixed(2), r, opacity, color, twinkle, delay, flare };
+  const twinkle = TWINKLE_STARS.has(i);
+  const delay = ((i * 1.7) % 9).toFixed(2);
+  return { id: i, x: gx.toFixed(2), y: gy.toFixed(2), r, opacity, color, twinkle, delay };
 });
 
 const HORIZON_TICKS = Array.from({ length: 72 }, (_, i) => i * 5);
@@ -188,6 +193,11 @@ const RING_RADIUS: Record<OrbitRing, number> = {
   run: 248,
   idle: 348,
 };
+
+// Radar viewBox half-extents at 1× (viewBox -415 -410 830 820) and the deepest zoom.
+const RADAR_HALF_W = 415;
+const RADAR_HALF_H = 410;
+const RADAR_MAX_ZOOM = 5;
 
 const KIND_PRIORITY: Record<TargetKind, number> = {
   drift: 0,
@@ -362,15 +372,43 @@ export default function CockpitRadarView({
   const [tasks, setTasks] = useState<Task[]>([]);
   const [goalEvents, setGoalEvents] = useState<GoalEvent[]>([]);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
-  const [cardDismissed, setCardDismissed] = useState(false);
+  // Start on the global overview: the goal card only opens when a target is picked (click, J/K).
+  const [cardDismissed, setCardDismissed] = useState(true);
+  // Everything without a goal lives in one "Unsorted" bucket (the radar core); this opens its list in place.
+  const [bucketOpen, setBucketOpen] = useState(false);
+  // Radar camera: centre (svg units) + zoom. Wheel / +− / drag change it; 0 or Reset goes back to 1×.
+  const [view, setView] = useState({ cx: 0, cy: 0, z: 1 });
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+  const radarSvgRef = useRef<SVGSVGElement | null>(null);
+  const radarStageRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ x: number; y: number; cx: number; cy: number; moved: boolean } | null>(null);
+  const suppressClickRef = useRef(false);
+  const viewAnimRef = useRef<number | null>(null);
+  const inPlaceRef = useRef(false);
   const [snoozedIds, setSnoozedIds] = useState<Set<string>>(new Set());
   const [handledIds, setHandledIds] = useState<Set<string>>(new Set());
-  const [orbitFilter, setOrbitFilter] = useState<'all' | 'now' | 'run' | 'idle'>('all');
-  const [sectorFilter, setSectorFilter] = useState<string | null>(null);
-  const [leftTab, setLeftTab] = useState<'all' | 'decisions' | 'goals' | 'priorities'>('all');
-  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
-  const [showClosedGoals, setShowClosedGoals] = useState(false);
-  const [showParkedIdeas, setShowParkedIdeas] = useState(false);
+  // Filters persist across remounts (opening a session desk unmounts the cockpit) and reloads.
+  const [orbitFilter, setOrbitFilter] = usePersistedState<'all' | 'now' | 'run' | 'idle'>(
+    'relie_cockpit_orbit',
+    'all',
+    oneOf('all', 'now', 'run', 'idle')
+  );
+  const [sectorFilter, setSectorFilter] = usePersistedState<string | null>(
+    'relie_cockpit_sector',
+    null,
+    (v): v is string | null => v === null || typeof v === 'string'
+  );
+  const [leftTab, setLeftTab] = usePersistedState<'all' | 'decisions' | 'goals' | 'priorities'>(
+    'relie_cockpit_tab',
+    'all',
+    oneOf('all', 'decisions', 'goals', 'priorities')
+  );
+  const [leftPanelOpen, setLeftPanelOpen] = useState(false);
+  const [showClosedGoals, setShowClosedGoals] = usePersistedState('relie_cockpit_closed_goals', false, (v): v is boolean => typeof v === 'boolean');
+  const [showParkedIdeas, setShowParkedIdeas] = usePersistedState('relie_cockpit_parked', false, (v): v is boolean => typeof v === 'boolean');
   const [showEvidence, setShowEvidence] = useState(false);
   const [showGoalHistory, setShowGoalHistory] = useState(false);
   const [hotChipIndex, setHotChipIndex] = useState<number>(-1);
@@ -1004,9 +1042,8 @@ export default function CockpitRadarView({
               action: async () => {
                 setBusyAction(true);
                 try {
-                  const sid = await actions.create(`p:${proj} ${step.text}`);
+                  await actions.create(`p:${proj} ${step.text}`);
                   markHandled(targetId, `Hired agent for ${proj}`);
-                  onOpenSession(sid);
                 } finally {
                   setBusyAction(false);
                 }
@@ -1079,6 +1116,22 @@ export default function CockpitRadarView({
     () => visibleTargets.filter((t) => t.ring === 'run'),
     [visibleTargets]
   );
+
+  // The rings only carry goals. Anything without a goal (loose approvals, errors, running chats,
+  // priorities, loose steps) collapses into the "Unsorted" bucket at the radar core.
+  const ringTargets = useMemo(() => visibleTargets.filter((t) => t.goalId != null), [visibleTargets]);
+  const bucketTargets = useMemo(
+    () =>
+      visibleTargets
+        .filter((t) => t.goalId == null)
+        .sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]),
+    [visibleTargets]
+  );
+  const ringQueue = useMemo(
+    () => ringTargets.filter((t) => t.ring === 'now').sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]),
+    [ringTargets]
+  );
+  const bucketUrgent = useMemo(() => bucketTargets.filter((t) => t.ring === 'now').length, [bucketTargets]);
 
   // Filtered list for the Left Mission & Goals Matrix Panel
   const matrixTargets = useMemo(() => {
@@ -1162,12 +1215,12 @@ export default function CockpitRadarView({
   // Compute spatial coordinates for each target with sub-ring radial staggering so high-volume goals never collide!
   const positionedTargets = useMemo(() => {
     const sectorSpan = 360 / Math.max(1, activeSectors.length);
-    return visibleTargets.map((t) => {
+    return ringTargets.map((t) => {
       const secIdx = Math.max(
         0,
         activeSectors.findIndex((s) => s.toLowerCase() === t.project.toLowerCase())
       );
-      const matesInRingAndSector = visibleTargets.filter(
+      const matesInRingAndSector = ringTargets.filter(
         (x) => x.project.toLowerCase() === t.project.toLowerCase() && x.ring === t.ring
       );
       const slotIdx = matesInRingAndSector.indexOf(t);
@@ -1182,7 +1235,7 @@ export default function CockpitRadarView({
       const radius = baseRadius + radialOffset;
 
       const [x, y] = polarToCartesian(angle, radius);
-      const queueRank = needsYouQueue.indexOf(t);
+      const queueRank = ringQueue.indexOf(t);
       return {
         target: t,
         angle,
@@ -1192,7 +1245,88 @@ export default function CockpitRadarView({
         queueRank: queueRank >= 0 ? queueRank + 1 : null,
       };
     });
-  }, [visibleTargets, activeSectors, needsYouQueue]);
+  }, [ringTargets, activeSectors, ringQueue]);
+
+  // ---- Radar camera (zoom + pan) ----------------------------------------------------------
+  const clampView = useCallback((v: { cx: number; cy: number; z: number }) => {
+    const z = Math.min(RADAR_MAX_ZOOM, Math.max(1, v.z));
+    const limX = RADAR_HALF_W - RADAR_HALF_W / z;
+    const limY = RADAR_HALF_H - RADAR_HALF_H / z;
+    return {
+      z,
+      cx: Math.min(limX, Math.max(-limX, v.cx)),
+      cy: Math.min(limY, Math.max(-limY, v.cy)),
+    };
+  }, []);
+
+  // Eased camera move for the buttons / keys (the wheel and drag update directly).
+  const animateViewTo = useCallback(
+    (target: { cx: number; cy: number; z: number }) => {
+      if (viewAnimRef.current) cancelAnimationFrame(viewAnimRef.current);
+      const from = viewRef.current;
+      const to = clampView(target);
+      const t0 = performance.now();
+      const step = (now: number) => {
+        const p = Math.min(1, (now - t0) / 260);
+        const e = 1 - Math.pow(1 - p, 3);
+        setView({
+          cx: from.cx + (to.cx - from.cx) * e,
+          cy: from.cy + (to.cy - from.cy) * e,
+          z: from.z + (to.z - from.z) * e,
+        });
+        viewAnimRef.current = p < 1 ? requestAnimationFrame(step) : null;
+      };
+      viewAnimRef.current = requestAnimationFrame(step);
+    },
+    [clampView]
+  );
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const v = viewRef.current;
+      animateViewTo({ cx: v.cx, cy: v.cy, z: v.z * factor });
+    },
+    [animateViewTo]
+  );
+  const resetView = useCallback(() => animateViewTo({ cx: 0, cy: 0, z: 1 }), [animateViewTo]);
+
+  // Wheel zoom toward the cursor (native listener: React's onWheel is passive and can't preventDefault).
+  useEffect(() => {
+    const stage = radarStageRef.current;
+    if (!stage) return;
+    const onWheel = (e: WheelEvent) => {
+      if (inPlaceRef.current) return;
+      const svg = radarSvgRef.current;
+      const ctm = svg?.getScreenCTM();
+      if (!svg || !ctm) return;
+      e.preventDefault();
+      if (viewAnimRef.current) {
+        cancelAnimationFrame(viewAnimRef.current);
+        viewAnimRef.current = null;
+      }
+      const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
+      setView((v) => {
+        const nz = Math.min(RADAR_MAX_ZOOM, Math.max(1, v.z * Math.exp(-e.deltaY * 0.0015)));
+        const k = v.z / nz;
+        return clampView({ z: nz, cx: pt.x - (pt.x - v.cx) * k, cy: pt.y - (pt.y - v.cy) * k });
+      });
+    };
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
+  }, [clampView]);
+
+  useEffect(
+    () => () => {
+      if (viewAnimRef.current) cancelAnimationFrame(viewAnimRef.current);
+    },
+    []
+  );
+
+  const radarViewBox = `${view.cx - RADAR_HALF_W / view.z} ${view.cy - RADAR_HALF_H / view.z} ${
+    (RADAR_HALF_W * 2) / view.z
+  } ${(RADAR_HALF_H * 2) / view.z}`;
+  // Blips grow slower than the map so zooming spreads them apart instead of just enlarging them.
+  const blipScale = 1 / Math.sqrt(view.z);
 
   const lockedPosition = useMemo(
     () => positionedTargets.find((p) => p.target.id === currentTarget?.id) ?? null,
@@ -1298,10 +1432,51 @@ export default function CockpitRadarView({
         return;
       }
 
+      // Esc steps back one view: unsorted item -> bucket list -> overview, goal -> overview,
+      // Mission Matrix -> overview.
+      if (e.key === 'Escape' && !goalDialog) {
+        if (currentTarget) {
+          e.preventDefault();
+          setPinnedId(null);
+          setCardDismissed(true);
+          if (currentTarget.goalId != null) setBucketOpen(false);
+          return;
+        }
+        if (bucketOpen) {
+          e.preventDefault();
+          setBucketOpen(false);
+          return;
+        }
+        if (leftPanelOpen) {
+          e.preventDefault();
+          setLeftPanelOpen(false);
+          return;
+        }
+      }
+
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         onToggleHyperfocus();
         return;
+      }
+
+      // Radar zoom keys (overview only): + / = in, - out, 0 reset.
+      if (!currentTarget && !bucketOpen && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          zoomBy(1.4);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          zoomBy(1 / 1.4);
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          resetView();
+          return;
+        }
       }
 
       if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
@@ -1372,16 +1547,73 @@ export default function CockpitRadarView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     currentTarget,
+    goalDialog,
+    leftPanelOpen,
     hotChipIndex,
     onToggleHyperfocus,
     showToast,
     onOpenSession,
     onFocusProject,
     visibleTargets,
+    bucketOpen,
+    zoomBy,
+    resetView,
   ]);
 
   const sectorSpan = 360 / Math.max(1, activeSectors.length);
   const currentTargetIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : -1;
+
+  // In-place focus: a goal (or the Unsorted bucket) is open, so the rings fade back and the details
+  // slide in beside them. No modal, no backdrop.
+  const inPlace = !!currentTarget || bucketOpen;
+  useEffect(() => {
+    inPlaceRef.current = inPlace;
+  }, [inPlace]);
+  const goOverview = () => {
+    setPinnedId(null);
+    setCardDismissed(true);
+    setBucketOpen(false);
+  };
+  const openBucket = () => {
+    setPinnedId(null);
+    setCardDismissed(true);
+    setBucketOpen(true);
+  };
+
+  // Drag to pan the radar (only past a 4px threshold, so plain clicks on blips still work).
+  const onRadarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (inPlace || e.button !== 0) return;
+    const v = viewRef.current;
+    dragRef.current = { x: e.clientX, y: e.clientY, cx: v.cx, cy: v.cy, moved: false };
+  };
+  const onRadarPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;
+    if (!d.moved) {
+      d.moved = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      if (viewAnimRef.current) {
+        cancelAnimationFrame(viewAnimRef.current);
+        viewAnimRef.current = null;
+      }
+    }
+    const pxPerUnit = radarSvgRef.current?.getScreenCTM()?.a || 1;
+    setView((v) => clampView({ z: v.z, cx: d.cx - dx / pxPerUnit, cy: d.cy - dy / pxPerUnit }));
+  };
+  const onRadarPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (d?.moved) {
+      suppressClickRef.current = true;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    }
+  };
 
   const cycleTarget = (delta: number) => {
     if (visibleTargets.length === 0) return;
@@ -1406,9 +1638,10 @@ export default function CockpitRadarView({
             <stop offset="50%" stopColor="#9A3412" stopOpacity="0.07" />
             <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
           </radialGradient>
-          <radialGradient id="nebulaCenter" cx="50%" cy="48%" r="48%">
-            <stop offset="0%" stopColor="#EA580C" stopOpacity="0.09" />
-            <stop offset="55%" stopColor="#38BDF8" stopOpacity="0.06" />
+          {/* Dark fade in the centre so the radar reads cleanly over the sky */}
+          <radialGradient id="nebulaCenter" cx="50%" cy="50%" r="42%">
+            <stop offset="0%" stopColor="#04070D" stopOpacity="0.82" />
+            <stop offset="60%" stopColor="#04070D" stopOpacity="0.45" />
             <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
           </radialGradient>
           <radialGradient id="nebulaCool" cx="82%" cy="22%" r="46%">
@@ -1417,43 +1650,24 @@ export default function CockpitRadarView({
             <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
           </radialGradient>
         </defs>
-        <rect width="100%" height="100%" fill="url(#nebulaWarm)" />
-        <rect width="100%" height="100%" fill="url(#nebulaCenter)" />
-        <rect width="100%" height="100%" fill="url(#nebulaCool)" />
+        <rect width="100%" height="100%" fill="url(#nebulaWarm)" opacity="0.7" />
+        <rect width="100%" height="100%" fill="url(#nebulaCool)" opacity="0.7" />
 
-        {/* Subtle Constellation Filaments */}
-        <g stroke="#CBD5E1" strokeOpacity="0.07" strokeWidth="0.6" strokeDasharray="2 3">
-          <line x1="12%" y1="18%" x2="19%" y2="26%" />
-          <line x1="19%" y1="26%" x2="27%" y2="21%" />
-          <line x1="76%" y1="16%" x2="84%" y2="24%" />
-          <line x1="84%" y1="24%" x2="89%" y2="15%" />
-          <line x1="14%" y1="74%" x2="23%" y2="82%" />
-          <line x1="78%" y1="78%" x2="88%" y2="71%" />
-        </g>
-
-        {/* Organic Multi-Depth Stars */}
+        {/* Calm starfield */}
         {UNIVERSE_STARS.map((st) => (
-          <g key={st.id}>
-            <circle
-              cx={`${st.x}%`}
-              cy={`${st.y}%`}
-              r={st.r}
-              fill={st.color}
-              fillOpacity={st.opacity}
-              className={st.twinkle ? 'animate-star-twinkle' : undefined}
-              style={st.twinkle ? { animationDelay: `${st.delay}s` } : undefined}
-            />
-            {st.flare && (
-              <circle
-                cx={`${st.x}%`}
-                cy={`${st.y}%`}
-                r={st.r * 3.2}
-                fill={st.color}
-                fillOpacity={0.12}
-              />
-            )}
-          </g>
+          <circle
+            key={st.id}
+            cx={`${st.x}%`}
+            cy={`${st.y}%`}
+            r={st.r}
+            fill={st.color}
+            fillOpacity={st.opacity}
+            className={st.twinkle ? 'animate-star-twinkle' : undefined}
+            style={st.twinkle ? { animationDelay: `${st.delay}s` } : undefined}
+          />
         ))}
+
+        <rect width="100%" height="100%" fill="url(#nebulaCenter)" />
       </svg>
 
       {/* ================================================================= */}
@@ -1600,11 +1814,12 @@ export default function CockpitRadarView({
       </div>
 
       {/* ================================================================= */}
-      {/* 3-ZONE SPACEX TACTICAL WORKSPACE:                                 */}
-      {/* Left = Goals & Statuses Matrix | Center = Orbital Radar | Right = Decision & Details Inspector */}
+      {/* COCKPIT WORKSPACE: the radar owns the whole stage. The Mission    */}
+      {/* Matrix and the goal card are centred overlays ("view switches");  */}
+      {/* Esc or a click on the backdrop returns to the global overview.    */}
       {/* ================================================================= */}
       <div
-        className="relative z-10 flex-1 min-h-0 w-full h-full flex items-center justify-between gap-3 pl-16 pr-4 pt-14 pb-4 overflow-hidden"
+        className="relative z-10 flex-1 min-h-0 w-full h-full flex items-center justify-center pl-16 pr-4 pt-14 pb-4 overflow-hidden"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             setPinnedId(null);
@@ -1612,14 +1827,29 @@ export default function CockpitRadarView({
           }
         }}
       >
+        {/* Corner telemetry cards (limits, fleet, deadlines) so the sky around the radar isn't empty */}
+        {!hyperfocus && !inPlace && (
+          <CockpitHud
+            version={version}
+            sessions={Object.values(sessions)}
+            goals={goals}
+            tasks={tasks}
+            needsYou={allTargets.filter((t) => t.ring === 'now').length}
+          />
+        )}
         {/* =============================================================== */}
-        {/* LEFT SHEER GLASS PANEL: GOALS, PRIORITIES & STATUS TELEMETRY    */}
-        {/* Scales cleanly to dozens of goals & tasks with zero wasted space */}
+        {/* MISSION MATRIX OVERLAY: GOALS, PRIORITIES & STATUS TELEMETRY    */}
         {/* =============================================================== */}
-        {!hyperfocus && leftPanelOpen && (
+        {!hyperfocus && leftPanelOpen && !currentTarget && (
+          <div
+            className="absolute inset-0 z-40 flex items-center justify-center pl-16 pr-4 pt-14 pb-4 cockpit-focus-backdrop animate-backdropIn"
+            onClick={() => setLeftPanelOpen(false)}
+          >
           <aside
             onClick={(e) => e.stopPropagation()}
-            className="hidden xl:flex flex-col w-[350px] 2xl:w-[380px] shrink-0 h-full max-h-[calc(100vh-80px)] cockpit-glass rounded-[26px] p-3.5 space-y-3 overflow-hidden animate-dialogIn"
+            role="dialog"
+            aria-label="Mission matrix"
+            className="flex flex-col w-full max-w-[540px] h-full max-h-[min(80vh,780px)] cockpit-glass-solid rounded-[26px] p-4 space-y-3 overflow-hidden animate-cockpitFocusIn"
           >
             {/* Panel Header + Live Animated Telemetry Waveform */}
             <div className="flex items-center justify-between gap-2 px-1">
@@ -1767,7 +1997,7 @@ export default function CockpitRadarView({
                 </div>
               ) : (
                 matrixTargets.map((item) => {
-                  const isSelected = currentTarget?.id === item.id;
+                  const isSelected = pinnedId === item.id;
                   const palette = KIND_COLOR[item.kind];
                   const g = item.goalObj;
                   const gStatus = g ? GOAL_STATUS_BADGE[g.status] ?? GOAL_STATUS_BADGE.open : null;
@@ -1975,12 +2205,11 @@ export default function CockpitRadarView({
                         type="button"
                         title="Launch agent on this parked idea"
                         onClick={async () => {
-                          const sid = await actions.create(
+                          await actions.create(
                             `${pk.project ? `p:${pk.project} ` : ''}${pk.text}`
                           );
                           await apiCall('DELETE', `/api/parked/${pk.id}`);
                           fetchRadarData();
-                          onOpenSession(sid);
                         }}
                         className="p-1 rounded-lg bg-sky-500/20 text-sky-300 hover:bg-sky-500/35 cursor-pointer shrink-0"
                       >
@@ -2044,23 +2273,42 @@ export default function CockpitRadarView({
               </button>
             </form>
           </aside>
+          </div>
         )}
 
         {/* =============================================================== */}
         {/* CENTER STAGE: ENLARGED ORBITAL RADAR (No Center Logo Icon)      */}
         {/* =============================================================== */}
         <div
-          className="relative flex-1 min-w-0 h-full flex items-center justify-center overflow-hidden"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setPinnedId(null);
-              setCardDismissed(true);
+          ref={radarStageRef}
+          className={`relative flex-1 min-w-0 h-full flex items-center justify-center overflow-hidden ${
+            inPlace ? 'cursor-pointer' : view.z > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+          }`}
+          onPointerDown={onRadarPointerDown}
+          onPointerMove={onRadarPointerMove}
+          onPointerUp={onRadarPointerUp}
+          onPointerCancel={onRadarPointerUp}
+          onClickCapture={(e) => {
+            if (suppressClickRef.current) {
+              e.stopPropagation();
+              e.preventDefault();
             }
           }}
+          onClick={(e) => {
+            if (inPlace || e.target === e.currentTarget) goOverview();
+          }}
         >
-          <div className="relative w-full h-full max-w-[min(86vw,84vh)] max-h-[min(86vw,84vh)] aspect-square flex items-center justify-center">
+          <div
+            className={`relative h-full max-w-full aspect-square flex items-center justify-center transition-[translate,scale,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+              inPlace
+                ? 'opacity-25 scale-[0.58] md:-translate-x-[38%] blur-[1px] [&_svg]:pointer-events-none'
+                : 'opacity-100 scale-100 translate-x-0'
+            }`}
+            title={inPlace ? 'Back to the overview (Esc)' : undefined}
+          >
             <svg
-              viewBox="-445 -435 890 870"
+              ref={radarSvgRef}
+              viewBox={radarViewBox}
               className="w-full h-full overflow-visible select-none"
             >
               <defs>
@@ -2079,14 +2327,14 @@ export default function CockpitRadarView({
               {/* 1. Ambient Nebula Halo */}
               <circle r={RING_RADIUS.idle + 38} fill="url(#cockpitCoreAura)" />
 
-              {/* 2. SpaceX-inspired Upper Horizon Dome Arc & Slowly Rotating 360° Degree Ticks */}
+              {/* 2. SpaceX-inspired Upper Horizon Dome Arc & Static 360° Degree Ticks */}
               <path
                 d={describeArc(RING_RADIUS.idle + 22, -162, -18)}
                 fill="none"
                 stroke="url(#horizonArcGrad)"
                 strokeWidth="1.6"
               />
-              <g className="animate-orbit-slow" stroke="#CBD5E1" strokeOpacity="0.22">
+              <g stroke="#CBD5E1" strokeOpacity="0.22">
                 {HORIZON_TICKS.map((deg) => {
                   const isMajor = deg % 30 === 0;
                   const [tx0, ty0] = polarToCartesian(deg, RING_RADIUS.idle + 4);
@@ -2113,13 +2361,14 @@ export default function CockpitRadarView({
                 <path d="M 375 360 L 395 360 M 385 350 L 385 370" />
               </g>
 
-              {/* 4. Concentric Orbit Rings with Subtle Counter-Rotating Motion */}
+              {/* 4. Concentric Orbit Rings (static) */}
               <circle
                 r={RING_RADIUS.idle}
                 fill="none"
                 stroke="#CBD5E1"
                 strokeOpacity={orbitFilter === 'now' ? 0.1 : 0.18}
                 strokeWidth="1.1"
+                vectorEffect="non-scaling-stroke"
               />
               <circle
                 r={RING_RADIUS.run}
@@ -2128,29 +2377,29 @@ export default function CockpitRadarView({
                 strokeOpacity={orbitFilter === 'now' ? 0.14 : 0.32}
                 strokeWidth="1.35"
                 strokeDasharray="6 8"
-                className="animate-orbit-ccw"
+                vectorEffect="non-scaling-stroke"
               />
               <circle
                 r={RING_RADIUS.now}
                 fill="none"
-                stroke={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                stroke={ringQueue.length > 0 ? '#FB923C' : '#38BDF8'}
                 strokeOpacity="0.62"
                 strokeWidth="1.75"
                 strokeDasharray="3 9"
                 strokeLinecap="round"
-                className="animate-orbit-cw"
+                vectorEffect="non-scaling-stroke"
               />
 
-              {/* Orbit Labels */}
+              {/* Orbit Labels (goal counts only; loose items are in the core bucket) */}
               <g className="font-mono text-[9px] uppercase tracking-widest" fill="#CBD5E1" fillOpacity="0.55">
                 <text x="-8" y={-RING_RADIUS.now - 7} textAnchor="end" fill="#FDBA74">
-                  NEEDS YOU ({needsYouQueue.length})
+                  NEEDS YOU ({ringQueue.length})
                 </text>
                 <text x="-8" y={-RING_RADIUS.run - 7} textAnchor="end" fill="#7DD3FC">
-                  WORKING ({runningTargets.length})
+                  WORKING ({ringTargets.filter((t) => t.ring === 'run').length})
                 </text>
                 <text x="-8" y={-RING_RADIUS.idle - 7} textAnchor="end">
-                  GOALS &amp; QUEUE
+                  OPEN GOALS ({ringTargets.filter((t) => t.ring === 'idle').length})
                 </text>
               </g>
 
@@ -2215,12 +2464,13 @@ export default function CockpitRadarView({
                     stroke={KIND_COLOR[lockedPosition.target.kind].hex}
                     strokeWidth="1.8"
                     strokeDasharray="5 6"
-                    className="animate-tether"
+                    vectorEffect="non-scaling-stroke"
                   />
                   <circle
                     cx={lockedPosition.x}
                     cy={lockedPosition.y}
-                    r={lockedPosition.target.ring === 'now' ? 30 : 25}
+                    r={(lockedPosition.target.ring === 'now' ? 30 : 25) * blipScale}
+                    vectorEffect="non-scaling-stroke"
                     fill="none"
                     stroke={KIND_COLOR[lockedPosition.target.kind].hex}
                     strokeWidth="1.4"
@@ -2229,59 +2479,88 @@ export default function CockpitRadarView({
                 </g>
               )}
 
-              {/* 7. CLEAN ICON-FREE CENTRAL TELEMETRY CORE (No Logo Icon) */}
+              {/* 7. CORE = "UNSORTED" BUCKET: everything without a goal collapses here. Click opens its list in place. */}
               <g
-                onClick={() => {
-                  setCardDismissed(false);
-                  if (needsYouQueue.length > 0) setPinnedId(needsYouQueue[0].id);
-                  else if (visibleTargets.length > 0) setPinnedId(visibleTargets[0].id);
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (bucketTargets.length > 0) openBucket();
                   else onOpenOmnibarModal?.();
                 }}
                 className="cursor-pointer group"
+                role="button"
+                aria-label={`Unsorted: ${bucketTargets.length} item(s) without a goal`}
               >
+                <title>
+                  {bucketTargets.length > 0
+                    ? `Unsorted: ${bucketTargets.length} item(s) without a goal${bucketUrgent ? ` (${bucketUrgent} need you)` : ''}`
+                    : 'Nothing unsorted. Click to start something new.'}
+                </title>
+                {bucketUrgent > 0 && (
+                  <circle r="56" fill="none" stroke="#FB923C" strokeWidth="1.2" className="animate-blip-ripple" />
+                )}
                 <circle
                   r="52"
-                  fill="rgba(8, 13, 22, 0.45)"
-                  stroke="rgba(255, 255, 255, 0.14)"
+                  fill="rgba(8, 13, 22, 0.55)"
+                  stroke={bucketOpen ? '#38BDF8' : 'rgba(255, 255, 255, 0.14)'}
                   strokeWidth="1"
+                  className="transition-[stroke] group-hover:stroke-white/40"
                 />
                 <circle
                   r="42"
                   fill="none"
-                  stroke={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                  stroke={bucketUrgent > 0 ? '#FB923C' : '#38BDF8'}
                   strokeOpacity="0.48"
                   strokeWidth="1.3"
                   strokeDasharray="12 6 3 6"
-                  className="animate-orbit-cw"
                 />
                 <circle
-                  r="28"
-                  fill={needsYouQueue.length > 0 ? 'rgba(251, 146, 60, 0.08)' : 'rgba(56, 189, 248, 0.07)'}
+                  r="30"
+                  fill={bucketUrgent > 0 ? 'rgba(251, 146, 60, 0.1)' : 'rgba(56, 189, 248, 0.07)'}
                   stroke="rgba(255, 255, 255, 0.1)"
                   strokeWidth="0.8"
-                  className="animate-core-pulse"
                 />
-                {/* Fine Crosshair Reticle Lines */}
-                <g stroke="rgba(255, 255, 255, 0.18)" strokeWidth="0.8">
-                  <line x1="-14" y1="0" x2="-5" y2="0" />
-                  <line x1="5" y1="0" x2="14" y2="0" />
-                  <line x1="0" y1="-14" x2="0" y2="-5" />
-                  <line x1="0" y1="5" x2="0" y2="14" />
-                </g>
-                <circle
-                  r="2.2"
-                  fill={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
-                />
+                {bucketTargets.length > 0 ? (
+                  <text
+                    x="0"
+                    y="-2"
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill={bucketUrgent > 0 ? '#FDBA74' : '#E0F2FE'}
+                    className="font-mono text-[19px] font-bold pointer-events-none"
+                  >
+                    {bucketTargets.length}
+                  </text>
+                ) : (
+                  <g stroke="rgba(255, 255, 255, 0.18)" strokeWidth="0.8">
+                    <line x1="-14" y1="0" x2="-5" y2="0" />
+                    <line x1="5" y1="0" x2="14" y2="0" />
+                    <line x1="0" y1="-14" x2="0" y2="-5" />
+                    <line x1="0" y1="5" x2="0" y2="14" />
+                  </g>
+                )}
                 <text
                   x="0"
-                  y="23"
+                  y="21"
                   textAnchor="middle"
-                  fill={needsYouQueue.length > 0 ? '#FDBA74' : '#BAE6FD'}
-                  className="font-mono text-[7.5px] font-semibold uppercase tracking-[0.2em]"
+                  fill={bucketUrgent > 0 ? '#FDBA74' : '#BAE6FD'}
+                  className="font-mono text-[6.5px] font-semibold uppercase tracking-[0.2em] pointer-events-none"
                 >
-                  {needsYouQueue.length > 0 ? `${needsYouQueue.length} DECIDE` : `${visibleTargets.length} ORBIT`}
+                  {bucketTargets.length > 0 ? 'UNSORTED' : 'ALL CLEAR'}
                 </text>
               </g>
+
+              {ringTargets.length === 0 && (
+                <text
+                  x="0"
+                  y={RING_RADIUS.now - 40}
+                  textAnchor="middle"
+                  fill="#CBD5E1"
+                  fillOpacity="0.5"
+                  className="font-mono text-[9px] uppercase tracking-widest pointer-events-none"
+                >
+                  No open goals
+                </text>
+              )}
 
               {/* 8. RADAR BLIPS (Staggered Multi-Track with Ripple Animations) */}
               {positionedTargets.map(({ target, x, y, queueRank }) => {
@@ -2291,6 +2570,11 @@ export default function CockpitRadarView({
                 const palette = KIND_COLOR[target.kind];
                 const coreR = isUrgent ? 13.5 : isWorking ? 11 : 8.5;
                 const arcR = isUrgent ? 19.5 : 15;
+                // Zoomed in: room for longer titles, and every label shows (not just urgent/hovered).
+                const maxChars = view.z > 1.2 ? Math.min(64, Math.round(20 + (view.z - 1) * 14)) : 21;
+                const label =
+                  target.title.length > maxChars ? `${target.title.slice(0, maxChars - 1)}…` : target.title;
+                const pillW = view.z > 1.2 ? Math.max(148, Math.min(400, label.length * 6 + 30)) : 148;
 
                 return (
                   <g
@@ -2301,6 +2585,7 @@ export default function CockpitRadarView({
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
+                      setBucketOpen(false);
                       setCardDismissed(false);
                       setPinnedId(target.id);
                       setShowEvidence(false);
@@ -2308,8 +2593,9 @@ export default function CockpitRadarView({
                     }}
                     className="cursor-pointer group"
                   >
-                    {/* Animated Ripple Ring for Urgent or Working Blips */}
-                    {(isUrgent || isWorking) && (
+                    <g transform={`scale(${blipScale.toFixed(3)})`}>
+                    {/* Slow ripple only on blips that need you */}
+                    {isUrgent && (
                       <circle
                         r={coreR + 6}
                         fill="none"
@@ -2373,7 +2659,7 @@ export default function CockpitRadarView({
                     <g
                       transform={`translate(0, ${y >= 0 ? arcR + 14 : -(arcR + 13)})`}
                       className={`transition-opacity ${
-                        isLocked || isUrgent
+                        isLocked || isUrgent || view.z > 1.5
                           ? 'opacity-100'
                           : visibleTargets.length > 14
                             ? 'opacity-45 group-hover:opacity-100'
@@ -2381,9 +2667,9 @@ export default function CockpitRadarView({
                       }`}
                     >
                       <rect
-                        x="-74"
+                        x={-pillW / 2}
                         y="-10"
-                        width="148"
+                        width={pillW}
                         height="20"
                         rx="10"
                         fill="rgba(8, 13, 22, 0.68)"
@@ -2396,27 +2682,161 @@ export default function CockpitRadarView({
                         fill={isLocked ? '#FFFFFF' : '#E2E8F0'}
                         className="text-[10px] font-medium pointer-events-none"
                       >
-                        {target.title.length > 21
-                          ? `${target.title.slice(0, 20)}…`
-                          : target.title}
+                        {label}
                       </text>
+                    </g>
                     </g>
                   </g>
                 );
               })}
             </svg>
           </div>
+
+          {/* Zoom controls (overview only): wheel / + − / 0 on the keyboard do the same */}
+          {!inPlace && (
+            <div
+              className="absolute bottom-4 right-4 z-30 flex flex-col items-center gap-1 rounded-2xl cockpit-glass-card p-1"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => zoomBy(1.4)}
+                disabled={view.z >= RADAR_MAX_ZOOM - 0.01}
+                title="Zoom in (+ or scroll)"
+                aria-label="Zoom in"
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 transition cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={resetView}
+                title="Reset zoom (0)"
+                aria-label="Reset zoom"
+                className="w-8 h-6 rounded-lg flex items-center justify-center font-mono text-[9.5px] text-white/65 hover:text-white hover:bg-white/10 transition cursor-pointer"
+              >
+                {Math.round(view.z * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => zoomBy(1 / 1.4)}
+                disabled={view.z <= 1.01}
+                title="Zoom out (− or scroll)"
+                aria-label="Zoom out"
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 transition cursor-pointer"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+          {!inPlace && view.z > 1.01 && (
+            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 pointer-events-none font-mono text-[10px] text-white/45 tracking-wide">
+              drag to pan · 0 resets
+            </div>
+          )}
         </div>
 
         {/* =============================================================== */}
-        {/* RIGHT SHEER GLASS PANEL: DECISION & DETAILS INSPECTOR           */}
-        {/* Full details for choosing options, steps, statuses & steering   */}
+        {/* IN-PLACE DETAILS: the rings fade back to the left and the goal  */}
+        {/* (or the Unsorted bucket) slides in beside them. No modal.       */}
+        {/* Esc / click on the faded radar = back to the overview.          */}
         {/* =============================================================== */}
+        {inPlace && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 z-[35] cockpit-panel-backdrop animate-backdropIn cursor-pointer"
+            title="Back to the overview (Esc)"
+            onClick={goOverview}
+          />
+        )}
+        {bucketOpen && !currentTarget && (
+          <div className="absolute inset-y-0 right-0 left-0 md:left-[30%] z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
+            <section
+              aria-label="Unsorted items"
+              className="pointer-events-auto cockpit-glass-solid rounded-[26px] p-5 sm:p-6 w-full max-w-[720px] max-h-full overflow-y-auto animate-paneIn flex flex-col gap-3"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Inbox className="w-4 h-4 text-sky-300" />
+                    <h2 className="text-base font-semibold text-white">Unsorted</h2>
+                    <span className="px-1.5 py-0.5 rounded-md bg-white/10 text-[10px] font-mono text-white/75">
+                      {bucketTargets.length}
+                    </span>
+                  </div>
+                  <p className="text-[11.5px] text-white/55 mt-1">
+                    Everything that isn&apos;t tied to a goal: loose questions, failed or running chats, steps and priorities.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={goOverview}
+                  title="Back to the rings (Esc)"
+                  aria-label="Back to the rings"
+                  className="p-1.5 rounded-lg text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {bucketTargets.length === 0 ? (
+                <p className="text-xs text-white/55 py-6 text-center">Nothing unsorted right now.</p>
+              ) : (
+                <ul className="flex flex-col gap-1.5">
+                  {bucketTargets.map((t) => (
+                    <li key={t.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCardDismissed(false);
+                          setPinnedId(t.id);
+                          setShowEvidence(false);
+                          setHotChipIndex(-1);
+                        }}
+                        className="w-full text-left cockpit-glass-card rounded-2xl px-3 py-2.5 flex items-center gap-3 cursor-pointer"
+                      >
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full shrink-0 ${t.ring === 'now' ? 'animate-pulse' : ''}`}
+                          style={{ background: KIND_COLOR[t.kind].hex }}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[13px] text-white truncate">{t.title}</span>
+                          <span className="block text-[10px] font-mono text-white/50 truncate uppercase tracking-wide">
+                            {t.signal}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-mono text-white/45 shrink-0">{t.project}</span>
+                        <ChevronRight className="w-3.5 h-3.5 text-white/40 shrink-0" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
+
         {currentTarget && (
+          <div className="absolute inset-y-0 right-0 left-0 md:left-[30%] z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
           <aside
+            key={currentTarget.id}
             onClick={(e) => e.stopPropagation()}
-            className="cockpit-glass rounded-[26px] p-4 sm:p-5 w-full max-w-[430px] 2xl:max-w-[460px] shrink-0 h-full max-h-[calc(100vh-80px)] overflow-y-auto z-30 animate-dialogIn flex flex-col gap-3.5"
+            aria-label={currentTarget.title}
+            className="pointer-events-auto cockpit-glass-solid rounded-[26px] p-5 sm:p-6 w-full max-w-[720px] max-h-full overflow-y-auto animate-paneIn flex flex-col gap-3.5"
           >
+            {bucketOpen && currentTarget.goalId == null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPinnedId(null);
+                  setCardDismissed(true);
+                }}
+                className="self-start inline-flex items-center gap-1 text-[11px] font-mono text-sky-300/90 hover:text-sky-200 transition cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Unsorted ({bucketTargets.length})
+              </button>
+            )}
             {/* 1. Top Header Bar: Signal & Status Badges + Prev/Next Cycle + Open Desk ↗ + Close */}
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
@@ -2487,11 +2907,8 @@ export default function CockpitRadarView({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    setPinnedId(null);
-                    setCardDismissed(true);
-                  }}
-                  title="Close inspector"
+                  onClick={goOverview}
+                  title="Back to the rings (Esc)"
                   className="w-7 h-7 rounded-lg bg-white/[0.05] hover:bg-white/[0.14] border border-white/10 flex items-center justify-center text-white/65 hover:text-white transition cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -3318,7 +3735,6 @@ export default function CockpitRadarView({
                               );
                               await apiCall('PATCH', `/api/tasks/${t.id}`, { sessionId: sid });
                               markHandled(currentTarget.id, `Hired agent for ${t.title}`);
-                              onOpenSession(sid);
                             } finally {
                               setBusyAction(false);
                             }
@@ -3460,6 +3876,7 @@ export default function CockpitRadarView({
               </div>
             )}
           </aside>
+          </div>
         )}
       </div>
 

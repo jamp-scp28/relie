@@ -1,5 +1,16 @@
 @import "tailwindcss";
 
+/* `dark:` = the OS dark scheme (Tailwind's default) OR anything inside the cockpit theme,
+   so chat cards opened from the cockpit (amber notices, errors...) get their dark tones. */
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    @slot;
+  }
+  &:where(.cockpit-theme, .cockpit-theme *) {
+    @slot;
+  }
+}
+
 /* Palette: beige paper + beige cards (never white), light blue for structure/navigation,
    apricot (yellow-orange) for activity/agents. Each accent has a dark text tone (azure / apricot, >= 4.5:1 on cards)
    and light tones for fills/borders (-soft / -line). `sun` is the bright orange for solid fills, always with ink text. */
@@ -657,6 +668,12 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 .cockpit-theme :is(.bg-white, .hover\:bg-white:hover) {
   background-color: rgba(15, 26, 42, 0.45);
 }
+.cockpit-theme .bg-red-50 {
+  background-color: rgba(254, 133, 133, 0.1);
+}
+.cockpit-theme .border-red-200 {
+  border-color: rgba(254, 133, 133, 0.35);
+}
 .cockpit-theme :is(.text-red-500, .text-red-600, .text-red-700, .text-red-800) {
   color: #FE8585;
 }
@@ -690,6 +707,17 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
     0 24px 64px -18px rgba(0, 0, 0, 0.72);
 }
 
+/* Dialog glass: ~80% opaque so lists and forms stay legible over the busy sky */
+.cockpit-glass-solid {
+  background: linear-gradient(155deg, rgba(14, 20, 31, 0.80) 0%, rgba(7, 11, 18, 0.86) 100%);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.12) inset,
+    0 28px 72px -16px rgba(0, 0, 0, 0.8);
+}
+
 /* Ultra-sheer inner cards and tiles (lets the cosmos & warm glow pass right through) */
 .cockpit-glass-card {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.055) 0%, rgba(12, 19, 30, 0.28) 100%);
@@ -702,6 +730,27 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s ease;
 }
 
+/* Corner telemetry cards: thinner than glass cards, with HUD corner brackets */
+.cockpit-hud-card {
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.035) 0%, rgba(8, 12, 20, 0.22) 100%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(203, 213, 225, 0.08);
+  border-radius: 4px;
+}
+.cockpit-hud-card::before,
+.cockpit-hud-card::after {
+  content: '';
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-color: rgba(203, 213, 225, 0.38);
+  border-style: solid;
+  pointer-events: none;
+}
+.cockpit-hud-card::before { top: -1px; left: -1px; border-width: 1px 0 0 1px; }
+.cockpit-hud-card::after { bottom: -1px; right: -1px; border-width: 0 1px 1px 0; }
+
 .cockpit-glass-Interactive:hover,
 .cockpit-glass-card:hover {
   border-color: rgba(255, 255, 255, 0.22);
@@ -711,14 +760,35 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
     0 16px 40px -16px rgba(0, 4, 10, 0.75);
 }
 
+/* Slow, low-amplitude twinkle: only a handful of stars use it */
 @keyframes starTwinkle {
-  0%, 100% { opacity: 0.22; transform: scale(0.85); }
-  50% { opacity: 0.95; transform: scale(1.18); }
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
 }
 .animate-star-twinkle {
-  animation: starTwinkle 4.2s ease-in-out infinite;
-  transform-box: fill-box;
-  transform-origin: center;
+  animation: starTwinkle 9s ease-in-out infinite;
+}
+
+/* Cockpit "view switch": dimmed, blurred backdrop + centred card zooming in */
+.cockpit-focus-backdrop {
+  background: radial-gradient(ellipse 70% 70% at 50% 50%, rgba(2, 5, 10, 0.68) 0%, rgba(2, 5, 10, 0.84) 100%);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+/* Lighter backdrop behind the in-place panels (Unsorted, goal): the faded rings stay readable as context */
+.cockpit-panel-backdrop {
+  background: linear-gradient(90deg, rgba(2, 5, 10, 0.38) 0%, rgba(2, 5, 10, 0.62) 45%, rgba(2, 5, 10, 0.72) 100%);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+@keyframes cockpitFocusIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.94); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.animate-cockpitFocusIn { animation: cockpitFocusIn 0.32s cubic-bezier(0.16, 1, 0.3, 1) both; }
+@media (prefers-reduced-motion: reduce) {
+  .animate-star-twinkle,
+  .animate-cockpitFocusIn { animation: none; }
 }
 
 @keyframes tetherFlow {
@@ -751,12 +821,12 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 }
 
 @keyframes blipRipple {
-  0% { transform: scale(0.85); opacity: 0.75; }
-  70% { transform: scale(1.65); opacity: 0; }
-  100% { transform: scale(1.65); opacity: 0; }
+  0% { transform: scale(0.9); opacity: 0.4; }
+  60% { transform: scale(1.45); opacity: 0; }
+  100% { transform: scale(1.45); opacity: 0; }
 }
 .animate-blip-ripple {
-  animation: blipRipple 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: blipRipple 6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
   transform-box: fill-box;
   transform-origin: center;
 }
@@ -788,3 +858,8 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   transform-origin: bottom;
 }
 
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-blip-ripple,
+  .animate-star-twinkle { animation: none; }
+}

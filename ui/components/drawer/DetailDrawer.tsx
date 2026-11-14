@@ -101,7 +101,7 @@ export default function DetailDrawer({
   if (!open) return null;
   const id = selectedNode?.id ?? 'projects';
   const data = selectedNode?.data ?? {};
-  const ask = (prompt: string) => actions.create(prompt).then(onOpenSession);
+  const ask = (prompt: string) => actions.create(prompt);
 
   return (
     <div

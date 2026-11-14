@@ -8,12 +8,9 @@ import {
   ArrowUpDown,
   Brain,
   Command,
-  Edit3,
   FileText,
   Home,
   Link2,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   Radar,
   Search,
@@ -27,14 +24,12 @@ import {
   CategoryBadge,
   PROJECT_CATEGORIES,
   updateProject,
-  updateProjectContext,
   type ProjectContext,
   type ProjectItem,
   type ProjectMeta,
 } from '../drawer/ProjectTag';
 import { Scene, deskStatus, BULB, type Session } from './nodes/DeskNode';
 import HoldButton from './HoldButton';
-import { ResizeHandle, useResizable } from './Resizable';
 import NotesButton, { toggleNotesModal } from './NotesButton';
 import DetailDrawer from '../drawer/DetailDrawer';
 import SessionPanel from '../drawer/panels/SessionPanel';
@@ -45,6 +40,7 @@ import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
 import { plain } from '@/lib/markdown';
+import { oneOf, usePersistedState } from '@/lib/persisted';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
 // Toasts sit on a solid sheet (theme tints like ok-soft are translucent); tone = colored left stripe + dot.
@@ -60,6 +56,7 @@ export type { Session };
 
 const GENERAL = 'General';
 type SortMode = 'recent' | 'alpha' | 'tasks';
+const SORT_MODES = oneOf<SortMode>('recent', 'alpha', 'tasks');
 
 function formatRelativeTime(iso?: string): string {
   if (!iso) return '';
@@ -102,25 +99,14 @@ export default function CanvasDashboard() {
   // Focused Project View (Layer 2 Deep-Dive inside the Bento workspace)
   const [focusedProject, setFocusedProject] = useState<string | null>(null);
   const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
-  const [newStepText, setNewStepText] = useState('');
-  const [editingRawHandoff, setEditingRawHandoff] = useState(false);
-  const [rawHandoffDraft, setRawHandoffDraft] = useState('');
-
-  // Collapsible Left sub-column (Living Context inside Focused Project)
-  const [contextCollapsed, setContextCollapsed] = useState(false);
   // Primary workspace view mode: 'office' (Bento project desks) vs 'cockpit' (Universe Radar hyperfocus view)
   const [viewMode, setViewMode] = useState<'office' | 'cockpit'>('cockpit');
   const [hyperfocus, setHyperfocus] = useState(false);
   // Omnibar Command Modal (triggered with Ctrl+K, Cmd+K, /, or clicking the top bar trigger)
   const [omnibarOpen, setOmnibarOpen] = useState(false);
-  // Side panel width on wide screens (drag the strip between columns). Below lg everything stacks.
-  const contextPanel = useResizable('relie_context_w', 340, 240, 600, 'left');
 
   useEffect(() => {
     try {
-      if (localStorage.getItem('relie_context_collapsed') === '1') {
-        setContextCollapsed(true);
-      }
       const savedView = localStorage.getItem('relie_view_mode');
       if (savedView === 'office' || savedView === 'cockpit') {
         setViewMode(savedView);
@@ -171,18 +157,6 @@ export default function CanvasDashboard() {
     });
   }, []);
 
-  const toggleContextPanel = useCallback((next?: boolean) => {
-    setContextCollapsed((prev) => {
-      const val = next !== undefined ? next : !prev;
-      try {
-        localStorage.setItem('relie_context_collapsed', val ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return val;
-    });
-  }, []);
-
   const [engine, setEngine] = useState<Engine>('claude');
   const [claudeModel, setClaudeModel] = useState<string>('');
   const [agyModel, setAgyModel] = useState<string>('');
@@ -205,9 +179,18 @@ export default function CanvasDashboard() {
 
   // Bento filters, sorting & new project creation
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeCategory, setActiveCategory] = useState('All');
-  const [sortBy, setSortBy] = useState<SortMode>('recent');
-  const [showArchived, setShowArchived] = useState(false);
+  // Office filters persist across reloads like the cockpit's.
+  const [activeCategory, setActiveCategory] = usePersistedState(
+    'relie_office_category',
+    'All',
+    (v): v is string => typeof v === 'string'
+  );
+  const [sortBy, setSortBy] = usePersistedState<SortMode>('relie_office_sort', 'recent', SORT_MODES);
+  const [showArchived, setShowArchived] = usePersistedState(
+    'relie_office_archived',
+    false,
+    (v): v is boolean => typeof v === 'boolean'
+  );
   const [addingProject, setAddingProject] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjCat, setNewProjCat] = useState('');
@@ -414,7 +397,6 @@ export default function CanvasDashboard() {
       setSelectedId(null);
       setFocusedProject(proj);
       setFocusedSessionId(s.id);
-      setEditingRawHandoff(false);
     },
     [resolveCanonicalProject]
   );
@@ -437,7 +419,16 @@ export default function CanvasDashboard() {
         askNotifyPermission();
         const { session } = await post('/api/sessions', { prompt, engine });
         upsert(session);
-        focusSession(session);
+        // A new session sends you back to the home cockpit instead of opening its desk;
+        // the toast links to it if you do want to look.
+        setOmnibarOpen(false);
+        setSelectedId(null);
+        setFocusedProject(null);
+        setFocusedSessionId(null);
+        const key = Date.now() + Math.random();
+        const title = session.project ? `Agent started · ${session.project}` : 'Agent started';
+        setToasts((prev) => [...prev.slice(-3), { key, tone: 'done', title, body: plain(prompt).slice(0, 120), sessionId: session.id }]);
+        setTimeout(() => setToasts((prev) => prev.filter((x) => x.key !== key)), 5000);
         return session.id;
       },
       send: (id, prompt, options) =>
@@ -514,7 +505,6 @@ export default function CanvasDashboard() {
         } else if (focusedProject) {
           setFocusedProject(null);
           setFocusedSessionId(null);
-          setEditingRawHandoff(false);
         }
       } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
@@ -695,7 +685,6 @@ export default function CanvasDashboard() {
       const projSessions = byProject[name] ?? [];
       const runningSess = projSessions.find((s) => s.status === 'running') ?? projSessions[0];
       setFocusedSessionId(runningSess?.id ?? null);
-      setEditingRawHandoff(false);
     },
     [byProject]
   );
@@ -733,7 +722,6 @@ export default function CanvasDashboard() {
     return count;
   }, [projectContexts]);
 
-  const focusedCtx = focusedProject ? contextOf(focusedProject) : undefined;
   const focusedSessions = useMemo(() => {
     if (!focusedProject) return [];
     if (byProject[focusedProject]) return byProject[focusedProject];
@@ -756,7 +744,6 @@ export default function CanvasDashboard() {
   const focusedItems = focusedProject
     ? projectItems.filter((it) => it.project.toLowerCase() === focusedProject.toLowerCase())
     : [];
-  const focusedRemainingSteps = focusedCtx?.next?.filter((s) => !s.done).length ?? 0;
 
   const newTaskButton = (
     <button
@@ -772,11 +759,14 @@ export default function CanvasDashboard() {
   );
 
   const isFullCockpit = !focusedProject && viewMode === 'cockpit';
+  // A desk opened from the cockpit keeps the cockpit look (dark glass over the universe backdrop).
+  const cockpitLook = viewMode === 'cockpit';
+  const deskPanel = cockpitLook ? 'cockpit-glass' : 'bg-card/95 border-2 border-line shadow-2xs';
 
   return (
     <div
       className={`w-full h-full ${
-        isFullCockpit ? 'cockpit-universe-bg cockpit-theme' : 'relie-dots-bg'
+        cockpitLook ? 'cockpit-universe-bg cockpit-theme' : 'relie-dots-bg'
       } flex flex-col relative overflow-hidden`}
     >
       {/* Active Spaced Repetition Study Card Overlay */}
@@ -1267,14 +1257,13 @@ export default function CanvasDashboard() {
               /* =========================================================== */
               <div className="h-full min-h-0 flex flex-col gap-2 overflow-hidden">
                 {/* Project Header Bar */}
-                <div className="rounded-2xl bg-card/95 border-2 border-line px-4 py-1.5 flex items-center justify-between gap-3 flex-wrap shadow-2xs shrink-0">
+                <div className={`rounded-2xl ${deskPanel} px-4 py-1.5 flex items-center justify-between gap-3 flex-wrap shrink-0`}>
                   <div className="flex items-center gap-2.5 flex-wrap">
                     <button
                       type="button"
                       onClick={() => {
                         setFocusedProject(null);
                         setFocusedSessionId(null);
-                        setEditingRawHandoff(false);
                       }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-paper hover:bg-card border border-line hover:border-azure-line text-xs font-semibold text-ink transition cursor-pointer"
                     >
@@ -1289,33 +1278,18 @@ export default function CanvasDashboard() {
                         onSet={(nextCat) => updateProject(focusedProject, { category: nextCat }).catch(() => {})}
                       />
                     )}
-                    {/* Toggle Living Context (Next Steps) column so Conversation can take 100% space */}
-                    <button
-                      type="button"
-                      onClick={() => toggleContextPanel()}
-                      title={
-                        contextCollapsed
-                          ? `Show Living Context (next/${focusedProject}.md)`
-                          : 'Minimize Living Context so the conversation takes full width'
-                      }
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-mono transition cursor-pointer ${
-                        contextCollapsed
-                          ? 'bg-apricot-soft text-apricot border-apricot-line font-semibold'
-                          : 'bg-paper/80 text-muted hover:text-ink border-line'
-                      }`}
-                    >
-                      {contextCollapsed ? (
-                        <>
-                          <PanelLeftOpen className="w-3.5 h-3.5" />
-                          <span>Show Next Steps ({focusedRemainingSteps})</span>
-                        </>
-                      ) : (
-                        <>
-                          <PanelLeftClose className="w-3.5 h-3.5" />
-                          <span>Hide Next Steps</span>
-                        </>
-                      )}
-                    </button>
+                    {/* Agent status (was a frame in the old next-steps column, which is gone with next/*.md) */}
+                    {activeFocusedSession?.status === 'running' ? (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft border border-apricot-line text-[11px] font-mono font-bold text-apricot">
+                        <span className="w-2 h-2 rounded-full bg-sun animate-pulse" />
+                        Working…
+                      </span>
+                    ) : activeFocusedSession ? (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-azure-soft border border-azure-line text-[11px] font-mono font-semibold text-azure">
+                        <span className="w-2 h-2 rounded-full bg-azure animate-softglow" />
+                        Waiting for instructions
+                      </span>
+                    ) : null}
 
                     {focusedItems.map((it) => {
                       const ref = it.kind === 'link' ? `@${it.ref}` : `library/${it.ref}`;
@@ -1359,229 +1333,9 @@ export default function CanvasDashboard() {
 
                 {/* Deep-Dive Body: Left = Collapsible Living Context, Right = Full-Height Conversation Stream */}
                 <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5 lg:gap-1.5 items-stretch overflow-hidden">
-                  {/* Hidden Living Context: a slim strip on the left edge brings it back */}
-                  {contextCollapsed && (
-                    <button
-                      type="button"
-                      onClick={() => toggleContextPanel(false)}
-                      title={`Show Living Context (next/${focusedProject}.md)`}
-                      aria-label="Show Living Context"
-                      className="shrink-0 lg:w-9 rounded-2xl bg-card/95 hover:bg-card border-2 border-apricot-line px-3 py-2 lg:px-0 lg:py-3 flex lg:flex-col items-center gap-2 text-apricot shadow-2xs transition cursor-pointer"
-                    >
-                      <PanelLeftOpen className="w-4 h-4 shrink-0" />
-                      <span className="text-[11px] font-mono font-semibold lg:[writing-mode:vertical-rl] lg:rotate-180 whitespace-nowrap">
-                        Next steps{focusedRemainingSteps ? ` (${focusedRemainingSteps})` : ''}
-                      </span>
-                    </button>
-                  )}
-                  {/* LEFT SUB-COLUMN: Living Context (`workspace/next/<Project>.md`) */}
-                  {!contextCollapsed && (
-                    <div
-                      className="w-full lg:w-(--ctx-w) lg:max-w-[50%] shrink-0 h-full max-h-full flex flex-col gap-2 min-h-0 overflow-hidden"
-                      style={{ '--ctx-w': `${contextPanel.width}px` } as React.CSSProperties}
-                    >
-                    {/* Working agent frame, above the Living Context */}
-                    {/* Always there on an open desk: working, or calmly waiting for instructions */}
-                    {(() => {
-                      const busy = activeFocusedSession?.status === 'running';
-                      return (
-                        <div className={`shrink-0 rounded-2xl bg-card/95 border-2 shadow-2xs overflow-hidden ${busy ? 'border-apricot-line' : 'border-azure-line'}`}>
-                          <div className="office-floor px-4 py-2.5 flex items-center gap-3">
-                            <Scene
-                              id={`focus-${activeFocusedSession?.id ?? focusedProject}`}
-                              engine={activeFocusedSession?.engine ?? engine}
-                              state={busy ? 'working' : 'waiting'}
-                              initial={focusedProject}
-                            />
-                            <div className="min-w-0 flex flex-col gap-1">
-                              {busy ? (
-                                <span className="self-start inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-apricot-soft border border-apricot-line text-xs font-mono font-bold text-apricot">
-                                  <span className="w-2 h-2 rounded-full bg-sun animate-pulse" />
-                                  Working…
-                                </span>
-                              ) : (
-                                <span className="self-start inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xl bg-azure-soft border border-azure-line text-xs font-mono font-semibold text-azure">
-                                  <span className="w-2 h-2 rounded-full bg-azure animate-softglow" />
-                                  Waiting for instructions
-                                </span>
-                              )}
-                              {activeFocusedSession && (
-                                <span className="text-[11px] text-muted truncate" title={activeFocusedSession.title}>
-                                  {activeFocusedSession.title}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                    <div className="flex-1 min-h-0 rounded-2xl bg-card/95 border-2 border-line p-3 flex flex-col gap-2.5 overflow-hidden shadow-2xs">
-                      <div className="flex items-center justify-between border-b border-line/60 pb-2 shrink-0">
-                        <div>
-                          <span className="text-xs font-bold text-ink">Living Context</span>
-                          <span className="block text-[10px] font-mono text-faint">next/{focusedProject}.md</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!editingRawHandoff) {
-                                setRawHandoffDraft(
-                                  focusedCtx?.raw ||
-                                    `## Last done\n- \n\n## Next\n- [ ] \n\n## Notes\n- \n`
-                                );
-                              }
-                              setEditingRawHandoff((v) => !v);
-                            }}
-                            title={editingRawHandoff ? 'Cancel' : 'Edit MD'}
-                            aria-label={editingRawHandoff ? 'Cancel' : 'Edit MD'}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-paper border border-line text-[10px] font-mono text-muted hover:text-ink cursor-pointer"
-                          >
-                            <Edit3 className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => toggleContextPanel(true)}
-                            title="Minimize Living Context"
-                            className="p-1 rounded-lg bg-paper border border-line text-muted hover:text-ink cursor-pointer"
-                          >
-                            <PanelLeftClose className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {editingRawHandoff ? (
-                        <div className="space-y-2 flex-1 min-h-0 flex flex-col">
-                          <textarea
-                            rows={10}
-                            value={rawHandoffDraft}
-                            onChange={(e) => setRawHandoffDraft(e.target.value)}
-                            className="w-full flex-1 min-h-0 bg-paper/70 border border-line rounded-xl p-2.5 text-xs font-mono text-ink focus:outline-none focus:border-azure resize-none"
-                          />
-                          <div className="flex justify-end gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                updateProjectContext(focusedProject, { raw: rawHandoffDraft })
-                                  .then(() => {
-                                    setEditingRawHandoff(false);
-                                    refreshHubs();
-                                  })
-                                  .catch((err) => console.error(err));
-                              }}
-                              className="px-3 py-1.5 rounded-xl bg-sun text-ink text-xs font-semibold cursor-pointer"
-                            >
-                              Save next/{focusedProject}.md
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
-                          {/* Next Steps Checklist */}
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-mono uppercase tracking-wider text-faint">Next steps</span>
-                              <span className="text-[10px] font-mono text-faint">{focusedRemainingSteps} remaining</span>
-                            </div>
-
-                            <div className="space-y-1.5">
-                              {(focusedCtx?.next ?? []).map((step) => (
-                                <div
-                                  key={step.index}
-                                  className={`group flex items-start gap-2 p-2 rounded-xl bg-paper/45 border border-line/60 ${
-                                    step.done ? 'opacity-55' : ''
-                                  }`}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={step.done}
-                                    onChange={() => {
-                                      updateProjectContext(focusedProject, { toggleIndex: step.index })
-                                        .then(() => refreshHubs())
-                                        .catch((err) => console.error(err));
-                                    }}
-                                    className="mt-0.5 cursor-pointer accent-azure"
-                                  />
-                                  <span className={`text-xs text-ink flex-1 leading-snug break-words ${step.done ? 'line-through' : ''}`}>
-                                    {step.text}
-                                  </span>
-                                  {!step.done && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        actions
-                                          .create(`p:${focusedProject} ${step.text}`)
-                                          .then((id) => setFocusedSessionId(id))
-                                          .catch((err) => console.error(err));
-                                      }}
-                                      title="Assign an agent to this step"
-                                      className="opacity-0 group-hover:opacity-100 text-[10px] font-mono text-apricot hover:underline shrink-0 cursor-pointer"
-                                    >
-                                      run →
-                                    </button>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-
-                            {/* Add Step to next/<Project>.md */}
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                if (!newStepText.trim()) return;
-                                updateProjectContext(focusedProject, { addStep: newStepText.trim() })
-                                  .then(() => {
-                                    setNewStepText('');
-                                    refreshHubs();
-                                  })
-                                  .catch((err) => console.error(err));
-                              }}
-                              className="flex items-center gap-1.5 pt-1"
-                            >
-                              <input
-                                value={newStepText}
-                                onChange={(e) => setNewStepText(e.target.value)}
-                                placeholder={`Add step to next/${focusedProject}.md…`}
-                                className="flex-1 bg-paper/60 border border-line rounded-xl px-2.5 py-1.5 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure"
-                              />
-                              <button
-                                type="submit"
-                                disabled={!newStepText.trim()}
-                                className="px-2.5 py-1.5 rounded-xl bg-paper border border-line hover:border-azure text-xs font-mono text-ink disabled:opacity-40 cursor-pointer"
-                              >
-                                + Add
-                              </button>
-                            </form>
-                          </div>
-
-                          {/* Last Done */}
-                          <div className="space-y-1">
-                            <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Last done</div>
-                            <p className="text-xs text-ink leading-relaxed bg-paper/55 rounded-xl p-2.5 border border-line/60 whitespace-pre-line break-words">
-                              {focusedCtx?.lastDone ||
-                                'No handoff recorded yet. Agents update this automatically after completing tasks.'}
-                            </p>
-                          </div>
-
-                          {/* Notes & Rules */}
-                          {focusedCtx?.notes && (
-                            <div className="space-y-1">
-                              <div className="text-[10px] font-mono uppercase tracking-wider text-faint">Project rules & notes</div>
-                              <p className="text-[11px] text-muted font-mono bg-paper/40 rounded-xl p-2.5 border border-line/60 whitespace-pre-line break-words">
-                                {focusedCtx.notes}
-                              </p>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    </div>
-                  )}
-                  {!contextCollapsed && <ResizeHandle label="Living Context width" {...contextPanel.handle} />}
-
                   {/* RIGHT SUB-COLUMN: Active Project Sessions & Conversation Stream (takes the rest) */}
                   <div
-                    className={`flex-1 min-w-0 h-full min-h-0 rounded-2xl bg-card/95 border-2 border-line overflow-hidden flex flex-col shadow-2xs`}
+                    className={`flex-1 min-w-0 h-full min-h-0 rounded-2xl ${deskPanel} overflow-hidden flex flex-col`}
                   >
                     {/* Session Switcher Bar: skipped when there's one session and nothing else to show, to give the chat height */}
                     {(sessionTabs.length > 1 || !activeFocusedSession) && (
@@ -1638,8 +1392,7 @@ export default function CanvasDashboard() {
                         </div>
                         <p className="text-xs font-semibold text-ink">No active agent session for {focusedProject}</p>
                         <p className="text-[11px] text-muted max-w-sm">
-                          Click &quot;run →&quot; next to any step in <code className="font-mono">next/{focusedProject}.md</code> or
-                          send a prompt in the Omnibar above to hire an agent at this desk.
+                          Send a prompt in the Omnibar (Ctrl+K) to hire an agent at this desk.
                         </p>
                       </div>
                     )}

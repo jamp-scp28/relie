@@ -630,63 +630,95 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 .animate-paneIn { animation: paneIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both; }
 
 /* =====================================================================
-   COCKPIT UNIVERSE RADAR & FUTURISTIC GLASS HUD (Specto+ / Vortex / Winky)
+   COCKPIT UNIVERSE RADAR & SPACEX-INSPIRED SHEER GLASS HUD
    ===================================================================== */
+.cockpit-universe-bg,
+.cockpit-theme {
+  color-scheme: dark;
+  --color-paper: rgba(8, 14, 24, 0.42);
+  --color-sheet: rgba(10, 17, 28, 0.48);
+  --color-card: rgba(14, 24, 38, 0.36);
+  --color-line: rgba(255, 255, 255, 0.11);
+  --color-ink: #F8FAFC;
+  --color-muted: #CBD5E1;
+  --color-faint: #94A3B8;
+  --color-azure: #38BDF8;
+  --color-azure-soft: rgba(56, 189, 248, 0.14);
+  --color-azure-line: rgba(56, 189, 248, 0.36);
+  --color-apricot: #FB923C;
+  --color-apricot-soft: rgba(251, 146, 60, 0.14);
+  --color-apricot-line: rgba(251, 146, 60, 0.36);
+  --color-sun: #FD6E6E;
+  --color-shadow: #02050A;
+  --color-ok-soft: rgba(52, 211, 153, 0.14);
+  --color-ok-line: rgba(52, 211, 153, 0.38);
+}
+
+.cockpit-theme :is(.bg-white, .hover\:bg-white:hover) {
+  background-color: rgba(15, 26, 42, 0.45);
+}
+.cockpit-theme :is(.text-red-500, .text-red-600, .text-red-700, .text-red-800) {
+  color: #FE8585;
+}
+.cockpit-theme :is(.text-emerald-600, .text-emerald-700, .text-emerald-800) {
+  color: #6EE7B7;
+}
+.cockpit-theme :is(.text-amber-600, .text-amber-700, .text-amber-800, .text-amber-900) {
+  color: #FCD34D;
+}
+
+/* Deep cosmos + warm Martian/nebula atmospheric backdrop — zero grid lines */
 .cockpit-universe-bg {
-  background-color: #00121E;
+  background-color: #05080F;
   background-image:
-    radial-gradient(rgba(138, 191, 211, 0.22) 1px, transparent 1px),
-    radial-gradient(rgba(253, 110, 110, 0.18) 1.2px, transparent 1.2px),
-    radial-gradient(circle at 50% 44%, rgba(14, 116, 144, 0.24) 0%, rgba(10, 61, 92, 0.18) 36%, rgba(0, 18, 30, 0.96) 74%),
-    linear-gradient(180deg, #001726 0%, #000F1A 100%);
-  background-size: 28px 28px, 84px 84px, 100% 100%, 100% 100%;
-  background-position: 0 0, 14px 14px, 0 0, 0 0;
+    radial-gradient(ellipse 62% 52% at 50% 46%, rgba(194, 92, 48, 0.15) 0%, rgba(16, 38, 64, 0.22) 48%, transparent 78%),
+    radial-gradient(ellipse 55% 42% at 18% 76%, rgba(217, 95, 52, 0.16) 0%, transparent 68%),
+    radial-gradient(ellipse 50% 38% at 84% 22%, rgba(56, 189, 248, 0.11) 0%, transparent 66%),
+    radial-gradient(ellipse 88% 65% at 50% 100%, rgba(138, 54, 31, 0.18) 0%, transparent 62%),
+    linear-gradient(180deg, #04070D 0%, #08101C 52%, #0B121B 100%);
+  background-size: 100% 100%;
 }
 
+/* Sheer SpaceX-style smoked glass for modals and primary panels */
 .cockpit-glass {
-  background: linear-gradient(145deg, rgba(0, 41, 65, 0.42) 0%, rgba(0, 18, 30, 0.58) 100%);
-  backdrop-filter: blur(24px) saturate(160%);
-  -webkit-backdrop-filter: blur(24px) saturate(160%);
-  border: 1px solid rgba(138, 191, 211, 0.26);
+  background: linear-gradient(155deg, rgba(16, 23, 34, 0.38) 0%, rgba(8, 12, 20, 0.48) 100%);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow:
-    0 1px 0 rgba(182, 223, 237, 0.16) inset,
-    0 24px 60px -18px rgba(0, 8, 16, 0.78);
+    0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 24px 64px -18px rgba(0, 0, 0, 0.72);
 }
 
+/* Ultra-sheer inner cards and tiles (lets the cosmos & warm glow pass right through) */
 .cockpit-glass-card {
-  background: linear-gradient(155deg, rgba(10, 61, 92, 0.34) 0%, rgba(0, 22, 36, 0.48) 100%);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-  border: 1px solid rgba(138, 191, 211, 0.22);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.055) 0%, rgba(12, 19, 30, 0.28) 100%);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
   box-shadow:
-    0 1px 0 rgba(182, 223, 237, 0.14) inset,
-    0 14px 36px -14px rgba(0, 8, 16, 0.65);
+    0 1px 0 rgba(255, 255, 255, 0.08) inset,
+    0 10px 28px -12px rgba(0, 0, 0, 0.52);
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s ease;
 }
 
-.cockpit-glass-Interactive:hover {
-  border-color: rgba(182, 223, 237, 0.45);
+.cockpit-glass-Interactive:hover,
+.cockpit-glass-card:hover {
+  border-color: rgba(255, 255, 255, 0.22);
   box-shadow:
-    0 1px 0 rgba(182, 223, 237, 0.2) inset,
-    0 0 24px -6px rgba(56, 189, 248, 0.25),
-    0 20px 50px -18px rgba(0, 8, 16, 0.9);
+    0 1px 0 rgba(255, 255, 255, 0.15) inset,
+    0 0 22px -6px rgba(251, 146, 60, 0.18),
+    0 16px 40px -16px rgba(0, 4, 10, 0.75);
 }
 
-@keyframes radarSweep {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+@keyframes starTwinkle {
+  0%, 100% { opacity: 0.22; transform: scale(0.85); }
+  50% { opacity: 0.95; transform: scale(1.18); }
 }
-.animate-radar-sweep {
-  animation: radarSweep 18s linear infinite;
-  transform-origin: 0px 0px;
-}
-
-@keyframes radarRingPulse {
-  0%, 100% { opacity: 0.32; transform: scale(1); }
-  50% { opacity: 0.58; transform: scale(1.015); }
-}
-.animate-radar-aura {
-  animation: radarRingPulse 4.5s ease-in-out infinite;
-  transform-origin: 0px 0px;
+.animate-star-twinkle {
+  animation: starTwinkle 4.2s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 @keyframes tetherFlow {
@@ -694,5 +726,65 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 }
 .animate-tether {
   animation: tetherFlow 1.2s linear infinite;
+}
+
+/* Professional, non-distracting orbital mechanics & telemetry animations */
+@keyframes orbitRotateCW {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes orbitRotateCCW {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+.animate-orbit-cw {
+  animation: orbitRotateCW 120s linear infinite;
+  transform-origin: 0px 0px;
+}
+.animate-orbit-ccw {
+  animation: orbitRotateCCW 160s linear infinite;
+  transform-origin: 0px 0px;
+}
+.animate-orbit-slow {
+  animation: orbitRotateCW 220s linear infinite;
+  transform-origin: 0px 0px;
+}
+
+@keyframes blipRipple {
+  0% { transform: scale(0.85); opacity: 0.75; }
+  70% { transform: scale(1.65); opacity: 0; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+.animate-blip-ripple {
+  animation: blipRipple 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes corePulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.97); }
+  50% { opacity: 0.85; transform: scale(1.03); }
+}
+.animate-core-pulse {
+  animation: corePulse 4s ease-in-out infinite;
+  transform-origin: 0px 0px;
+}
+
+@keyframes telemetryWave {
+  0% { stroke-dashoffset: 120; }
+  100% { stroke-dashoffset: 0; }
+}
+.animate-telemetry-wave {
+  stroke-dasharray: 60 12;
+  animation: telemetryWave 4.5s linear infinite;
+}
+
+@keyframes eqBar {
+  0%, 100% { transform: scaleY(0.35); opacity: 0.55; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+.animate-eq-bar {
+  animation: eqBar 1.6s ease-in-out infinite;
+  transform-origin: bottom;
 }
 

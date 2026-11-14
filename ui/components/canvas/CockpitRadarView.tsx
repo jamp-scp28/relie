@@ -2,23 +2,47 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   ArrowUpRight,
+  Bot,
+  Brain,
+  CalendarDays,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Command,
+  Flag,
+  HelpCircle,
+  History,
+  Home,
+  Layers,
+  Lightbulb,
   Maximize2,
+  MessageSquarePlus,
   Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
   Send,
+  ShieldQuestion,
   Sparkles,
+  StickyNote,
+  Target,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { Session } from './nodes/DeskNode';
 import type { Approval } from '../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../drawer/ProjectTag';
 import { postJson } from '../drawer/shared';
-import { addToOmnibar } from '../bars/Omnibar';
-import { sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
+import GoalDialog, { type GoalDialogState, type GoalDialogResult } from './GoalDialog';
+import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
 import { plain } from '@/lib/markdown';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
@@ -35,6 +59,14 @@ type Proposal = {
   depth?: number;
   group?: number | null;
   groupTitle?: string | null;
+};
+
+type Parked = {
+  id: number;
+  project: string | null;
+  goal: number | null;
+  session: string;
+  text: string;
 };
 
 type Goal = {
@@ -55,6 +87,8 @@ type Goal = {
   tasks?: number;
   parked?: number;
   gates?: number;
+  closedAt?: string | null;
+  lastEventAt?: string | null;
 };
 
 type GoalEvent = {
@@ -63,6 +97,14 @@ type GoalEvent = {
   kind: string;
   session: string | null;
   data: string;
+};
+
+type QuestionOption = { label: string; description?: string };
+type QuestionItem = {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options?: QuestionOption[];
 };
 
 export type OrbitRing = 'now' | 'run' | 'idle';
@@ -89,6 +131,9 @@ export type RadarTarget = {
   depthInfo?: string;
   chips: PrescriptionChip[];
   proposalsList?: Proposal[];
+  approvalItem?: Approval;
+  goalObj?: Goal;
+  taskObj?: Task;
   evidence: string[];
   diffStat?: string;
   meter: ('f' | 'r' | 'x' | '.')[];
@@ -97,6 +142,7 @@ export type RadarTarget = {
   taskId?: number;
   goalId?: number;
   stepIndex?: number;
+  stepRawText?: string;
 };
 
 type Props = {
@@ -117,12 +163,30 @@ type Props = {
   onToggleHyperfocus: () => void;
   onSwitchToOffice: () => void;
   onOpenOmnibarModal?: (prefill?: string) => void;
+  onOpenBrainModal?: () => void;
+  onToggleNotesModal?: () => void;
 };
 
+// Deterministic organic universe starfield (Halton / golden-ratio distribution — zero grid lines)
+const STAR_COLORS = ['#FFFFFF', '#E0F2FE', '#FED7AA', '#FDE68A', '#FECDD3', '#BAE6FD'];
+const UNIVERSE_STARS = Array.from({ length: 145 }, (_, i) => {
+  const gx = ((i * 0.61803398875 + 0.13) % 1) * 96 + 2;
+  const gy = ((i * 0.38196601125 + ((i * 7) % 19) * 0.05263) % 1) * 96 + 2;
+  const r = i % 17 === 0 ? 1.8 : i % 7 === 0 ? 1.25 : i % 3 === 0 ? 0.9 : 0.6;
+  const opacity = i % 17 === 0 ? 0.85 : i % 5 === 0 ? 0.55 : 0.25 + (i % 4) * 0.08;
+  const color = STAR_COLORS[i % STAR_COLORS.length];
+  const twinkle = i % 8 === 0;
+  const delay = ((i * 0.37) % 4.2).toFixed(2);
+  const flare = i % 23 === 0;
+  return { id: i, x: gx.toFixed(2), y: gy.toFixed(2), r, opacity, color, twinkle, delay, flare };
+});
+
+const HORIZON_TICKS = Array.from({ length: 72 }, (_, i) => i * 5);
+
 const RING_RADIUS: Record<OrbitRing, number> = {
-  now: 170,
-  run: 274,
-  idle: 372,
+  now: 148,
+  run: 248,
+  idle: 348,
 };
 
 const KIND_PRIORITY: Record<TargetKind, number> = {
@@ -138,65 +202,117 @@ const KIND_PRIORITY: Record<TargetKind, number> = {
 
 const KIND_COLOR: Record<
   TargetKind,
-  { hex: string; glow: string; badge: string; text: string; border: string }
+  { hex: string; glow: string; badge: string; text: string; border: string; dot: string }
 > = {
   drift: {
     hex: '#FD6E6E',
-    glow: 'rgba(253, 110, 110, 0.58)',
-    badge: 'bg-[#FD6E6E]/20 text-[#FE8585] border-[#FD6E6E]/50',
+    glow: 'rgba(253, 110, 110, 0.55)',
+    badge: 'bg-[#FD6E6E]/15 text-[#FE8585] border-[#FD6E6E]/40',
     text: 'text-[#FE8585]',
-    border: 'border-[#FD6E6E]/50',
+    border: 'border-[#FD6E6E]/40',
+    dot: 'bg-[#FD6E6E]',
   },
   ask: {
     hex: '#FBBF24',
-    glow: 'rgba(251, 191, 36, 0.58)',
-    badge: 'bg-amber-500/20 text-amber-300 border-amber-400/50',
+    glow: 'rgba(251, 191, 36, 0.55)',
+    badge: 'bg-amber-500/15 text-amber-300 border-amber-400/40',
     text: 'text-amber-300',
-    border: 'border-amber-400/50',
+    border: 'border-amber-400/40',
+    dot: 'bg-amber-400',
   },
   gate: {
     hex: '#F472B6',
-    glow: 'rgba(244, 114, 182, 0.58)',
-    badge: 'bg-pink-500/20 text-pink-300 border-pink-400/50',
+    glow: 'rgba(244, 114, 182, 0.55)',
+    badge: 'bg-pink-500/15 text-pink-300 border-pink-400/40',
     text: 'text-pink-300',
-    border: 'border-pink-400/50',
+    border: 'border-pink-400/40',
+    dot: 'bg-pink-400',
   },
   steps: {
     hex: '#34D399',
-    glow: 'rgba(52, 211, 153, 0.55)',
-    badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50',
+    glow: 'rgba(52, 211, 153, 0.52)',
+    badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40',
     text: 'text-emerald-300',
-    border: 'border-emerald-400/50',
+    border: 'border-emerald-400/40',
+    dot: 'bg-emerald-400',
   },
   deadline: {
     hex: '#FB923C',
     glow: 'rgba(251, 146, 60, 0.52)',
-    badge: 'bg-orange-500/20 text-orange-300 border-orange-400/50',
+    badge: 'bg-orange-500/15 text-orange-300 border-orange-400/40',
     text: 'text-orange-300',
-    border: 'border-orange-400/50',
+    border: 'border-orange-400/40',
+    dot: 'bg-orange-400',
   },
   running: {
     hex: '#38BDF8',
     glow: 'rgba(56, 189, 248, 0.52)',
-    badge: 'bg-sky-500/20 text-sky-300 border-sky-400/50',
+    badge: 'bg-sky-500/15 text-sky-300 border-sky-400/40',
     text: 'text-sky-300',
-    border: 'border-sky-400/50',
+    border: 'border-sky-400/40',
+    dot: 'bg-sky-400',
   },
   goal: {
-    hex: '#8ABFD3',
-    glow: 'rgba(138, 191, 211, 0.38)',
-    badge: 'bg-[#0A3D5C]/60 text-[#B6DFED] border-[#8ABFD3]/40',
-    text: 'text-[#B6DFED]',
-    border: 'border-[#8ABFD3]/40',
+    hex: '#93C5FD',
+    glow: 'rgba(147, 197, 253, 0.38)',
+    badge: 'bg-white/[0.07] text-sky-200 border-white/15',
+    text: 'text-sky-200',
+    border: 'border-white/15',
+    dot: 'bg-sky-300',
   },
   idle: {
-    hex: '#4E7790',
-    glow: 'rgba(78, 119, 144, 0.28)',
-    badge: 'bg-[#002941]/60 text-[#8ABFD3] border-[#0A3D5C]',
-    text: 'text-[#8ABFD3]',
-    border: 'border-[#0A3D5C]',
+    hex: '#64748B',
+    glow: 'rgba(100, 116, 139, 0.28)',
+    badge: 'bg-white/[0.05] text-white/70 border-white/10',
+    text: 'text-white/70',
+    border: 'border-white/10',
+    dot: 'bg-slate-400',
   },
 };
+
+const GOAL_STATUS_BADGE: Record<string, { label: string; cls: string; dot: string }> = {
+  waiting: {
+    label: 'WAITING ON YOU',
+    cls: 'bg-amber-500/15 text-amber-300 border-amber-400/40',
+    dot: 'bg-amber-400',
+  },
+  blocked: {
+    label: 'BLOCKED',
+    cls: 'bg-[#FD6E6E]/15 text-[#FE8585] border-[#FD6E6E]/45',
+    dot: 'bg-[#FD6E6E]',
+  },
+  reopened: {
+    label: 'REOPENED',
+    cls: 'bg-orange-500/15 text-orange-300 border-orange-400/40',
+    dot: 'bg-orange-400',
+  },
+  working: {
+    label: 'WORKING',
+    cls: 'bg-sky-500/15 text-sky-300 border-sky-400/40',
+    dot: 'bg-sky-400',
+  },
+  open: {
+    label: 'OPEN',
+    cls: 'bg-white/[0.06] text-white/75 border-white/15',
+    dot: 'bg-white/60',
+  },
+  done: {
+    label: 'DONE',
+    cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40',
+    dot: 'bg-emerald-400',
+  },
+  dropped: {
+    label: 'DROPPED',
+    cls: 'bg-white/[0.04] text-white/45 border-white/10',
+    dot: 'bg-white/30',
+  },
+};
+
+const PRIORITY_META = {
+  1: { label: 'P1 · High', cls: 'bg-orange-500/15 text-orange-300 border-orange-400/40', dot: 'bg-orange-400' },
+  2: { label: 'P2 · Med', cls: 'bg-sky-500/15 text-sky-300 border-sky-400/40', dot: 'bg-sky-400' },
+  3: { label: 'P3 · Low', cls: 'bg-white/[0.06] text-white/65 border-white/14', dot: 'bg-white/45' },
+} as const;
 
 function polarToCartesian(angleDeg: number, radius: number): [number, number] {
   const rad = (angleDeg * Math.PI) / 180;
@@ -208,6 +324,16 @@ function describeArc(radius: number, startAngle: number, endAngle: number): stri
   const [x1, y1] = polarToCartesian(endAngle, radius);
   const largeArc = endAngle - startAngle <= 180 ? 0 : 1;
   return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${radius} ${radius} 0 ${largeArc} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+}
+
+async function apiCall(method: string, url: string, body?: object) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+  return res.status === 204 ? null : res.json().catch(() => null);
 }
 
 export default function CockpitRadarView({
@@ -225,9 +351,13 @@ export default function CockpitRadarView({
   onRefreshProjects,
   hyperfocus,
   onToggleHyperfocus,
+  onSwitchToOffice,
   onOpenOmnibarModal,
+  onOpenBrainModal,
+  onToggleNotesModal,
 }: Props) {
   const [goals, setGoals] = useState<Goal[]>([]);
+  const [parked, setParked] = useState<Parked[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [goalEvents, setGoalEvents] = useState<GoalEvent[]>([]);
@@ -237,34 +367,74 @@ export default function CockpitRadarView({
   const [handledIds, setHandledIds] = useState<Set<string>>(new Set());
   const [orbitFilter, setOrbitFilter] = useState<'all' | 'now' | 'run' | 'idle'>('all');
   const [sectorFilter, setSectorFilter] = useState<string | null>(null);
+  const [leftTab, setLeftTab] = useState<'all' | 'decisions' | 'goals' | 'priorities'>('all');
+  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
+  const [showClosedGoals, setShowClosedGoals] = useState(false);
+  const [showParkedIdeas, setShowParkedIdeas] = useState(false);
   const [showEvidence, setShowEvidence] = useState(false);
+  const [showGoalHistory, setShowGoalHistory] = useState(false);
   const [hotChipIndex, setHotChipIndex] = useState<number>(-1);
   const [steerInput, setSteerInput] = useState('');
-  const [simulatedDrift, setSimulatedDrift] = useState(false);
+  const [authMissing, setAuthMissing] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+
+  // Rich interactive states for Proposals, Goals, Questions, and Priorities inside the Inspector
+  const [editingProposalId, setEditingProposalId] = useState<number | null>(null);
+  const [proposalDetails, setProposalDetails] = useState<Record<number, string>>({});
+  const [proposalEngines, setProposalEngines] = useState<Record<number, Engine>>({});
+  const [expandedProposals, setExpandedProposals] = useState<Record<number, boolean>>({});
+  const [goalDialog, setGoalDialog] = useState<GoalDialogState | null>(null);
+  const [goalDialogBusy, setGoalDialogBusy] = useState(false);
+  const [goalDialogError, setGoalDialogError] = useState<string | null>(null);
+  const [newGoalChatText, setNewGoalChatText] = useState<string | null>(null);
+  const [reopenReason, setReopenReason] = useState<{ goalId: number; reason: string } | null>(null);
+
+  // Interactive AskUserQuestion state inside Inspector
+  const [questionPicked, setQuestionPicked] = useState<Record<string, string[]>>({});
+  const [questionTyped, setQuestionTyped] = useState<Record<string, string>>({});
+
+  // Quick Add Priority form state inside Left Matrix Panel
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [newTaskDue, setNewTaskDue] = useState('');
+  const [newTaskPriority, setNewTaskPriority] = useState<1 | 2 | 3>(2);
+  const [taskCustomEngine, setTaskCustomEngine] = useState<Engine>(engine);
 
   const steerInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => {
+    setTaskCustomEngine(engine);
+  }, [engine]);
+
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setStatusToast(null), 2600);
+    toastTimerRef.current = setTimeout(() => setStatusToast(null), 2800);
   }, []);
 
-  // Fetch live goals, proposals, and tasks whenever version changes
+  // Fetch live goals, parked ideas, proposals, and tasks whenever version changes
   const fetchRadarData = useCallback(() => {
     fetch('/api/goals')
-      .then((r) => r.json())
-      .then((d) => setGoals(d.goals ?? []))
+      .then((r) => {
+        if (r.status === 401 || r.status === 403) {
+          setAuthMissing(true);
+          return { goals: [], parked: [] };
+        }
+        setAuthMissing(false);
+        return r.json();
+      })
+      .then((d) => {
+        setGoals(d.goals ?? []);
+        setParked(d.parked ?? []);
+      })
       .catch(() => {});
     fetch('/api/proposals')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : { proposals: [] }))
       .then((d) => setProposals(d.proposals ?? []))
       .catch(() => {});
     fetch('/api/tasks')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : { tasks: [] }))
       .then((d) => setTasks(d.tasks ?? []))
       .catch(() => {});
   }, []);
@@ -278,7 +448,7 @@ export default function CockpitRadarView({
     [archivedProjects]
   );
 
-  // Build canonical list of active projects for radar sectors
+  // Build canonical list of active projects for radar sectors from real Rust API data only
   const activeSectors = useMemo(() => {
     const set = new Set<string>();
     for (const p of allProjectsList) {
@@ -292,16 +462,21 @@ export default function CockpitRadarView({
     for (const p of proposals) {
       if (p.project && !archivedSet.has(p.project.toLowerCase())) set.add(p.project);
     }
-    const arr = Array.from(set);
-    if (arr.length === 0) return ['relie', 'Big Data', 'Servicios en la Nube', 'Social Media'];
-    return arr.slice(0, 8);
-  }, [allProjectsList, archivedSet, goals, proposals]);
+    for (const t of tasks) {
+      if (!t.doneAt && t.project && !archivedSet.has(t.project.toLowerCase())) set.add(t.project);
+    }
+    for (const s of Object.values(sessions)) {
+      if (s.project && !archivedSet.has(s.project.toLowerCase())) set.add(s.project);
+    }
+    return Array.from(set).slice(0, 10);
+  }, [allProjectsList, archivedSet, goals, proposals, tasks, sessions]);
 
   const matchSector = useCallback(
     (rawProject?: string | null, fallbackTitle?: string): string => {
       if (rawProject) {
         const found = activeSectors.find((s) => s.toLowerCase() === rawProject.toLowerCase());
         if (found) return found;
+        return rawProject;
       }
       if (fallbackTitle) {
         const lower = fallbackTitle.toLowerCase();
@@ -309,19 +484,20 @@ export default function CockpitRadarView({
           if (lower.includes(s.toLowerCase())) return s;
         }
       }
-      return activeSectors[0] ?? 'relie';
+      return activeSectors[0] ?? 'General';
     },
     [activeSectors]
   );
 
-  // Mark target handled and advance to next
   const markHandled = useCallback(
     (id: string, message: string) => {
       setHandledIds((prev) => new Set(prev).add(id));
       setPinnedId(null);
       setShowEvidence(false);
+      setShowGoalHistory(false);
       setHotChipIndex(-1);
       setSteerInput('');
+      setNewGoalChatText(null);
       showToast(message);
       fetchRadarData();
       onRefreshProjects();
@@ -329,61 +505,10 @@ export default function CockpitRadarView({
     [showToast, fetchRadarData, onRefreshProjects]
   );
 
-  // Construct unified RadarTargets from live Relie state
+  // Construct unified RadarTargets from live Relie state with full decision & status objects attached
   const allTargets = useMemo<RadarTarget[]>(() => {
     const out: RadarTarget[] = [];
     const nowDate = today();
-
-    // 0. Optional Simulated Drift Target (for testing/demoing drift behavior on demand)
-    if (simulatedDrift && !handledIds.has('sim-drift-1') && !snoozedIds.has('sim-drift-1')) {
-      const targetProj = activeSectors[0] ?? 'relie';
-      out.push({
-        id: 'sim-drift-1',
-        title: 'Goal lifecycle migration loop',
-        project: targetProj,
-        ring: 'now',
-        kind: 'drift',
-        signal: 'DRIFT · PAUSED BY WATCHER',
-        diagnosis:
-          'Edited server/src/infra/db/goals.rs 4× in a row; cargo test still fails on foreign-key constraint.',
-        goalTitle: 'Step 1 of goal-lifecycle.md: schema + cleanup migration',
-        doneWhen: 'goals.kind/autopilot/reopen_count + goal_events live and all server tests pass',
-        diffStat: '+84 −39 · 3 files',
-        meter: ['f', 'f', 'r', 'r', 'x'],
-        evidence: [
-          'Done when: goals.kind/autopilot/reopen_count + goal_events live and all server tests pass',
-          'Action 1: Edited server/src/infra/db/goals.rs (added goal_events table)',
-          'Action 2: cargo test -q → FAILED: SqliteFailure(FOREIGN KEY constraint failed)',
-          'Action 3: Edited server/src/infra/db/tasks.rs (retry #4)',
-        ],
-        chips: [
-          {
-            label: 'Stop editing goals.rs; inspect the failing foreign-key row first',
-            source: 'watcher',
-            action: () => {
-              setSimulatedDrift(false);
-              markHandled('sim-drift-1', `Steered ${targetProj} → paused loop & requested FK inspection`);
-            },
-          },
-          {
-            label: 'Seed Loose group before moving open UNAD tasks into goal_id',
-            source: 'watcher',
-            action: () => {
-              setSimulatedDrift(false);
-              markHandled('sim-drift-1', `Steered ${targetProj} → seed Loose group before task migration`);
-            },
-          },
-          {
-            label: 'Revert last attempt and propose a migration plan before coding',
-            source: 'watcher fallback',
-            action: () => {
-              setSimulatedDrift(false);
-              markHandled('sim-drift-1', `Steered ${targetProj} → reverted loop & requested plan`);
-            },
-          },
-        ],
-      });
-    }
 
     // 1. Active Approvals (AskUserQuestion or Tool Permissions) -> Inner Ring ('now')
     for (const a of approvals) {
@@ -392,10 +517,7 @@ export default function CockpitRadarView({
       const sess = sessions[a.session];
       const proj = matchSector(sess?.project, sess?.title);
       if (a.tool === 'AskUserQuestion') {
-        const questions = (Array.isArray(a.input.questions) ? a.input.questions : []) as {
-          question: string;
-          options?: { label: string; description?: string }[];
-        }[];
+        const questions = (Array.isArray(a.input.questions) ? a.input.questions : []) as QuestionItem[];
         const firstQ = questions[0];
         const opts = firstQ?.options ?? [];
         out.push({
@@ -404,19 +526,20 @@ export default function CockpitRadarView({
           project: proj,
           ring: 'now',
           kind: 'ask',
-          signal: 'AGENT ASKS · WAITING',
-          diagnosis: firstQ?.question || 'An agent needs your decision to continue.',
+          signal: 'AGENT ASKS · DECISION',
+          diagnosis: firstQ?.question || 'An agent is waiting on your answer to continue.',
           goalTitle: sess?.title || `Session ${a.session}`,
-          doneWhen: 'Answer question so agent can finish turn',
+          doneWhen: 'Select an option or type a custom answer below',
           meter: ['f', 'f', 'f', '.', '.'],
           sessionId: a.session,
+          approvalItem: a,
           evidence: [
             `Session: ${sess?.title ?? a.session}`,
-            ...(logs[a.session]?.slice(-3) ?? ['Waiting for user response']),
+            ...(logs[a.session]?.slice(-4) ?? ['Waiting for user response']),
           ],
           chips: opts.slice(0, 4).map((o) => ({
             label: o.label,
-            source: 'agent option',
+            source: 'option',
             action: async () => {
               setBusyAction(true);
               try {
@@ -433,7 +556,7 @@ export default function CockpitRadarView({
         });
       } else {
         const cmdOrPath = String(
-          a.input.command ?? a.input.file_path ?? a.input.path ?? JSON.stringify(a.input).slice(0, 120)
+          a.input.command ?? a.input.file_path ?? a.input.path ?? JSON.stringify(a.input).slice(0, 160)
         );
         out.push({
           id: targetId,
@@ -442,11 +565,12 @@ export default function CockpitRadarView({
           ring: 'now',
           kind: 'ask',
           signal: `PERMISSION · ${a.tool.toUpperCase()}`,
-          diagnosis: `Wants to run: ${cmdOrPath.slice(0, 110)}`,
+          diagnosis: `Wants to execute: ${cmdOrPath.slice(0, 120)}`,
           goalTitle: sess?.title || a.session,
-          doneWhen: 'Approve or deny tool execution',
+          doneWhen: 'Approve or deny tool permission',
           meter: ['f', 'f', 'r', '.', '.'],
           sessionId: a.session,
+          approvalItem: a,
           evidence: [`Tool: ${a.tool}`, `Input: ${cmdOrPath}`],
           chips: [
             {
@@ -463,7 +587,7 @@ export default function CockpitRadarView({
               },
             },
             {
-              label: `Deny ${a.tool} and tell agent to find a safer path`,
+              label: `Deny ${a.tool} and instruct agent to use a safer approach`,
               source: 'permission',
               action: async () => {
                 setBusyAction(true);
@@ -479,7 +603,7 @@ export default function CockpitRadarView({
               },
             },
             {
-              label: 'Open session transcript to inspect context',
+              label: 'Open session transcript',
               source: 'inspect',
               action: () => onOpenSession(a.session),
             },
@@ -494,7 +618,7 @@ export default function CockpitRadarView({
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
-      const recentLogs = logs[s.id]?.slice(-3) ?? [];
+      const recentLogs = logs[s.id]?.slice(-4) ?? [];
       out.push({
         id: targetId,
         title: s.title || 'Failed Session',
@@ -504,13 +628,13 @@ export default function CockpitRadarView({
         signal: 'DRIFT · SESSION ERROR',
         diagnosis: plain(s.last || recentLogs.at(-1) || 'Turn halted with an error.'),
         goalTitle: s.title,
-        doneWhen: 'Resolve error and complete turn cleanly',
+        doneWhen: 'Inspect error and steer recovery',
         meter: ['f', 'f', 'r', 'x', 'x'],
         sessionId: s.id,
         evidence: recentLogs.length > 0 ? recentLogs : [s.last || 'Session reported error status'],
         chips: [
           {
-            label: 'Inspect the last error log and propose a fix before editing files',
+            label: 'Diagnose last error and state recovery plan before editing files',
             source: 'recovery',
             action: async () => {
               setBusyAction(true);
@@ -539,7 +663,7 @@ export default function CockpitRadarView({
             },
           },
           {
-            label: 'Open full session desk',
+            label: 'Open full session transcript',
             source: 'inspect',
             action: () => onOpenSession(s.id),
           },
@@ -547,7 +671,7 @@ export default function CockpitRadarView({
       });
     }
 
-    // 3. Open Proposals (<next-steps> and Gates grouped by goal/session) -> Inner Ring ('now')
+    // 3. Open Proposals (<next-steps>, Gates, Reviews, Done) grouped by Goal or Session -> Inner Ring ('now')
     const proposalsByGroup = new Map<string, Proposal[]>();
     for (const p of proposals) {
       if (p.project && archivedSet.has(p.project.toLowerCase())) continue;
@@ -563,6 +687,7 @@ export default function CockpitRadarView({
       const first = groupProps[0];
       const hasGate = groupProps.some((p) => p.kind === 'gate');
       const hasDone = groupProps.some((p) => p.kind === 'done');
+      const hasReview = groupProps.some((p) => p.kind === 'review');
       const proj = matchSector(first.project, first.title || first.text);
       const linkedGoal = first.goal ? goals.find((g) => g.id === first.goal) : undefined;
       out.push({
@@ -572,25 +697,28 @@ export default function CockpitRadarView({
           first.goalTitle ||
           first.groupTitle ||
           first.title ||
-          plain(first.text).slice(0, 48),
+          plain(first.text).slice(0, 52),
         project: proj,
         ring: 'now',
         kind: hasGate ? 'gate' : 'steps',
         signal: hasGate
-          ? `GATE · APPROVAL REQUIRED`
+          ? 'GATE · APPROVAL REQUIRED'
           : hasDone
             ? 'GOAL MET · READY TO CLOSE'
-            : `PROPOSES ${groupProps.length} NEXT STEP${groupProps.length > 1 ? 'S' : ''}`,
+            : hasReview
+              ? 'CHAIN REVIEW · DEPTH CAP'
+              : `${groupProps.length} NEXT STEP${groupProps.length > 1 ? 'S' : ''} READY`,
         diagnosis: plain(first.text),
-        goalTitle: linkedGoal?.title || first.goalTitle || `Next up in ${proj}`,
+        goalTitle: linkedGoal?.title || first.goalTitle || `Proposed in ${proj}`,
         goalStatus: linkedGoal?.status,
-        doneWhen: linkedGoal?.doneWhen || 'Select a proposed step to launch an autonomous agent',
+        doneWhen: linkedGoal?.doneWhen || 'Choose a proposed step below to launch an autonomous agent',
         nonGoals: linkedGoal?.nonGoals,
-        depthInfo: linkedGoal ? `Depth ${linkedGoal.depth}/${linkedGoal.maxDepth}` : undefined,
+        depthInfo: linkedGoal ? `Chain ${Math.min(linkedGoal.depth + 1, linkedGoal.maxDepth)}/${linkedGoal.maxDepth}` : undefined,
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: first.session,
         proposalId: first.id,
-        goalId: first.goal ?? undefined,
+        goalId: linkedGoal?.id ?? (first.goal || undefined),
+        goalObj: linkedGoal,
         proposalsList: groupProps,
         evidence: groupProps.map((p, i) => `${p.kind === 'gate' ? '[GATE]' : `Step ${i + 1}`}: ${plain(p.text)}`),
         chips: groupProps.slice(0, 3).map((p) => ({
@@ -599,13 +727,18 @@ export default function CockpitRadarView({
           action: async () => {
             setBusyAction(true);
             try {
+              const chosenEngine = proposalEngines[p.id] ?? (p.engine === 'agy' ? 'agy' : engine);
+              const customDetails = proposalDetails[p.id]?.trim();
               const res = await fetch(`/api/proposals/${p.id}/approve`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ engine: p.engine === 'agy' ? 'agy' : engine }),
+                body: JSON.stringify({
+                  details: customDetails || undefined,
+                  engine: chosenEngine,
+                }),
               });
               if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-              markHandled(targetId, `Approved & launched: ${plain(p.text).slice(0, 46)}…`);
+              markHandled(targetId, `Approved & launched (${chosenEngine}): ${plain(p.text).slice(0, 42)}…`);
             } finally {
               setBusyAction(false);
             }
@@ -614,22 +747,114 @@ export default function CockpitRadarView({
       });
     }
 
-    // 4. Urgent / Pending Priorities (e.g. UNAD deadlines!) -> Inner Ring if urgent, else Outer Ring
+    // 4. Active Goals (from /api/goals — open, working, waiting, blocked, reopened)
+    for (const g of goals) {
+      if (g.kind === 'group') continue;
+      if (g.status === 'done' || g.status === 'dropped') continue;
+      if (g.project && archivedSet.has(g.project.toLowerCase())) continue;
+      // Avoid duplicating if already represented by a proposal group for this goal on the inner ring
+      if (proposals.some((p) => p.goal === g.id)) continue;
+      const targetId = `goal-${g.id}`;
+      if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
+      const proj = matchSector(g.project, g.title);
+      const isBlockedOrWaiting =
+        g.status === 'blocked' || g.status === 'waiting' || g.status === 'reopened' || (g.gates ?? 0) > 0;
+      const isWorking = g.status === 'working' || g.liveSessions > 0;
+      const ring: OrbitRing = isBlockedOrWaiting ? 'now' : isWorking ? 'run' : 'idle';
+      out.push({
+        id: targetId,
+        title: g.title,
+        project: proj,
+        ring,
+        kind: isBlockedOrWaiting ? 'ask' : isWorking ? 'running' : 'goal',
+        signal: `GOAL · ${g.status.toUpperCase()} · ${g.sessions} SESS`,
+        diagnosis: g.doneWhen || 'Active goal tracked in Relie.',
+        goalTitle: g.title,
+        goalStatus: g.status,
+        doneWhen: g.doneWhen || 'Goal criteria satisfied',
+        nonGoals: g.nonGoals || undefined,
+        depthInfo: `Chain ${g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0}/${g.maxDepth}${
+          g.reopenCount ? ` · ↺${g.reopenCount}` : ''
+        }`,
+        meter: isWorking ? ['f', 'f', 'f', '.', '.'] : ['f', 'f', '.', '.', '.'],
+        goalId: g.id,
+        goalObj: g,
+        evidence: [
+          `Goal #${g.id} [${g.status.toUpperCase()}]: ${g.title}`,
+          `Done when: ${g.doneWhen || 'not specified'}`,
+          ...(g.nonGoals ? [`Out of scope: ${g.nonGoals}`] : []),
+          `Sessions: ${g.sessions} total · ${g.liveSessions} running · Depth ${g.depth}/${g.maxDepth}`,
+        ],
+        chips: [
+          {
+            label: `Start next agent chat toward "${g.title.slice(0, 46)}"`,
+            source: 'goal',
+            action: async () => {
+              setBusyAction(true);
+              try {
+                const res = await fetch(`/api/goals/${g.id}/start`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ prompt: '' }),
+                });
+                if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+                const data = await res.json();
+                markHandled(targetId, `Started agent on Goal #${g.id}`);
+                const sessId = data?.session?.id ?? data?.id;
+                if (sessId) onOpenSession(sessId);
+              } finally {
+                setBusyAction(false);
+              }
+            },
+          },
+          {
+            label: 'Edit goal criteria (Done when / Out of scope)',
+            source: 'edit',
+            action: () =>
+              setGoalDialog({
+                mode: 'edit',
+                goalId: g.id,
+                title: g.title,
+                doneWhen: g.doneWhen ?? '',
+                nonGoals: g.nonGoals ?? '',
+                project: g.project,
+              }),
+          },
+          {
+            label: 'Close or mark goal done',
+            source: 'close',
+            action: () =>
+              setGoalDialog({
+                mode: 'close',
+                goalId: g.id,
+                title: g.title,
+                doneWhen: g.doneWhen,
+                openSteps: g.openProposals ?? 0,
+                project: g.project,
+              }),
+          },
+        ],
+      });
+    }
+
+    // 5. Urgent / Pending Priorities (Deadlines & P1–P3 tasks)
     const sortedPendingTasks = sortTasks(
-      tasks.filter((t) => !t.doneAt),
+      tasks.filter((t) => !t.doneAt && !(t.project && archivedSet.has(t.project.toLowerCase()))),
       nowDate
     );
-    for (const t of sortedPendingTasks.slice(0, 8)) {
+    for (const t of sortedPendingTasks) {
       const targetId = `task-${t.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const isUrgent = (t.due && t.due <= nowDate) || t.priority === 1;
       const proj = matchSector(t.project, t.title);
+      const linkedSess = t.sessionId ? sessions[t.sessionId] : undefined;
+      const isWorking = linkedSess?.status === 'running';
       out.push({
         id: targetId,
         title: t.title,
         project: proj,
-        ring: isUrgent ? 'now' : 'idle',
-        kind: isUrgent ? 'deadline' : 'idle',
+        ring: isWorking ? 'run' : isUrgent ? 'now' : 'idle',
+        kind: isWorking ? 'running' : isUrgent ? 'deadline' : 'idle',
         signal:
           t.due && t.due < nowDate
             ? `OVERDUE · ${t.due}`
@@ -637,23 +862,28 @@ export default function CockpitRadarView({
               ? `DUE TODAY${t.dueTime ? ` · ${t.dueTime}` : ''}`
               : `PRIORITY P${t.priority}${t.due ? ` · ${t.due}` : ''}`,
         diagnosis: `${t.title}${t.due ? ` — due ${t.due}${t.dueTime ? ` at ${t.dueTime}` : ''}` : ''}`,
-        goalTitle: `Priority task in ${proj}`,
+        goalTitle: `Priority P${t.priority} in ${proj}`,
         doneWhen: 'Task completed and marked done in Priorities',
-        meter: isUrgent ? ['f', 'f', 'r', '.', '.'] : ['f', '.', '.', '.', '.'],
+        meter: isUrgent ? ['f', 'f', 'r', '.', '.'] : ['f', 'f', '.', '.', '.'],
         taskId: t.id,
+        taskObj: t,
+        sessionId: t.sessionId ?? undefined,
         evidence: [
-          `Title: ${t.title}`,
-          `Due: ${t.due ?? 'none'}${t.dueTime ? ` ${t.dueTime}` : ''}`,
-          `Priority: P${t.priority}`,
+          `Priority: P${t.priority} (${PRIORITY_META[t.priority].label})`,
+          `Due: ${t.due ?? 'no deadline'}${t.dueTime ? ` at ${t.dueTime}` : ''}`,
+          ...(linkedSess ? [`Linked Agent: ${linkedSess.title} (${linkedSess.status})`] : []),
         ],
         chips: [
           {
-            label: `Hire agent to work on "${t.title.slice(0, 52)}"`,
+            label: `Hire agent to work on "${t.title.slice(0, 50)}"`,
             source: 'autopilot',
             action: async () => {
               setBusyAction(true);
               try {
-                await actions.create(`p:${proj} Work on priority task: ${t.title}`);
+                const sid = await actions.create(
+                  `p:${proj} Work on this pending priority: "${t.title}"${t.due ? ` (due ${t.due})` : ''}.`
+                );
+                await apiCall('PATCH', `/api/tasks/${t.id}`, { sessionId: sid });
                 markHandled(targetId, `Hired agent for ${t.title}`);
               } finally {
                 setBusyAction(false);
@@ -661,54 +891,55 @@ export default function CockpitRadarView({
             },
           },
           {
-            label: 'Mark deadline done in Priorities',
+            label: 'Mark priority done',
             source: 'priorities',
             action: async () => {
               setBusyAction(true);
               try {
-                await fetch(`/api/tasks/${t.id}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ done: true }),
-                });
-                markHandled(targetId, `Completed task: ${t.title}`);
+                await apiCall('PATCH', `/api/tasks/${t.id}`, { done: true });
+                markHandled(targetId, `Completed: ${t.title}`);
               } finally {
                 setBusyAction(false);
               }
             },
           },
           {
-            label: `Open ${proj} project desk`,
-            source: 'desk',
-            action: () => onFocusProject(proj),
+            label: `Cycle Priority (currently P${t.priority})`,
+            source: 'priority',
+            action: async () => {
+              const nextP = ((t.priority % 3) + 1) as 1 | 2 | 3;
+              await apiCall('PATCH', `/api/tasks/${t.id}`, { priority: nextP });
+              fetchRadarData();
+              showToast(`Updated priority to P${nextP}`);
+            },
           },
         ],
       });
     }
 
-    // 5. Running Agent Sessions -> Middle Ring ('run' / 'running')
+    // 6. Running Agent Sessions -> Middle Ring ('run' / 'running')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
-      const recentLogs = logs[s.id]?.slice(-4) ?? [];
+      const recentLogs = logs[s.id]?.slice(-5) ?? [];
       out.push({
         id: targetId,
         title: s.title || 'Active Agent',
         project: proj,
         ring: 'run',
         kind: 'running',
-        signal: `ACTIVE ORBIT · ${s.engine.toUpperCase()} WORKING`,
+        signal: `WORKING · ${s.engine.toUpperCase()}`,
         diagnosis: plain(recentLogs.at(-1) || s.last || 'Agent is actively executing tools in this turn.'),
-        goalTitle: `Project ${proj}`,
+        goalTitle: `Active Session in ${proj}`,
         doneWhen: 'Current autonomous turn finishes',
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: s.id,
         evidence: recentLogs.length > 0 ? recentLogs : ['Agent turn in progress…'],
         chips: [
           {
-            label: 'Open live session stream in desk',
+            label: 'Open live session transcript modal',
             source: 'live stream',
             action: () => onOpenSession(s.id),
           },
@@ -737,106 +968,30 @@ export default function CockpitRadarView({
       });
     }
 
-    // 6. Active Goals (from /api/goals — open, working, waiting, blocked, reopened)
-    for (const g of goals) {
-      if (g.kind === 'group') continue;
-      if (g.status === 'done' || g.status === 'dropped') continue;
-      // Avoid duplicating if already represented by a proposal group for this goal on the inner ring
-      if (proposals.some((p) => p.goal === g.id)) continue;
-      const targetId = `goal-${g.id}`;
-      if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
-      const proj = matchSector(g.project, g.title);
-      const isBlockedOrWaiting = g.status === 'blocked' || g.status === 'waiting' || (g.gates ?? 0) > 0;
-      const isWorking = g.status === 'working' || g.liveSessions > 0;
-      const ring: OrbitRing = isBlockedOrWaiting ? 'now' : isWorking ? 'run' : 'idle';
-      out.push({
-        id: targetId,
-        title: g.title,
-        project: proj,
-        ring,
-        kind: isBlockedOrWaiting ? 'ask' : isWorking ? 'running' : 'goal',
-        signal: `${g.status.toUpperCase()} GOAL · DEPTH ${g.depth}/${g.maxDepth}`,
-        diagnosis: g.doneWhen || 'Active goal tracked in Relie.',
-        goalTitle: g.title,
-        goalStatus: g.status,
-        doneWhen: g.doneWhen || 'Goal criteria satisfied',
-        nonGoals: g.nonGoals || undefined,
-        depthInfo: `Depth ${g.depth}/${g.maxDepth}${g.reopenCount ? ` · Reopened ${g.reopenCount}×` : ''}`,
-        meter: isWorking ? ['f', 'f', 'f', '.', '.'] : ['f', 'f', '.', '.', '.'],
-        goalId: g.id,
-        evidence: [
-          `Goal #${g.id} (${g.status}): ${g.title}`,
-          `Done when: ${g.doneWhen || 'not specified'}`,
-          ...(g.nonGoals ? [`Out of scope: ${g.nonGoals}`] : []),
-        ],
-        chips: [
-          {
-            label: `Start next agent chat toward "${g.title.slice(0, 48)}"`,
-            source: 'goal',
-            action: async () => {
-              setBusyAction(true);
-              try {
-                const res = await fetch(`/api/goals/${g.id}/start`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ prompt: '' }),
-                });
-                if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-                const data = await res.json();
-                markHandled(targetId, `Started agent on Goal #${g.id}`);
-                const sessId = data?.session?.id ?? data?.id;
-                if (sessId) onOpenSession(sessId);
-              } finally {
-                setBusyAction(false);
-              }
-            },
-          },
-          {
-            label: 'Mark goal done',
-            source: 'goal',
-            action: async () => {
-              setBusyAction(true);
-              try {
-                await fetch(`/api/goals/${g.id}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ status: 'done' }),
-                });
-                markHandled(targetId, `Marked Goal #${g.id} done!`);
-              } finally {
-                setBusyAction(false);
-              }
-            },
-          },
-          {
-            label: `Open ${proj} desk`,
-            source: 'desk',
-            action: () => onFocusProject(proj),
-          },
-        ],
-      });
-    }
-
     // 7. Project Living Context Next Steps (next/<Project>.md) -> Outer Ring ('idle' / 'goal')
     for (const proj of activeSectors) {
       const ctxKey = Object.keys(projectContexts).find((k) => k.toLowerCase() === proj.toLowerCase());
       const ctx = ctxKey ? projectContexts[ctxKey] : undefined;
       const openSteps = (ctx?.next ?? []).filter((st) => !st.done);
-      for (const step of openSteps.slice(0, 2)) {
+      for (const step of openSteps.slice(0, 3)) {
         const targetId = `ctx-${proj}-${step.index}`;
         if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
+        const parsed = parseStepCategory(step.text);
         out.push({
           id: targetId,
-          title: step.text.slice(0, 56),
+          title: parsed.cleanText.slice(0, 60),
           project: proj,
           ring: 'idle',
           kind: 'goal',
-          signal: `NEXT STEP · ${proj.toUpperCase()}`,
-          diagnosis: step.text,
+          signal: `${parsed.label ? `${parsed.label.toUpperCase()} · ` : ''}NEXT/${proj.toUpperCase()}.MD`,
+          diagnosis: parsed.cleanText,
           goalTitle: `Living Context (next/${proj}.md)`,
-          doneWhen: ctx?.lastDone ? `Last done: ${ctx.lastDone.split('\n')[0]}` : `Step checked off in next/${proj}.md`,
+          doneWhen: ctx?.lastDone
+            ? `Last done: ${ctx.lastDone.split('\n')[0]}`
+            : `Step checked off in next/${proj}.md`,
           meter: ['f', 'f', '.', '.', '.'],
           stepIndex: step.index,
+          stepRawText: step.text,
           evidence: [
             `File: next/${proj}.md`,
             `Step: ${step.text}`,
@@ -844,13 +999,14 @@ export default function CockpitRadarView({
           ],
           chips: [
             {
-              label: `Hire agent to execute: "${step.text.slice(0, 54)}"`,
+              label: `Hire agent to execute: "${parsed.cleanText.slice(0, 52)}"`,
               source: `next/${proj}.md`,
               action: async () => {
                 setBusyAction(true);
                 try {
-                  await actions.create(`p:${proj} ${step.text}`);
+                  const sid = await actions.create(`p:${proj} ${step.text}`);
                   markHandled(targetId, `Hired agent for ${proj}`);
+                  onOpenSession(sid);
                 } finally {
                   setBusyAction(false);
                 }
@@ -870,7 +1026,7 @@ export default function CockpitRadarView({
               },
             },
             {
-              label: `Open ${proj} desk`,
+              label: `Open ${proj} project desk`,
               source: 'desk',
               action: () => onFocusProject(proj),
             },
@@ -881,7 +1037,6 @@ export default function CockpitRadarView({
 
     return out;
   }, [
-    simulatedDrift,
     handledIds,
     snoozedIds,
     activeSectors,
@@ -900,6 +1055,9 @@ export default function CockpitRadarView({
     engine,
     onFocusProject,
     showToast,
+    fetchRadarData,
+    proposalDetails,
+    proposalEngines,
   ]);
 
   // Filter targets by sector & orbit filter
@@ -911,7 +1069,6 @@ export default function CockpitRadarView({
     });
   }, [allTargets, sectorFilter, orbitFilter]);
 
-  // Queue of "Needs You" targets sorted by severity
   const needsYouQueue = useMemo(() => {
     return visibleTargets
       .filter((t) => t.ring === 'now')
@@ -923,30 +1080,86 @@ export default function CockpitRadarView({
     [visibleTargets]
   );
 
-  // Currently locked target: either pinned by user click/J/K, or (if not dismissed) top of Needs You queue
+  // Filtered list for the Left Mission & Goals Matrix Panel
+  const matrixTargets = useMemo(() => {
+    return visibleTargets.filter((t) => {
+      if (leftTab === 'decisions') {
+        return t.ring === 'now' || !!t.approvalItem || (t.proposalsList && t.proposalsList.length > 0);
+      }
+      if (leftTab === 'goals') {
+        return !!t.goalObj || t.kind === 'goal' || t.kind === 'steps' || t.kind === 'gate';
+      }
+      if (leftTab === 'priorities') {
+        return !!t.taskObj || t.stepIndex !== undefined;
+      }
+      return true;
+    });
+  }, [visibleTargets, leftTab]);
+
+  // Closed goals for the "Closed Goals" collapsible section
+  const closedGoalsList = useMemo(
+    () =>
+      goals.filter(
+        (g) =>
+          g.kind !== 'group' &&
+          (g.status === 'done' || g.status === 'dropped') &&
+          (!g.project || !archivedSet.has(g.project.toLowerCase())) &&
+          (!sectorFilter || (g.project ?? '').toLowerCase() === sectorFilter.toLowerCase())
+      ),
+    [goals, archivedSet, sectorFilter]
+  );
+
+  // Status breakdown counts across all active goals & tasks
+  const statusTelemetry = useMemo(() => {
+    const activeGoals = goals.filter(
+      (g) => g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped'
+    );
+    return {
+      waiting: activeGoals.filter((g) => g.status === 'waiting').length + approvals.length,
+      blocked: activeGoals.filter((g) => g.status === 'blocked').length,
+      reopened: activeGoals.filter((g) => g.status === 'reopened').length,
+      working:
+        activeGoals.filter((g) => g.status === 'working').length +
+        Object.values(sessions).filter((s) => s.status === 'running').length,
+      open: activeGoals.filter((g) => g.status === 'open').length,
+      gates: proposals.filter((p) => p.kind === 'gate').length,
+      steps: proposals.length,
+      priorities: tasks.filter((t) => !t.doneAt).length,
+      parked: parked.length,
+    };
+  }, [goals, approvals.length, sessions, proposals, tasks, parked.length]);
+
+  // Currently locked target
   const currentTarget = useMemo<RadarTarget | null>(() => {
     if (pinnedId) {
-      const found = visibleTargets.find((t) => t.id === pinnedId);
+      const found = visibleTargets.find((t) => t.id === pinnedId) ?? allTargets.find((t) => t.id === pinnedId);
       if (found) return found;
     }
     if (cardDismissed) return null;
     return needsYouQueue[0] ?? runningTargets[0] ?? visibleTargets[0] ?? null;
-  }, [pinnedId, cardDismissed, visibleTargets, needsYouQueue, runningTargets]);
+  }, [pinnedId, cardDismissed, visibleTargets, allTargets, needsYouQueue, runningTargets]);
+
+  // Reset question selections when currentTarget changes
+  useEffect(() => {
+    setQuestionPicked({});
+    setQuestionTyped({});
+    setNewGoalChatText(null);
+  }, [currentTarget?.id]);
 
   // Load goal events when currentTarget has a goalId
   useEffect(() => {
-    const gid = currentTarget?.goalId;
+    const gid = currentTarget?.goalId ?? currentTarget?.goalObj?.id;
     if (!gid) {
       setGoalEvents([]);
       return;
     }
     fetch(`/api/goals/${gid}/events`)
       .then((r) => r.json())
-      .then((d) => setGoalEvents(Array.isArray(d.events) ? d.events.slice(-6) : []))
+      .then((d) => setGoalEvents(Array.isArray(d.events) ? d.events.slice(-10) : []))
       .catch(() => setGoalEvents([]));
-  }, [currentTarget?.goalId, version]);
+  }, [currentTarget?.goalId, currentTarget?.goalObj?.id, version]);
 
-  // Compute spatial coordinates for each target inside its fixed project sector
+  // Compute spatial coordinates for each target with sub-ring radial staggering so high-volume goals never collide!
   const positionedTargets = useMemo(() => {
     const sectorSpan = 360 / Math.max(1, activeSectors.length);
     return visibleTargets.map((t) => {
@@ -959,11 +1172,15 @@ export default function CockpitRadarView({
       );
       const slotIdx = matesInRingAndSector.indexOf(t);
       const count = Math.max(1, matesInRingAndSector.length);
-      const pad = sectorSpan * 0.14;
-      const usableSpan = Math.max(12, sectorSpan - pad * 2);
-      const angle =
-        -90 + secIdx * sectorSpan + pad + usableSpan * ((slotIdx + 0.5) / count);
-      const radius = RING_RADIUS[t.ring];
+      const pad = Math.min(10, sectorSpan * 0.12);
+      const usableSpan = Math.max(14, sectorSpan - pad * 2);
+      const angle = -90 + secIdx * sectorSpan + pad + usableSpan * ((slotIdx + 0.5) / count);
+
+      // Stagger radius across 3 sub-tracks when a sector+ring has multiple targets so pills never overlap
+      const baseRadius = RING_RADIUS[t.ring];
+      const radialOffset = count <= 1 ? 0 : ((slotIdx % 3) - 1) * 24;
+      const radius = baseRadius + radialOffset;
+
       const [x, y] = polarToCartesian(angle, radius);
       const queueRank = needsYouQueue.indexOf(t);
       return {
@@ -982,6 +1199,42 @@ export default function CockpitRadarView({
     [positionedTargets, currentTarget]
   );
 
+  // Submit GoalDialog (create goal from proposal, edit goal, or close/drop goal)
+  const submitGoalDialog = useCallback(
+    async (r: GoalDialogResult) => {
+      if (!goalDialog) return;
+      setGoalDialogBusy(true);
+      setGoalDialogError(null);
+      try {
+        if (r.mode === 'create' && goalDialog.mode === 'create') {
+          await apiCall('POST', `/api/proposals/${goalDialog.proposalId}/goal`, {
+            doneWhen: r.doneWhen,
+            nonGoals: r.nonGoals,
+          });
+          showToast(`Created goal: ${goalDialog.title.slice(0, 38)}`);
+        } else if (r.mode === 'edit' && goalDialog.mode === 'edit') {
+          await apiCall('PATCH', `/api/goals/${goalDialog.goalId}`, {
+            title: r.title,
+            doneWhen: r.doneWhen,
+            nonGoals: r.nonGoals,
+          });
+          showToast(`Updated Goal #${goalDialog.goalId}`);
+        } else if (r.mode === 'close' && goalDialog.mode === 'close') {
+          await apiCall('PATCH', `/api/goals/${goalDialog.goalId}`, { status: r.status });
+          showToast(`Goal #${goalDialog.goalId} marked ${r.status}`);
+        }
+        setGoalDialog(null);
+        fetchRadarData();
+        onRefreshProjects();
+      } catch (e) {
+        setGoalDialogError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setGoalDialogBusy(false);
+      }
+    },
+    [goalDialog, fetchRadarData, onRefreshProjects, showToast]
+  );
+
   // Send direct steer text to current target
   const submitDirectSteer = useCallback(
     async (text: string) => {
@@ -991,10 +1244,7 @@ export default function CockpitRadarView({
       try {
         if (currentTarget.sessionId && sessions[currentTarget.sessionId]) {
           await actions.send(currentTarget.sessionId, trimmed, { queue: true });
-          markHandled(
-            currentTarget.id,
-            `Steered ${currentTarget.title} → delivered to session`
-          );
+          markHandled(currentTarget.id, `Steered ${currentTarget.title} → delivered to session`);
         } else if (currentTarget.goalId) {
           const res = await fetch(`/api/goals/${currentTarget.goalId}/start`, {
             method: 'POST',
@@ -1005,10 +1255,7 @@ export default function CockpitRadarView({
           markHandled(currentTarget.id, `Started agent on Goal #${currentTarget.goalId}`);
         } else {
           await actions.create(`p:${currentTarget.project} ${trimmed}`);
-          markHandled(
-            currentTarget.id,
-            `Launched agent in ${currentTarget.project}`
-          );
+          markHandled(currentTarget.id, `Launched agent in ${currentTarget.project}`);
         }
       } finally {
         setBusyAction(false);
@@ -1017,12 +1264,32 @@ export default function CockpitRadarView({
     [currentTarget, sessions, actions, markHandled]
   );
 
-  // Keyboard navigation inside Cockpit (1-3 chips, Tab edit chip, J/K cycle targets, E evidence, S snooze, O open, F hyperfocus)
+  // Quick Add Priority inside Left Matrix Panel
+  const handleQuickAddPriority = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const clean = newTaskTitle.trim();
+      if (!clean) return;
+      await apiCall('POST', '/api/tasks', {
+        title: clean,
+        due: newTaskDue || null,
+        priority: newTaskPriority,
+        project: sectorFilter || undefined,
+      });
+      setNewTaskTitle('');
+      setNewTaskDue('');
+      fetchRadarData();
+      showToast(`Added priority: ${clean.slice(0, 36)}`);
+    },
+    [newTaskTitle, newTaskDue, newTaskPriority, sectorFilter, fetchRadarData, showToast]
+  );
+
+  // Keyboard navigation inside Cockpit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       const inInput =
-        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 
       if (inInput) {
         if (e.key === 'Escape') {
@@ -1041,24 +1308,19 @@ export default function CockpitRadarView({
         e.preventDefault();
         if (visibleTargets.length === 0) return;
         setCardDismissed(false);
-        const curIdx = currentTarget
-          ? visibleTargets.findIndex((t) => t.id === currentTarget.id)
-          : -1;
+        const curIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : -1;
         const next = visibleTargets[(curIdx + 1) % visibleTargets.length];
         if (next) setPinnedId(next.id);
         return;
       }
 
       if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
-        if (e.ctrlKey || e.metaKey) return; // let Ctrl+K / Cmd+K open the Omnibar Modal
+        if (e.ctrlKey || e.metaKey) return;
         e.preventDefault();
         if (visibleTargets.length === 0) return;
         setCardDismissed(false);
-        const curIdx = currentTarget
-          ? visibleTargets.findIndex((t) => t.id === currentTarget.id)
-          : 0;
-        const prev =
-          visibleTargets[(curIdx - 1 + visibleTargets.length) % visibleTargets.length];
+        const curIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : 0;
+        const prev = visibleTargets[(curIdx - 1 + visibleTargets.length) % visibleTargets.length];
         if (prev) setPinnedId(prev.id);
         return;
       }
@@ -1118,54 +1380,94 @@ export default function CockpitRadarView({
     visibleTargets,
   ]);
 
-  // System Focus / Readiness percentage
-  const focusIntegrity = useMemo(() => {
-    const urgent = needsYouQueue.length;
-    if (urgent === 0) return 100;
-    return Math.max(38, Math.round(100 - urgent * 11.5));
-  }, [needsYouQueue.length]);
-
   const sectorSpan = 360 / Math.max(1, activeSectors.length);
+  const currentTargetIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : -1;
+
+  const cycleTarget = (delta: number) => {
+    if (visibleTargets.length === 0) return;
+    setCardDismissed(false);
+    const nextIdx = (Math.max(0, currentTargetIdx) + delta + visibleTargets.length) % visibleTargets.length;
+    setPinnedId(visibleTargets[nextIdx].id);
+  };
 
   return (
     <div className="cockpit-universe-bg text-white w-full h-full flex-1 min-h-0 relative overflow-hidden flex flex-col select-none">
       {/* ================================================================= */}
-      {/* FLOATING TOP TELEMETRY & ORBIT FILTER PILLS (Translucent Glass)   */}
+      {/* DEEP UNIVERSE STARFIELD & WARM MARTIAN NEBULA BACKDROP LAYER      */}
       {/* ================================================================= */}
-      <div className="absolute top-3 left-4 right-4 z-20 flex items-center justify-between gap-3 flex-wrap pointer-events-none">
-        {/* Left: Live Orbit Status + Active Sector Filter Pills */}
-        <div className="flex items-center gap-2 flex-wrap pointer-events-auto">
-          <div className="cockpit-glass-card flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-mono tracking-wider text-[#B6DFED]">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                needsYouQueue.length > 0
-                  ? 'bg-[#FD6E6E] animate-ping'
-                  : 'bg-emerald-400 animate-pulse'
-              }`}
+      <svg
+        className="absolute inset-0 w-full h-full pointer-events-none z-0"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="nebulaWarm" cx="22%" cy="78%" r="52%">
+            <stop offset="0%" stopColor="#FB923C" stopOpacity="0.14" />
+            <stop offset="50%" stopColor="#9A3412" stopOpacity="0.07" />
+            <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="nebulaCenter" cx="50%" cy="48%" r="48%">
+            <stop offset="0%" stopColor="#EA580C" stopOpacity="0.09" />
+            <stop offset="55%" stopColor="#38BDF8" stopOpacity="0.06" />
+            <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="nebulaCool" cx="82%" cy="22%" r="46%">
+            <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.11" />
+            <stop offset="55%" stopColor="#1E3A8A" stopOpacity="0.05" />
+            <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#nebulaWarm)" />
+        <rect width="100%" height="100%" fill="url(#nebulaCenter)" />
+        <rect width="100%" height="100%" fill="url(#nebulaCool)" />
+
+        {/* Subtle Constellation Filaments */}
+        <g stroke="#CBD5E1" strokeOpacity="0.07" strokeWidth="0.6" strokeDasharray="2 3">
+          <line x1="12%" y1="18%" x2="19%" y2="26%" />
+          <line x1="19%" y1="26%" x2="27%" y2="21%" />
+          <line x1="76%" y1="16%" x2="84%" y2="24%" />
+          <line x1="84%" y1="24%" x2="89%" y2="15%" />
+          <line x1="14%" y1="74%" x2="23%" y2="82%" />
+          <line x1="78%" y1="78%" x2="88%" y2="71%" />
+        </g>
+
+        {/* Organic Multi-Depth Stars */}
+        {UNIVERSE_STARS.map((st) => (
+          <g key={st.id}>
+            <circle
+              cx={`${st.x}%`}
+              cy={`${st.y}%`}
+              r={st.r}
+              fill={st.color}
+              fillOpacity={st.opacity}
+              className={st.twinkle ? 'animate-star-twinkle' : undefined}
+              style={st.twinkle ? { animationDelay: `${st.delay}s` } : undefined}
             />
-            <span className="font-bold text-white">ORBIT:</span>
-            <span className={needsYouQueue.length > 0 ? 'text-[#FE8585] font-semibold' : 'text-emerald-300 font-semibold'}>
-              {needsYouQueue.length > 0
-                ? `${needsYouQueue.length} NEED YOU`
-                : 'NOMINAL · ALL CLEAR'}
-            </span>
-          </div>
+            {st.flare && (
+              <circle
+                cx={`${st.x}%`}
+                cy={`${st.y}%`}
+                r={st.r * 3.2}
+                fill={st.color}
+                fillOpacity={0.12}
+              />
+            )}
+          </g>
+        ))}
+      </svg>
 
-          {!hyperfocus && sectorFilter && (
-            <button
-              type="button"
-              onClick={() => setSectorFilter(null)}
-              className="cockpit-glass-card px-2.5 py-1 rounded-full text-[11px] font-mono text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <span>Sector: {sectorFilter}</span>
-              <X className="w-3 h-3 text-[#FE8585]" />
-            </button>
+      {/* ================================================================= */}
+      {/* MINIMAL TOP-CENTER ORBIT FILTER PILL (Zero Top-Left/Right Clutter) */}
+      {/* ================================================================= */}
+      {!hyperfocus && (
+        <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 pointer-events-auto max-w-[92vw] overflow-x-auto">
+          {authMissing && (
+            <div className="cockpit-glass-card px-3 py-1 rounded-full text-[10.5px] font-mono border-[#FD6E6E]/50 text-[#FE8585] inline-flex items-center gap-1.5 shrink-0">
+              <span>Auth cookie missing — open via /api/auth?t=…</span>
+            </div>
           )}
-        </div>
 
-        {/* Center: Distance / Orbit Filter Pills */}
-        {!hyperfocus && (
-          <div className="cockpit-glass-card flex items-center gap-1 rounded-full p-1 text-[11px] font-mono pointer-events-auto">
+          <div className="cockpit-glass flex items-center gap-1 rounded-full p-1 text-[11px] font-mono">
             {(
               [
                 { id: 'all', label: 'All Orbits', count: allTargets.length },
@@ -1180,16 +1482,16 @@ export default function CockpitRadarView({
                   key={tab.id}
                   type="button"
                   onClick={() => setOrbitFilter(tab.id)}
-                  className={`px-2.5 py-1 rounded-full transition flex items-center gap-1.5 cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-full transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
                     active
-                      ? 'bg-sky-500/25 text-white font-semibold border border-sky-400/50 shadow-[0_0_16px_rgba(56,189,248,0.28)]'
-                      : 'text-[#8ABFD3] hover:text-white'
+                      ? 'bg-white/[0.12] text-white font-medium border border-white/20 shadow-[0_0_14px_rgba(255,255,255,0.08)]'
+                      : 'text-white/65 hover:text-white'
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
                     className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                      active ? 'bg-[#001B2B]/80 text-sky-300' : 'bg-[#002941]/70 text-[#8ABFD3]'
+                      active ? 'bg-black/35 text-amber-300' : 'bg-white/[0.06] text-white/60'
                     }`}
                   >
                     {tab.count}
@@ -1198,70 +1500,111 @@ export default function CockpitRadarView({
               );
             })}
           </div>
-        )}
 
-        {/* Right: Simulate Drift + Hyperfocus Toggle */}
-        <div className="flex items-center gap-2 pointer-events-auto">
-          {!hyperfocus && (
+          {sectorFilter && (
             <button
               type="button"
-              onClick={() => {
-                setHandledIds((prev) => {
-                  const next = new Set(prev);
-                  next.delete('sim-drift-1');
-                  return next;
-                });
-                setSnoozedIds((prev) => {
-                  const next = new Set(prev);
-                  next.delete('sim-drift-1');
-                  return next;
-                });
-                setSimulatedDrift((v) => {
-                  const next = !v;
-                  if (next) {
-                    setCardDismissed(false);
-                    setPinnedId('sim-drift-1');
-                    showToast('Simulated watcher drift → glided onto Inner Ring (#1)');
-                  } else {
-                    showToast('Cleared simulated drift');
-                  }
-                  return next;
-                });
-              }}
-              title="Simulate a looping agent caught by the Drift Watcher"
-              className={`cockpit-glass-card px-2.5 py-1.5 rounded-full text-[11px] font-mono inline-flex items-center gap-1.5 transition cursor-pointer ${
-                simulatedDrift
-                  ? 'border-[#FD6E6E]/60 text-[#FE8585]'
-                  : 'text-[#8ABFD3] hover:text-white'
-              }`}
+              onClick={() => setSectorFilter(null)}
+              className="cockpit-glass px-3 py-1.5 rounded-full text-[11px] font-mono text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
-              <Sparkles className="w-3 h-3 text-[#FD6E6E]" />
-              <span>{simulatedDrift ? 'Drift Sim Active' : 'Simulate Drift'}</span>
+              <span>Sector: {sectorFilter}</span>
+              <X className="w-3 h-3 text-[#FE8585]" />
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={onToggleHyperfocus}
-            title="Toggle Hyperfocus Mode (F) — pure full-screen radar"
-            className={`px-3 py-1.5 rounded-full border text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 transition cursor-pointer backdrop-blur-xl ${
-              hyperfocus
-                ? 'bg-[#FD6E6E]/90 text-[#001B2B] border-[#FD6E6E] shadow-[0_0_24px_rgba(253,110,110,0.5)]'
-                : 'cockpit-glass-card text-[#B6DFED] hover:text-white'
-            }`}
-          >
-            {hyperfocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-            <span>{hyperfocus ? 'Exit Focus' : 'Focus'}</span>
-            <kbd className="text-[9px] opacity-80 px-1 rounded bg-black/20">F</kbd>
-          </button>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* LEFT FLOATING VERTICAL TACTICAL ICON DOCK (Single Source of Nav)  */}
+      {/* ================================================================= */}
+      <div className="absolute left-3.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-2 pointer-events-auto">
+        <button
+          type="button"
+          onClick={() => setLeftPanelOpen((v) => !v)}
+          title={leftPanelOpen ? 'Collapse Goals & Statuses Panel' : 'Expand Goals & Statuses Panel'}
+          className={`w-9 h-9 rounded-xl flex items-center justify-center transition cursor-pointer group relative ${
+            leftPanelOpen
+              ? 'cockpit-glass text-white border-white/25'
+              : 'cockpit-glass-card text-white/70 hover:text-white'
+          }`}
+        >
+          {leftPanelOpen ? <PanelLeftClose className="w-4 h-4 text-amber-300" /> : <PanelLeftOpen className="w-4 h-4 text-amber-300" />}
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            {leftPanelOpen ? 'Hide Mission Matrix' : 'Show Mission Matrix'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenOmnibarModal?.()}
+          title="Omnibar Command Modal (Ctrl+K or /)"
+          className="cockpit-glass-card cockpit-glass-Interactive w-9 h-9 rounded-xl flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer group relative"
+        >
+          <Command className="w-4 h-4 text-sky-300" />
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            Omnibar · <kbd className="text-sky-300">Ctrl+K</kbd>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenBrainModal?.()}
+          title="Relie Brain System Modal (Ctrl+B or B)"
+          className="cockpit-glass-card cockpit-glass-Interactive w-9 h-9 rounded-xl flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer group relative"
+        >
+          <Brain className="w-4 h-4 text-[#FE8585]" />
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            Brain Console · <kbd className="text-sky-300">Ctrl+B</kbd>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onToggleNotesModal?.()}
+          title="Tactical Notes Modal (Hotkey: N or Alt+N)"
+          className="cockpit-glass-card cockpit-glass-Interactive w-9 h-9 rounded-xl flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer group relative"
+        >
+          <StickyNote className="w-4 h-4 text-amber-300" />
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            Notes · <kbd className="text-sky-300">N</kbd>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onSwitchToOffice}
+          title="Switch to Office Desks (Hotkey: C)"
+          className="cockpit-glass-card cockpit-glass-Interactive w-9 h-9 rounded-xl flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer group relative"
+        >
+          <Home className="w-4 h-4 text-white/80" />
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            Office View · <kbd className="text-sky-300">C</kbd>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleHyperfocus}
+          title="Toggle Hyperfocus Mode (Hotkey: F)"
+          className={`w-9 h-9 rounded-xl flex items-center justify-center border transition cursor-pointer group relative ${
+            hyperfocus
+              ? 'bg-[#FD6E6E]/85 text-[#04070D] border-[#FD6E6E] shadow-[0_0_18px_rgba(253,110,110,0.4)]'
+              : 'cockpit-glass-card text-white/75 hover:text-white'
+          }`}
+        >
+          {hyperfocus ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
+            {hyperfocus ? 'Exit Focus' : 'Focus Mode'} · <kbd className="text-sky-300">F</kbd>
+          </span>
+        </button>
       </div>
 
       {/* ================================================================= */}
-      {/* FULL-SCREEN UNIVERSE RADAR STAGE                                  */}
+      {/* 3-ZONE SPACEX TACTICAL WORKSPACE:                                 */}
+      {/* Left = Goals & Statuses Matrix | Center = Orbital Radar | Right = Decision & Details Inspector */}
       {/* ================================================================= */}
       <div
-        className="relative flex-1 min-h-0 w-full h-full flex items-center justify-center overflow-hidden p-2 sm:p-6"
+        className="relative z-10 flex-1 min-h-0 w-full h-full flex items-center justify-between gap-3 pl-16 pr-4 pt-14 pb-4 overflow-hidden"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             setPinnedId(null);
@@ -1269,514 +1612,1610 @@ export default function CockpitRadarView({
           }
         }}
       >
-        <div
-          className={`relative w-full h-full max-w-[min(94vw,88vh)] max-h-[min(94vw,88vh)] aspect-square flex items-center justify-center transition-transform duration-500 ${
-            currentTarget ? 'lg:-translate-x-[12%]' : ''
-          }`}
-        >
-          <svg
-            viewBox="-490 -460 980 920"
-            className="w-full h-full overflow-visible select-none"
+        {/* =============================================================== */}
+        {/* LEFT SHEER GLASS PANEL: GOALS, PRIORITIES & STATUS TELEMETRY    */}
+        {/* Scales cleanly to dozens of goals & tasks with zero wasted space */}
+        {/* =============================================================== */}
+        {!hyperfocus && leftPanelOpen && (
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            className="hidden xl:flex flex-col w-[350px] 2xl:w-[380px] shrink-0 h-full max-h-[calc(100vh-80px)] cockpit-glass rounded-[26px] p-3.5 space-y-3 overflow-hidden animate-dialogIn"
           >
-            <defs>
-              <radialGradient id="cockpitCoreAura" cx="50%" cy="50%" r="50%">
-                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.28" />
-                <stop offset="45%" stopColor="#0E7490" stopOpacity="0.12" />
-                <stop offset="100%" stopColor="#00121E" stopOpacity="0" />
-              </radialGradient>
-              <radialGradient id="needsYouAura" cx="50%" cy="50%" r="50%">
-                <stop offset="0%" stopColor="#FD6E6E" stopOpacity="0.18" />
-                <stop offset="70%" stopColor="#FD6E6E" stopOpacity="0.05" />
-                <stop offset="100%" stopColor="#FD6E6E" stopOpacity="0" />
-              </radialGradient>
-              <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.22" />
-                <stop offset="50%" stopColor="#38BDF8" stopOpacity="0.04" />
-                <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
-              </linearGradient>
-            </defs>
+            {/* Panel Header + Live Animated Telemetry Waveform */}
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div>
+                <h2 className="text-sm font-light tracking-wide text-white flex items-center gap-2">
+                  <span>Mission &amp; Goals Matrix</span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-white/[0.07] border border-white/12 text-white/75">
+                    {visibleTargets.length}
+                  </span>
+                </h2>
+                <p className="text-[10px] font-mono text-white/50">
+                  Click any goal or task to inspect &amp; decide
+                </p>
+              </div>
 
-            {/* 1. Ambient Concentric Glows */}
-            <circle r={RING_RADIUS.idle + 32} fill="url(#cockpitCoreAura)" />
-            <circle
-              r={RING_RADIUS.now + 14}
-              fill="url(#needsYouAura)"
-              className="animate-radar-aura"
-            />
-
-            {/* 2. Specto+ Technical Outer Reticle Brackets */}
-            <g stroke="#38BDF8" strokeOpacity="0.36" strokeWidth="1.5" fill="none">
-              <path d="M -440 -160 L -462 -138 L -462 138 L -440 160" />
-              <path d="M 440 -160 L 462 -138 L 462 138 L 440 160" />
-              <path d="M -170 -422 L -142 -440 L 142 -440 L 170 -422" />
-              <path d="M -185 420 L -154 440 L 154 440 L 185 420" />
-              <path d="M -425 -375 L -398 -375 M -411.5 -388.5 L -411.5 -361.5" strokeOpacity="0.25" />
-              <path d="M 398 -375 L 425 -375 M 411.5 -388.5 L 411.5 -361.5" strokeOpacity="0.25" />
-            </g>
-
-            {/* 3. Subtle Slow Radar Sweep Wedge */}
-            <g className="animate-radar-sweep">
-              <path
-                d={`M 0 0 L ${RING_RADIUS.idle} 0 A ${RING_RADIUS.idle} ${RING_RADIUS.idle} 0 0 1 ${
-                  Math.cos(Math.PI / 5) * RING_RADIUS.idle
-                } ${Math.sin(Math.PI / 5) * RING_RADIUS.idle} Z`}
-                fill="url(#sweepGrad)"
-              />
-            </g>
-
-            {/* 4. Concentric Orbit Rings */}
-            <circle
-              r={RING_RADIUS.idle}
-              fill="none"
-              stroke="#8ABFD3"
-              strokeOpacity={orbitFilter === 'now' ? 0.14 : 0.28}
-              strokeWidth="1.35"
-            />
-            <circle
-              r={RING_RADIUS.run}
-              fill="none"
-              stroke="#38BDF8"
-              strokeOpacity={orbitFilter === 'now' ? 0.18 : 0.42}
-              strokeWidth="1.6"
-              strokeDasharray="8 6"
-            />
-            <circle
-              r={RING_RADIUS.now}
-              fill="none"
-              stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
-              strokeOpacity="0.82"
-              strokeWidth="2.4"
-              strokeDasharray="3 9"
-              strokeLinecap="round"
-            />
-
-            {/* Orbit Labels */}
-            <g className="font-mono text-[10px] uppercase tracking-widest" fill="#8ABFD3" fillOpacity="0.7">
-              <text x="-8" y={-RING_RADIUS.now - 8} textAnchor="end" fill="#FE8585">
-                NEEDS YOU ({needsYouQueue.length})
-              </text>
-              <text x="-8" y={-RING_RADIUS.run - 8} textAnchor="end" fill="#7DD3FC">
-                ACTIVE ORBIT ({runningTargets.length})
-              </text>
-              <text x="-8" y={-RING_RADIUS.idle - 8} textAnchor="end">
-                GOALS & QUEUE
-              </text>
-            </g>
-
-            {/* 5. Fixed Project Sectors & Perimeter Labels */}
-            {activeSectors.map((sec, idx) => {
-              const startAngle = -90 + idx * sectorSpan;
-              const midAngle = startAngle + sectorSpan / 2;
-              const [x0, y0] = polarToCartesian(startAngle, 86);
-              const [x1, y1] = polarToCartesian(startAngle, RING_RADIUS.idle + 18);
-              const [lx, ly] = polarToCartesian(midAngle, RING_RADIUS.idle + 46);
-              const isSecSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
-
-              return (
-                <g key={sec}>
-                  <line
-                    x1={x0}
-                    y1={y0}
-                    x2={x1}
-                    y2={y1}
-                    stroke="#8ABFD3"
-                    strokeOpacity="0.2"
-                    strokeWidth="1"
+              {/* Subtle SpaceX-style Live Telemetry Sine Wave + Equalizer */}
+              <div className="flex items-center gap-2">
+                <svg className="w-14 h-5 overflow-visible" viewBox="0 0 60 20">
+                  <path
+                    d="M 0 10 Q 7 2, 15 10 T 30 10 T 45 10 T 60 10"
+                    fill="none"
+                    stroke={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                    strokeWidth="1.5"
+                    strokeOpacity="0.8"
+                    className="animate-telemetry-wave"
                   />
-                  <g
-                    onClick={() => setSectorFilter(isSecSelected ? null : sec)}
-                    className="cursor-pointer group"
-                  >
-                    <text
-                      x={lx}
-                      y={ly}
-                      textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                      dominantBaseline="middle"
-                      fill={isSecSelected ? '#38BDF8' : '#B6DFED'}
-                      className="text-[13px] font-bold tracking-wide transition-colors"
-                    >
-                      {sec}
-                    </text>
-                    <text
-                      x={lx}
-                      y={ly + 15}
-                      textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                      dominantBaseline="middle"
-                      fill="#8ABFD3"
-                      fillOpacity="0.55"
-                      className="font-mono text-[9.5px]"
-                    >
-                      {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
-                    </text>
-                  </g>
-                </g>
-              );
-            })}
+                </svg>
+                <button
+                  type="button"
+                  onClick={() => onOpenOmnibarModal?.()}
+                  title="New task / goal via Omnibar (Ctrl+K)"
+                  className="w-6 h-6 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] border border-white/12 flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer"
+                >
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
 
-            {/* 6. Tether Beam from Central Eye to Selected Blip */}
-            {lockedPosition && (
-              <g>
-                <line
-                  x1={0}
-                  y1={0}
-                  x2={lockedPosition.x}
-                  y2={lockedPosition.y}
-                  stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                  strokeWidth="2.4"
-                  strokeDasharray="6 6"
-                  className="animate-tether"
+            {/* Statuses Breakdown Telemetry Strip (Shows every status clearly!) */}
+            <div className="cockpit-glass-card rounded-2xl p-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[9.5px] font-mono uppercase tracking-wider text-white/55">
+                <span>Live Status Telemetry</span>
+                <span>{engine.toUpperCase()} ENGINE</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5 text-center font-mono">
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('decisions')}
+                  className="rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/8 py-1.5 px-1 transition cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-amber-300">{statusTelemetry.waiting}</div>
+                  <div className="text-[8.5px] text-white/55 uppercase">Waiting</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('goals')}
+                  className="rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/8 py-1.5 px-1 transition cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-sky-300">{statusTelemetry.working}</div>
+                  <div className="text-[8.5px] text-white/55 uppercase">Working</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('decisions')}
+                  className="rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/8 py-1.5 px-1 transition cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-emerald-300">{statusTelemetry.steps}</div>
+                  <div className="text-[8.5px] text-white/55 uppercase">Steps</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('priorities')}
+                  className="rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/8 py-1.5 px-1 transition cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-orange-300">{statusTelemetry.priorities}</div>
+                  <div className="text-[8.5px] text-white/55 uppercase">Priorities</div>
+                </button>
+              </div>
+
+              {/* Secondary Statuses Pills (Blocked, Reopened, Gates, Open Goals, Parked) */}
+              <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-[9.5px] font-mono">
+                {statusTelemetry.blocked > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#FD6E6E]/15 border border-[#FD6E6E]/40 text-[#FE8585]">
+                    ● {statusTelemetry.blocked} blocked
+                  </span>
+                )}
+                {statusTelemetry.reopened > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-orange-500/15 border border-orange-400/40 text-orange-300">
+                    ↺ {statusTelemetry.reopened} reopened
+                  </span>
+                )}
+                {statusTelemetry.gates > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-pink-500/15 border border-pink-400/40 text-pink-300">
+                    ⚑ {statusTelemetry.gates} gate{statusTelemetry.gates > 1 ? 's' : ''}
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/10 text-white/65">
+                  ◎ {statusTelemetry.open} open goals
+                </span>
+                {statusTelemetry.parked > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowParkedIdeas((v) => !v)}
+                    className="px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-amber-200 cursor-pointer"
+                  >
+                    💡 {statusTelemetry.parked} parked
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Category Filter Tabs */}
+            <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-black/25 border border-white/10 text-[10.5px] font-mono">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'decisions', label: 'Decide' },
+                  { id: 'goals', label: 'Goals' },
+                  { id: 'priorities', label: 'Tasks' },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setLeftTab(t.id)}
+                  className={`py-1 rounded-lg transition cursor-pointer ${
+                    leftTab === t.id
+                      ? 'bg-white/[0.12] text-white font-semibold border border-white/15'
+                      : 'text-white/55 hover:text-white'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Scrollable Goals, Decisions & Tasks List */}
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
+              {matrixTargets.length === 0 ? (
+                <div className="cockpit-glass-card rounded-2xl p-5 text-center space-y-1.5">
+                  <p className="text-xs text-white/80 font-medium">No items in this view</p>
+                  <p className="text-[11px] text-white/50">
+                    Switch tabs above or press <kbd className="text-sky-300 font-mono">Ctrl+K</kbd> to launch a new goal or task.
+                  </p>
+                </div>
+              ) : (
+                matrixTargets.map((item) => {
+                  const isSelected = currentTarget?.id === item.id;
+                  const palette = KIND_COLOR[item.kind];
+                  const g = item.goalObj;
+                  const gStatus = g ? GOAL_STATUS_BADGE[g.status] ?? GOAL_STATUS_BADGE.open : null;
+                  const chainDone = g ? (g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0) : 0;
+                  const chainMax = g ? g.maxDepth || 4 : 0;
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setCardDismissed(false);
+                        setPinnedId(item.id);
+                      }}
+                      className={`w-full text-left rounded-2xl p-2.5 transition flex flex-col gap-1.5 cursor-pointer border ${
+                        isSelected
+                          ? 'bg-white/[0.11] border-white/30 shadow-[0_0_24px_rgba(255,255,255,0.07)]'
+                          : 'cockpit-glass-card hover:bg-white/[0.08]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${palette.dot}`} />
+                          <span className="font-mono text-[9.5px] uppercase tracking-wider text-white/65 truncate">
+                            {item.project}
+                          </span>
+                        </span>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {gStatus ? (
+                            <span
+                              className={`px-1.5 py-0.2 rounded border text-[8.5px] font-mono uppercase ${gStatus.cls}`}
+                            >
+                              {gStatus.label}
+                              {(g?.reopenCount ?? 0) > 0 ? ` ↺${g?.reopenCount}` : ''}
+                            </span>
+                          ) : (
+                            <span
+                              className={`px-1.5 py-0.2 rounded border text-[8.5px] font-mono uppercase ${palette.badge}`}
+                            >
+                              {item.signal.split('·')[0].trim()}
+                            </span>
+                          )}
+                          {item.proposalsList && item.proposalsList.length > 0 && (
+                            <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-mono text-[9px] font-semibold">
+                              +{item.proposalsList.length}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="text-xs font-medium text-white leading-snug line-clamp-2 break-words">
+                        {item.title}
+                      </div>
+
+                      <div className="text-[10.5px] text-white/55 line-clamp-1 break-words">
+                        {item.diagnosis}
+                      </div>
+
+                      {/* Goal Chain Progress Bar if item is a Goal */}
+                      {g && (
+                        <div className="space-y-1 pt-0.5">
+                          <div className="flex items-center gap-1 w-full">
+                            {Array.from({ length: chainMax }, (_, idx) => (
+                              <span
+                                key={idx}
+                                className={`h-1 flex-1 rounded-full ${
+                                  idx < chainDone
+                                    ? chainDone >= chainMax
+                                      ? 'bg-amber-400'
+                                      : 'bg-sky-400'
+                                    : 'bg-white/12'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center justify-between text-[9px] font-mono text-white/50">
+                            <span>
+                              chain {chainDone}/{chainMax} · {g.sessions} sess
+                            </span>
+                            {g.liveSessions > 0 && (
+                              <span className="text-sky-300 inline-flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
+                                {g.liveSessions} live
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+
+              {/* Collapsible Closed Goals Section (with Reopen action) */}
+              {closedGoalsList.length > 0 && (
+                <div className="pt-2 border-t border-white/10 space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowClosedGoals((v) => !v)}
+                    className="w-full flex items-center justify-between px-1 text-[10px] font-mono uppercase tracking-wider text-white/55 hover:text-white cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                      <span>Closed Goals ({closedGoalsList.length})</span>
+                    </span>
+                    <span>{showClosedGoals ? '▾' : '▸'}</span>
+                  </button>
+                  {showClosedGoals && (
+                    <div className="space-y-1.5">
+                      {closedGoalsList.map((cg) => {
+                        const badge = GOAL_STATUS_BADGE[cg.status] ?? GOAL_STATUS_BADGE.done;
+                        return (
+                          <div
+                            key={cg.id}
+                            className="cockpit-glass-card rounded-xl p-2 text-[11px] space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className={`px-1.5 py-0.2 rounded border text-[8.5px] font-mono ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                              <span className="text-[9.5px] font-mono text-white/50 mr-auto">
+                                {cg.project}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReopenReason(
+                                    reopenReason?.goalId === cg.id ? null : { goalId: cg.id, reason: '' }
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-orange-500/15 border border-orange-400/35 text-orange-300 text-[9.5px] font-mono hover:bg-orange-500/25 cursor-pointer"
+                              >
+                                <RotateCcw className="w-2.5 h-2.5" /> Reopen
+                              </button>
+                            </div>
+                            <div className="text-white/80 font-medium truncate">{cg.title}</div>
+                            {reopenReason?.goalId === cg.id && (
+                              <form
+                                onSubmit={async (e) => {
+                                  e.preventDefault();
+                                  await apiCall('POST', `/api/goals/${cg.id}/reopen`, {
+                                    reason: reopenReason.reason,
+                                  });
+                                  setReopenReason(null);
+                                  fetchRadarData();
+                                  showToast(`Reopened Goal #${cg.id}`);
+                                }}
+                                className="flex items-center gap-1 pt-0.5"
+                              >
+                                <input
+                                  autoFocus
+                                  value={reopenReason.reason}
+                                  onChange={(e) =>
+                                    setReopenReason({ goalId: cg.id, reason: e.target.value })
+                                  }
+                                  placeholder="Why reopen? (sent to next agent)"
+                                  className="flex-1 min-w-0 bg-black/35 border border-white/15 rounded-lg px-2 py-1 text-[10.5px] text-white placeholder-white/40 focus:outline-none focus:border-orange-400"
+                                />
+                                <button
+                                  type="submit"
+                                  className="px-2 py-1 rounded-lg bg-orange-400 text-[#04070D] font-mono text-[10px] font-bold cursor-pointer"
+                                >
+                                  Go
+                                </button>
+                              </form>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Collapsible Parked Ideas Section */}
+              {parked.length > 0 && showParkedIdeas && (
+                <div className="pt-2 border-t border-white/10 space-y-1.5">
+                  <div className="flex items-center justify-between px-1 text-[10px] font-mono uppercase tracking-wider text-amber-300">
+                    <span className="inline-flex items-center gap-1">
+                      <Lightbulb className="w-3 h-3" /> Parked Ideas ({parked.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowParkedIdeas(false)}
+                      className="text-white/50 hover:text-white cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                  </div>
+                  {parked.map((pk) => (
+                    <div
+                      key={pk.id}
+                      className="cockpit-glass-card rounded-xl p-2 flex items-start gap-2 text-[11px]"
+                    >
+                      <div className="flex-1 min-w-0">
+                        {pk.project && (
+                          <span className="font-mono text-[9.5px] text-sky-300 mr-1.5">
+                            {pk.project}
+                          </span>
+                        )}
+                        <span className="text-white/85 break-words">{pk.text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        title="Launch agent on this parked idea"
+                        onClick={async () => {
+                          const sid = await actions.create(
+                            `${pk.project ? `p:${pk.project} ` : ''}${pk.text}`
+                          );
+                          await apiCall('DELETE', `/api/parked/${pk.id}`);
+                          fetchRadarData();
+                          onOpenSession(sid);
+                        }}
+                        className="p-1 rounded-lg bg-sky-500/20 text-sky-300 hover:bg-sky-500/35 cursor-pointer shrink-0"
+                      >
+                        <Play className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="Dismiss parked idea"
+                        onClick={async () => {
+                          await apiCall('DELETE', `/api/parked/${pk.id}`);
+                          fetchRadarData();
+                        }}
+                        className="p-1 rounded-lg text-white/45 hover:text-[#FE8585] cursor-pointer shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Quick Inline Add Priority Footer */}
+            <form
+              onSubmit={handleQuickAddPriority}
+              className="pt-2 border-t border-white/10 flex items-center gap-1.5"
+            >
+              <input
+                value={newTaskTitle}
+                onChange={(e) => setNewTaskTitle(e.target.value)}
+                placeholder="Add priority task…"
+                className="flex-1 min-w-0 bg-black/25 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white placeholder-white/40 focus:outline-none focus:border-white/30"
+              />
+              <label
+                className="p-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-white/65 hover:text-white cursor-pointer relative"
+                title={newTaskDue ? `Due ${newTaskDue}` : 'Set due date'}
+              >
+                <CalendarDays className={`w-3.5 h-3.5 ${newTaskDue ? 'text-amber-300' : ''}`} />
+                <input
+                  type="date"
+                  value={newTaskDue}
+                  onChange={(e) => setNewTaskDue(e.target.value)}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setNewTaskPriority(((newTaskPriority % 3) + 1) as 1 | 2 | 3)}
+                title="Cycle priority level"
+                className={`px-2 py-1 rounded-xl border text-[10px] font-mono cursor-pointer ${PRIORITY_META[newTaskPriority].cls}`}
+              >
+                P{newTaskPriority}
+              </button>
+              <button
+                type="submit"
+                disabled={!newTaskTitle.trim()}
+                title="Add priority"
+                className="w-7 h-7 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-35 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </form>
+          </aside>
+        )}
+
+        {/* =============================================================== */}
+        {/* CENTER STAGE: ENLARGED ORBITAL RADAR (No Center Logo Icon)      */}
+        {/* =============================================================== */}
+        <div
+          className="relative flex-1 min-w-0 h-full flex items-center justify-center overflow-hidden"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setPinnedId(null);
+              setCardDismissed(true);
+            }
+          }}
+        >
+          <div className="relative w-full h-full max-w-[min(86vw,84vh)] max-h-[min(86vw,84vh)] aspect-square flex items-center justify-center">
+            <svg
+              viewBox="-445 -435 890 870"
+              className="w-full h-full overflow-visible select-none"
+            >
+              <defs>
+                <radialGradient id="cockpitCoreAura" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#FB923C" stopOpacity="0.14" />
+                  <stop offset="48%" stopColor="#38BDF8" stopOpacity="0.08" />
+                  <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
+                </radialGradient>
+                <linearGradient id="horizonArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.04" />
+                  <stop offset="50%" stopColor="#FFFFFF" stopOpacity="0.48" />
+                  <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.04" />
+                </linearGradient>
+              </defs>
+
+              {/* 1. Ambient Nebula Halo */}
+              <circle r={RING_RADIUS.idle + 38} fill="url(#cockpitCoreAura)" />
+
+              {/* 2. SpaceX-inspired Upper Horizon Dome Arc & Slowly Rotating 360° Degree Ticks */}
+              <path
+                d={describeArc(RING_RADIUS.idle + 22, -162, -18)}
+                fill="none"
+                stroke="url(#horizonArcGrad)"
+                strokeWidth="1.6"
+              />
+              <g className="animate-orbit-slow" stroke="#CBD5E1" strokeOpacity="0.22">
+                {HORIZON_TICKS.map((deg) => {
+                  const isMajor = deg % 30 === 0;
+                  const [tx0, ty0] = polarToCartesian(deg, RING_RADIUS.idle + 4);
+                  const [tx1, ty1] = polarToCartesian(deg, RING_RADIUS.idle + (isMajor ? 12 : 7));
+                  return (
+                    <line
+                      key={deg}
+                      x1={tx0}
+                      y1={ty0}
+                      x2={tx1}
+                      y2={ty1}
+                      strokeWidth={isMajor ? '1.25' : '0.7'}
+                      strokeOpacity={isMajor ? '0.42' : '0.16'}
+                    />
+                  );
+                })}
+              </g>
+
+              {/* 3. Subtle Outer Corner Reticle Crosshairs */}
+              <g stroke="#CBD5E1" strokeOpacity="0.2" strokeWidth="1" fill="none">
+                <path d="M -395 -360 L -375 -360 M -385 -370 L -385 -350" />
+                <path d="M 375 -360 L 395 -360 M 385 -370 L 385 -350" />
+                <path d="M -395 360 L -375 360 M -385 350 L -385 370" />
+                <path d="M 375 360 L 395 360 M 385 350 L 385 370" />
+              </g>
+
+              {/* 4. Concentric Orbit Rings with Subtle Counter-Rotating Motion */}
+              <circle
+                r={RING_RADIUS.idle}
+                fill="none"
+                stroke="#CBD5E1"
+                strokeOpacity={orbitFilter === 'now' ? 0.1 : 0.18}
+                strokeWidth="1.1"
+              />
+              <circle
+                r={RING_RADIUS.run}
+                fill="none"
+                stroke="#38BDF8"
+                strokeOpacity={orbitFilter === 'now' ? 0.14 : 0.32}
+                strokeWidth="1.35"
+                strokeDasharray="6 8"
+                className="animate-orbit-ccw"
+              />
+              <circle
+                r={RING_RADIUS.now}
+                fill="none"
+                stroke={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                strokeOpacity="0.62"
+                strokeWidth="1.75"
+                strokeDasharray="3 9"
+                strokeLinecap="round"
+                className="animate-orbit-cw"
+              />
+
+              {/* Orbit Labels */}
+              <g className="font-mono text-[9px] uppercase tracking-widest" fill="#CBD5E1" fillOpacity="0.55">
+                <text x="-8" y={-RING_RADIUS.now - 7} textAnchor="end" fill="#FDBA74">
+                  NEEDS YOU ({needsYouQueue.length})
+                </text>
+                <text x="-8" y={-RING_RADIUS.run - 7} textAnchor="end" fill="#7DD3FC">
+                  WORKING ({runningTargets.length})
+                </text>
+                <text x="-8" y={-RING_RADIUS.idle - 7} textAnchor="end">
+                  GOALS &amp; QUEUE
+                </text>
+              </g>
+
+              {/* 5. Fixed Project Sectors & Perimeter Labels */}
+              {activeSectors.map((sec, idx) => {
+                const startAngle = -90 + idx * sectorSpan;
+                const midAngle = startAngle + sectorSpan / 2;
+                const [x0, y0] = polarToCartesian(startAngle, 58);
+                const [x1, y1] = polarToCartesian(startAngle, RING_RADIUS.idle + 4);
+                const [lx, ly] = polarToCartesian(midAngle, RING_RADIUS.idle + 40);
+                const isSecSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
+
+                return (
+                  <g key={sec}>
+                    <line
+                      x1={x0}
+                      y1={y0}
+                      x2={x1}
+                      y2={y1}
+                      stroke="#CBD5E1"
+                      strokeOpacity="0.12"
+                      strokeWidth="0.85"
+                    />
+                    <g
+                      onClick={() => setSectorFilter(isSecSelected ? null : sec)}
+                      className="cursor-pointer group"
+                    >
+                      <text
+                        x={lx}
+                        y={ly}
+                        textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
+                        dominantBaseline="middle"
+                        fill={isSecSelected ? '#38BDF8' : '#F8FAFC'}
+                        className="text-[12px] font-medium tracking-wide transition-colors"
+                      >
+                        {sec}
+                      </text>
+                      <text
+                        x={lx}
+                        y={ly + 13}
+                        textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
+                        dominantBaseline="middle"
+                        fill="#CBD5E1"
+                        fillOpacity="0.45"
+                        className="font-mono text-[8.5px]"
+                      >
+                        {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
+                      </text>
+                    </g>
+                  </g>
+                );
+              })}
+
+              {/* 6. Tether Beam from Central Core to Selected Blip */}
+              {lockedPosition && (
+                <g>
+                  <line
+                    x1={0}
+                    y1={0}
+                    x2={lockedPosition.x}
+                    y2={lockedPosition.y}
+                    stroke={KIND_COLOR[lockedPosition.target.kind].hex}
+                    strokeWidth="1.8"
+                    strokeDasharray="5 6"
+                    className="animate-tether"
+                  />
+                  <circle
+                    cx={lockedPosition.x}
+                    cy={lockedPosition.y}
+                    r={lockedPosition.target.ring === 'now' ? 30 : 25}
+                    fill="none"
+                    stroke={KIND_COLOR[lockedPosition.target.kind].hex}
+                    strokeWidth="1.4"
+                    strokeOpacity="0.65"
+                  />
+                </g>
+              )}
+
+              {/* 7. CLEAN ICON-FREE CENTRAL TELEMETRY CORE (No Logo Icon) */}
+              <g
+                onClick={() => {
+                  setCardDismissed(false);
+                  if (needsYouQueue.length > 0) setPinnedId(needsYouQueue[0].id);
+                  else if (visibleTargets.length > 0) setPinnedId(visibleTargets[0].id);
+                  else onOpenOmnibarModal?.();
+                }}
+                className="cursor-pointer group"
+              >
+                <circle
+                  r="52"
+                  fill="rgba(8, 13, 22, 0.45)"
+                  stroke="rgba(255, 255, 255, 0.14)"
+                  strokeWidth="1"
                 />
                 <circle
-                  cx={lockedPosition.x}
-                  cy={lockedPosition.y}
-                  r={lockedPosition.target.ring === 'now' ? 34 : 28}
+                  r="42"
                   fill="none"
-                  stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                  strokeWidth="1.85"
-                  strokeOpacity="0.7"
+                  stroke={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                  strokeOpacity="0.48"
+                  strokeWidth="1.3"
+                  strokeDasharray="12 6 3 6"
+                  className="animate-orbit-cw"
                 />
-              </g>
-            )}
-
-            {/* 7. CENTRAL SPECTO+ IRIS / EYE CORE */}
-            <g
-              onClick={() => {
-                setCardDismissed(false);
-                if (needsYouQueue.length > 0) setPinnedId(needsYouQueue[0].id);
-                else if (visibleTargets.length > 0) setPinnedId(visibleTargets[0].id);
-                else onOpenOmnibarModal?.();
-              }}
-              className="cursor-pointer"
-            >
-              <circle
-                r="76"
-                fill="#001421"
-                fillOpacity="0.82"
-                stroke="#38BDF8"
-                strokeOpacity="0.5"
-                strokeWidth="1.75"
-              />
-              <circle
-                r="64"
-                fill="none"
-                stroke={needsYouQueue.length > 0 ? '#FD6E6E' : '#38BDF8'}
-                strokeOpacity="0.72"
-                strokeWidth="2.5"
-                strokeDasharray="18 10 6 10"
-              />
-              <circle
-                r="50"
-                fill={needsYouQueue.length > 0 ? 'rgba(253, 110, 110, 0.16)' : 'rgba(56, 189, 248, 0.16)'}
-                stroke="#B6DFED"
-                strokeOpacity="0.3"
-                strokeWidth="1"
-              />
-
-              <text
-                x="0"
-                y="-14"
-                textAnchor="middle"
-                fill="#8ABFD3"
-                className="font-mono text-[9px] uppercase tracking-widest"
-              >
-                RELIE CORE
-              </text>
-              <text
-                x="0"
-                y="9"
-                textAnchor="middle"
-                fill="#FFFFFF"
-                className="font-mono text-[23px] font-extrabold"
-              >
-                {needsYouQueue.length > 0 ? needsYouQueue.length : `${focusIntegrity}%`}
-              </text>
-              <text
-                x="0"
-                y="25"
-                textAnchor="middle"
-                fill={needsYouQueue.length > 0 ? '#FE8585' : '#34D399'}
-                className="font-mono text-[9px] font-bold uppercase tracking-wider"
-              >
-                {needsYouQueue.length > 0 ? 'NEED YOU' : 'NOMINAL'}
-              </text>
-            </g>
-
-            {/* 8. RADAR BLIPS (Click any blip to open its translucent inspector card) */}
-            {positionedTargets.map(({ target, x, y, queueRank }) => {
-              const isLocked = currentTarget?.id === target.id;
-              const isUrgent = target.ring === 'now';
-              const palette = KIND_COLOR[target.kind];
-              const coreR = isUrgent ? 15 : target.ring === 'run' ? 12 : 9.5;
-              const arcR = isUrgent ? 22 : 17;
-
-              return (
-                <g
-                  key={target.id}
-                  style={{
-                    transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
-                    transition: 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCardDismissed(false);
-                    setPinnedId(target.id);
-                    setShowEvidence(false);
-                    setHotChipIndex(-1);
-                  }}
-                  className="cursor-pointer group"
-                >
-                  {/* Soft Aura Halo */}
-                  <circle
-                    r={isLocked ? coreR + 16 : coreR + 9}
-                    fill={palette.glow}
-                    opacity={isLocked ? 0.62 : isUrgent ? 0.38 : 0.22}
-                  />
-
-                  {/* 5-Segment Action Health Arc around the Blip */}
-                  {target.meter.map((seg, i) => {
-                    const a0 = -90 + i * 72 + 7;
-                    const segStroke =
-                      seg === 'f'
-                        ? '#34D399'
-                        : seg === 'r'
-                          ? '#FBBF24'
-                          : seg === 'x'
-                            ? '#FD6E6E'
-                            : 'rgba(138, 191, 211, 0.22)';
-                    return (
-                      <path
-                        key={i}
-                        d={describeArc(arcR, a0, a0 + 56)}
-                        fill="none"
-                        stroke={segStroke}
-                        strokeWidth={isUrgent ? 3.2 : 2.4}
-                        strokeLinecap="round"
-                      />
-                    );
-                  })}
-
-                  {/* Core Node Circle */}
-                  <circle
-                    r={coreR}
-                    fill={palette.hex}
-                    stroke="#001421"
-                    strokeWidth="2"
-                  />
-
-                  {/* Queue Rank Number on Inner Ring */}
-                  {queueRank !== null && (
-                    <text
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill="#001421"
-                      className="font-mono text-[11px] font-extrabold pointer-events-none"
-                    >
-                      {queueRank}
-                    </text>
-                  )}
-
-                  {/* Translucent Floating Label Pill */}
-                  <g
-                    transform={`translate(0, ${y >= 0 ? arcR + 16 : -(arcR + 14)})`}
-                    className={`transition-opacity ${
-                      isLocked || isUrgent ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
-                    }`}
-                  >
-                    <rect
-                      x="-84"
-                      y="-11"
-                      width="168"
-                      height="22"
-                      rx="11"
-                      fill="#001829"
-                      fillOpacity={isLocked ? '0.82' : '0.58'}
-                      stroke={isLocked ? palette.hex : 'rgba(138, 191, 211, 0.32)'}
-                      strokeWidth={isLocked ? '1.5' : '0.9'}
-                    />
-                    <text
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill={isLocked ? '#FFFFFF' : '#B6DFED'}
-                      className="text-[10.5px] font-semibold pointer-events-none"
-                    >
-                      {target.title.length > 23
-                        ? `${target.title.slice(0, 22)}…`
-                        : target.title}
-                    </text>
-                  </g>
+                <circle
+                  r="28"
+                  fill={needsYouQueue.length > 0 ? 'rgba(251, 146, 60, 0.08)' : 'rgba(56, 189, 248, 0.07)'}
+                  stroke="rgba(255, 255, 255, 0.1)"
+                  strokeWidth="0.8"
+                  className="animate-core-pulse"
+                />
+                {/* Fine Crosshair Reticle Lines */}
+                <g stroke="rgba(255, 255, 255, 0.18)" strokeWidth="0.8">
+                  <line x1="-14" y1="0" x2="-5" y2="0" />
+                  <line x1="5" y1="0" x2="14" y2="0" />
+                  <line x1="0" y1="-14" x2="0" y2="-5" />
+                  <line x1="0" y1="5" x2="0" y2="14" />
                 </g>
-              );
-            })}
-          </svg>
+                <circle
+                  r="2.2"
+                  fill={needsYouQueue.length > 0 ? '#FB923C' : '#38BDF8'}
+                />
+                <text
+                  x="0"
+                  y="23"
+                  textAnchor="middle"
+                  fill={needsYouQueue.length > 0 ? '#FDBA74' : '#BAE6FD'}
+                  className="font-mono text-[7.5px] font-semibold uppercase tracking-[0.2em]"
+                >
+                  {needsYouQueue.length > 0 ? `${needsYouQueue.length} DECIDE` : `${visibleTargets.length} ORBIT`}
+                </text>
+              </g>
+
+              {/* 8. RADAR BLIPS (Staggered Multi-Track with Ripple Animations) */}
+              {positionedTargets.map(({ target, x, y, queueRank }) => {
+                const isLocked = currentTarget?.id === target.id;
+                const isUrgent = target.ring === 'now';
+                const isWorking = target.ring === 'run';
+                const palette = KIND_COLOR[target.kind];
+                const coreR = isUrgent ? 13.5 : isWorking ? 11 : 8.5;
+                const arcR = isUrgent ? 19.5 : 15;
+
+                return (
+                  <g
+                    key={target.id}
+                    style={{
+                      transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
+                      transition: 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCardDismissed(false);
+                      setPinnedId(target.id);
+                      setShowEvidence(false);
+                      setHotChipIndex(-1);
+                    }}
+                    className="cursor-pointer group"
+                  >
+                    {/* Animated Ripple Ring for Urgent or Working Blips */}
+                    {(isUrgent || isWorking) && (
+                      <circle
+                        r={coreR + 6}
+                        fill="none"
+                        stroke={palette.hex}
+                        strokeWidth="1.2"
+                        className="animate-blip-ripple"
+                      />
+                    )}
+
+                    {/* Soft Aura Halo */}
+                    <circle
+                      r={isLocked ? coreR + 14 : coreR + 7}
+                      fill={palette.glow}
+                      opacity={isLocked ? 0.62 : isUrgent ? 0.35 : 0.2}
+                    />
+
+                    {/* 5-Segment Action Health Arc around the Blip */}
+                    {target.meter.map((seg, i) => {
+                      const a0 = -90 + i * 72 + 7;
+                      const segStroke =
+                        seg === 'f'
+                          ? '#34D399'
+                          : seg === 'r'
+                            ? '#FBBF24'
+                            : seg === 'x'
+                              ? '#FD6E6E'
+                              : 'rgba(203, 213, 225, 0.2)';
+                      return (
+                        <path
+                          key={i}
+                          d={describeArc(arcR, a0, a0 + 56)}
+                          fill="none"
+                          stroke={segStroke}
+                          strokeWidth={isUrgent ? 2.8 : 2}
+                          strokeLinecap="round"
+                        />
+                      );
+                    })}
+
+                    {/* Core Node Circle */}
+                    <circle
+                      r={coreR}
+                      fill={palette.hex}
+                      stroke="#05080F"
+                      strokeWidth="1.8"
+                    />
+
+                    {/* Queue Rank Number on Inner Ring */}
+                    {queueRank !== null && (
+                      <text
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill="#05080F"
+                        className="font-mono text-[10px] font-extrabold pointer-events-none"
+                      >
+                        {queueRank}
+                      </text>
+                    )}
+
+                    {/* Sheer Translucent Floating Label Pill */}
+                    <g
+                      transform={`translate(0, ${y >= 0 ? arcR + 14 : -(arcR + 13)})`}
+                      className={`transition-opacity ${
+                        isLocked || isUrgent
+                          ? 'opacity-100'
+                          : visibleTargets.length > 14
+                            ? 'opacity-45 group-hover:opacity-100'
+                            : 'opacity-80 group-hover:opacity-100'
+                      }`}
+                    >
+                      <rect
+                        x="-74"
+                        y="-10"
+                        width="148"
+                        height="20"
+                        rx="10"
+                        fill="rgba(8, 13, 22, 0.68)"
+                        stroke={isLocked ? palette.hex : 'rgba(255, 255, 255, 0.18)'}
+                        strokeWidth={isLocked ? '1.3' : '0.8'}
+                      />
+                      <text
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill={isLocked ? '#FFFFFF' : '#E2E8F0'}
+                        className="text-[10px] font-medium pointer-events-none"
+                      >
+                        {target.title.length > 21
+                          ? `${target.title.slice(0, 20)}…`
+                          : target.title}
+                      </text>
+                    </g>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
         </div>
 
         {/* =============================================================== */}
-        {/* FLOATING TRANSLUCENT RADAR ITEM INSPECTOR & STEERING CARD       */}
+        {/* RIGHT SHEER GLASS PANEL: DECISION & DETAILS INSPECTOR           */}
+        {/* Full details for choosing options, steps, statuses & steering   */}
         {/* =============================================================== */}
         {currentTarget && (
-          <div
+          <aside
             onClick={(e) => e.stopPropagation()}
-            className="cockpit-glass rounded-3xl p-4 sm:p-5 w-full max-w-[440px] max-h-[calc(100vh-120px)] overflow-y-auto z-30 lg:absolute lg:right-6 lg:top-1/2 lg:-translate-y-1/2 animate-dialogIn space-y-3.5"
+            className="cockpit-glass rounded-[26px] p-4 sm:p-5 w-full max-w-[430px] 2xl:max-w-[460px] shrink-0 h-full max-h-[calc(100vh-80px)] overflow-y-auto z-30 animate-dialogIn flex flex-col gap-3.5"
           >
-            {/* 1. Signal Badge + Project Tag + Open Desk & Close Buttons */}
+            {/* 1. Top Header Bar: Signal & Status Badges + Prev/Next Cycle + Open Desk ↗ + Close */}
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                 <span
-                  className={`px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-bold uppercase tracking-wider ${
+                  className={`px-2 py-0.5 rounded-md border text-[9.5px] font-mono font-semibold uppercase tracking-wider ${
                     KIND_COLOR[currentTarget.kind].badge
                   }`}
                 >
                   {currentTarget.signal}
                 </span>
+
+                {currentTarget.goalStatus && (
+                  <span
+                    className={`px-2 py-0.5 rounded-md border text-[9.5px] font-mono uppercase ${
+                      (GOAL_STATUS_BADGE[currentTarget.goalStatus] ?? GOAL_STATUS_BADGE.open).cls
+                    }`}
+                  >
+                    {(GOAL_STATUS_BADGE[currentTarget.goalStatus] ?? GOAL_STATUS_BADGE.open).label}
+                  </span>
+                )}
+
                 <button
                   type="button"
                   onClick={() => onFocusProject(currentTarget.project)}
                   title={`Open ${currentTarget.project} desk`}
-                  className="px-2.5 py-0.5 rounded-full bg-white/8 hover:bg-white/15 border border-[#8ABFD3]/30 text-[10px] font-mono font-semibold text-[#B6DFED] hover:text-white transition cursor-pointer"
+                  className="px-2 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.14] border border-white/14 text-[10px] font-mono text-white/80 hover:text-white transition cursor-pointer"
                 >
                   {currentTarget.project} ↗
                 </button>
-                {currentTarget.depthInfo && (
-                  <span className="text-[10px] font-mono text-sky-300/90">
-                    {currentTarget.depthInfo}
-                  </span>
-                )}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
+                {visibleTargets.length > 1 && (
+                  <div className="inline-flex items-center rounded-lg bg-white/[0.05] border border-white/10 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => cycleTarget(-1)}
+                      title="Previous target (K)"
+                      className="p-1 text-white/65 hover:text-white cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-1 font-mono text-[9.5px] text-white/60 tabular-nums">
+                      {currentTargetIdx + 1}/{visibleTargets.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => cycleTarget(1)}
+                      title="Next target (J)"
+                      className="p-1 text-white/65 hover:text-white cursor-pointer"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
                     if (currentTarget.sessionId) onOpenSession(currentTarget.sessionId);
                     else onFocusProject(currentTarget.project);
                   }}
-                  className="px-2.5 py-1 rounded-full bg-sky-500/20 border border-sky-400/45 text-[10px] font-mono font-semibold text-sky-200 hover:bg-sky-500/35 inline-flex items-center gap-1 cursor-pointer"
+                  title="Open Session or Project Desk (Hotkey: O)"
+                  className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.15] border border-white/12 flex items-center justify-center text-white/80 hover:text-white transition cursor-pointer"
                 >
-                  <kbd className="text-white">O</kbd>
-                  <span>Open Desk</span>
-                  <ArrowUpRight className="w-3 h-3" />
+                  <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
+
                 <button
                   type="button"
                   onClick={() => {
                     setPinnedId(null);
                     setCardDismissed(true);
                   }}
-                  title="Close card (Esc)"
-                  className="p-1 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[#8ABFD3] hover:text-white transition cursor-pointer"
+                  title="Close inspector"
+                  className="w-7 h-7 rounded-lg bg-white/[0.05] hover:bg-white/[0.14] border border-white/10 flex items-center justify-center text-white/65 hover:text-white transition cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* 2. Selected Item Title, Diagnosis & Goal Criteria */}
+            {/* 2. Title & Diagnosis Summary */}
             <div className="space-y-1.5">
-              <h3 className="text-base font-extrabold text-white leading-snug">
+              <h3 className="text-base font-light tracking-tight text-white leading-snug">
                 {currentTarget.title}
               </h3>
-              <p className="text-xs text-[#E2F1F8]/95 leading-relaxed">
+              <p className="text-xs text-white/80 leading-relaxed">
                 {currentTarget.diagnosis}
               </p>
-
-              {(currentTarget.goalTitle || currentTarget.doneWhen || currentTarget.nonGoals) && (
-                <div className="cockpit-glass-card rounded-2xl p-2.5 space-y-1 text-[11px]">
-                  {currentTarget.goalTitle && (
-                    <div className="text-[#B6DFED]">
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#8ABFD3]">
-                        Goal:{' '}
-                      </span>
-                      <b className="text-white">{currentTarget.goalTitle}</b>
-                    </div>
-                  )}
-                  {currentTarget.doneWhen && (
-                    <div className="text-[#8ABFD3]">
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300/90">
-                        Done when:{' '}
-                      </span>
-                      <span>{currentTarget.doneWhen}</span>
-                    </div>
-                  )}
-                  {currentTarget.nonGoals && (
-                    <div className="text-[#8ABFD3]/80">
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#FE8585]/90">
-                        Out of scope:{' '}
-                      </span>
-                      <span>{currentTarget.nonGoals}</span>
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
 
-            {/* 3. Proposed Steps / Gates List (with individual Approve & Dismiss buttons) */}
+            {/* =========================================================== */}
+            {/* 3A. INTERACTIVE AGENT QUESTION / PERMISSION DECISION DECK   */}
+            {/* =========================================================== */}
+            {currentTarget.approvalItem && (
+              <div className="cockpit-glass-card rounded-2xl p-3.5 space-y-3 border border-amber-400/35">
+                {currentTarget.approvalItem.tool === 'AskUserQuestion' ? (
+                  (() => {
+                    const a = currentTarget.approvalItem!;
+                    const questions = (
+                      Array.isArray(a.input.questions) ? a.input.questions : []
+                    ) as QuestionItem[];
+                    const answers = Object.fromEntries(
+                      questions.map((q) => [
+                        q.question,
+                        questionTyped[q.question]?.trim() ||
+                          (questionPicked[q.question] ?? []).join(', '),
+                      ])
+                    );
+                    const complete = questions.every((q) => answers[q.question]);
+
+                    const toggleOption = (q: QuestionItem, label: string) => {
+                      setQuestionPicked((prev) => {
+                        const cur = prev[q.question] ?? [];
+                        const next = q.multiSelect
+                          ? cur.includes(label)
+                            ? cur.filter((l) => l !== label)
+                            : [...cur, label]
+                          : [label];
+                        return { ...prev, [q.question]: next };
+                      });
+                    };
+
+                    return (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between text-[11px] font-mono text-amber-300">
+                          <span className="inline-flex items-center gap-1.5 font-semibold">
+                            <HelpCircle className="w-3.5 h-3.5" />
+                            <span>AGENT QUESTION · CHOOSE OPTION</span>
+                          </span>
+                          {currentTarget.sessionId && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSession(currentTarget.sessionId!)}
+                              className="text-[10px] text-sky-300 hover:underline cursor-pointer"
+                            >
+                              Session ↗
+                            </button>
+                          )}
+                        </div>
+
+                        {questions.map((q) => (
+                          <div key={q.question} className="space-y-2">
+                            <p className="text-xs text-white font-medium leading-snug">
+                              {q.header && (
+                                <span className="text-[10px] font-mono uppercase text-amber-300/80 mr-1.5">
+                                  [{q.header}]
+                                </span>
+                              )}
+                              {q.question}
+                            </p>
+                            <div className="space-y-1.5">
+                              {(q.options ?? []).map((o, idx) => {
+                                const selected = (questionPicked[q.question] ?? []).includes(o.label);
+                                const letter = String.fromCharCode(65 + idx);
+                                return (
+                                  <button
+                                    key={o.label}
+                                    type="button"
+                                    disabled={busyAction}
+                                    onClick={async () => {
+                                      if (
+                                        !q.multiSelect &&
+                                        questions.length === 1 &&
+                                        !questionTyped[q.question]?.trim()
+                                      ) {
+                                        setBusyAction(true);
+                                        try {
+                                          await postJson(`/api/approvals/${a.id}`, {
+                                            allow: true,
+                                            answers: { [q.question]: o.label },
+                                          });
+                                          markHandled(
+                                            currentTarget.id,
+                                            `Answered "${o.label}" → agent resumed`
+                                          );
+                                        } finally {
+                                          setBusyAction(false);
+                                        }
+                                      } else {
+                                        toggleOption(q, o.label);
+                                      }
+                                    }}
+                                    className={`w-full text-left rounded-xl p-2.5 border text-xs transition flex items-start gap-2.5 cursor-pointer ${
+                                      selected
+                                        ? 'bg-sky-500/25 text-white border-sky-400/60'
+                                        : 'bg-black/25 text-white/90 border-white/12 hover:bg-white/[0.08] hover:border-white/25'
+                                    }`}
+                                  >
+                                    <kbd className="px-1.5 py-0.5 rounded bg-white/10 border border-white/15 font-mono text-[10px] font-bold text-amber-300 shrink-0">
+                                      {letter}
+                                    </kbd>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="font-medium leading-snug">{o.label}</div>
+                                      {o.description && (
+                                        <div className="text-[10.5px] text-white/55 mt-0.5">
+                                          {o.description}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <input
+                              value={questionTyped[q.question] ?? ''}
+                              onChange={(e) =>
+                                setQuestionTyped((t) => ({ ...t, [q.question]: e.target.value }))
+                              }
+                              placeholder="Or type your own custom answer…"
+                              className="w-full bg-black/30 border border-white/14 rounded-xl px-3 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400"
+                            />
+                          </div>
+                        ))}
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={busyAction || !complete}
+                            onClick={async () => {
+                              setBusyAction(true);
+                              try {
+                                await postJson(`/api/approvals/${a.id}`, { allow: true, answers });
+                                markHandled(currentTarget.id, 'Submitted answer → agent resumed');
+                              } finally {
+                                setBusyAction(false);
+                              }
+                            }}
+                            className="px-3.5 py-1.5 rounded-xl bg-sky-400 hover:bg-sky-300 disabled:opacity-40 text-[#04070D] font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5" /> Submit Answer
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={async () => {
+                              setBusyAction(true);
+                              try {
+                                await postJson(`/api/approvals/${a.id}`, {
+                                  allow: false,
+                                  message:
+                                    'The user skipped the question; decide yourself or ask in your reply.',
+                                });
+                                markHandled(currentTarget.id, 'Skipped question');
+                              } finally {
+                                setBusyAction(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-xs text-white/75 cursor-pointer"
+                          >
+                            Skip
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  /* Tool Permission Approval UI */
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                      <ShieldQuestion className="w-4 h-4" />
+                      <span>Agent requests permission for {currentTarget.approvalItem.tool}</span>
+                    </div>
+                    <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-white/90 bg-black/35 border border-white/12 rounded-xl p-2.5 max-h-40 overflow-y-auto">
+                      {String(
+                        currentTarget.approvalItem.input.command ??
+                          currentTarget.approvalItem.input.file_path ??
+                          currentTarget.approvalItem.input.path ??
+                          JSON.stringify(currentTarget.approvalItem.input, null, 2)
+                      )}
+                    </pre>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={async () => {
+                          setBusyAction(true);
+                          try {
+                            await postJson(`/api/approvals/${currentTarget.approvalItem!.id}`, {
+                              allow: true,
+                            });
+                            markHandled(
+                              currentTarget.id,
+                              `Allowed ${currentTarget.approvalItem!.tool}`
+                            );
+                          } finally {
+                            setBusyAction(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-[#04070D] font-mono text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" /> Allow
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={async () => {
+                          setBusyAction(true);
+                          try {
+                            await postJson(`/api/approvals/${currentTarget.approvalItem!.id}`, {
+                              allow: false,
+                            });
+                            markHandled(
+                              currentTarget.id,
+                              `Denied ${currentTarget.approvalItem!.tool}`
+                            );
+                          } finally {
+                            setBusyAction(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-xl bg-[#FD6E6E]/20 hover:bg-[#FD6E6E]/30 border border-[#FD6E6E]/45 text-[#FE8585] font-mono text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" /> Deny
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* =========================================================== */}
+            {/* 3B. GOAL DETAILS, STATUS TELEMETRY, CHAIN BAR & CONTROLS    */}
+            {/* =========================================================== */}
+            {(currentTarget.goalObj || currentTarget.goalTitle || currentTarget.doneWhen || currentTarget.nonGoals) && (
+              <div className="cockpit-glass-card rounded-2xl p-3 space-y-2.5 text-[11.5px]">
+                {(() => {
+                  const g = currentTarget.goalObj;
+                  const chainDone = g ? (g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0) : 0;
+                  const chainMax = g ? g.maxDepth || 4 : 4;
+                  const openCount = currentTarget.proposalsList?.length ?? g?.openProposals ?? 0;
+
+                  return (
+                    <>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-7 h-7 rounded-xl bg-white/[0.06] border border-white/12 flex items-center justify-center text-amber-300 shrink-0">
+                            <Target className="w-3.5 h-3.5" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-white/55">
+                              {g ? `Goal #${g.id} · ${g.sessions} sessions` : 'Mission Scope'}
+                            </div>
+                            <div className="text-xs font-semibold text-white truncate">
+                              {g?.title || currentTarget.goalTitle}
+                            </div>
+                          </div>
+                        </div>
+
+                        {g && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGoalDialog({
+                                  mode: 'edit',
+                                  goalId: g.id,
+                                  title: g.title,
+                                  doneWhen: g.doneWhen ?? '',
+                                  nonGoals: g.nonGoals ?? '',
+                                  project: g.project,
+                                })
+                              }
+                              title="Edit goal title, Done when & Out of scope"
+                              className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-mono text-white/80 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowGoalHistory((v) => !v)}
+                              title="View goal lifecycle events history"
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                                showGoalHistory
+                                  ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                                  : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-white/80'
+                              }`}
+                            >
+                              <History className="w-3 h-3" /> History
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {currentTarget.doneWhen && (
+                        <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-1.5">
+                          <div className="text-[9.5px] font-mono uppercase tracking-wider text-emerald-300/90">
+                            Done when
+                          </div>
+                          <p className="text-xs text-white/90 mt-0.5 break-words">
+                            {currentTarget.doneWhen}
+                          </p>
+                        </div>
+                      )}
+
+                      {currentTarget.nonGoals && (
+                        <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-1.5">
+                          <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#FE8585]/90">
+                            Out of scope
+                          </div>
+                          <p className="text-xs text-white/80 mt-0.5 break-words">
+                            {currentTarget.nonGoals}
+                          </p>
+                        </div>
+                      )}
+
+                      {g && (
+                        <div className="space-y-1.5 pt-0.5">
+                          <div className="flex items-center gap-1 w-full">
+                            {Array.from({ length: chainMax }, (_, idx) => (
+                              <span
+                                key={idx}
+                                className={`h-1.5 flex-1 rounded-full ${
+                                  idx < chainDone
+                                    ? chainDone >= chainMax
+                                      ? 'bg-amber-400'
+                                      : 'bg-sky-400'
+                                    : 'bg-white/12'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] font-mono text-white/60">
+                            <span>
+                              Chain {chainDone}/{chainMax} (review every {chainMax} turns)
+                            </span>
+                            <span>
+                              {openCount}/{g.maxOpen || 3} open steps
+                            </span>
+                          </div>
+
+                          {/* Goal Action Bar: New Chat + Close Goal */}
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNewGoalChatText((prev) => (prev === null ? '' : null))
+                              }
+                              className="px-2.5 py-1 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-200 text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <MessageSquarePlus className="w-3 h-3" /> New chat for goal
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGoalDialog({
+                                  mode: 'close',
+                                  goalId: g.id,
+                                  title: g.title,
+                                  doneWhen: g.doneWhen,
+                                  openSteps: openCount,
+                                  project: g.project,
+                                })
+                              }
+                              className="ml-auto px-2.5 py-1 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" /> Close goal
+                            </button>
+                          </div>
+
+                          {/* Inline New Chat for Goal Form */}
+                          {newGoalChatText !== null && (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                setBusyAction(true);
+                                try {
+                                  const res = await fetch(`/api/goals/${g.id}/start`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ prompt: newGoalChatText.trim() }),
+                                  });
+                                  if (!res.ok)
+                                    throw new Error((await res.text()) || `HTTP ${res.status}`);
+                                  const d = await res.json();
+                                  setNewGoalChatText(null);
+                                  markHandled(
+                                    currentTarget.id,
+                                    `Started new chat for Goal #${g.id}`
+                                  );
+                                  const sid = d?.session?.id ?? d?.id;
+                                  if (sid) onOpenSession(sid);
+                                } finally {
+                                  setBusyAction(false);
+                                }
+                              }}
+                              className="pt-1.5 space-y-1.5"
+                            >
+                              <textarea
+                                autoFocus
+                                rows={2}
+                                value={newGoalChatText}
+                                onChange={(e) => setNewGoalChatText(e.target.value)}
+                                placeholder="Instructions for new goal chat (leave empty to auto-advance toward Done when)…"
+                                className="w-full bg-black/35 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400 resize-none"
+                              />
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setNewGoalChatText(null)}
+                                  className="px-2.5 py-1 rounded-lg text-[10px] font-mono text-white/60 hover:text-white cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={busyAction}
+                                  className="px-3 py-1 rounded-lg bg-sky-400 text-[#04070D] font-mono text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Play className="w-3 h-3" /> Start chat
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          {/* Goal Lifecycle Events History */}
+                          {showGoalHistory && (
+                            <div className="rounded-xl bg-black/35 border border-white/10 p-2.5 space-y-1 max-h-40 overflow-y-auto">
+                              <div className="text-[9.5px] font-mono uppercase tracking-wider text-sky-300">
+                                Goal Events History
+                              </div>
+                              {goalEvents.length === 0 ? (
+                                <div className="text-[10.5px] text-white/50">No events logged yet.</div>
+                              ) : (
+                                [...goalEvents].reverse().map((ev) => (
+                                  <div
+                                    key={ev.id}
+                                    className="flex items-baseline gap-2 text-[10px] font-mono leading-snug"
+                                  >
+                                    <span className="text-white/45 shrink-0">
+                                      {ev.at.slice(5, 16).replace('T', ' ')}
+                                    </span>
+                                    <span className="px-1.5 py-0.2 rounded bg-white/8 text-sky-300 shrink-0">
+                                      {ev.kind}
+                                    </span>
+                                    <span className="text-white/85 break-words">{ev.data}</span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* =========================================================== */}
+            {/* 3C. PROPOSED STEPS & GATES DECISION CHOOSER                 */}
+            {/* Includes Engine Switcher, +Context Editor, Make Goal, Skip  */}
+            {/* =========================================================== */}
             {currentTarget.proposalsList && currentTarget.proposalsList.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#8ABFD3]">
-                  <span>Proposed steps & gates ({currentTarget.proposalsList.length})</span>
-                  <span>1–3 to launch</span>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-white/65">
+                  <span>
+                    Choose Decision / Next Step ({currentTarget.proposalsList.length})
+                  </span>
+                  {currentTarget.proposalsList.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        for (const p of currentTarget.proposalsList!) {
+                          await apiCall('DELETE', `/api/proposals/${p.id}`);
+                        }
+                        markHandled(currentTarget.id, 'Dismissed all proposed steps');
+                      }}
+                      className="text-white/50 hover:text-[#FE8585] cursor-pointer"
+                    >
+                      Skip all
+                    </button>
+                  )}
                 </div>
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+
+                <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
                   {currentTarget.proposalsList.map((prop, idx) => {
                     const parsed = parseStepCategory(plain(prop.text));
                     const isGate = prop.kind === 'gate';
+                    const isDone = prop.kind === 'done';
+                    const isReview = prop.kind === 'review';
+                    const isEditing = editingProposalId === prop.id;
+                    const customText = proposalDetails[prop.id] ?? '';
+                    const hasCustom = customText.trim().length > 0;
+                    const curEngine =
+                      proposalEngines[prop.id] ?? (prop.engine === 'agy' ? 'agy' : engine);
+                    const isLong = parsed.cleanText.length > 135;
+                    const expanded = !!expandedProposals[prop.id];
+
                     return (
                       <div
                         key={prop.id}
-                        className="cockpit-glass-card rounded-2xl p-2.5 flex items-start gap-2 transition hover:border-sky-400/50"
+                        className="cockpit-glass-card rounded-2xl p-3 space-y-2 border border-white/12 hover:border-white/25"
                       >
-                        <button
-                          type="button"
-                          disabled={busyAction}
-                          onClick={async () => {
-                            setBusyAction(true);
-                            try {
-                              const res = await fetch(`/api/proposals/${prop.id}/approve`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ engine: prop.engine === 'agy' ? 'agy' : engine }),
-                              });
-                              if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-                              markHandled(
-                                currentTarget.id,
-                                `Approved & launched: ${parsed.cleanText.slice(0, 42)}…`
-                              );
-                            } finally {
-                              setBusyAction(false);
-                            }
-                          }}
-                          className="flex-1 text-left flex items-start gap-2 min-w-0 cursor-pointer"
-                        >
-                          <kbd className="px-1.5 py-0.5 rounded-md bg-[#002941]/90 border border-sky-400/40 font-mono text-[10px] font-bold text-sky-300 shrink-0 mt-0.5">
+                        <div className="flex items-start gap-2">
+                          <kbd className="px-1.5 py-0.5 rounded-md bg-white/10 border border-white/15 font-mono text-[10px] font-bold text-amber-300 shrink-0 mt-0.5">
                             {idx < 3 ? idx + 1 : '▶'}
                           </kbd>
-                          <div className="min-w-0 flex-1">
-                            {isGate && (
-                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-pink-500/25 border border-pink-400/50 text-pink-200 font-mono text-[9px] font-bold uppercase">
-                                GATE
-                              </span>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {isGate && (
+                                <span className="px-1.5 py-0.2 rounded bg-pink-500/20 border border-pink-400/50 text-pink-200 font-mono text-[9px] font-bold uppercase">
+                                  GATE · NEEDS APPROVAL
+                                </span>
+                              )}
+                              {isDone && (
+                                <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-mono text-[9px] font-bold uppercase">
+                                  GOAL MET
+                                </span>
+                              )}
+                              {isReview && (
+                                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-mono text-[9px] font-bold uppercase">
+                                  REVIEW CHAIN
+                                </span>
+                              )}
+                              {parsed.label && !isGate && (
+                                <span className="px-1.5 py-0.2 rounded bg-white/10 border border-white/15 text-sky-200 font-mono text-[9px] uppercase">
+                                  {parsed.label}
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-xs text-white leading-relaxed break-words">
+                              {expanded || !isLong
+                                ? parsed.cleanText
+                                : `${parsed.cleanText.slice(0, 135)}…`}
+                              {isLong && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedProposals((prev) => ({
+                                      ...prev,
+                                      [prop.id]: !prev[prop.id],
+                                    }))
+                                  }
+                                  className="ml-1.5 text-[10.5px] font-mono text-sky-300 hover:underline cursor-pointer"
+                                >
+                                  {expanded ? 'Less' : 'More'}
+                                </button>
+                              )}
+                            </p>
+
+                            {hasCustom && !isEditing && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingProposalId(prop.id)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/35 text-[10px] font-mono text-sky-200 max-w-full truncate cursor-pointer"
+                              >
+                                <MessageSquarePlus className="w-3 h-3 shrink-0" />
+                                <span className="truncate">Context: {customText.trim()}</span>
+                              </button>
                             )}
-                            {parsed.category && !isGate && (
-                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-mono text-[9px] font-semibold">
-                                {parsed.category}
-                              </span>
-                            )}
-                            <span className="text-xs text-white font-medium leading-snug break-words">
-                              {parsed.cleanText}
-                            </span>
                           </div>
-                        </button>
-                        <button
-                          type="button"
-                          title="Dismiss proposed step"
-                          onClick={async () => {
-                            await fetch(`/api/proposals/${prop.id}`, { method: 'DELETE' });
-                            fetchRadarData();
-                          }}
-                          className="p-1 rounded-lg text-[#8ABFD3] hover:text-[#FE8585] hover:bg-white/10 transition cursor-pointer shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
+                        </div>
+
+                        {/* Decision Action Bar for this Proposed Step */}
+                        <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-white/10 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiCall('DELETE', `/api/proposals/${prop.id}`);
+                              fetchRadarData();
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-mono text-white/55 hover:text-[#FE8585] hover:bg-white/[0.06] cursor-pointer"
+                          >
+                            <X className="w-3 h-3" /> Dismiss
+                          </button>
+
+                          <div className="flex items-center gap-1.5 flex-wrap ml-auto">
+                            {/* Switch Engine (claude vs agy) */}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProposalEngines((prev) => ({
+                                  ...prev,
+                                  [prop.id]: curEngine === 'claude' ? 'agy' : 'claude',
+                                }))
+                              }
+                              title="Click to switch engine (claude / agy)"
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-semibold border transition cursor-pointer inline-flex items-center gap-1 ${
+                                curEngine === 'agy'
+                                  ? 'bg-sky-500/15 text-sky-200 border-sky-400/35'
+                                  : 'bg-orange-500/15 text-orange-200 border-orange-400/35'
+                              }`}
+                            >
+                              <span>{curEngine === 'claude' ? '⚡' : '🌀'}</span>
+                              <span>{curEngine}</span>
+                            </button>
+
+                            {/* Add Custom Context / Instructions */}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingProposalId(isEditing ? null : prop.id)
+                              }
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-mono border transition cursor-pointer inline-flex items-center gap-1 ${
+                                isEditing || hasCustom
+                                  ? 'bg-sky-500/20 text-sky-200 border-sky-400/45'
+                                  : 'bg-white/[0.05] text-white/70 border-white/12 hover:text-white'
+                              }`}
+                            >
+                              <MessageSquarePlus className="w-3 h-3" />
+                              <span>{hasCustom ? 'Context' : '+ Context'}</span>
+                            </button>
+
+                            {/* Promote Step to a Tracked Goal */}
+                            {!prop.goal && (prop.kind ?? 'step') === 'step' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGoalDialog({
+                                    mode: 'create',
+                                    proposalId: prop.id,
+                                    title: parsed.cleanText,
+                                    project: prop.project,
+                                  })
+                                }
+                                title="Promote this step into a tracked Goal with Done-when criteria"
+                                className="px-2 py-0.5 rounded-lg bg-white/[0.05] hover:bg-amber-500/20 border border-white/12 hover:border-amber-400/45 text-[10px] font-mono text-white/75 hover:text-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Target className="w-3 h-3" /> Goal
+                              </button>
+                            )}
+
+                            {/* Approve & Launch Step */}
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={async () => {
+                                setBusyAction(true);
+                                try {
+                                  const res = await fetch(
+                                    `/api/proposals/${prop.id}/approve`,
+                                    {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({
+                                        details: customText.trim() || undefined,
+                                        engine: curEngine,
+                                      }),
+                                    }
+                                  );
+                                  if (!res.ok)
+                                    throw new Error(
+                                      (await res.text()) || `HTTP ${res.status}`
+                                    );
+                                  const d = await res.json();
+                                  markHandled(
+                                    currentTarget.id,
+                                    `Launched (${curEngine}): ${parsed.cleanText.slice(0, 38)}…`
+                                  );
+                                  if (d?.session?.id) onOpenSession(d.session.id);
+                                } finally {
+                                  setBusyAction(false);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-sky-400 hover:bg-sky-300 disabled:opacity-40 text-[#04070D] font-mono text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>
+                                {isDone
+                                  ? 'Mark done'
+                                  : isGate
+                                    ? 'Approve'
+                                    : isReview
+                                      ? 'Continue'
+                                      : 'Go'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Expandable Custom Context / Instructions Editor */}
+                        {isEditing && (
+                          <div className="pt-2 border-t border-white/10 space-y-1.5">
+                            <textarea
+                              autoFocus
+                              rows={2}
+                              value={customText}
+                              onChange={(e) =>
+                                setProposalDetails((prev) => ({
+                                  ...prev,
+                                  [prop.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Add extra instructions, constraints, or context for the agent…"
+                              className="w-full bg-black/35 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400 resize-y"
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingProposalId(null)}
+                                className="px-2 py-0.5 text-[10px] font-mono text-white/60 hover:text-white cursor-pointer"
+                              >
+                                Done
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1784,12 +3223,146 @@ export default function CockpitRadarView({
               </div>
             )}
 
-            {/* 4. One-Tap Prescription Chips (when not already rendered as proposalsList) */}
+            {/* =========================================================== */}
+            {/* 3D. PRIORITY TASK DECISION & STATUS CONTROLS                */}
+            {/* =========================================================== */}
+            {currentTarget.taskObj && (
+              <div className="cockpit-glass-card rounded-2xl p-3 space-y-2.5 border border-white/12">
+                {(() => {
+                  const t = currentTarget.taskObj!;
+                  const lbl = dueLabel(t.due, today(), t.dueTime);
+                  const linkedAgent = t.sessionId ? sessions[t.sessionId] : undefined;
+
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[10px] font-mono uppercase tracking-wider text-white/60">
+                          Priority Task Controls
+                        </span>
+                        {lbl && (
+                          <span className="px-2 py-0.5 rounded-md bg-orange-500/15 border border-orange-400/40 text-orange-300 font-mono text-[10px]">
+                            {lbl.text}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Priority Level Selector (P1 / P2 / P3) */}
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([1, 2, 3] as const).map((pLevel) => {
+                          const active = t.priority === pLevel;
+                          return (
+                            <button
+                              key={pLevel}
+                              type="button"
+                              onClick={async () => {
+                                await apiCall('PATCH', `/api/tasks/${t.id}`, { priority: pLevel });
+                                fetchRadarData();
+                                showToast(`Set priority to P${pLevel}`);
+                              }}
+                              className={`py-1.5 px-2 rounded-xl border font-mono text-[10.5px] transition cursor-pointer ${
+                                active
+                                  ? PRIORITY_META[pLevel].cls + ' font-bold'
+                                  : 'bg-white/[0.04] border-white/10 text-white/55 hover:text-white'
+                              }`}
+                            >
+                              {PRIORITY_META[pLevel].label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Linked Agent Session Status */}
+                      {t.sessionId && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSession(t.sessionId!)}
+                          className="w-full rounded-xl bg-black/25 hover:bg-black/40 border border-white/12 px-3 py-2 flex items-center justify-between text-xs cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2 text-white/85">
+                            <Bot className="w-3.5 h-3.5 text-sky-300" />
+                            <span>
+                              {!linkedAgent
+                                ? 'Agent session closed'
+                                : linkedAgent.status === 'running'
+                                  ? 'Agent actively working…'
+                                  : linkedAgent.status === 'error'
+                                    ? 'Agent halted with error'
+                                    : 'Agent completed turn'}
+                            </span>
+                          </span>
+                          <span className="font-mono text-[10px] text-sky-300">Open ↗</span>
+                        </button>
+                      )}
+
+                      {/* Hire Agent with Engine Choice + Mark Done + Delete */}
+                      <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTaskCustomEngine((e) => (e === 'claude' ? 'agy' : 'claude'))
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-white/12 font-mono text-[10.5px] text-white/85 hover:text-white cursor-pointer"
+                        >
+                          {taskCustomEngine === 'claude' ? '⚡ claude' : '🌀 agy'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={async () => {
+                            setBusyAction(true);
+                            try {
+                              const sid = await actions.create(
+                                `p:${currentTarget.project} Work on this priority task: "${t.title}"${
+                                  t.due ? ` (due ${t.due})` : ''
+                                }.`
+                              );
+                              await apiCall('PATCH', `/api/tasks/${t.id}`, { sessionId: sid });
+                              markHandled(currentTarget.id, `Hired agent for ${t.title}`);
+                              onOpenSession(sid);
+                            } finally {
+                              setBusyAction(false);
+                            }
+                          }}
+                          className="flex-1 px-3 py-1.5 rounded-xl bg-sky-400 hover:bg-sky-300 text-[#04070D] font-mono text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Bot className="w-3.5 h-3.5" /> Hire Agent
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiCall('PATCH', `/api/tasks/${t.id}`, { done: true });
+                            markHandled(currentTarget.id, `Completed: ${t.title}`);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" /> Done
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiCall('DELETE', `/api/tasks/${t.id}`);
+                            markHandled(currentTarget.id, `Deleted task: ${t.title}`);
+                          }}
+                          title="Delete task"
+                          className="p-1.5 rounded-xl bg-white/[0.05] hover:bg-[#FD6E6E]/20 border border-white/10 text-white/55 hover:text-[#FE8585] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* 4. One-Tap Prescription Chips (when not already shown as proposalsList/approval/taskObj) */}
             {(!currentTarget.proposalsList || currentTarget.proposalsList.length === 0) &&
+              !currentTarget.approvalItem &&
+              !currentTarget.taskObj &&
               currentTarget.chips.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-[#8ABFD3]">
-                    Quick Actions (press 1–3 or Tab to edit)
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-white/55">
+                    Quick Decisions (1–3 or Tab to edit)
                   </div>
                   <div className="grid grid-cols-1 gap-1.5">
                     {currentTarget.chips.map((chip, idx) => {
@@ -1802,15 +3375,15 @@ export default function CockpitRadarView({
                           onClick={() => chip.action()}
                           className={`w-full text-left px-3 py-2 rounded-2xl border text-xs flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50 ${
                             isHot
-                              ? 'bg-sky-500/25 border-sky-400 text-white shadow-[0_0_18px_rgba(56,189,248,0.3)]'
-                              : 'cockpit-glass-card text-[#E2F1F8] hover:border-sky-400/60 hover:bg-white/10'
+                              ? 'bg-sky-500/25 border-sky-400 text-white'
+                              : 'cockpit-glass-card text-white/90 hover:bg-white/[0.10]'
                           }`}
                         >
-                          <kbd className="px-1.5 py-0.2 rounded bg-[#002941]/90 border border-[#8ABFD3]/35 font-mono text-[10px] font-bold text-sky-300 shrink-0">
+                          <kbd className="px-1.5 py-0.2 rounded bg-white/10 border border-white/15 font-mono text-[10px] font-bold text-amber-300 shrink-0">
                             {idx + 1}
                           </kbd>
                           <span className="truncate flex-1 font-medium">{chip.label}</span>
-                          <span className="text-[10px] font-mono text-[#8ABFD3] shrink-0">
+                          <span className="text-[10px] font-mono text-white/50 shrink-0">
                             {chip.source}
                           </span>
                         </button>
@@ -1826,35 +3399,35 @@ export default function CockpitRadarView({
                 e.preventDefault();
                 submitDirectSteer(steerInput);
               }}
-              className="flex items-center gap-2 pt-0.5"
+              className="flex items-center gap-2 pt-0.5 mt-auto"
             >
               <input
                 ref={steerInputRef}
                 value={steerInput}
                 onChange={(e) => setSteerInput(e.target.value)}
                 placeholder={`Steer ${currentTarget.project} directly…`}
-                className="flex-1 bg-[#00121E]/65 backdrop-blur-md border border-[#8ABFD3]/30 rounded-2xl px-3 py-2 text-xs text-white placeholder-[#8ABFD3]/60 focus:outline-none focus:border-sky-400"
+                className="flex-1 bg-black/30 backdrop-blur-md border border-white/14 rounded-2xl px-3 py-2 text-xs text-white placeholder-white/45 focus:outline-none focus:border-white/35"
               />
               <button
                 type="submit"
                 disabled={busyAction || !steerInput.trim()}
-                className="px-3.5 py-2 rounded-2xl bg-[#FD6E6E] hover:bg-[#FE8585] disabled:opacity-40 text-[#00121E] font-mono text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                className="px-3.5 py-2 rounded-2xl bg-[#FD6E6E]/90 hover:bg-[#FE8585] disabled:opacity-35 text-[#04070D] font-mono text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
               >
                 <Send className="w-3 h-3" />
                 <span>Send</span>
               </button>
             </form>
 
-            {/* 6. Evidence & Goal Events Toggle Row */}
-            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10 text-[10px] font-mono text-[#8ABFD3]">
+            {/* 6. Evidence & Logs Footer Row */}
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/10 text-[10px] font-mono text-white/55">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setShowEvidence((v) => !v)}
-                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/12 border border-white/10 text-[#B6DFED] hover:text-white cursor-pointer"
+                  className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-white/75 hover:text-white cursor-pointer"
                 >
                   <kbd className="mr-1 text-sky-300">E</kbd>
-                  {showEvidence ? 'Hide details' : 'Evidence & Logs'}
+                  {showEvidence ? 'Hide logs' : 'Evidence & Logs'}
                 </button>
                 <button
                   type="button"
@@ -1863,101 +3436,54 @@ export default function CockpitRadarView({
                     setPinnedId(null);
                     showToast(`Snoozed "${currentTarget.title}"`);
                   }}
-                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/12 border border-white/10 text-[#B6DFED] hover:text-white cursor-pointer"
+                  className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-white/75 hover:text-white cursor-pointer"
                 >
                   <kbd className="mr-1 text-sky-300">S</kbd>Snooze
                 </button>
               </div>
               <span>
-                <kbd className="text-[#B6DFED]">J/K</kbd> cycle ·{' '}
-                <kbd className="text-[#B6DFED]">Ctrl+K</kbd> omnibar
+                <kbd className="text-white/75">J/K</kbd> cycle ·{' '}
+                <kbd className="text-white/75">O</kbd> desk
               </span>
             </div>
 
-            {/* 7. Expanded Evidence & Goal Events Log */}
             {showEvidence && (
-              <div className="cockpit-glass-card rounded-2xl p-2.5 text-[11px] font-mono text-[#B6DFED] space-y-1.5 max-h-40 overflow-y-auto">
+              <div className="cockpit-glass-card rounded-2xl p-2.5 text-[11px] font-mono text-white/80 space-y-1.5 max-h-40 overflow-y-auto">
                 {currentTarget.diffStat && (
                   <div className="text-emerald-300 font-semibold">{currentTarget.diffStat}</div>
                 )}
                 {currentTarget.evidence.map((line, i) => (
-                  <div key={i} className="text-[#8ABFD3] break-words">
+                  <div key={i} className="text-white/70 break-words">
                     • {line}
                   </div>
                 ))}
-                {goalEvents.length > 0 && (
-                  <div className="pt-1.5 border-t border-white/10 space-y-1">
-                    <div className="text-[10px] uppercase tracking-wider text-sky-300">
-                      Goal Events History
-                    </div>
-                    {goalEvents.map((ev) => (
-                      <div key={ev.id} className="text-[10px] text-[#B6DFED] flex items-center gap-1.5">
-                        <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300">
-                          {ev.kind}
-                        </span>
-                        <span className="truncate opacity-85">{ev.data}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
-          </div>
+          </aside>
         )}
       </div>
 
       {/* ================================================================= */}
-      {/* FLOATING BOTTOM HUD PILL: QUICK TARGET SWITCHER + OMNIBAR HOTKEY  */}
+      {/* Goal Create / Edit / Close Dialog (Sheer Translucent Glass)       */}
       {/* ================================================================= */}
-      {!hyperfocus && (
-        <div className="absolute bottom-4 left-4 right-4 z-20 flex items-center justify-between gap-3 pointer-events-none flex-wrap">
-          {/* Bottom-Left: Quick Blip Selector Pills */}
-          <div className="cockpit-glass-card rounded-full px-3 py-1.5 flex items-center gap-2 text-[11px] font-mono text-[#B6DFED] pointer-events-auto max-w-full overflow-x-auto">
-            <span className="text-[#8ABFD3] shrink-0">BLIPS ({visibleTargets.length}):</span>
-            {visibleTargets.slice(0, 5).map((t) => {
-              const active = currentTarget?.id === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => {
-                    setCardDismissed(false);
-                    setPinnedId(t.id);
-                  }}
-                  className={`px-2.5 py-0.5 rounded-full text-[10.5px] truncate max-w-[150px] transition cursor-pointer ${
-                    active
-                      ? 'bg-sky-500/30 text-white border border-sky-400/60 font-semibold'
-                      : 'bg-white/5 text-[#8ABFD3] hover:text-white border border-transparent'
-                  }`}
-                >
-                  {t.title}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Bottom-Right: Quick Omnibar Modal Trigger */}
-          <button
-            type="button"
-            onClick={() => onOpenOmnibarModal?.()}
-            className="cockpit-glass-card px-3.5 py-1.5 rounded-full text-xs font-mono text-[#B6DFED] hover:text-white hover:border-sky-400/60 inline-flex items-center gap-2 transition cursor-pointer pointer-events-auto"
-          >
-            <Command className="w-3.5 h-3.5 text-sky-300" />
-            <span>Open Omnibar</span>
-            <kbd className="px-1.5 py-0.2 rounded bg-black/30 border border-white/15 text-[10px] text-sky-300">
-              Ctrl+K
-            </kbd>
-            <kbd className="px-1.5 py-0.2 rounded bg-black/30 border border-white/15 text-[10px] text-sky-300">
-              /
-            </kbd>
-          </button>
-        </div>
+      {goalDialog && (
+        <GoalDialog
+          key={
+            goalDialog.mode +
+            ('goalId' in goalDialog ? goalDialog.goalId : goalDialog.proposalId)
+          }
+          state={goalDialog}
+          busy={goalDialogBusy}
+          error={goalDialogError}
+          onSubmit={submitGoalDialog}
+          onCancel={() => !goalDialogBusy && setGoalDialog(null)}
+        />
       )}
 
       {/* Toast Feedback Banner */}
       {statusToast && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full cockpit-glass text-white text-xs font-mono flex items-center gap-2 animate-pop">
-          <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full cockpit-glass text-white text-xs font-mono flex items-center gap-2 animate-pop">
+          <Sparkles className="w-3.5 h-3.5 text-amber-300" />
           <span>{statusToast}</span>
         </div>
       )}

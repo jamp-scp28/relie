@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
-import { Brain, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef } from 'react';
+import { Brain, Cpu, Sparkles, Terminal, X } from 'lucide-react';
 import type { Session, SessionActions } from '../canvas/CanvasDashboard';
 import { HUBS } from '../canvas/nodes/CoreNode';
 
@@ -26,10 +26,16 @@ interface DetailDrawerProps {
   logs: string[];
   approvals: Approval[];
   actions: SessionActions;
+  counts?: Record<string, { count?: number; rev?: number }>;
   onOpenSession: (id: string) => void;
   onSelectHub?: (id: string) => void;
   onClose: () => void;
 }
+
+const MODAL_OPTIONS = [
+  ...HUBS,
+  { id: 'core-brain', label: 'Core Info', icon: Cpu },
+];
 
 export default function DetailDrawer({
   selectedNode,
@@ -38,115 +44,243 @@ export default function DetailDrawer({
   logs,
   approvals,
   actions,
+  counts = {},
   onOpenSession,
   onSelectHub,
   onClose,
 }: DetailDrawerProps) {
   const ref = useRef<HTMLDivElement>(null);
   const open = !!(selectedNode || sessionId);
-  // A click outside closes it. Things floating over it (dialogs, the file viewer) or that switch it (the brain menu)
-  // don't count. Capture phase, so a component that stops the event (canvas, a menu) can't keep it open.
+
+  const activeId = selectedNode?.id || 'projects';
+
+  // Keyboard navigation inside the Claude Code-style Brain Modal:
+  // Up/Down or Left/Right cycles options when not typing in an input; 1-9/0 jumps directly; Esc closes.
   useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      const t = e.target as Element | null;
-      if (!t || ref.current?.contains(t) || t.closest?.('[role="dialog"],[data-keeps-drawer]')) return;
-      onClose();
+    if (!open || sessionId || !onSelectHub) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const inInput =
+        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+      if (inInput) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const idx = Math.max(
+          0,
+          MODAL_OPTIONS.findIndex((o) => o.id === activeId)
+        );
+        const nextIdx =
+          (idx + (e.key === 'ArrowDown' ? 1 : MODAL_OPTIONS.length - 1)) % MODAL_OPTIONS.length;
+        onSelectHub(MODAL_OPTIONS[nextIdx].id);
+        return;
+      }
+
+      if (/^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const idx = Number(e.key) - 1;
+        if (MODAL_OPTIONS[idx]) {
+          e.preventDefault();
+          onSelectHub(MODAL_OPTIONS[idx].id);
+        }
+        return;
+      }
+      if (e.key === '0' && !e.ctrlKey && !e.metaKey && !e.altKey && MODAL_OPTIONS[9]) {
+        e.preventDefault();
+        onSelectHub(MODAL_OPTIONS[9].id);
+      }
     };
-    document.addEventListener('pointerdown', onDown, true);
-    return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [open, onClose]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, sessionId, onSelectHub, activeId]);
+
+  const activeOption = useMemo(
+    () => MODAL_OPTIONS.find((o) => o.id === activeId) ?? MODAL_OPTIONS[0],
+    [activeId]
+  );
 
   if (!open) return null;
-  const id = selectedNode?.id;
+  const id = selectedNode?.id ?? 'projects';
   const data = selectedNode?.data ?? {};
-  // Asking about a file hires an agent and jumps to it, so you watch it work.
   const ask = (prompt: string) => actions.create(prompt).then(onOpenSession);
 
   return (
-    <div ref={ref} className="fixed inset-y-0 right-0 w-full sm:w-[500px] bg-sheet border-l border-line shadow-[0_10px_30px_-15px_color-mix(in_srgb,var(--color-shadow)_35%,transparent)] backdrop-blur-2xl z-50 flex flex-col animate-slideLeft">
-      <div className="px-5 pt-4 pb-3 border-b border-line space-y-2.5 bg-card/45">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-sun to-amber-300 text-ink flex items-center justify-center shrink-0">
-              <Brain className="w-3.5 h-3.5" />
+    <div
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      className="cockpit-theme fixed inset-0 z-50 bg-black/35 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 animate-backdropIn"
+    >
+      <div
+        ref={ref}
+        onClick={(e) => e.stopPropagation()}
+        className="cockpit-glass w-full max-w-5xl h-[min(84vh,780px)] rounded-[26px] overflow-hidden flex flex-col animate-dialogIn text-ink border border-white/14 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.75)]"
+      >
+        {/* Top Claude Code-style Command Bar Header */}
+        <div className="px-5 py-3.5 border-b border-white/10 bg-white/[0.03] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-white/[0.07] border border-white/15 text-[#FE8585] flex items-center justify-center shrink-0">
+              <Brain className="w-4 h-4" />
             </div>
-            <h2 className="text-base font-bold text-ink truncate">
-              {sessionId ? liveSession?.title ?? 'Agent' : data.label ?? 'Relie Core'}
-            </h2>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-white/60">
+                  RELIE BRAIN CONSOLE
+                </span>
+                <span className="px-1.5 py-0.2 rounded border border-emerald-400/35 bg-emerald-500/12 font-mono text-[9px] text-emerald-300 uppercase tracking-wider">
+                  • Live
+                </span>
+              </div>
+              <h2 className="text-sm sm:text-base font-light tracking-tight text-white truncate">
+                {sessionId ? liveSession?.title ?? 'Agent Session' : activeOption?.label ?? data.label ?? 'Relie Core'}
+              </h2>
+            </div>
           </div>
-          <button onClick={onClose} className="text-muted hover:text-ink p-1.5 rounded-xl hover:bg-paper transition shrink-0">
-            <X className="w-5 h-5" />
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-white/65">
+            {!sessionId && (
+              <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/10">
+                <Terminal className="w-3 h-3 text-sky-300" />
+                <span>↑/↓ or 1–0 to select</span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/[0.05] hover:bg-white/[0.12] border border-white/12 text-white/80 hover:text-white transition cursor-pointer"
+            >
+              <kbd className="text-[10px]">Esc</kbd>
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Quick Hub Switcher Pills when viewing Brain / Hubs */}
-        {!sessionId && onSelectHub && (
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-            {[{ id: 'core-brain', label: 'Brain' }, ...HUBS].map((h) => (
-              <button
-                key={h.id}
-                type="button"
-                onClick={() => onSelectHub(h.id)}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 transition cursor-pointer ${
-                  id === h.id ? 'bg-ink text-card' : 'bg-paper/70 text-muted hover:text-ink border border-line/70'
-                }`}
-              >
-                {h.label}
-              </button>
-            ))}
+        {/* Modal Body: Claude Code-style Left Option Selector + Right Interactive Stage */}
+        {sessionId ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent">
+            <SessionPanel
+              key={sessionId}
+              id={sessionId}
+              live={liveSession}
+              logs={logs}
+              approvals={approvals}
+              actions={actions}
+            />
           </div>
-        )}
-      </div>
-
-      {sessionId ? (
-        <SessionPanel key={sessionId} id={sessionId} live={liveSession} logs={logs} approvals={approvals} actions={actions} />
-      ) : (
-        <div className="flex-1 overflow-y-auto p-5">
-          {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}
-          {id === 'jobs' && <JobsPanel version={data.rev} onAsk={ask} />}
-          {id === 'plugins' && <PluginsPanel version={data.rev} onAsk={ask} />}
-          {id === 'mcps' && <McpsPanel version={data.rev} onAsk={ask} />}
-          {id === 'library' && <LibraryPanel version={data.rev} onTidy={actions.create} onAsk={ask} />}
-          {id === 'links' && <LinksPanel version={data.rev} onAsk={ask} />}
-          {id === 'launchpad' && <LaunchpadPanel version={data.rev} onPrompt={actions.create} />}
-          {id === 'history' && <HistoryPanel version={data.rev} onOpen={onOpenSession} />}
-          {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
-          {id === 'settings' && <SettingsPanel version={data.rev} />}
-          {id === 'core-brain' && (
-            <div className="space-y-4">
-              <div className="rounded-2xl bg-card border border-line p-4 space-y-2.5">
-                <p className="text-xs text-ink leading-relaxed">
-                  Every prompt hires an agent (<code className="font-mono text-apricot">claude -p</code> or{' '}
-                  <code className="font-mono text-azure">agy</code>) that works inside <code className="font-mono">workspace/</code>{' '}
-                  at its own project desk. Several can run at once; click a project desk to read its Living Context (
-                  <code className="font-mono">next/&lt;Project&gt;.md</code>), answer its A/B/C decision gates, or give it more orders.
-                </p>
-                <p className="text-xs text-muted leading-relaxed">
-                  Sessions, the Library FTS5 index, and spaced-repetition flashcards live in{' '}
-                  <code className="font-mono">workspace/relie.db</code>, served by the Rust server (
-                  <code className="font-mono">relie/server</code>).
-                </p>
-              </div>
-              {onSelectHub && (
-                <div className="grid grid-cols-2 gap-2.5">
-                  {HUBS.map(({ id: hubId, label, icon: Icon }) => (
+        ) : (
+          <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+            {/* Left Option List (Claude Code style interactive menu) */}
+            {onSelectHub && (
+              <aside className="w-full md:w-60 shrink-0 border-b md:border-b-0 md:border-r border-white/10 bg-white/[0.02] p-2.5 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto">
+                <div className="hidden md:flex items-center justify-between px-2.5 py-1.5 text-[10px] font-mono uppercase tracking-widest text-white/50">
+                  <span>System Modules</span>
+                  <span>Ctrl+B</span>
+                </div>
+                {MODAL_OPTIONS.map(({ id: hubId, label, icon: Icon }, idx) => {
+                  const isSelected = id === hubId;
+                  const count = counts[hubId]?.count;
+                  const keyHint = idx < 9 ? String(idx + 1) : idx === 9 ? '0' : null;
+                  return (
                     <button
                       key={hubId}
                       type="button"
                       onClick={() => onSelectHub(hubId)}
-                      className="relie-project-card border border-line hover:border-azure-line rounded-xl p-3 text-left flex items-center gap-2.5 cursor-pointer"
+                      className={`group w-auto md:w-full shrink-0 px-3 py-2 rounded-xl text-xs font-medium flex items-center justify-between gap-2.5 transition cursor-pointer border ${
+                        isSelected
+                          ? 'bg-white/[0.10] text-white border-white/25 shadow-[0_0_20px_rgba(255,255,255,0.06)]'
+                          : 'bg-transparent text-white/75 hover:text-white hover:bg-white/[0.05] border-transparent'
+                      }`}
                     >
-                      <Icon className="w-4 h-4 text-azure shrink-0" />
-                      <span className="text-xs font-semibold text-ink truncate">{label}</span>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`font-mono text-[10px] w-4 text-left ${
+                            isSelected ? 'text-amber-300 font-bold' : 'text-white/45'
+                          }`}
+                        >
+                          {isSelected ? '❯' : keyHint ?? '·'}
+                        </span>
+                        <Icon
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isSelected ? 'text-amber-300' : 'text-white/65 group-hover:text-white'
+                          }`}
+                        />
+                        <span className="truncate font-medium">{label}</span>
+                      </span>
+                      {count !== undefined && (
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.2 rounded-md shrink-0 ${
+                            isSelected
+                              ? 'bg-white/15 text-white border border-white/25'
+                              : 'bg-white/[0.06] text-white/65'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      )}
                     </button>
-                  ))}
+                  );
+                })}
+              </aside>
+            )}
+
+            {/* Right Content Pane */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-transparent">
+              {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}
+              {id === 'jobs' && <JobsPanel version={data.rev} onAsk={ask} />}
+              {id === 'plugins' && <PluginsPanel version={data.rev} onAsk={ask} />}
+              {id === 'mcps' && <McpsPanel version={data.rev} onAsk={ask} />}
+              {id === 'library' && <LibraryPanel version={data.rev} onTidy={actions.create} onAsk={ask} />}
+              {id === 'links' && <LinksPanel version={data.rev} onAsk={ask} />}
+              {id === 'launchpad' && <LaunchpadPanel version={data.rev} onPrompt={actions.create} />}
+              {id === 'history' && <HistoryPanel version={data.rev} onOpen={onOpenSession} />}
+              {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
+              {id === 'settings' && <SettingsPanel version={data.rev} />}
+              {id === 'core-brain' && (
+                <div className="space-y-4">
+                  <div className="cockpit-glass-card rounded-2xl p-4 space-y-2.5">
+                    <div className="flex items-center gap-2 text-sky-300 font-mono text-xs font-bold uppercase tracking-wider">
+                      <Sparkles className="w-4 h-4" />
+                      <span>Relie Autonomous Engine Architecture</span>
+                    </div>
+                    <p className="text-xs text-ink leading-relaxed">
+                      Every prompt hires an agent (<code className="font-mono text-apricot">claude -p</code> or{' '}
+                      <code className="font-mono text-azure">agy</code>) that works inside <code className="font-mono">workspace/</code>{' '}
+                      at its own project sector. Several can run at once; click a radar target or project desk to read its Living Context (
+                      <code className="font-mono">next/&lt;Project&gt;.md</code>), answer its A/B/C decision gates, or steer it directly.
+                    </p>
+                    <p className="text-xs text-muted leading-relaxed">
+                      Sessions, the Library FTS5 index, and spaced-repetition flashcards live in{' '}
+                      <code className="font-mono">workspace/relie.db</code>, served by the Rust server (
+                      <code className="font-mono">relie/server</code>).
+                    </p>
+                  </div>
+                  {onSelectHub && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {HUBS.map(({ id: hubId, label, icon: Icon }) => (
+                        <button
+                          key={hubId}
+                          type="button"
+                          onClick={() => onSelectHub(hubId)}
+                          className="cockpit-glass-card hover:border-sky-400/50 rounded-xl p-3 text-left flex items-center justify-between gap-2.5 cursor-pointer transition"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Icon className="w-4 h-4 text-sky-300 shrink-0" />
+                            <span className="text-xs font-semibold text-white truncate">{label}</span>
+                          </span>
+                          {counts[hubId]?.count !== undefined && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-white/10 text-[#B6DFED]">
+                              {counts[hubId].count}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

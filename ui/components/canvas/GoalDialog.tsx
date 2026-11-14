@@ -75,7 +75,7 @@ export default function GoalDialog({
   if (typeof document === 'undefined') return null;
   return createPortal(
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-ink/35 backdrop-blur-[3px] animate-backdropIn"
+      className="cockpit-theme fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/35 backdrop-blur-md animate-backdropIn"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel();
       }}
@@ -85,7 +85,7 @@ export default function GoalDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="goal-dialog-title"
-        className="w-full max-w-md rounded-3xl border-2 border-line bg-sheet shadow-[0_24px_60px_-18px_color-mix(in_srgb,var(--color-shadow)_60%,transparent)] overflow-hidden animate-dialogIn"
+        className="cockpit-glass w-full max-w-md rounded-3xl border border-white/14 overflow-hidden animate-dialogIn text-ink"
       >
         {/* Header */}
         <div className="flex items-start gap-3 px-5 pt-5 pb-3">

@@ -10,6 +10,7 @@ pub mod goals;
 pub mod jobs;
 pub mod launchpad;
 pub mod library;
+pub mod limits;
 pub mod links;
 pub mod mcp;
 pub mod notes;

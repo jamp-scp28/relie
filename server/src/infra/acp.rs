@@ -788,6 +788,10 @@ async fn wait_for_response(
         if let Some(method) = msg["method"].as_str() {
             if method == "session/update" {
                 let update = &msg["params"]["update"];
+                // claude-agent-acp forwards the SDK's rate_limit_event on a usage_update (app::limits).
+                if let Some(info) = update["_meta"].get("_claude/rateLimit").filter(|v| v.is_object()) {
+                    crate::app::limits::record_claude(s, info);
+                }
                 let effect = parse_session_update(update, tracked_tools, logged_tools);
                 if let Some(chunk) = effect.text_chunk {
                     reply.push_str(&chunk);

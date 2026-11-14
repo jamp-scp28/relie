@@ -5,6 +5,7 @@ mod clock;
 mod documents;
 mod goals;
 mod jobs;
+mod limits;
 mod links;
 mod sessions;
 mod notes;
@@ -17,6 +18,7 @@ pub use clock::*;
 pub use documents::*;
 pub use goals::*;
 pub use jobs::*;
+pub use limits::*;
 pub use links::*;
 pub use sessions::*;
 pub use notes::*;
@@ -119,6 +121,11 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
            session_id TEXT, data TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS goal_events_goal ON goal_events(goal_id, id);
+         -- Plan quotas per engine (app::limits): claude from rate-limit events, agy from `/usage`. Times are unix seconds.
+         CREATE TABLE IF NOT EXISTS usage_limits (
+           engine TEXT NOT NULL, pool TEXT NOT NULL, win TEXT NOT NULL, remaining REAL, status TEXT NOT NULL,
+           resets_at INTEGER, models TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL,
+           PRIMARY KEY (engine, pool, win));
          -- Dedup index of goal titles + done_when (trigram, so partial words and accents still match). Rebuilt on use.
          CREATE VIRTUAL TABLE IF NOT EXISTS goals_fts USING fts5(title, done_when, tokenize = 'trigram');
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';

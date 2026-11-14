@@ -106,6 +106,8 @@ fn api() -> Router<AppState> {
         .route("/goals/{id}/reopen", post(agents::reopen_goal))
         .route("/goals/{id}/items", post(agents::move_into_goal))
         .route("/brief", get(agents::brief))
+        .route("/limits", get(agents::limits))
+        .route("/limits/refresh", post(agents::refresh_limits))
         .route("/parked/{id}", delete(agents::dismiss_parked))
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))

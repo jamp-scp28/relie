@@ -2,6 +2,7 @@
 pub mod agents;
 pub mod cards;
 pub mod clock;
+pub mod limits;
 pub mod markdown;
 pub mod mcp;
 pub mod plugins;

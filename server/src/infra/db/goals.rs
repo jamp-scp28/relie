@@ -246,7 +246,7 @@ pub fn list_goals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
            (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id),
            (SELECT COALESCE(MAX(s.depth), 0) FROM sessions s WHERE s.goal_id = g.id),
            (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id),
-           (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id AND s.status != 'closed'),
+           (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id AND s.status = 'running'),
            g.kind, g.autopilot, g.reopen_count,
            (SELECT COUNT(*) FROM tasks t WHERE t.goal_id = g.id AND t.done_at IS NULL),
            (SELECT COUNT(*) FROM parked k WHERE k.goal_id = g.id),

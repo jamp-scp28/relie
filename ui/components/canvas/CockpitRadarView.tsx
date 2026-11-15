@@ -525,7 +525,7 @@ export default function CockpitRadarView({
       if (rawProject) {
         const found = activeSectors.find((s) => s.toLowerCase() === rawProject.toLowerCase());
         if (found) return found;
-        return rawProject;
+        if (!archivedSet.has(rawProject.toLowerCase())) return rawProject;
       }
       if (fallbackTitle) {
         const lower = fallbackTitle.toLowerCase();
@@ -535,7 +535,7 @@ export default function CockpitRadarView({
       }
       return activeSectors[0] ?? 'General';
     },
-    [activeSectors]
+    [activeSectors, archivedSet]
   );
 
   const markHandled = useCallback(
@@ -577,6 +577,11 @@ export default function CockpitRadarView({
       id != null && goals.some((g) => g.id === id && g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped')
         ? id
         : undefined;
+    const isGoalWorking = (g?: Goal): boolean =>
+      !!g &&
+      (g.status === 'working' ||
+        g.liveSessions > 0 ||
+        Object.values(sessions).some((s) => s.goalId === g.id && s.status === 'running'));
 
     // 1. Active Approvals (AskUserQuestion or Tool Permissions) -> Inner Ring ('now')
     for (const a of approvals) {
@@ -685,6 +690,8 @@ export default function CockpitRadarView({
     // 2. Sessions with errors -> Inner Ring ('now' / 'drift')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'error') continue;
+      // A goal's failed chat shows inside its goal card (GoalSessions), not as a separate ring blip.
+      if (openGoalOf(s.goalId) != null) continue;
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -702,7 +709,6 @@ export default function CockpitRadarView({
         meter: ['f', 'f', 'r', 'x', 'x'],
         sessionId: s.id,
         at: Date.parse(s.updatedAt) || undefined,
-        goalId: openGoalOf(s.goalId),
         evidence: recentLogs.length > 0 ? recentLogs : [s.last || 'Session reported error status'],
         chips: [
           {
@@ -743,11 +749,12 @@ export default function CockpitRadarView({
       });
     }
 
-    // 3. Open Proposals (<next-steps>, Gates, Reviews, Done) grouped by Goal or Session -> Inner Ring ('now')
+    // 3. Open Proposals (<next-steps>, Gates, Reviews, Done) grouped by Goal or Session -> Inner/Middle Ring
     const proposalsByGroup = new Map<string, Proposal[]>();
     for (const p of proposals) {
-      if (p.project && archivedSet.has(p.project.toLowerCase())) continue;
-      const key = p.goal ? `goal-${p.goal}` : p.group ? `group-${p.group}` : `sess-${p.session || p.id}`;
+      const openGoal = openGoalOf(p.goal);
+      if (openGoal == null && p.project && archivedSet.has(p.project.toLowerCase())) continue;
+      const key = openGoal != null ? `goal-${openGoal}` : p.group ? `group-${p.group}` : `sess-${p.session || p.id}`;
       const list = proposalsByGroup.get(key) ?? [];
       list.push(p);
       proposalsByGroup.set(key, list);
@@ -761,8 +768,10 @@ export default function CockpitRadarView({
       const hasGate = groupProps.some((p) => p.kind === 'gate');
       const hasDone = groupProps.some((p) => p.kind === 'done');
       const hasReview = groupProps.some((p) => p.kind === 'review');
-      const proj = matchSector(first.project, first.title || first.text);
-      const linkedGoal = first.goal ? goals.find((g) => g.id === first.goal) : undefined;
+      const openGoal = openGoalOf(first.goal);
+      const linkedGoal = openGoal != null ? goals.find((g) => g.id === openGoal) : undefined;
+      const goalWorking = isGoalWorking(linkedGoal);
+      const proj = matchSector(linkedGoal?.project ?? first.project, linkedGoal?.title || first.title || first.text);
       out.push({
         id: targetId,
         title:
@@ -772,25 +781,27 @@ export default function CockpitRadarView({
           first.title ||
           plain(first.text).slice(0, 52),
         project: proj,
-        ring: 'now',
-        kind: hasGate ? 'gate' : 'steps',
-        signal: hasGate
-          ? 'GATE · APPROVAL REQUIRED'
-          : hasDone
-            ? 'GOAL MET · READY TO CLOSE'
-            : hasReview
-              ? 'CHAIN REVIEW · DEPTH CAP'
-              : `${groupProps.length} NEXT STEP${groupProps.length > 1 ? 'S' : ''} READY`,
+        ring: goalWorking ? 'run' : 'now',
+        kind: goalWorking ? 'running' : hasGate ? 'gate' : 'steps',
+        signal: goalWorking
+          ? `GOAL · WORKING · ${groupProps.length} STEP${groupProps.length > 1 ? 'S' : ''} READY`
+          : hasGate
+            ? 'GATE · APPROVAL REQUIRED'
+            : hasDone
+              ? 'GOAL MET · READY TO CLOSE'
+              : hasReview
+                ? 'CHAIN REVIEW · DEPTH CAP'
+                : `${groupProps.length} NEXT STEP${groupProps.length > 1 ? 'S' : ''} READY`,
         diagnosis: plain(first.text),
         goalTitle: linkedGoal?.title || first.goalTitle || `Proposed in ${proj}`,
-        goalStatus: linkedGoal?.status,
+        goalStatus: goalWorking ? 'working' : linkedGoal?.status,
         doneWhen: linkedGoal?.doneWhen || 'Choose a proposed step below to launch an autonomous agent',
         nonGoals: linkedGoal?.nonGoals,
         depthInfo: linkedGoal ? `Chain ${Math.min(linkedGoal.depth + 1, linkedGoal.maxDepth)}/${linkedGoal.maxDepth}` : undefined,
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: first.session,
         proposalId: first.id,
-        goalId: linkedGoal?.id ?? (first.goal || undefined),
+        goalId: linkedGoal?.id,
         goalObj: linkedGoal,
         proposalsList: groupProps,
         evidence: groupProps.map((p, i) => `${p.kind === 'gate' ? '[GATE]' : `Step ${i + 1}`}: ${plain(p.text)}`),
@@ -824,26 +835,25 @@ export default function CockpitRadarView({
     for (const g of goals) {
       if (g.kind === 'group') continue;
       if (g.status === 'done' || g.status === 'dropped') continue;
-      if (g.project && archivedSet.has(g.project.toLowerCase())) continue;
-      // Avoid duplicating if already represented by a proposal group for this goal on the inner ring
-      if (proposals.some((p) => p.goal === g.id)) continue;
+      // Avoid duplicating if already represented by a proposal group for this goal
+      if (proposalsByGroup.has(`goal-${g.id}`)) continue;
       const targetId = `goal-${g.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(g.project, g.title);
+      const isWorking = isGoalWorking(g);
       const isBlockedOrWaiting =
         g.status === 'blocked' || g.status === 'waiting' || g.status === 'reopened' || (g.gates ?? 0) > 0;
-      const isWorking = g.status === 'working' || g.liveSessions > 0;
-      const ring: OrbitRing = isBlockedOrWaiting ? 'now' : isWorking ? 'run' : 'idle';
+      const ring: OrbitRing = isWorking ? 'run' : isBlockedOrWaiting ? 'now' : 'idle';
       out.push({
         id: targetId,
         title: g.title,
         project: proj,
         ring,
-        kind: isBlockedOrWaiting ? 'ask' : isWorking ? 'running' : 'goal',
-        signal: `GOAL · ${g.status.toUpperCase()} · ${g.sessions} SESS`,
+        kind: isWorking ? 'running' : isBlockedOrWaiting ? 'ask' : 'goal',
+        signal: `GOAL · ${(isWorking ? 'working' : g.status).toUpperCase()} · ${g.sessions} SESS`,
         diagnosis: g.doneWhen || 'Active goal tracked in Relie.',
         goalTitle: g.title,
-        goalStatus: g.status,
+        goalStatus: isWorking ? 'working' : g.status,
         doneWhen: g.doneWhen || 'Goal criteria satisfied',
         nonGoals: g.nonGoals || undefined,
         depthInfo: `Chain ${g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0}/${g.maxDepth}${
@@ -1199,15 +1209,18 @@ export default function CockpitRadarView({
     [visibleTargets]
   );
 
-  // The rings only carry goals. Anything without a goal (loose approvals, errors, running chats,
-  // priorities, loose steps) collapses into the "Unsorted" bucket at the radar core.
-  const ringTargets = useMemo(() => visibleTargets.filter((t) => t.goalId != null), [visibleTargets]);
+  // The rings carry goals plus any actively running session so WORKING on the ring matches Fleet.
+  // Everything else without a goal (loose approvals, errors, idle chats, priorities, loose steps) collapses into Unsorted.
+  const ringTargets = useMemo(
+    () => visibleTargets.filter((t) => t.goalId != null || t.ring === 'run'),
+    [visibleTargets]
+  );
   // Unsorted shows the latest first; items with no timestamp (priorities, loose steps) go last, by kind.
   const bucketTargets = useMemo(() => {
     const when = (t: RadarTarget) =>
       t.at ?? (t.sessionId ? Date.parse(sessions[t.sessionId]?.updatedAt ?? '') || 0 : 0);
     return visibleTargets
-      .filter((t) => t.goalId == null)
+      .filter((t) => t.goalId == null && t.ring !== 'run')
       .sort((a, b) => when(b) - when(a) || KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]);
   }, [visibleTargets, sessions]);
 
@@ -1241,7 +1254,7 @@ export default function CockpitRadarView({
         return t.ring === 'now' || !!t.approvalItem || (t.proposalsList && t.proposalsList.length > 0);
       }
       if (leftTab === 'goals') {
-        return !!t.goalObj || t.kind === 'goal' || t.kind === 'steps' || t.kind === 'gate';
+        return !!t.goalObj || t.goalId != null;
       }
       if (leftTab === 'priorities') {
         return !!t.taskObj || t.stepIndex !== undefined;
@@ -2721,8 +2734,8 @@ export default function CockpitRadarView({
                         </g>
                       </>
                     )}
-                    {/* Slow ripple only on blips that need you */}
-                    {isUrgent && (
+                    {/* Slow ripple on blips that need you or are actively working */}
+                    {(isUrgent || isWorking) && (
                       <circle
                         r={coreR + 6}
                         fill="none"

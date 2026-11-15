@@ -80,7 +80,7 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     match str_of("status") {
         Some(st @ ("done" | "dropped")) => {
             let sids: Vec<String> = {
-                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'").map_err(e500)?;
+                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'").map_err(e500)?;
                 let rows = st.query_map([id], |r| r.get(0)).map_err(e500)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
             };

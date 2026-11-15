@@ -1056,23 +1056,30 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   transform-origin: center;
 }
 
+/* Reduced motion (e.g. Windows "Animation effects" off): the sun, running and
+   done status rings still move, because they carry semantic meaning, using lightweight
+   transform + opacity animations (no heavy filter drop-shadow repaints). Purely decorative
+   motion (blip ripples, star twinkle) stays off. */
+@keyframes liteBreathe {
+  0%, 100% { transform: scale(1); opacity: 0.6; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+@keyframes liteWave {
+  0% { transform: scale(0.9); opacity: 0.6; }
+  100% { transform: scale(2); opacity: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   .animate-blip-ripple,
-  .animate-done-ping,
-  .animate-done-breathe,
-  .animate-done-badge,
-  .animate-run-ping,
+  .animate-star-twinkle { animation: none; }
+
+  .animate-sun-core { animation: liteBreathe 2.8s ease-in-out infinite; }
+  .animate-sun-wave-1 { animation: liteWave 3.2s ease-out infinite; }
+  .animate-sun-wave-2 { animation: liteWave 3.2s ease-out infinite 1.6s; }
   .animate-run-breathe,
   .animate-run-core,
-  .animate-run-orbit,
-  .animate-run-badge,
-  .animate-run-halo,
-  .animate-radar-ring-run,
-  .animate-sun-wave-1,
-  .animate-sun-wave-2,
-  .animate-sun-rotate-cw,
-  .animate-sun-rotate-ccw,
-  .animate-sun-core,
-  .animate-sun-aura,
-  .animate-star-twinkle { animation: none; }
+  .animate-run-badge { animation: liteBreathe 2.2s ease-in-out infinite; }
+  .animate-done-breathe,
+  .animate-done-badge { animation: liteBreathe 3.2s ease-in-out infinite; }
+  /* sun-rotate, sun-aura, run-ping, run-halo, run-orbit, done-ping, and
+     radar-ring-run use transform, opacity or lightweight dash rotation and keep running. */
 }

@@ -427,7 +427,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
         if let Some(g) = taken.goal {
             let sids: Vec<String> = {
                 let c = s.db.lock().unwrap();
-                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'").map_err(e500)?;
+                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'").map_err(e500)?;
                 let rows = st.query_map([g], |r| r.get(0)).map_err(e500)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
             };

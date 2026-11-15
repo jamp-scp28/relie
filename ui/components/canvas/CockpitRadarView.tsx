@@ -52,7 +52,7 @@ import FileViewer, { canView } from '../viewer/FileViewer';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
-import { useUnseen } from '@/lib/unseen';
+import { useUnseen, markSeen } from '@/lib/unseen';
 import { GoalSessions, unseenByGoal } from './GoalSessions';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
@@ -1127,8 +1127,9 @@ export default function CockpitRadarView({
       });
     }
 
-    // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project) -> Unsorted.
-    // Without this they vanished from the cockpit the moment their turn ended (or before it started).
+    // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project).
+    // Freshly finished chats stay on the NOW ring with an unseen indicator until opened;
+    // once viewed with no pending steps, they retire gracefully into Unsorted.
     for (const s of Object.values(sessions)) {
       if (s.status !== 'idle') continue;
       if (s.goalId != null) continue;
@@ -1136,13 +1137,14 @@ export default function CockpitRadarView({
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
       const recentLogs = logs[s.id]?.slice(-4) ?? [];
+      const isUnseen = s.id in unseen;
       out.push({
         id: targetId,
         title: s.title || 'Agent chat',
         project: proj,
-        ring: 'idle',
-        kind: 'idle',
-        signal: `CHAT · IDLE · ${s.engine.toUpperCase()}`,
+        ring: isUnseen ? 'now' : 'idle',
+        kind: isUnseen ? 'running' : 'idle',
+        signal: isUnseen ? `CHAT · JUST FINISHED · ${s.engine.toUpperCase()}` : `CHAT · IDLE · ${s.engine.toUpperCase()}`,
         diagnosis: plain(s.last || recentLogs.at(-1) || 'Turn finished; waiting for your next message.'),
         goalTitle: `Chat in ${proj}`,
         doneWhen: 'Read the reply, then continue or close the chat',
@@ -1154,7 +1156,10 @@ export default function CockpitRadarView({
           {
             label: 'Open the chat transcript',
             source: 'inspect',
-            action: () => onOpenSession(s.id),
+            action: () => {
+              markSeen(s.id);
+              onOpenSession(s.id);
+            },
           },
           {
             label: 'Close this chat',
@@ -1263,6 +1268,7 @@ export default function CockpitRadarView({
     fetchRadarData,
     proposalDetails,
     proposalEngines,
+    unseen,
   ]);
 
   // Filter targets by sector & orbit filter
@@ -1285,20 +1291,28 @@ export default function CockpitRadarView({
     [visibleTargets]
   );
 
-  // The rings carry goals plus any actively running session so WORKING on the ring matches Fleet.
-  // Everything else without a goal (loose approvals, errors, idle chats, priorities, loose steps) collapses into Unsorted.
+  // The rings carry goals, active running sessions, items that need attention ('now'), and freshly finished chats.
+  // Only already-viewed idle items without a goal retire into the Unsorted core bucket.
   const ringTargets = useMemo(
-    () => visibleTargets.filter((t) => t.goalId != null || t.ring === 'run'),
-    [visibleTargets]
+    () =>
+      visibleTargets.filter(
+        (t) =>
+          t.goalId != null ||
+          t.ring === 'run' ||
+          t.ring === 'now' ||
+          (t.sessionId != null && t.sessionId in unseen)
+      ),
+    [visibleTargets, unseen]
   );
-  // Unsorted shows the latest first; items with no timestamp (priorities, loose steps) go last, by kind.
+  // Unsorted shows items not displayed on the rings; latest first.
   const bucketTargets = useMemo(() => {
     const when = (t: RadarTarget) =>
       t.at ?? (t.sessionId ? Date.parse(sessions[t.sessionId]?.updatedAt ?? '') || 0 : 0);
+    const ringIds = new Set(ringTargets.map((r) => r.id));
     return visibleTargets
-      .filter((t) => t.goalId == null && t.ring !== 'run')
+      .filter((t) => !ringIds.has(t.id))
       .sort((a, b) => when(b) - when(a) || KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]);
-  }, [visibleTargets, sessions]);
+  }, [visibleTargets, ringTargets, sessions]);
 
   // Quick close from the Unsorted list: closes the chat behind a row (running chats are stopped first).
   const closeBucketSession = useCallback(
@@ -1570,7 +1584,7 @@ export default function CockpitRadarView({
       try {
         if (currentTarget.sessionId && sessions[currentTarget.sessionId]) {
           await actions.send(currentTarget.sessionId, trimmed, { queue: true });
-          markHandled(currentTarget.id, `Steered ${currentTarget.title} → delivered to session`);
+          afterAction(currentTarget.id, `Steered ${currentTarget.title} → delivered to session`);
         } else if (currentTarget.goalId) {
           const res = await fetch(`/api/goals/${currentTarget.goalId}/start`, {
             method: 'POST',
@@ -1578,16 +1592,16 @@ export default function CockpitRadarView({
             body: JSON.stringify({ prompt: trimmed }),
           });
           if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-          markHandled(currentTarget.id, `Started agent on Goal #${currentTarget.goalId}`);
+          afterAction(currentTarget.id, `Started agent on Goal #${currentTarget.goalId}`);
         } else {
           await actions.create(`p:${currentTarget.project} ${trimmed}`);
-          markHandled(currentTarget.id, `Launched agent in ${currentTarget.project}`);
+          afterAction(currentTarget.id, `Launched agent in ${currentTarget.project}`);
         }
       } finally {
         setBusyAction(false);
       }
     },
-    [currentTarget, sessions, actions, markHandled]
+    [currentTarget, sessions, actions, afterAction]
   );
 
   // Quick Add Priority inside Left Matrix Panel
@@ -2907,7 +2921,8 @@ export default function CockpitRadarView({
                   (target.kind === 'running' && isWorking) ||
                   (target.goalId != null && (target.goalStatus === 'working' || isWorking));
                 const hasUnseen =
-                  target.id === `goal-${target.goalId}` && (goalUnseen[target.goalId ?? -1] ?? 0) > 0;
+                  (target.goalId != null && (goalUnseen[target.goalId] ?? 0) > 0) ||
+                  Boolean(target.sessionId && target.sessionId in unseen);
 
                 // Use associated project name as primary label on radar circles; fallback to title
                 const projectText = (target.project || target.goalObj?.project || '').trim();
@@ -2983,7 +2998,7 @@ export default function CockpitRadarView({
                           <g className="animate-done-badge">
                             <circle r="7" fill="#34D399" />
                             <text textAnchor="middle" dy="3" fontSize="9" fontWeight="700" fill="#04070D">
-                              {goalUnseen[target.goalId ?? -1]}
+                              {target.goalId != null ? (goalUnseen[target.goalId] ?? 1) : 1}
                             </text>
                           </g>
                         </g>
@@ -3138,6 +3153,7 @@ export default function CockpitRadarView({
                               transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                markSeen(s.id);
                                 onOpenSession(s.id);
                               }}
                               className="cursor-pointer group/sess transition-transform hover:scale-125"

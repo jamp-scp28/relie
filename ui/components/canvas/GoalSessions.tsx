@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { useUnseen } from '@/lib/unseen';
+import { useUnseen, markSeen } from '@/lib/unseen';
 import type { Session } from './nodes/DeskNode';
 
 export type SessionMark = 'running' | 'finished' | 'failed' | 'viewed';
@@ -71,7 +71,10 @@ export function GoalSessions({
           <button
             key={s.id}
             type="button"
-            onClick={() => onOpen(s.id)}
+            onClick={() => {
+              markSeen(s.id);
+              onOpen(s.id);
+            }}
             title={s.last ?? s.title}
             className={`w-full text-left rounded-xl border px-2.5 py-1.5 flex items-center gap-2 hover:bg-white/[0.07] transition cursor-pointer ${m.row}`}
           >

@@ -204,14 +204,19 @@ pub fn settle_status(c: &Connection, id: i64, session: Option<&str>, now: &str) 
 }
 
 /// Closes a goal (done | dropped): its open proposals go away, nothing new is proposed under it.
-/// Also closes any non-closed sessions under this goal and releases their file claims.
+/// Active running sessions under this goal are transitioned to idle, and all file claims are released.
 pub fn close_goal(c: &Connection, id: i64, status: &str, now: &str) -> rusqlite::Result<bool> {
     set_goal_status(c, id, status, None, "", now)?;
     c.execute("DELETE FROM proposals WHERE goal_id = ?1", [id])?;
-    let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'")?;
+    let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'")?;
     let sids: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for sid in &sids {
-        c.execute("UPDATE sessions SET status = 'closed', updated_at = ?2 WHERE id = ?1", params![sid, now])?;
+        c.execute("UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1", params![sid, now])?;
+        release_claims(c, sid)?;
+    }
+    let mut st_all = c.prepare("SELECT DISTINCT session_id FROM claims cl JOIN sessions s ON s.id = cl.session_id WHERE s.goal_id = ?1")?;
+    let claim_sids: Vec<String> = st_all.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for sid in &claim_sids {
         release_claims(c, sid)?;
     }
     Ok(get_goal(c, id)?.is_some_and(|g| g.status == status))
@@ -487,7 +492,7 @@ mod tests {
         assert_eq!(open_proposals_for_goal(&c, g, "zzz").unwrap(), 0);
         assert_eq!(get_goal(&c, g).unwrap().unwrap().status, "done");
         let sess_a_status: String = c.query_row("SELECT status FROM sessions WHERE id = 'a'", [], |r| r.get(0)).unwrap();
-        assert_eq!(sess_a_status, "closed");
+        assert_eq!(sess_a_status, "idle");
         assert_eq!(list_goals(&c).unwrap()[0]["sessions"], 2);
         drop(c);
         let _ = std::fs::remove_dir_all(ws);

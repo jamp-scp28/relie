@@ -3,6 +3,12 @@ use crate::domain::agents::parse_mcp_health;
 use std::{path::Path, process::Stdio};
 use tokio::process::Command;
 
+/// Env for the CLI runs Relie makes in the background (quota poll every 10 min, MCP health, dedup, install checks):
+/// no self-update. Left on, agy's update check rewrites its install folder and now and then starts a helper with
+/// its own console, which Windows 11 hands to Windows Terminal: a terminal window flashing up out of nowhere.
+/// agy only honours the exact value "true" ("1" and "TRUE" are ignored: it logs "Spawned background update process").
+pub const NO_SELF_UPDATE: [(&str, &str); 2] = [("AGY_CLI_DISABLE_AUTO_UPDATE", "true"), ("DISABLE_AUTOUPDATER", "1")];
+
 /// What a claude session may use beyond the basics: MCP servers, plugin tool commands, folders it may read.
 #[derive(Default)]
 pub struct Grants {
@@ -94,7 +100,7 @@ pub const CHROME: &str = "claude-in-chrome";
 /// Ask claude which MCP servers are configured and whether each is connected (`None`) or not (`Some(status)`, e.g.
 /// "Needs authentication"). Takes a few seconds for health checks.
 pub async fn discover_mcp() -> Vec<(String, Option<String>)> {
-    let out = Command::new(claude_bin()).args(["mcp", "list"]).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
+    let out = Command::new(claude_bin()).args(["mcp", "list"]).envs(NO_SELF_UPDATE).creation_flags(crate::infra::os::NO_WINDOW).stdin(Stdio::null()).output().await;
     match out {
         // Claude in Chrome is built into claude (--chrome), so `mcp list` never shows it.
         Ok(o) => parse_mcp_health(&String::from_utf8_lossy(&o.stdout)).into_iter().chain([(CHROME.into(), None)]).collect(),

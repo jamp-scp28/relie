@@ -640,10 +640,14 @@ export default function CockpitRadarView({
     const out: RadarTarget[] = [];
     const nowDate = today();
     // A session started inside an open goal belongs to that goal, not to Unsorted.
-    const openGoalOf = (id?: number | null): number | undefined =>
-      id != null && goals.some((g) => g.id === id && g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped')
-        ? id
-        : undefined;
+    // A goal not in the list yet (created a moment ago, goals refetch still in flight) counts as open, so its
+    // chat doesn't flash as a circle of its own; only a goal known to be closed (or a group) lets go of its items.
+    const openGoalOf = (id?: number | null): number | undefined => {
+      if (id == null) return undefined;
+      const g = goals.find((x) => x.id === id);
+      if (!g) return id;
+      return g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped' ? id : undefined;
+    };
     const isGoalWorking = (g?: Goal): boolean =>
       !!g &&
       (g.status === 'working' ||
@@ -758,7 +762,8 @@ export default function CockpitRadarView({
     for (const s of Object.values(sessions)) {
       if (s.status !== 'error') continue;
       // A goal's failed chat shows inside its goal card (GoalSessions), not as a separate ring blip.
-      if (s.goalId != null) continue;
+      // A closed goal has no card, so its chats fall through instead of vanishing.
+      if (openGoalOf(s.goalId) != null) continue;
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1088,7 +1093,7 @@ export default function CockpitRadarView({
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
       // A goal's running chat shows under its goal (the goal blip is on the run ring and lists its sessions).
-      if (s.goalId != null) continue;
+      if (openGoalOf(s.goalId) != null) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1143,7 +1148,7 @@ export default function CockpitRadarView({
     // once viewed with no pending steps, they retire gracefully into Unsorted.
     for (const s of Object.values(sessions)) {
       if (s.status !== 'idle') continue;
-      if (s.goalId != null) continue;
+      if (openGoalOf(s.goalId) != null) continue;
       const targetId = `idle-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1255,7 +1260,30 @@ export default function CockpitRadarView({
       }
     }
 
-    return out;
+    // A chat inside an open goal that asks something (question or permission) is that goal asking: the ask
+    // rides on the goal's own circle instead of becoming a second circle named after the chat.
+    const merged: RadarTarget[] = [];
+    for (const t of out) {
+      if (!t.approvalItem || t.goalId == null) {
+        merged.push(t);
+        continue;
+      }
+      const host = out.find((h) => h.id === `goal-${t.goalId}`);
+      if (!host) {
+        merged.push(t);
+        continue;
+      }
+      if (!host.approvalItem) {
+        host.approvalItem = t.approvalItem;
+        host.sessionId = t.sessionId;
+        host.ring = 'now';
+        host.kind = 'ask';
+        host.signal = `GOAL · ${t.signal}`;
+        host.diagnosis = t.diagnosis;
+        host.evidence = [...t.evidence, ...host.evidence];
+      }
+    }
+    return merged;
   }, [
     afterAction,
     handledIds,
@@ -1497,8 +1525,15 @@ export default function CockpitRadarView({
             ? 1
             : 0;
       const projectText = (target.project || target.goalObj?.project || '').trim();
+      // When its newest unseen chat finished: drives the "✓ 3m" tag and which goal is marked new.
+      const doneAt = own.reduce<number | null>((t, s) => {
+        if (!(s.id in unseen)) return t;
+        const at = Date.parse(s.updatedAt) || 0;
+        return at && (t == null || at > t) ? at : t;
+      }, null);
       return {
         id: target.id,
+        doneAt,
         label: projectText || target.title,
         title: target.title,
         ring: target.ring,
@@ -2637,6 +2672,7 @@ export default function CockpitRadarView({
                   setShowEvidence(false);
                   setHotChipIndex(-1);
                 }}
+                onOpenSession={onOpenSession}
                 onSun={() => {
                   if (bucketTargets.length > 0) openBucket();
                 }}
@@ -3641,7 +3677,7 @@ export default function CockpitRadarView({
                                             answers: { [q.question]: o.label },
                                           });
                                           markHandled(
-                                            currentTarget.id,
+                                            `approval-${a.id}`,
                                             `Answered "${o.label}" → agent resumed`
                                           );
                                         } finally {
@@ -3691,7 +3727,7 @@ export default function CockpitRadarView({
                               setBusyAction(true);
                               try {
                                 await postJson(`/api/approvals/${a.id}`, { allow: true, answers });
-                                markHandled(currentTarget.id, 'Submitted answer → agent resumed');
+                                markHandled(`approval-${a.id}`, 'Submitted answer → agent resumed');
                               } finally {
                                 setBusyAction(false);
                               }
@@ -3711,7 +3747,7 @@ export default function CockpitRadarView({
                                   message:
                                     'The user skipped the question; decide yourself or ask in your reply.',
                                 });
-                                markHandled(currentTarget.id, 'Skipped question');
+                                markHandled(`approval-${a.id}`, 'Skipped question');
                               } finally {
                                 setBusyAction(false);
                               }
@@ -3750,7 +3786,7 @@ export default function CockpitRadarView({
                               allow: true,
                             });
                             markHandled(
-                              currentTarget.id,
+                              `approval-${currentTarget.approvalItem!.id}`,
                               `Allowed ${currentTarget.approvalItem!.tool}`
                             );
                           } finally {
@@ -3771,7 +3807,7 @@ export default function CockpitRadarView({
                               allow: false,
                             });
                             markHandled(
-                              currentTarget.id,
+                              `approval-${currentTarget.approvalItem!.id}`,
                               `Denied ${currentTarget.approvalItem!.tool}`
                             );
                           } finally {

@@ -66,7 +66,8 @@ pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState) -> R
     Command::new(bin)
         .args(args)
         .creation_flags(crate::infra::os::NO_WINDOW)
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        // "true", not "1": agy ignores any other value and keeps spawning its background updater.
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("CLAUDE_CODE_EXECUTABLE", crate::infra::cli::claude_bin())
         .env("RELIE_LINKS", links_env)
         .env("RELIE_PORT", s.port.to_string())

@@ -50,6 +50,8 @@ export type CosmicBody = {
   locked: boolean;
   queueRank: number | null;
   moons: CosmicMoon[];
+  /** When its newest unseen chat finished (ms epoch), so the tags can say how long ago and rank the newest. */
+  doneAt?: number | null;
 };
 
 type Props = {
@@ -64,8 +66,19 @@ type Props = {
   /** A card is open beside the rings: stop interaction and let clicks fall through. */
   parked?: boolean;
   onSelect: (id: string) => void;
+  /** Clicking a chat dot orbiting a goal opens that conversation. */
+  onOpenSession?: (sessionId: string) => void;
   onSun: () => void;
 };
+
+/** "now", "4m", "2h", "3d": compact age for the tags. */
+function ago(ms: number, now: number): string {
+  const m = Math.max(0, Math.round((now - ms) / 60000));
+  if (m < 1) return 'now';
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  return h < 24 ? `${h}h` : `${Math.round(h / 24)}d`;
+}
 
 const RING_R: Record<CosmicRing, number> = { now: 1.48, run: 2.48, idle: 3.48 };
 const RING_COLOR: Record<CosmicRing, string> = { now: '#FBBF24', run: '#38BDF8', idle: '#818CF8' };
@@ -148,6 +161,9 @@ type LabelCtxValue = {
   register: (id: string, obj: THREE.Object3D | null) => void;
   hoverId: string | null;
   setHoverId: (id: string | null) => void;
+  /** The chat dot under the pointer (it pauses, and the hover card names it). */
+  hoverMoon: CosmicMoon | null;
+  setHoverMoon: (m: CosmicMoon | null) => void;
   /** True while the user drags the camera: hover is ignored so labels and cursor don't flicker. */
   dragging: React.RefObject<boolean>;
 };
@@ -282,21 +298,31 @@ function BlackHole({ active, unsorted, onClick }: { active: boolean; unsorted: n
     if (ring.current) ring.current.scale.setScalar(hover ? 1.05 : 1);
   });
   return (
-    <group
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      onPointerOver={(e) => {
-        e.stopPropagation();
-        setHover(true);
-        document.body.style.cursor = unsorted > 0 ? 'pointer' : '';
-      }}
-      onPointerOut={() => {
-        setHover(false);
-        document.body.style.cursor = '';
-      }}
-    >
+    <group>
+      {/* Only this small sphere takes clicks. The halo sprite, disk and pedestal are much wider and always face the
+          camera, so with the handlers on the whole group they sat in front of the inner orbit and swallowed clicks
+          meant for goal markers behind them. */}
+      <mesh
+        position-y={0.14}
+        onClick={(e) => {
+          if (unsorted === 0) return; // nothing to open: let the click reach whatever is behind
+          e.stopPropagation();
+          onClick();
+        }}
+        onPointerOver={(e) => {
+          if (unsorted === 0) return;
+          e.stopPropagation();
+          setHover(true);
+          document.body.style.cursor = 'pointer';
+        }}
+        onPointerOut={() => {
+          setHover(false);
+          document.body.style.cursor = '';
+        }}
+      >
+        <sphereGeometry args={[0.26, 16, 16]} />
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
+      </mesh>
       {/* Hub pedestal on the table, the black hole floats just above it */}
       <Pedestal color="#38BDF8" R={HUB_R} speed={0.12} />
       {/* Scaled down so the centre reads as a small, quiet accent next to the planets */}
@@ -460,33 +486,147 @@ function Ripple({
   );
 }
 
+const beamVertex = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+const beamFragment = /* glsl */ `
+  uniform float uTime;
+  uniform vec3 uColor;
+  uniform float uPower;
+  varying vec2 vUv;
+  void main() {
+    float y = vUv.y;
+    // Bright at the base, fading out high above; bands of light travel upward along the column.
+    float fall = pow(1.0 - y, 1.6);
+    float bands = 0.55 + 0.45 * sin(y * 26.0 - uTime * 5.0);
+    float flicker = 0.85 + 0.15 * sin(uTime * 2.3);
+    float a = fall * bands * flicker * uPower;
+    gl_FragColor = vec4(uColor * a * 2.2, a);
+  }
+`;
+const noRaycast = () => null;
+
+/**
+ * A column of light rising from a working goal into the sky: readable from any camera angle and at a glance
+ * across the whole map. Purely visual: it never takes pointer events, so it can't steal clicks.
+ */
+function LightColumn({ color, height = 1.7, base = 0.06 }: { color: string; height?: number; base?: number }) {
+  const outer = useMemo(() => ({ uTime: { value: 0 }, uColor: { value: new THREE.Color(color) }, uPower: { value: 0.55 } }), [color]);
+  const core = useMemo(() => ({ uTime: { value: 0.7 }, uColor: { value: new THREE.Color('#E0F2FE') }, uPower: { value: 0.9 } }), []);
+  const sparks = useRef<THREE.Group>(null);
+  const outerMat = useRef<THREE.ShaderMaterial>(null);
+  const coreMat = useRef<THREE.ShaderMaterial>(null);
+  useFrame((_, dt) => {
+    if (outerMat.current) outerMat.current.uniforms.uTime.value += dt;
+    if (coreMat.current) coreMat.current.uniforms.uTime.value += dt * 1.3;
+    // Motes ride up the column and restart at the base.
+    sparks.current?.children.forEach((m, i) => {
+      m.position.y = (m.position.y + dt * (0.45 + i * 0.12)) % height;
+      const k = 1 - m.position.y / height;
+      m.scale.setScalar(0.6 + 0.6 * k);
+    });
+  });
+  return (
+    <group>
+      <mesh position-y={height / 2} raycast={noRaycast}>
+        <cylinderGeometry args={[base * 0.55, base, height, 24, 1, true]} />
+        <shaderMaterial
+          ref={outerMat}
+          uniforms={outer}
+          vertexShader={beamVertex}
+          fragmentShader={beamFragment}
+          transparent
+          depthWrite={false}
+          blending={THREE.AdditiveBlending}
+          side={THREE.DoubleSide}
+          toneMapped={false}
+        />
+      </mesh>
+      <mesh position-y={height / 2} raycast={noRaycast}>
+        <cylinderGeometry args={[base * 0.12, base * 0.28, height, 12, 1, true]} />
+        <shaderMaterial
+          ref={coreMat}
+          uniforms={core}
+          vertexShader={beamVertex}
+          fragmentShader={beamFragment}
+          transparent
+          depthWrite={false}
+          blending={THREE.AdditiveBlending}
+          side={THREE.DoubleSide}
+          toneMapped={false}
+        />
+      </mesh>
+      <group ref={sparks}>
+        {[0, 1, 2, 3].map((i) => (
+          <mesh key={i} position={[Math.cos(i * 1.7) * base * 0.4, (i / 4) * height, Math.sin(i * 1.7) * base * 0.4]} raycast={noRaycast}>
+            <sphereGeometry args={[0.012, 8, 8]} />
+            <meshBasicMaterial color={new THREE.Color(color).multiplyScalar(2.2)} toneMapped={false} />
+          </mesh>
+        ))}
+      </group>
+    </group>
+  );
+}
+
 function SessionDot({
   moon,
   index,
   count,
   orbitR,
-  reduced,
+  interactive,
+  onOpen,
 }: {
   moon: CosmicMoon;
   index: number;
   count: number;
   orbitR: number;
-  reduced: boolean;
+  interactive: boolean;
+  onOpen?: (sessionId: string) => void;
 }) {
   const ref = useRef<THREE.Mesh>(null);
+  const ctx = useContext(LabelCtx);
   const speed = moon.running ? 0.9 : 0.2;
   const phase = (index / Math.max(1, count)) * Math.PI * 2;
-  useFrame(({ clock }) => {
-    const a = phase + clock.elapsedTime * speed;
+  // Hovered dots stop so they stay under the cursor long enough to click.
+  const held = ctx?.hoverMoon?.id === moon.id;
+  const angle = useRef(phase);
+  useFrame((_, dt) => {
+    if (!held) angle.current += dt * speed;
+    const a = angle.current;
     if (ref.current) ref.current.position.set(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR);
   });
   const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#64748B';
   return (
-    <mesh ref={ref} position={[Math.cos(phase) * orbitR, 0, Math.sin(phase) * orbitR]}>
+    <mesh ref={ref} position={[Math.cos(phase) * orbitR, 0, Math.sin(phase) * orbitR]} scale={held ? 1.6 : 1}>
       <sphereGeometry args={[moon.running ? 0.022 : 0.017, 12, 12]} />
       <meshBasicMaterial color={new THREE.Color(color).multiplyScalar(moon.running || moon.unseen ? 1.8 : 1)} toneMapped={false} />
+      {/* Hit area: clicking a chat dot opens that conversation */}
+      <mesh
+        userData={{ moon }}
+        onClick={(e: ThreeEvent<MouseEvent>) => {
+          if (!interactive || !onOpen) return;
+          e.stopPropagation();
+          onOpen(moon.id);
+        }}
+      >
+        <sphereGeometry args={[0.055, 10, 10]} />
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
+      </mesh>
     </mesh>
   );
+}
+
+/** The chat dot (if any) under the pointer, among everything the ray hit. */
+function moonUnder(e: ThreeEvent<PointerEvent | MouseEvent>): CosmicMoon | null {
+  for (const i of e.intersections) {
+    const m = i.object.userData?.moon as CosmicMoon | undefined;
+    if (m) return m;
+  }
+  return null;
 }
 
 function markerSize(ring: CosmicRing): number {
@@ -496,15 +636,15 @@ function markerSize(ring: CosmicRing): number {
 function GoalMarker({
   body,
   onSelect,
+  onOpenSession,
   interactive,
   dim,
-  reduced,
 }: {
   body: CosmicBody;
   onSelect: (id: string) => void;
+  onOpenSession?: (sessionId: string) => void;
   interactive: boolean;
   dim: boolean;
-  reduced: boolean;
 }) {
   const ctx = useContext(LabelCtx);
   const hover = ctx?.hoverId === body.id;
@@ -520,6 +660,7 @@ function GoalMarker({
     <group position={[x, 0.02, z]}>
       {/* Always animate like the black hole does (no reduced-motion gate): running must be visible. */}
       {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.8} base={s * 1.6} />}
+      {!dim && body.running && <LightColumn color={RUN_BLUE} base={s * 1.5} />}
       {!dim && status === 'now' && <Ripple color={STATUS_COLOR.now} period={2.8} max={2.6} base={s * 1.6} delay={body.running ? 1.1 : 0} />}
       {!dim && status === 'done' && <Ripple color={DONE_GREEN} period={2.6} max={2.4} base={s * 1.6} />}
 
@@ -550,15 +691,26 @@ function GoalMarker({
 
       {!dim &&
         body.moons.map((m, i) => (
-          <SessionDot key={m.id} moon={m} index={i} count={body.moons.length} orbitR={s * 3 + (i % 2) * 0.03} reduced={reduced} />
+          <SessionDot
+            key={m.id}
+            moon={m}
+            index={i}
+            count={body.moons.length}
+            orbitR={s * 3 + (i % 2) * 0.03}
+            interactive={interactive}
+            onOpen={onOpenSession}
+          />
         ))}
 
-      {/* Generous invisible hit area: small markers stay easy to click */}
+      {/* Generous invisible hit area: small markers stay easy to click. It encloses the chat dots, so a click
+          that also hit a dot opens that chat instead of the goal. */}
       <mesh
         onClick={(e: ThreeEvent<MouseEvent>) => {
           if (!interactive) return;
           e.stopPropagation();
-          onSelect(body.id);
+          const m = onOpenSession ? moonUnder(e) : null;
+          if (m) onOpenSession!(m.id);
+          else onSelect(body.id);
         }}
         onPointerOver={(e) => {
           if (!interactive || ctx?.dragging.current) return;
@@ -566,8 +718,14 @@ function GoalMarker({
           ctx?.setHoverId(body.id);
           document.body.style.cursor = 'pointer';
         }}
+        onPointerMove={(e) => {
+          if (!interactive || ctx?.dragging.current) return;
+          const m = moonUnder(e);
+          if ((m?.id ?? null) !== (ctx?.hoverMoon?.id ?? null)) ctx?.setHoverMoon(m);
+        }}
         onPointerOut={() => {
           ctx?.setHoverId(null);
+          ctx?.setHoverMoon(null);
           document.body.style.cursor = '';
         }}
       >
@@ -1019,10 +1177,24 @@ export default function CosmicStage({
   anyRunning,
   parked = false,
   onSelect,
+  onOpenSession,
   onSun,
 }: Props) {
   const [reduced, setReduced] = useState(false);
   const [hoverId, setHoverId] = useState<string | null>(null);
+  const [hoverMoon, setHoverMoon] = useState<CosmicMoon | null>(null);
+  // Ticks the "finished 3m ago" tags.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(t);
+  }, []);
+  // The goal that finished most recently gets a "new" tag: the one to look at first.
+  const newestDone = useMemo(() => {
+    let best: CosmicBody | null = null;
+    for (const b of bodies) if (statusOf(b) === 'done' && b.doneAt && (!best || b.doneAt > (best.doneAt ?? 0))) best = b;
+    return best?.id ?? null;
+  }, [bodies]);
   const [system, setSystem] = useState<SystemId>('main');
   const others = useMemo(() => (Object.keys(SYSTEMS) as SystemId[]).filter((id) => id !== system), [system]);
   const warp = useRef<Warp>({ phase: 'idle', t: 0, to: null, from: [0, 0, 0] });
@@ -1069,9 +1241,11 @@ export default function CosmicStage({
       },
       hoverId,
       setHoverId,
+      hoverMoon,
+      setHoverMoon,
       dragging,
     }),
-    [hoverId]
+    [hoverId, hoverMoon]
   );
   const labelRef = (id: string) => (el: HTMLDivElement | null) => {
     if (el) labelEls.current.set(id, el);
@@ -1127,9 +1301,9 @@ export default function CosmicStage({
                       key={b.id}
                       body={b}
                       onSelect={onSelect}
+                      onOpenSession={onOpenSession}
                       interactive={!parked && !warping}
                       dim={focusSector != null && focusSector.toLowerCase() !== b.sector.toLowerCase()}
-                      reduced={reduced}
                     />
                   ))}
                 </>
@@ -1261,24 +1435,82 @@ export default function CosmicStage({
               </div>
             );
           })}
-        {/* Goal details only on hover: the map stays quiet until you look at something. */}
+        {/* Per goal: the full card on hover; otherwise a small always-on tag for goals that want a glance
+            (working, needs you, finished and unseen), so nobody has to hover each marker to find what just ended. */}
         {system === 'main' &&
-          bodies
-            .filter((b) => b.id === hoverId)
-            .map((b) => (
-              <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
-                <div className="mt-4 flex max-w-[280px] flex-col gap-0.5 rounded-md border border-white/15 bg-black/80 px-2.5 py-1.5 backdrop-blur-sm">
-                  <span className="truncate text-[11.5px] font-medium text-white">{b.title}</span>
-                  <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/55">
-                    <span className="truncate">{b.sector}</span>
-                    {b.running && <span className="text-sky-300">working</span>}
-                    {b.ring === 'now' && <span className="text-amber-300">needs you</span>}
-                    {b.unseen > 0 && <span className="text-emerald-300">{b.unseen} done</span>}
-                    {b.moons.length > 0 && <span>{b.moons.length} chat{b.moons.length === 1 ? '' : 's'}</span>}
-                  </span>
+          bodies.map((b) => {
+            const status = statusOf(b);
+            const dim = focusSector != null && focusSector.toLowerCase() !== b.sector.toLowerCase();
+            if (b.id === hoverId) {
+              const moon = hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon : null;
+              return (
+                <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
+                  <div className="mt-4 flex max-w-[280px] flex-col gap-0.5 rounded-md border border-white/15 bg-black/80 px-2.5 py-1.5 backdrop-blur-sm">
+                    <span className="truncate text-[11.5px] font-medium text-white">{b.title}</span>
+                    <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/55">
+                      <span className="truncate">{b.sector}</span>
+                      {b.running && <span className="text-sky-300">working</span>}
+                      {b.ring === 'now' && <span className="text-amber-300">needs you</span>}
+                      {b.unseen > 0 && (
+                        <span className="text-emerald-300">
+                          {b.unseen} done{b.doneAt ? ` · ${ago(b.doneAt, now)}` : ''}
+                        </span>
+                      )}
+                      {b.moons.length > 0 && <span>{b.moons.length} chat{b.moons.length === 1 ? '' : 's'}</span>}
+                    </span>
+                    {moon ? (
+                      <span className="mt-0.5 truncate border-t border-white/10 pt-1 text-[11px] text-sky-100">
+                        ↳ {moon.title || 'Untitled chat'} <span className="text-white/45">· click to open</span>
+                      </span>
+                    ) : (
+                      b.moons.length > 0 && <span className="text-[10px] text-white/40">Click a dot to open its chat</span>
+                    )}
+                  </div>
                 </div>
+              );
+            }
+            if (status === 'open' || status === 'error' || dim) return null;
+            const isNew = b.id === newestDone;
+            const tone =
+              status === 'done'
+                ? isNew
+                  ? 'border-emerald-300/70 bg-emerald-950/80 text-emerald-50 shadow-[0_0_14px_rgba(52,211,153,0.45)]'
+                  : 'border-emerald-400/35 bg-black/65 text-emerald-100/90'
+                : status === 'now'
+                  ? 'border-amber-300/45 bg-black/65 text-amber-50'
+                  : 'border-sky-400/40 bg-black/65 text-sky-50';
+            return (
+              <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelect(b.id);
+                  }}
+                  title={b.title}
+                  className={`${
+                    parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-125'
+                  } mt-3 flex max-w-[190px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-[1px] text-[10px] backdrop-blur-sm ${tone}`}
+                >
+                  {status === 'done' ? (
+                    <span className="font-mono text-emerald-300">✓</span>
+                  ) : status === 'now' ? (
+                    <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-amber-300" />
+                  ) : (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse motion-reduce:animate-none" />
+                  )}
+                  <span className="truncate">{b.title}</span>
+                  <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider opacity-70">
+                    {status === 'done' ? (b.doneAt ? ago(b.doneAt, now) : 'done') : status === 'now' ? 'you' : 'working'}
+                  </span>
+                  {isNew && (
+                    <span className="shrink-0 rounded-sm bg-emerald-400 px-1 font-mono text-[8.5px] font-bold uppercase text-emerald-950">new</span>
+                  )}
+                </button>
               </div>
-            ))}
+            );
+          })}
       </div>
 
       {/* Cockpit canopy: corner brackets, edge scales and faint scanlines frame the view like a viewport. */}

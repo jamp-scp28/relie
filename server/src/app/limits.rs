@@ -78,6 +78,7 @@ pub async fn poll_agy(s: &AppState) -> Result<()> {
     }
     let run = tokio::process::Command::new(cli::agy_bin())
         .args(["-p", "/usage", "--output-format", "json"])
+        .envs(cli::NO_SELF_UPDATE)
         .creation_flags(crate::infra::os::NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)

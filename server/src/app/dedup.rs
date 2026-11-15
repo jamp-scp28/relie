@@ -133,6 +133,7 @@ pub async fn pick(db_lock: &std::sync::Mutex<Connection>, project: Option<&str>,
     }
     let run = tokio::process::Command::new(cli::claude_bin())
         .args(["-p", "--model", "haiku", &question(prompt, &cands)])
+        .envs(cli::NO_SELF_UPDATE)
         .creation_flags(crate::infra::os::NO_WINDOW)
         .kill_on_drop(true)
         .output();

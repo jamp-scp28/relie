@@ -54,6 +54,11 @@ import { chatEnter } from '@/lib/chatKeys';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
 import { useUnseen, markSeen } from '@/lib/unseen';
 import { GoalSessions, unseenByGoal } from './GoalSessions';
+import dynamic from 'next/dynamic';
+import type { CosmicBody } from './CosmicStage';
+
+// three.js only runs in the browser; load the 3D universe on demand.
+const CosmicStage = dynamic(() => import('./CosmicStage'), { ssr: false });
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -425,6 +430,12 @@ export default function CockpitRadarView({
     'relie_cockpit_sector',
     null,
     (v): v is string | null => v === null || typeof v === 'string'
+  );
+  // 3D universe (planets, moons, starfield) or the classic flat 2D radar.
+  const [universe, setUniverse] = usePersistedState<boolean>(
+    'relie_cockpit_universe',
+    true,
+    (v): v is boolean => typeof v === 'boolean'
   );
   const [leftTab, setLeftTab] = usePersistedState<'all' | 'decisions' | 'goals' | 'priorities'>(
     'relie_cockpit_tab',
@@ -1452,6 +1463,56 @@ export default function CockpitRadarView({
       };
     });
   }, [ringTargets, activeSectors, ringQueue]);
+
+  // The same layout as 3D planets: same angles / orbits, with each goal's sessions as moons.
+  const cosmicBodies = useMemo<CosmicBody[]>(() => {
+    if (!universe) return [];
+    return positionedTargets.map(({ target, angle, radius, queueRank }) => {
+      const own: Session[] =
+        target.goalId != null
+          ? Object.values(sessions).filter((s) => s.goalId === target.goalId && s.status !== 'closed')
+          : target.sessionId && sessions[target.sessionId]
+            ? [sessions[target.sessionId]]
+            : [];
+      const score = (s: Session) =>
+        s.status === 'running' ? 3 : s.id in unseen ? 2 : s.status === 'error' ? 1 : 0;
+      const moons = [...own]
+        .sort((a, b) => score(b) - score(a) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+        .slice(0, 6)
+        .map((s) => ({
+          id: s.id,
+          title: s.title,
+          running: s.status === 'running',
+          error: s.status === 'error',
+          unseen: s.id in unseen,
+        }));
+      const running =
+        moons.some((m) => m.running) ||
+        (target.goalId != null && (goalRunning[target.goalId] ?? 0) > 0) ||
+        target.ring === 'run';
+      const unseenCount =
+        target.goalId != null
+          ? (goalUnseen[target.goalId] ?? 0)
+          : target.sessionId && target.sessionId in unseen
+            ? 1
+            : 0;
+      const projectText = (target.project || target.goalObj?.project || '').trim();
+      return {
+        id: target.id,
+        label: projectText || target.title,
+        title: target.title,
+        ring: target.ring,
+        angle,
+        radius,
+        color: KIND_COLOR[target.kind].hex,
+        running,
+        unseen: unseenCount,
+        locked: currentTarget?.id === target.id,
+        queueRank,
+        moons,
+      };
+    });
+  }, [universe, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
 
   // ---- Radar camera (zoom + pan) ----------------------------------------------------------
   const clampView = useCallback((v: { cx: number; cy: number; z: number }) => {
@@ -2558,6 +2619,46 @@ export default function CockpitRadarView({
             if (inPlace || e.target === e.currentTarget) goOverview();
           }}
         >
+          {universe && (
+            <div
+              className={`absolute inset-0 transition-[translate,scale,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+                inPlace ? 'opacity-30 scale-[0.7] md:-translate-x-[30%] blur-[1px]' : 'opacity-100 scale-100 translate-x-0'
+              }`}
+              title={inPlace ? 'Back to the overview (Esc)' : undefined}
+            >
+              <CosmicStage
+                bodies={cosmicBodies}
+                unsortedCount={bucketTargets.length}
+                anyRunning={hasAnyRunningSession}
+                parked={inPlace}
+                onSelect={(id) => {
+                  setBucketOpen(false);
+                  setCardDismissed(false);
+                  setPinnedId(id);
+                  setShowEvidence(false);
+                  setHotChipIndex(-1);
+                }}
+                onSun={() => {
+                  if (bucketTargets.length > 0) openBucket();
+                }}
+              />
+            </div>
+          )}
+          {!inPlace && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setUniverse(!universe);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              title={universe ? 'Switch to the flat 2D radar' : 'Switch to the 3D universe'}
+              className="absolute bottom-4 left-4 z-30 flex items-center gap-1.5 rounded-full border border-white/12 bg-black/45 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-white/70 backdrop-blur-sm transition hover:border-white/30 hover:text-white cursor-pointer"
+            >
+              {universe ? '2D radar' : '3D universe'}
+            </button>
+          )}
+          {!universe && (
           <div
             className={`relative h-full max-w-full aspect-square flex items-center justify-center transition-[translate,scale,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
               inPlace
@@ -3245,6 +3346,7 @@ export default function CockpitRadarView({
               })}
             </svg>
           </div>
+          )}
 
           {/* Zoom is handled via mouse wheel and keyboard (+ / - / 0) */}
           {!inPlace && view.z > 1.01 && (

@@ -214,6 +214,103 @@ function Stat({ value, label, accent }: { value: number; label: string; accent?:
   );
 }
 
+function FleetCard({
+  running,
+  needsYou,
+  liveCount,
+  activeGoals,
+  doneGoals,
+  errored,
+  className,
+}: {
+  running: number;
+  needsYou: number;
+  liveCount: number;
+  activeGoals: number;
+  doneGoals: number;
+  errored: number;
+  className: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const idle = Math.max(0, liveCount - running - errored);
+
+  return (
+    <HudCard
+      label="Fleet"
+      code="FLT-03"
+      className={className}
+      tabIndex={0}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOpen(false);
+      }}
+    >
+      <div className={`flex items-baseline justify-between ${open ? 'mb-2.5' : 'mb-1.5'}`}>
+        <span className="text-[13px] font-semibold text-white/90 truncate">
+          {running > 0
+            ? `${running} working`
+            : liveCount > 0
+            ? `${liveCount} session${liveCount === 1 ? '' : 's'}`
+            : 'Fleet idle'}
+        </span>
+        <span
+          className={`text-[9.5px] font-mono uppercase tracking-wider ${
+            needsYou > 0 ? 'text-[#FDBA74]' : errored > 0 ? 'text-[#FCA5A5]' : 'text-emerald-300/80'
+          }`}
+        >
+          {needsYou > 0 ? '● alert' : errored > 0 ? '● err' : '● go'}
+        </span>
+      </div>
+
+      {!open ? (
+        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] font-mono">
+          <span>
+            <span className="text-white/35">WORK</span>{' '}
+            <span className={`tabular-nums ${running ? 'text-[#7DD3FC]' : 'text-white/80'}`}>{running}</span>
+          </span>
+          <span>
+            <span className="text-white/35">NEED</span>{' '}
+            <span className={`tabular-nums ${needsYou ? 'text-[#FDBA74]' : 'text-white/80'}`}>{needsYou}</span>
+          </span>
+          <span>
+            <span className="text-white/35">IDLE</span>{' '}
+            <span className="tabular-nums text-white/80">{idle}</span>
+          </span>
+          <span>
+            <span className="text-white/35">GOALS</span>{' '}
+            <span className="tabular-nums text-white/80">{activeGoals}</span>
+          </span>
+          <span>
+            <span className="text-white/35">DONE</span>{' '}
+            <span className="tabular-nums text-emerald-300/90">{doneGoals}</span>
+          </span>
+          {errored > 0 && (
+            <span>
+              <span className="text-white/35">ERR</span>{' '}
+              <span className="tabular-nums text-[#FCA5A5]">{errored}</span>
+            </span>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+          <div className="grid grid-cols-3 gap-2">
+            <Stat value={running} label="Working" accent="text-[#7DD3FC]" />
+            <Stat value={needsYou} label="Need you" accent={needsYou ? 'text-[#FDBA74]' : undefined} />
+            <Stat value={idle} label="Idle" />
+          </div>
+          <div className="pt-2.5 border-t border-white/[0.06] grid grid-cols-3 gap-2">
+            <Stat value={activeGoals} label="Goals" />
+            <Stat value={doneGoals} label="Done" accent="text-emerald-300/90" />
+            <Stat value={errored} label="Errors" accent={errored ? 'text-[#FCA5A5]' : undefined} />
+          </div>
+        </div>
+      )}
+    </HudCard>
+  );
+}
+
 export default function CockpitHud({
   version,
   sessions,
@@ -288,18 +385,15 @@ export default function CockpitHud({
         refreshing={refreshing}
       />
 
-      <HudCard label="Fleet" code="FLT-03" className="top-16 right-5">
-        <div className="grid grid-cols-3 gap-2">
-          <Stat value={running} label="Working" accent="text-[#7DD3FC]" />
-          <Stat value={needsYou} label="Need you" accent={needsYou ? 'text-[#FDBA74]' : undefined} />
-          <Stat value={live.length - running - errored} label="Idle" />
-        </div>
-        <div className="mt-3 pt-2.5 border-t border-white/[0.06] grid grid-cols-3 gap-2">
-          <Stat value={activeGoals} label="Goals" />
-          <Stat value={doneGoals} label="Done" accent="text-emerald-300/90" />
-          <Stat value={errored} label="Errors" accent={errored ? 'text-[#FCA5A5]' : undefined} />
-        </div>
-      </HudCard>
+      <FleetCard
+        running={running}
+        needsYou={needsYou}
+        liveCount={live.length}
+        activeGoals={activeGoals}
+        doneGoals={doneGoals}
+        errored={errored}
+        className="top-16 right-5"
+      />
 
       <HudCard label="Next deadlines" code="T-MINUS" className="bottom-5 right-5">
         {upcoming.length > 0 ? (

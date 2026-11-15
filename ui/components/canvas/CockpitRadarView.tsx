@@ -57,8 +57,8 @@ import { GoalSessions, unseenByGoal } from './GoalSessions';
 import dynamic from 'next/dynamic';
 import type { CosmicBody } from './CosmicStage';
 
-// three.js only runs in the browser; load the 3D universe on demand.
-const CosmicStage = dynamic(() => import('./CosmicStage'), { ssr: false });
+// three.js only runs in the browser; load the 3D operations table on demand.
+const OpsStage = dynamic(() => import('./OpsStage'), { ssr: false });
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -2657,7 +2657,7 @@ export default function CockpitRadarView({
         >
           {universe && (
             <div className="absolute inset-0 z-0 isolate">
-              <CosmicStage
+              <OpsStage
                 bodies={cosmicBodies}
                 sectors={activeSectors}
                 focusSector={sectorFilter}
@@ -2687,10 +2687,10 @@ export default function CockpitRadarView({
                 setUniverse(!universe);
               }}
               onPointerDown={(e) => e.stopPropagation()}
-              title={universe ? 'Switch to the flat 2D radar' : 'Switch to the 3D universe'}
+              title={universe ? 'Switch to the flat 2D radar' : 'Switch to the 3D operations table'}
               className="absolute bottom-4 left-4 z-30 flex items-center gap-1.5 rounded-full border border-white/12 bg-black/45 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-white/70 backdrop-blur-sm transition hover:border-white/30 hover:text-white cursor-pointer"
             >
-              {universe ? '2D radar' : '3D universe'}
+              {universe ? '2D radar' : '3D ops'}
             </button>
           )}
           {!universe && (

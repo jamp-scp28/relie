@@ -979,88 +979,81 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 /* Solar Core & Coronal Wave Animations */
 @keyframes sunWavePulse {
   0% {
-    transform: scale(0.8);
-    opacity: 0.8;
-    stroke-width: 1.8px;
+    transform: scale(0.9);
+    opacity: 0.75;
+    stroke-width: 1.5px;
   }
-  40% {
-    opacity: 0.5;
-  }
-  80% {
-    opacity: 0.15;
+  50% {
+    opacity: 0.35;
   }
   100% {
-    transform: scale(2.35);
+    transform: scale(2.1);
     opacity: 0;
     stroke-width: 0.5px;
   }
 }
 .animate-sun-wave-1 {
-  animation: sunWavePulse 4.8s cubic-bezier(0.15, 0.85, 0.35, 1) infinite;
-  transform-origin: 0px 0px;
+  animation: sunWavePulse 3.2s cubic-bezier(0.16, 0.85, 0.35, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 .animate-sun-wave-2 {
-  animation: sunWavePulse 4.8s cubic-bezier(0.15, 0.85, 0.35, 1) infinite 1.2s;
-  transform-origin: 0px 0px;
-}
-.animate-sun-wave-3 {
-  animation: sunWavePulse 4.8s cubic-bezier(0.15, 0.85, 0.35, 1) infinite 2.4s;
-  transform-origin: 0px 0px;
-}
-.animate-sun-wave-4 {
-  animation: sunWavePulse 4.8s cubic-bezier(0.15, 0.85, 0.35, 1) infinite 3.6s;
-  transform-origin: 0px 0px;
+  animation: sunWavePulse 3.2s cubic-bezier(0.16, 0.85, 0.35, 1) infinite 1.6s;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
-@keyframes sunWaveCW {
+@keyframes sunRotateCW {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
-@keyframes sunWaveCCW {
+@keyframes sunRotateCCW {
   from { transform: rotate(360deg); }
   to { transform: rotate(0deg); }
 }
-.animate-sun-wave-cw {
-  animation: sunWaveCW 24s linear infinite;
-  transform-origin: 0px 0px;
+.animate-sun-rotate-cw {
+  animation: sunRotateCW 20s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
-.animate-sun-wave-ccw {
-  animation: sunWaveCCW 34s linear infinite;
-  transform-origin: 0px 0px;
-}
-.animate-sun-rays {
-  animation: sunWaveCW 75s linear infinite;
-  transform-origin: 0px 0px;
+.animate-sun-rotate-ccw {
+  animation: sunRotateCCW 28s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 @keyframes sunCoreBreathe {
   0%, 100% {
-    transform: scale(0.975);
-    opacity: 0.95;
+    transform: scale(0.95);
+    opacity: 0.92;
+    filter: drop-shadow(0 0 4px rgba(251, 146, 60, 0.6));
   }
   50% {
-    transform: scale(1.025);
+    transform: scale(1.05);
     opacity: 1;
+    filter: drop-shadow(0 0 10px rgba(251, 146, 60, 0.95));
   }
 }
 .animate-sun-core {
-  animation: sunCoreBreathe 3.6s ease-in-out infinite;
-  transform-origin: 0px 0px;
+  animation: sunCoreBreathe 2.8s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 @keyframes sunAuraBreathe {
   0%, 100% {
-    transform: scale(0.94);
-    opacity: 0.7;
+    transform: scale(0.92);
+    opacity: 0.65;
   }
   50% {
-    transform: scale(1.06);
-    opacity: 0.95;
+    transform: scale(1.08);
+    opacity: 0.9;
   }
 }
 .animate-sun-aura {
-  animation: sunAuraBreathe 4.2s ease-in-out infinite;
-  transform-origin: 0px 0px;
+  animation: sunAuraBreathe 3.6s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1077,11 +1070,8 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   .animate-radar-ring-run,
   .animate-sun-wave-1,
   .animate-sun-wave-2,
-  .animate-sun-wave-3,
-  .animate-sun-wave-4,
-  .animate-sun-wave-cw,
-  .animate-sun-wave-ccw,
-  .animate-sun-rays,
+  .animate-sun-rotate-cw,
+  .animate-sun-rotate-ccw,
   .animate-sun-core,
   .animate-sun-aura,
   .animate-star-twinkle { animation: none; }

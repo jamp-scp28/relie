@@ -344,40 +344,6 @@ function describeArc(radius: number, startAngle: number, endAngle: number): stri
   return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${radius} ${radius} 0 ${largeArc} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`;
 }
 
-// Parametric harmonic wavy path for the fluid solar corona/plasma waves
-function generateSunWavePath(baseR: number, amplitude: number, waves: number, points = 72): string {
-  let d = '';
-  for (let i = 0; i <= points; i++) {
-    const theta = (i / points) * 2 * Math.PI;
-    const r = baseR + Math.sin(theta * waves) * amplitude;
-    const x = Math.cos(theta) * r;
-    const y = Math.sin(theta) * r;
-    d += i === 0 ? `M ${x.toFixed(2)} ${y.toFixed(2)}` : ` L ${x.toFixed(2)} ${y.toFixed(2)}`;
-  }
-  return d + ' Z';
-}
-
-const SUN_WAVE_PATH_INNER = generateSunWavePath(33, 2.6, 8);
-const SUN_WAVE_PATH_OUTER = generateSunWavePath(41, 3.4, 11);
-
-const SUN_RAYS = Array.from({ length: 24 }, (_, i) => {
-  const deg = (i * 360) / 24;
-  const isMajor = i % 2 === 0;
-  const isCardinal = i % 6 === 0;
-  const rad = (deg * Math.PI) / 180;
-  const r0 = 29;
-  const r1 = isCardinal ? 52 : isMajor ? 45 : 37;
-  return {
-    id: i,
-    x1: Number((Math.cos(rad) * r0).toFixed(2)),
-    y1: Number((Math.sin(rad) * r0).toFixed(2)),
-    x2: Number((Math.cos(rad) * r1).toFixed(2)),
-    y2: Number((Math.sin(rad) * r1).toFixed(2)),
-    isMajor,
-    isCardinal,
-  };
-});
-
 async function apiCall(method: string, url: string, body?: object) {
   const res = await fetch(url, {
     method,
@@ -2607,30 +2573,29 @@ export default function CockpitRadarView({
                 <radialGradient id="sunPhotosphere" cx="40%" cy="40%" r="60%">
                   <stop offset="0%" stopColor="#FFFFFF" stopOpacity="1" />
                   <stop offset="16%" stopColor="#FFFBEB" stopOpacity="1" />
-                  <stop offset="36%" stopColor="#FDE047" stopOpacity="1" />
-                  <stop offset="60%" stopColor="#F59E0B" stopOpacity="1" />
-                  <stop offset="82%" stopColor="#EA580C" stopOpacity="1" />
-                  <stop offset="94%" stopColor="#DC2626" stopOpacity="0.95" />
+                  <stop offset="38%" stopColor="#FDE047" stopOpacity="1" />
+                  <stop offset="62%" stopColor="#F59E0B" stopOpacity="1" />
+                  <stop offset="84%" stopColor="#EA580C" stopOpacity="1" />
+                  <stop offset="96%" stopColor="#DC2626" stopOpacity="0.95" />
                   <stop offset="100%" stopColor="#991B1B" stopOpacity="0.85" />
                 </radialGradient>
 
                 <radialGradient id="sunCoronaAura" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FDE047" stopOpacity="0.55" />
-                  <stop offset="28%" stopColor="#F59E0B" stopOpacity="0.34" />
-                  <stop offset="58%" stopColor="#EA580C" stopOpacity="0.16" />
-                  <stop offset="82%" stopColor="#C2410C" stopOpacity="0.05" />
+                  <stop offset="0%" stopColor="#FDE047" stopOpacity="0.5" />
+                  <stop offset="30%" stopColor="#F59E0B" stopOpacity="0.25" />
+                  <stop offset="65%" stopColor="#EA580C" stopOpacity="0.08" />
                   <stop offset="100%" stopColor="#7C2D12" stopOpacity="0" />
                 </radialGradient>
 
                 <radialGradient id="sunWaveGrad" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FEF08A" stopOpacity="0.9" />
-                  <stop offset="45%" stopColor="#F59E0B" stopOpacity="0.6" />
-                  <stop offset="100%" stopColor="#EA580C" stopOpacity="0.15" />
+                  <stop offset="0%" stopColor="#FEF08A" stopOpacity="0.75" />
+                  <stop offset="50%" stopColor="#F59E0B" stopOpacity="0.4" />
+                  <stop offset="100%" stopColor="#EA580C" stopOpacity="0" />
                 </radialGradient>
 
                 <filter id="sunCoreBloom" x="-50%" y="-50%" width="200%" height="200%">
-                  <feGaussianBlur stdDeviation="3.5" result="blur1" />
-                  <feGaussianBlur stdDeviation="9" result="blur2" />
+                  <feGaussianBlur stdDeviation="2" result="blur1" />
+                  <feGaussianBlur stdDeviation="5" result="blur2" />
                   <feMerge>
                     <feMergeNode in="blur2" />
                     <feMergeNode in="blur1" />
@@ -2795,7 +2760,7 @@ export default function CockpitRadarView({
                 </g>
               )}
 
-              {/* 7. SOLAR CORE (Center Star with Animated Coronal Waves, Prominences & Flares) */}
+              {/* 7. SOLAR CORE (Compact, elegant star with animated coronal waves & breathing plasma core) */}
               <g
                 onClick={(e) => {
                   e.stopPropagation();
@@ -2820,136 +2785,90 @@ export default function CockpitRadarView({
                     : 'Relie Solar Core · All systems nominal (Click to open omnibar)'}
                 </title>
 
-                {/* A. Outer Corona Ambient Aura (Breathing Heat Halo) */}
+                {/* A. Outer Corona Ambient Aura (Soft breathing heat halo) */}
                 <circle
-                  r="72"
+                  r="28"
                   fill="url(#sunCoronaAura)"
                   className="animate-sun-aura pointer-events-none"
                 />
 
-                {/* B. Propagating Solar Waves (Plasma Shockwaves Radiating Outward) */}
+                {/* B. Propagating Solar Waves (Subtle expanding plasma shockwaves) */}
                 <g className="pointer-events-none" stroke="url(#sunWaveGrad)" fill="none">
-                  <circle r="34" className="animate-sun-wave-1" strokeWidth="1.6" />
-                  <circle r="34" className="animate-sun-wave-2" strokeWidth="1.5" />
-                  <circle r="34" className="animate-sun-wave-3" strokeWidth="1.3" />
-                  <circle r="34" className="animate-sun-wave-4" strokeWidth="1.1" />
+                  <circle r="15" className="animate-sun-wave-1" />
+                  <circle r="15" className="animate-sun-wave-2" />
                 </g>
 
                 {/* C. Urgent Solar Flare Alert Ripple (Active when urgent items need attention) */}
                 {bucketUrgent > 0 && (
                   <circle
-                    r="58"
+                    r="26"
                     fill="none"
                     stroke="#EF4444"
-                    strokeWidth="1.4"
+                    strokeWidth="1.2"
                     className="animate-blip-ripple pointer-events-none"
                   />
                 )}
 
-                {/* D. Counter-Rotating Undulating Coronal Plasma Waves */}
+                {/* D. Dual Counter-Rotating Coronal Rings (Delicate celestial telemetry) */}
                 <g className="pointer-events-none">
-                  {/* Outer Harmonic Wave Layer (Counter-Clockwise) */}
-                  <path
-                    d={SUN_WAVE_PATH_OUTER}
+                  {/* Outer delicate segmented coronal halo */}
+                  <circle
+                    r="19"
                     fill="none"
                     stroke="#FB923C"
-                    strokeWidth="1.1"
-                    strokeOpacity="0.38"
-                    strokeDasharray="6 4"
-                    className="animate-sun-wave-ccw"
+                    strokeWidth="1"
+                    strokeOpacity="0.4"
+                    strokeDasharray="4 6"
+                    className="animate-sun-rotate-cw"
                   />
-                  {/* Inner Harmonic Wave Layer (Clockwise) */}
-                  <path
-                    d={SUN_WAVE_PATH_INNER}
+                  {/* Inner fine coronal orbit */}
+                  <circle
+                    r="16.5"
                     fill="none"
                     stroke="#FDE047"
-                    strokeWidth="1.3"
-                    strokeOpacity="0.5"
-                    className="animate-sun-wave-cw"
-                  />
-                </g>
-
-                {/* E. Coronal Magnetic Loops (Prominence Filaments) */}
-                <g className="animate-sun-wave-cw pointer-events-none">
-                  <path
-                    d="M -16 -18 Q 0 -34 16 -18"
-                    fill="none"
-                    stroke="#FEF08A"
-                    strokeWidth="1.2"
-                    strokeOpacity="0.55"
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M 18 -6 Q 34 8 16 20"
-                    fill="none"
-                    stroke="#FB923C"
-                    strokeWidth="1.1"
-                    strokeOpacity="0.5"
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M -12 18 Q 2 34 20 12"
-                    fill="none"
-                    stroke="#F59E0B"
-                    strokeWidth="1.0"
+                    strokeWidth="0.8"
                     strokeOpacity="0.45"
-                    strokeLinecap="round"
+                    strokeDasharray="2 4"
+                    className="animate-sun-rotate-ccw"
                   />
                 </g>
 
-                {/* F. Radial Solar Rays / Corona Streamers (Slow Cosmic Rotation) */}
-                <g className="animate-sun-rays pointer-events-none">
-                  {SUN_RAYS.map((ray) => (
-                    <line
-                      key={ray.id}
-                      x1={ray.x1}
-                      y1={ray.y1}
-                      x2={ray.x2}
-                      y2={ray.y2}
-                      stroke={ray.isCardinal ? '#FEF08A' : ray.isMajor ? '#FDE047' : '#F59E0B'}
-                      strokeWidth={ray.isCardinal ? '1.4' : ray.isMajor ? '1.1' : '0.8'}
-                      strokeOpacity={ray.isCardinal ? '0.65' : ray.isMajor ? '0.45' : '0.25'}
-                      strokeLinecap="round"
-                    />
-                  ))}
-                </g>
-
-                {/* G. Selected / Focused Ring when Unsorted Bucket is Open */}
+                {/* E. Selected / Focused Ring when Unsorted Bucket is Open */}
                 {bucketOpen && (
                   <circle
-                    r="37"
+                    r="22"
                     fill="none"
                     stroke="#38BDF8"
-                    strokeWidth="1.5"
-                    strokeOpacity="0.75"
-                    strokeDasharray="4 4"
+                    strokeWidth="1.4"
+                    strokeOpacity="0.8"
+                    strokeDasharray="3 3"
                     className="animate-orbit-cw pointer-events-none"
                   />
                 )}
 
-                {/* H. Photosphere (Main Glowing Solar Ball) */}
+                {/* F. Photosphere (Glowing Solar Core) */}
                 <circle
-                  r="28"
+                  r="13.5"
                   fill="url(#sunPhotosphere)"
                   filter="url(#sunCoreBloom)"
-                  className="animate-sun-core transition-transform duration-300 group-hover:scale-105"
+                  className="animate-sun-core transition-transform duration-300 group-hover:scale-110"
                 />
 
-                {/* I. Solar Chromosphere Rim Ring */}
+                {/* G. Solar Chromosphere Rim Ring */}
                 <circle
-                  r="28"
+                  r="13.5"
                   fill="none"
                   stroke="#EA580C"
-                  strokeWidth="1.2"
-                  strokeOpacity="0.7"
+                  strokeWidth="1"
+                  strokeOpacity="0.6"
                   className="pointer-events-none"
                 />
 
-                {/* J. White-Hot Incandescent Solar Nucleus */}
+                {/* H. White-Hot Incandescent Solar Nucleus */}
                 <circle
-                  r="12"
+                  r="5.5"
                   fill="#FFFFFF"
-                  fillOpacity="0.9"
+                  fillOpacity="0.95"
                   className="animate-sun-core pointer-events-none transition-opacity duration-300 group-hover:opacity-100"
                 />
               </g>

@@ -14,6 +14,8 @@ import {
   ChevronRight,
   Clock,
   Command,
+  Copy,
+  FileText,
   Flag,
   HelpCircle,
   History,
@@ -24,7 +26,6 @@ import {
   Maximize2,
   MessageSquarePlus,
   Minimize2,
-  Minus,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -46,7 +47,8 @@ import { postJson } from '../drawer/shared';
 import GoalDialog, { type GoalDialogState, type GoalDialogResult } from './GoalDialog';
 import CockpitHud from './CockpitHud';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
-import { plain } from '@/lib/markdown';
+import { renderMarkdown, plain, localFile } from '@/lib/markdown';
+import FileViewer, { canView } from '../viewer/FileViewer';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
 import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
@@ -200,9 +202,9 @@ const RING_RADIUS: Record<OrbitRing, number> = {
   idle: 348,
 };
 
-// Radar viewBox half-extents at 1× (viewBox -415 -410 830 820) and the deepest zoom.
-const RADAR_HALF_W = 415;
-const RADAR_HALF_H = 410;
+// Radar viewBox half-extents at 1× (viewBox -420 -420 840 840, perfectly square to match aspect-square container) and deepest zoom.
+const RADAR_HALF_W = 420;
+const RADAR_HALF_H = 420;
 const RADAR_MAX_ZOOM = 5;
 
 const KIND_PRIORITY: Record<TargetKind, number> = {
@@ -376,6 +378,20 @@ export default function CockpitRadarView({
   const unseen = useUnseen();
   // Per goal: chats that finished since you last opened them (the goal glows until you look).
   const goalUnseen = useMemo(() => unseenByGoal(sessions, unseen), [sessions, unseen]);
+  // Per goal: count of sessions actively executing a turn right now.
+  const goalRunning = useMemo(() => {
+    const out: Record<number, number> = {};
+    for (const s of Object.values(sessions)) {
+      if (s.goalId != null && s.status === 'running') {
+        out[s.goalId] = (out[s.goalId] ?? 0) + 1;
+      }
+    }
+    return out;
+  }, [sessions]);
+  const hasAnyRunningSession = useMemo(
+    () => Object.values(sessions).some((s) => s.status === 'running'),
+    [sessions]
+  );
   const [parked, setParked] = useState<Parked[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -419,7 +435,46 @@ export default function CockpitRadarView({
   const [showClosedGoals, setShowClosedGoals] = usePersistedState('relie_cockpit_closed_goals', false, (v): v is boolean => typeof v === 'boolean');
   const [showParkedIdeas, setShowParkedIdeas] = usePersistedState('relie_cockpit_parked', false, (v): v is boolean => typeof v === 'boolean');
   const [showEvidence, setShowEvidence] = useState(false);
+  const [evidenceExpanded, setEvidenceExpanded] = useState(false);
+  const [evidenceCopied, setEvidenceCopied] = useState(false);
+  const [viewingFile, setViewingFile] = useState<{ url: string; name: string } | null>(null);
+  const evidenceRef = useRef<HTMLDivElement | null>(null);
   const [showGoalHistory, setShowGoalHistory] = useState(false);
+
+  useEffect(() => {
+    if (showEvidence && evidenceRef.current) {
+      setTimeout(() => evidenceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 50);
+    }
+  }, [showEvidence]);
+
+  const handleEvidenceClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    const a = (e.target as HTMLElement).closest('a');
+    if (!a) return;
+    const href = a.getAttribute('href');
+    if (!href) return;
+    if (/^(https?:|mailto:)/i.test(href.trim())) return;
+
+    e.preventDefault();
+    const file = localFile(href);
+    const name = file?.split(/[\\/]/).pop() ?? '';
+    if (file && canView(name)) {
+      const url = `/api/file?path=${encodeURIComponent(file)}`;
+      const ok = await fetch(url, { method: 'HEAD' }).then((r) => r.ok).catch(() => false);
+      if (ok) {
+        setViewingFile({ url, name });
+        return;
+      }
+    }
+    try {
+      await fetch('/api/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: href }),
+      });
+    } catch {
+      window.open(href, '_blank');
+    }
+  };
   const [hotChipIndex, setHotChipIndex] = useState<number>(-1);
   const [steerInput, setSteerInput] = useState('');
   const [authMissing, setAuthMissing] = useState(false);
@@ -543,6 +598,7 @@ export default function CockpitRadarView({
       setHandledIds((prev) => new Set(prev).add(id));
       setPinnedId(null);
       setShowEvidence(false);
+      setEvidenceExpanded(false);
       setShowGoalHistory(false);
       setHotChipIndex(-1);
       setSteerInput('');
@@ -804,7 +860,10 @@ export default function CockpitRadarView({
         goalId: linkedGoal?.id,
         goalObj: linkedGoal,
         proposalsList: groupProps,
-        evidence: groupProps.map((p, i) => `${p.kind === 'gate' ? '[GATE]' : `Step ${i + 1}`}: ${plain(p.text)}`),
+        evidence: [
+          ...(linkedGoal?.doneWhen ? [`**Done when**: ${linkedGoal.doneWhen}`] : []),
+          ...groupProps.map((p, i) => `**${p.kind === 'gate' ? 'GATE' : p.kind === 'done' ? 'DONE' : `Step ${i + 1}`}**: ${p.text}`),
+        ],
         chips: groupProps.slice(0, 3).map((p) => ({
           label: plain(p.text),
           source: p.kind === 'gate' ? 'gate' : p.kind === 'done' ? 'goal done' : 'next-steps',
@@ -844,6 +903,13 @@ export default function CockpitRadarView({
       const isBlockedOrWaiting =
         g.status === 'blocked' || g.status === 'waiting' || g.status === 'reopened' || (g.gates ?? 0) > 0;
       const ring: OrbitRing = isWorking ? 'run' : isBlockedOrWaiting ? 'now' : 'idle';
+      const gSessions = Object.values(sessions).filter((s) => s.goalId === g.id);
+      const latestSess = [...gSessions].sort(
+        (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+      )[0];
+      const sessLogs = latestSess ? logs[latestSess.id] : undefined;
+      const gProps = proposals.filter((p) => openGoalOf(p.goal) === g.id);
+
       out.push({
         id: targetId,
         title: g.title,
@@ -863,10 +929,20 @@ export default function CockpitRadarView({
         goalId: g.id,
         goalObj: g,
         evidence: [
-          `Goal #${g.id} [${g.status.toUpperCase()}]: ${g.title}`,
-          `Done when: ${g.doneWhen || 'not specified'}`,
-          ...(g.nonGoals ? [`Out of scope: ${g.nonGoals}`] : []),
-          `Sessions: ${g.sessions} total · ${g.liveSessions} running · Depth ${g.depth}/${g.maxDepth}`,
+          `**Goal #${g.id} [${(isWorking ? 'working' : g.status).toUpperCase()}]**: ${g.title}`,
+          `**Done when**: ${g.doneWhen || 'not specified'}`,
+          ...(g.nonGoals ? [`**Out of scope**: ${g.nonGoals}`] : []),
+          `**Sessions**: ${g.sessions} total · ${g.liveSessions} running · Depth ${g.depth}/${g.maxDepth}${
+            g.reopenCount ? ` · Reopened ${g.reopenCount}x` : ''
+          }`,
+          ...(latestSess?.last ? [`**Latest Chat** (${latestSess.title}):\n\n${latestSess.last}`] : []),
+          ...(gProps.length > 0
+            ? gProps.map(
+                (p, i) =>
+                  `**${p.kind === 'gate' ? 'Gate' : p.kind === 'done' ? 'Done proposed' : `Step ${i + 1}`}**: ${p.text}`
+              )
+            : []),
+          ...(sessLogs && sessLogs.length > 0 ? sessLogs.slice(-3).map((l) => `\`${l}\``) : []),
         ],
         chips: [
           {
@@ -1534,9 +1610,35 @@ export default function CockpitRadarView({
     [newTaskTitle, newTaskDue, newTaskPriority, sectorFilter, fetchRadarData, showToast]
   );
 
+  // Toggle the Mission & Goals Matrix overlay
+  const toggleMatrix = useCallback(() => {
+    if (hyperfocus) {
+      onToggleHyperfocus();
+    }
+    if (currentTarget) {
+      setPinnedId(null);
+      setCardDismissed(true);
+      setLeftPanelOpen(true);
+      return;
+    }
+    if (bucketOpen) {
+      setBucketOpen(false);
+      setLeftPanelOpen(true);
+      return;
+    }
+    setLeftPanelOpen((open) => !open);
+  }, [currentTarget, bucketOpen, hyperfocus, onToggleHyperfocus]);
+
   // Keyboard navigation inside Cockpit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Global Cockpit shortcuts with modifiers (work even inside inputs)
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        toggleMatrix();
+        return;
+      }
+
       const el = e.target as HTMLElement | null;
       const inInput =
         el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
@@ -1568,6 +1670,13 @@ export default function CockpitRadarView({
           setLeftPanelOpen(false);
           return;
         }
+      }
+
+      // Matrix toggle via 'M' key (overview or target view, when not typing in an input)
+      if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey && !goalDialog) {
+        e.preventDefault();
+        toggleMatrix();
+        return;
       }
 
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1674,6 +1783,7 @@ export default function CockpitRadarView({
     bucketOpen,
     zoomBy,
     resetView,
+    toggleMatrix,
   ]);
 
   const sectorSpan = 360 / Math.max(1, activeSectors.length);
@@ -1850,17 +1960,21 @@ export default function CockpitRadarView({
       <div className="absolute left-3.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-2 pointer-events-auto">
         <button
           type="button"
-          onClick={() => setLeftPanelOpen((v) => !v)}
-          title={leftPanelOpen ? 'Collapse Goals & Statuses Panel' : 'Expand Goals & Statuses Panel'}
+          onClick={toggleMatrix}
+          title={leftPanelOpen && !currentTarget && !bucketOpen ? 'Hide Mission Matrix (Ctrl+M or M)' : 'Show Mission Matrix (Ctrl+M or M)'}
           className={`w-9 h-9 rounded-xl flex items-center justify-center transition cursor-pointer group relative ${
-            leftPanelOpen
+            leftPanelOpen && !currentTarget && !bucketOpen
               ? 'cockpit-glass text-white border-white/25'
               : 'cockpit-glass-card text-white/70 hover:text-white'
           }`}
         >
-          {leftPanelOpen ? <PanelLeftClose className="w-4 h-4 text-amber-300" /> : <PanelLeftOpen className="w-4 h-4 text-amber-300" />}
+          {leftPanelOpen && !currentTarget && !bucketOpen ? (
+            <PanelLeftClose className="w-4 h-4 text-amber-300" />
+          ) : (
+            <PanelLeftOpen className="w-4 h-4 text-amber-300" />
+          )}
           <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-11 px-2.5 py-1 rounded-lg cockpit-glass text-[10px] font-mono text-white whitespace-nowrap z-50">
-            {leftPanelOpen ? 'Hide Mission Matrix' : 'Show Mission Matrix'}
+            {leftPanelOpen && !currentTarget && !bucketOpen ? 'Hide Matrix' : 'Mission Matrix'} · <kbd className="text-amber-300">Ctrl+M</kbd>
           </span>
         </button>
 
@@ -1935,7 +2049,7 @@ export default function CockpitRadarView({
       {/* Esc or a click on the backdrop returns to the global overview.    */}
       {/* ================================================================= */}
       <div
-        className="relative z-10 flex-1 min-h-0 w-full h-full flex items-center justify-center pl-16 pr-4 pt-14 pb-4 overflow-hidden"
+        className="relative z-10 flex-1 min-h-0 w-full h-full flex items-center justify-center p-4 overflow-hidden"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             setPinnedId(null);
@@ -1958,7 +2072,7 @@ export default function CockpitRadarView({
         {/* =============================================================== */}
         {!hyperfocus && leftPanelOpen && !currentTarget && (
           <div
-            className="absolute inset-0 z-40 flex items-center justify-center pl-16 pr-4 pt-14 pb-4 cockpit-focus-backdrop animate-backdropIn"
+            className="absolute inset-0 z-40 flex items-center justify-center p-4 md:p-6 cockpit-focus-backdrop animate-backdropIn"
             onClick={() => setLeftPanelOpen(false)}
           >
           <aside
@@ -1977,7 +2091,7 @@ export default function CockpitRadarView({
                   </span>
                 </h2>
                 <p className="text-[10px] font-mono text-white/50">
-                  Click any goal or task to inspect &amp; decide
+                  Click any goal or task to inspect &amp; decide · <kbd className="text-amber-300 font-mono">Ctrl+M</kbd>
                 </p>
               </div>
 
@@ -2000,6 +2114,14 @@ export default function CockpitRadarView({
                   className="w-6 h-6 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] border border-white/12 flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer"
                 >
                   <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftPanelOpen(false)}
+                  title="Close Mission Matrix (Esc, Ctrl+M or M)"
+                  className="w-6 h-6 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] border border-white/12 flex items-center justify-center text-white/75 hover:text-white transition cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
@@ -2479,10 +2601,10 @@ export default function CockpitRadarView({
 
               {/* 3. Subtle Outer Corner Reticle Crosshairs */}
               <g stroke="#CBD5E1" strokeOpacity="0.2" strokeWidth="1" fill="none">
-                <path d="M -395 -360 L -375 -360 M -385 -370 L -385 -350" />
-                <path d="M 375 -360 L 395 -360 M 385 -370 L 385 -350" />
-                <path d="M -395 360 L -375 360 M -385 350 L -385 370" />
-                <path d="M 375 360 L 395 360 M 385 350 L 385 370" />
+                <path d="M -395 -385 L -375 -385 M -385 -395 L -385 -375" />
+                <path d="M 375 -385 L 395 -385 M 385 -395 L 385 -375" />
+                <path d="M -395 385 L -375 385 M -385 375 L -385 395" />
+                <path d="M 375 385 L 395 385 M 385 375 L 385 395" />
               </g>
 
               {/* 4. Concentric Orbit Rings (static) */}
@@ -2498,9 +2620,10 @@ export default function CockpitRadarView({
                 r={RING_RADIUS.run}
                 fill="none"
                 stroke="#38BDF8"
-                strokeOpacity={orbitFilter === 'now' ? 0.14 : 0.32}
-                strokeWidth="1.35"
+                strokeOpacity={hasAnyRunningSession ? 0.55 : orbitFilter === 'now' ? 0.14 : 0.32}
+                strokeWidth={hasAnyRunningSession ? '1.8' : '1.35'}
                 strokeDasharray="6 8"
+                className={hasAnyRunningSession ? 'animate-radar-ring-run' : undefined}
                 vectorEffect="non-scaling-stroke"
               />
               <circle
@@ -2694,6 +2817,21 @@ export default function CockpitRadarView({
                 const palette = KIND_COLOR[target.kind];
                 const coreR = isUrgent ? 13.5 : isWorking ? 11 : 8.5;
                 const arcR = isUrgent ? 19.5 : 15;
+
+                const liveSessionsCount =
+                  target.goalId != null
+                    ? (goalRunning[target.goalId] ?? 0) || (target.goalObj?.liveSessions ?? 0)
+                    : target.sessionId && sessions[target.sessionId]?.status === 'running'
+                      ? 1
+                      : 0;
+                const isActivelyRunning =
+                  liveSessionsCount > 0 ||
+                  Boolean(target.sessionId && sessions[target.sessionId]?.status === 'running') ||
+                  (target.kind === 'running' && isWorking) ||
+                  (target.goalId != null && (target.goalStatus === 'working' || isWorking));
+                const hasUnseen =
+                  target.id === `goal-${target.goalId}` && (goalUnseen[target.goalId ?? -1] ?? 0) > 0;
+
                 // Zoomed in: room for longer titles, and every label shows (not just urgent/hovered).
                 const maxChars = view.z > 1.2 ? Math.min(64, Math.round(20 + (view.z - 1) * 14)) : 21;
                 const label =
@@ -2719,7 +2857,7 @@ export default function CockpitRadarView({
                   >
                     <g transform={`scale(${blipScale.toFixed(3)})`}>
                     {/* A chat in this goal finished and you haven't opened it yet: green ripple + count */}
-                    {target.id === `goal-${target.goalId}` && (goalUnseen[target.goalId ?? -1] ?? 0) > 0 && (
+                    {hasUnseen && (
                       <>
                         <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping" />
                         <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping animate-done-ping-late" />
@@ -2734,8 +2872,57 @@ export default function CockpitRadarView({
                         </g>
                       </>
                     )}
-                    {/* Slow ripple on blips that need you or are actively working */}
-                    {(isUrgent || isWorking) && (
+
+                    {/* Active running agent session: electric sky-blue sonar ping ripples + breathing aura ring + tech orbit + active badge */}
+                    {isActivelyRunning && (
+                      <>
+                        <circle
+                          r={coreR + 5}
+                          fill="none"
+                          stroke="#38BDF8"
+                          strokeWidth="1.8"
+                          className="animate-run-ping"
+                        />
+                        <circle
+                          r={coreR + 5}
+                          fill="none"
+                          stroke="#38BDF8"
+                          strokeWidth="1.8"
+                          className="animate-run-ping animate-run-ping-late"
+                        />
+                        <circle
+                          r={coreR + 4}
+                          fill="rgba(56, 189, 248, 0.14)"
+                          stroke="#38BDF8"
+                          strokeWidth="1.8"
+                          className="animate-run-breathe"
+                        />
+                        <circle
+                          r={coreR + 7.5}
+                          fill="none"
+                          stroke="#38BDF8"
+                          strokeWidth="1.2"
+                          strokeDasharray="4 4"
+                          strokeOpacity="0.8"
+                          className="animate-run-orbit"
+                        />
+                        <g transform={`translate(${hasUnseen ? -coreR - 2 : coreR + 2}, ${-coreR - 2})`}>
+                          <g className="animate-run-badge">
+                            <circle r="7" fill="#38BDF8" />
+                            {liveSessionsCount > 1 ? (
+                              <text textAnchor="middle" dy="3" fontSize="8.5" fontWeight="800" fill="#04070D">
+                                {liveSessionsCount}
+                              </text>
+                            ) : (
+                              <polygon points="-2,-3 3,0 -2,3" fill="#04070D" />
+                            )}
+                          </g>
+                        </g>
+                      </>
+                    )}
+
+                    {/* Slow ripple on blips that need you or are working fallback when not actively running */}
+                    {(isUrgent || (isWorking && !isActivelyRunning)) && (
                       <circle
                         r={coreR + 6}
                         fill="none"
@@ -2747,9 +2934,10 @@ export default function CockpitRadarView({
 
                     {/* Soft Aura Halo */}
                     <circle
-                      r={isLocked ? coreR + 14 : coreR + 7}
-                      fill={palette.glow}
-                      opacity={isLocked ? 0.62 : isUrgent ? 0.35 : 0.2}
+                      r={isLocked ? coreR + 14 : isActivelyRunning ? coreR + 12 : coreR + 7}
+                      fill={isActivelyRunning ? 'rgba(56, 189, 248, 0.65)' : palette.glow}
+                      opacity={isLocked ? 0.62 : isActivelyRunning ? 0.75 : isUrgent ? 0.35 : 0.2}
+                      className={isActivelyRunning ? 'animate-run-halo' : undefined}
                     />
 
                     {/* 5-Segment Action Health Arc around the Blip */}
@@ -2778,9 +2966,10 @@ export default function CockpitRadarView({
                     {/* Core Node Circle */}
                     <circle
                       r={coreR}
-                      fill={palette.hex}
+                      fill={isActivelyRunning ? '#38BDF8' : palette.hex}
                       stroke="#05080F"
                       strokeWidth="1.8"
+                      className={isActivelyRunning ? 'animate-run-core' : undefined}
                     />
 
                     {/* Queue Rank Number on Inner Ring */}
@@ -2813,13 +3002,13 @@ export default function CockpitRadarView({
                         height="20"
                         rx="10"
                         fill="rgba(8, 13, 22, 0.68)"
-                        stroke={isLocked ? palette.hex : 'rgba(255, 255, 255, 0.18)'}
-                        strokeWidth={isLocked ? '1.3' : '0.8'}
+                        stroke={isLocked ? palette.hex : isActivelyRunning ? '#38BDF8' : 'rgba(255, 255, 255, 0.18)'}
+                        strokeWidth={isLocked ? '1.3' : isActivelyRunning ? '1.1' : '0.8'}
                       />
                       <text
                         textAnchor="middle"
                         dominantBaseline="central"
-                        fill={isLocked ? '#FFFFFF' : '#E2E8F0'}
+                        fill={isLocked ? '#FFFFFF' : isActivelyRunning ? '#BAE6FD' : '#E2E8F0'}
                         className="text-[10px] font-medium pointer-events-none"
                       >
                         {label}
@@ -2832,44 +3021,7 @@ export default function CockpitRadarView({
             </svg>
           </div>
 
-          {/* Zoom controls (overview only): wheel / + − / 0 on the keyboard do the same */}
-          {!inPlace && (
-            <div
-              className="absolute bottom-4 right-4 z-30 flex flex-col items-center gap-1 rounded-2xl cockpit-glass-card p-1"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                onClick={() => zoomBy(1.4)}
-                disabled={view.z >= RADAR_MAX_ZOOM - 0.01}
-                title="Zoom in (+ or scroll)"
-                aria-label="Zoom in"
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 transition cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={resetView}
-                title="Reset zoom (0)"
-                aria-label="Reset zoom"
-                className="w-8 h-6 rounded-lg flex items-center justify-center font-mono text-[9.5px] text-white/65 hover:text-white hover:bg-white/10 transition cursor-pointer"
-              >
-                {Math.round(view.z * 100)}%
-              </button>
-              <button
-                type="button"
-                onClick={() => zoomBy(1 / 1.4)}
-                disabled={view.z <= 1.01}
-                title="Zoom out (− or scroll)"
-                aria-label="Zoom out"
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 transition cursor-pointer"
-              >
-                <Minus className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+          {/* Zoom is handled via mouse wheel and keyboard (+ / - / 0) */}
           {!inPlace && view.z > 1.01 && (
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 pointer-events-none font-mono text-[10px] text-white/45 tracking-wide">
               drag to pan · 0 resets
@@ -4035,10 +4187,14 @@ export default function CockpitRadarView({
                 <button
                   type="button"
                   onClick={() => setShowEvidence((v) => !v)}
-                  className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-white/75 hover:text-white cursor-pointer"
+                  className={`px-2 py-1 rounded-lg border cursor-pointer transition ${
+                    showEvidence
+                      ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                      : 'bg-white/[0.05] hover:bg-white/[0.12] border-white/10 text-white/75 hover:text-white'
+                  }`}
                 >
                   <kbd className="mr-1 text-sky-300">E</kbd>
-                  {showEvidence ? 'Hide logs' : 'Evidence & Logs'}
+                  {showEvidence ? 'Hide evidence' : 'Evidence & Logs'}
                 </button>
                 <button
                   type="button"
@@ -4059,15 +4215,111 @@ export default function CockpitRadarView({
             </div>
 
             {showEvidence && (
-              <div className="cockpit-glass-card rounded-2xl p-2.5 text-[11px] font-mono text-white/80 space-y-1.5 max-h-40 overflow-y-auto">
-                {currentTarget.diffStat && (
-                  <div className="text-emerald-300 font-semibold">{currentTarget.diffStat}</div>
-                )}
-                {currentTarget.evidence.map((line, i) => (
-                  <div key={i} className="text-white/70 break-words">
-                    • {line}
+              <div
+                ref={evidenceRef}
+                className={`cockpit-glass-card rounded-2xl p-3.5 sm:p-4 text-[11px] font-mono text-white/80 space-y-2.5 transition-all duration-200 border border-white/15 shadow-2xl ${
+                  evidenceExpanded ? 'min-h-[360px] max-h-[68vh]' : 'min-h-[220px] max-h-[420px]'
+                } overflow-y-auto flex flex-col`}
+              >
+                {/* Header row with Title, count, copy, expand/collapse, close */}
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10 shrink-0 sticky top-0 bg-[#0B1220]/80 backdrop-blur-md z-10 -mx-1 px-1 pt-0.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-5 h-5 rounded-md bg-sky-500/20 text-sky-300 flex items-center justify-center shrink-0">
+                      <FileText className="w-3 h-3" />
+                    </span>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-white truncate">
+                      Evidence & Logs
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-white/10 text-[9.5px] text-white/60 shrink-0 font-mono">
+                      {currentTarget.evidence.length} {currentTarget.evidence.length === 1 ? 'item' : 'items'}
+                    </span>
                   </div>
-                ))}
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const text = [
+                          currentTarget.diffStat,
+                          ...currentTarget.evidence,
+                        ]
+                          .filter(Boolean)
+                          .join('\n\n');
+                        navigator.clipboard.writeText(text);
+                        setEvidenceCopied(true);
+                        setTimeout(() => setEvidenceCopied(false), 2000);
+                      }}
+                      title="Copy evidence to clipboard"
+                      className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white/70 hover:text-white transition flex items-center gap-1 text-[10px] cursor-pointer"
+                    >
+                      {evidenceCopied ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-400" />
+                          <span className="text-emerald-400">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setEvidenceExpanded((v) => !v)}
+                      title={evidenceExpanded ? 'Restore height' : 'Expand full height'}
+                      className="p-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white/70 hover:text-white transition cursor-pointer"
+                    >
+                      {evidenceExpanded ? (
+                        <Minimize2 className="w-3 h-3" />
+                      ) : (
+                        <Maximize2 className="w-3 h-3" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowEvidence(false)}
+                      title="Hide evidence (E)"
+                      className="p-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white/70 hover:text-white transition cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {currentTarget.diffStat && (
+                  <div className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 font-semibold text-xs shrink-0">
+                    {currentTarget.diffStat}
+                  </div>
+                )}
+
+                <div
+                  onClick={handleEvidenceClick}
+                  className="space-y-2 flex-1 min-w-0"
+                >
+                  {currentTarget.evidence.length === 0 ? (
+                    <div className="text-white/50 text-xs italic py-4 text-center">
+                      No evidence or execution logs recorded yet.
+                    </div>
+                  ) : (
+                    currentTarget.evidence.map((line, i) => (
+                      <div
+                        key={i}
+                        className="p-2.5 rounded-xl bg-black/30 border border-white/8 hover:border-white/15 transition flex items-start gap-2.5"
+                      >
+                        <span className="text-sky-400 select-none text-xs font-mono font-bold mt-0.5 shrink-0">
+                          •
+                        </span>
+                        <div
+                          className="flex-1 min-w-0 md text-[11.5px] leading-relaxed text-white/90 [&_p]:my-0.5 [&_pre]:my-1.5 [&_pre]:p-2.5 [&_pre]:bg-black/50 [&_pre]:rounded-lg [&_code]:text-sky-200 [&_code]:bg-white/10 [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_a]:text-sky-300 [&_a]:underline hover:[&_a]:text-sky-200"
+                          dangerouslySetInnerHTML={{ __html: renderMarkdown(line) }}
+                        />
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             )}
           </aside>
@@ -4089,6 +4341,15 @@ export default function CockpitRadarView({
           error={goalDialogError}
           onSubmit={submitGoalDialog}
           onCancel={() => !goalDialogBusy && setGoalDialog(null)}
+        />
+      )}
+
+      {/* File preview when clicking local file links in evidence/markdown */}
+      {viewingFile && (
+        <FileViewer
+          url={viewingFile.url}
+          name={viewingFile.name}
+          onClose={() => setViewingFile(null)}
         />
       )}
 

@@ -775,11 +775,11 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
 }
-/* Lighter backdrop behind the in-place panels (Unsorted, goal): the faded rings stay readable as context */
+/* Even backdrop behind the cockpit modals (Unsorted, goal): the rings stay put, softly blurred behind */
 .cockpit-panel-backdrop {
-  background: linear-gradient(90deg, rgba(2, 5, 10, 0.38) 0%, rgba(2, 5, 10, 0.62) 45%, rgba(2, 5, 10, 0.72) 100%);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(2, 5, 10, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 @keyframes cockpitFocusIn {
   from { opacity: 0; transform: translateY(10px) scale(0.94); }

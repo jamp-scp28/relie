@@ -1502,6 +1502,7 @@ export default function CockpitRadarView({
         label: projectText || target.title,
         title: target.title,
         ring: target.ring,
+        sector: target.project,
         angle,
         radius,
         color: KIND_COLOR[target.kind].hex,
@@ -1864,8 +1865,8 @@ export default function CockpitRadarView({
   const sectorSpan = 360 / Math.max(1, activeSectors.length);
   const currentTargetIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : -1;
 
-  // In-place focus: a goal (or the Unsorted bucket) is open, so the rings fade back and the details
-  // slide in beside them. No modal, no backdrop.
+  // A goal (or the Unsorted bucket) is open: its details show as a centered modal over a blurred
+  // backdrop. The rings stay exactly where they are.
   const inPlace = !!currentTarget || bucketOpen;
   useEffect(() => {
     inPlaceRef.current = inPlace;
@@ -2602,7 +2603,7 @@ export default function CockpitRadarView({
         {/* =============================================================== */}
         <div
           ref={radarStageRef}
-          className={`relative flex-1 min-w-0 h-full flex items-center justify-center overflow-hidden ${
+          className={`relative z-0 isolate flex-1 min-w-0 h-full flex items-center justify-center overflow-hidden ${
             inPlace ? 'cursor-pointer' : view.z > 1 ? 'cursor-grab active:cursor-grabbing' : ''
           }`}
           onPointerDown={onRadarPointerDown}
@@ -2620,17 +2621,15 @@ export default function CockpitRadarView({
           }}
         >
           {universe && (
-            <div
-              className={`absolute inset-0 transition-[translate,scale,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-                inPlace ? 'opacity-30 scale-[0.7] md:-translate-x-[30%] blur-[1px]' : 'opacity-100 scale-100 translate-x-0'
-              }`}
-              title={inPlace ? 'Back to the overview (Esc)' : undefined}
-            >
+            <div className="absolute inset-0 z-0 isolate">
               <CosmicStage
                 bodies={cosmicBodies}
+                sectors={activeSectors}
+                focusSector={sectorFilter}
+                onSector={(sec) => setSectorFilter(sectorFilter?.toLowerCase() === sec.toLowerCase() ? null : sec)}
                 unsortedCount={bucketTargets.length}
                 anyRunning={hasAnyRunningSession}
-                parked={inPlace}
+                parked={inPlace || leftPanelOpen}
                 onSelect={(id) => {
                   setBucketOpen(false);
                   setCardDismissed(false);
@@ -2660,12 +2659,9 @@ export default function CockpitRadarView({
           )}
           {!universe && (
           <div
-            className={`relative h-full max-w-full aspect-square flex items-center justify-center transition-[translate,scale,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-              inPlace
-                ? 'opacity-25 scale-[0.58] md:-translate-x-[38%] blur-[1px] [&_svg]:pointer-events-none'
-                : 'opacity-100 scale-100 translate-x-0'
+            className={`relative h-full max-w-full aspect-square flex items-center justify-center ${
+              inPlace ? '[&_svg]:pointer-events-none' : ''
             }`}
-            title={inPlace ? 'Back to the overview (Esc)' : undefined}
           >
             <svg
               ref={radarSvgRef}
@@ -3357,9 +3353,9 @@ export default function CockpitRadarView({
         </div>
 
         {/* =============================================================== */}
-        {/* IN-PLACE DETAILS: the rings fade back to the left and the goal  */}
-        {/* (or the Unsorted bucket) slides in beside them. No modal.       */}
-        {/* Esc / click on the faded radar = back to the overview.          */}
+        {/* DETAILS MODAL: the goal (or the Unsorted bucket) opens centered */}
+        {/* over a blurred backdrop; the rings never move underneath.       */}
+        {/* Esc / click on the backdrop = back to the overview.             */}
         {/* =============================================================== */}
         {inPlace && (
           <div
@@ -3370,7 +3366,7 @@ export default function CockpitRadarView({
           />
         )}
         {bucketOpen && !currentTarget && (
-          <div className="absolute inset-y-0 right-0 left-0 md:left-[30%] z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
+          <div className="absolute inset-0 z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
             <section
               aria-label="Unsorted items"
               className="pointer-events-auto cockpit-glass-solid rounded-[26px] p-5 sm:p-6 w-full max-w-[720px] max-h-full overflow-y-auto animate-paneIn flex flex-col gap-3"
@@ -3455,7 +3451,7 @@ export default function CockpitRadarView({
         )}
 
         {currentTarget && (
-          <div className="absolute inset-y-0 right-0 left-0 md:left-[30%] z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
+          <div className="absolute inset-0 z-40 flex items-center justify-center px-4 pt-14 pb-4 pointer-events-none">
           <aside
             key={currentTarget.id}
             onClick={(e) => e.stopPropagation()}

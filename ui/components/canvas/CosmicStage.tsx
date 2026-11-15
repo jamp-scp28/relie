@@ -17,7 +17,7 @@
 
 import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, type ThreeEvent } from '@react-three/fiber';
-import { OrbitControls, Sparkles, Stars, Trail } from '@react-three/drei';
+import { OrbitControls, Sparkles, Stars } from '@react-three/drei';
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
 import * as THREE from 'three';
 
@@ -38,6 +38,8 @@ export type CosmicBody = {
   /** Full title, shown on hover. */
   title: string;
   ring: CosmicRing;
+  /** Project sector the goal sits in (same name as in `sectors`). */
+  sector: string;
   /** Radar degrees (-90 = top) and radar units, as laid out by the 2D radar. */
   angle: number;
   radius: number;
@@ -52,6 +54,11 @@ export type CosmicBody = {
 
 type Props = {
   bodies: CosmicBody[];
+  /** Project sectors in radar order (the same slices as the 2D radar). */
+  sectors: string[];
+  /** A sector picked in the filter: the others fade. */
+  focusSector?: string | null;
+  onSector?: (name: string) => void;
   unsortedCount: number;
   anyRunning: boolean;
   /** A card is open beside the rings: stop interaction and let clicks fall through. */
@@ -64,16 +71,6 @@ const RING_R: Record<CosmicRing, number> = { now: 1.48, run: 2.48, idle: 3.48 };
 const RING_COLOR: Record<CosmicRing, string> = { now: '#FBBF24', run: '#38BDF8', idle: '#818CF8' };
 const RUN_BLUE = '#38BDF8';
 const DONE_GREEN = '#34D399';
-const URGENT_ORANGE = '#FB923C';
-
-function hash(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function rng(seed: number) {
   let a = seed || 1;
@@ -83,90 +80,6 @@ function rng(seed: number) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-// ---- Planet surfaces (procedural canvas textures, cached per look) ---------------------------------
-
-type PlanetLook = 'terrestrial' | 'gas' | 'ice' | 'lava';
-const PALETTES: Record<PlanetLook, string[][]> = {
-  terrestrial: [
-    ['#0B3D91', '#1E6FD9', '#2BA84A', '#C9B37E', '#F8FAFC'],
-    ['#0E4C5C', '#1595A8', '#3F8F4F', '#A3B18A', '#E2E8F0'],
-  ],
-  gas: [
-    ['#F5D0A9', '#E9A86F', '#C97B4A', '#F7E3C3', '#B5654A'],
-    ['#C4B5FD', '#A78BFA', '#F0ABFC', '#E9D5FF', '#7C3AED'],
-    ['#A5F3FC', '#67E8F9', '#BAE6FD', '#E0F2FE', '#0891B2'],
-  ],
-  ice: [
-    ['#E0F2FE', '#BAE6FD', '#93C5FD', '#F8FAFC', '#C7D2FE'],
-    ['#E2E8F0', '#CBD5E1', '#A5B4FC', '#F1F5F9', '#94A3B8'],
-  ],
-  lava: [['#1C1917', '#7C2D12', '#EA580C', '#FDBA74', '#292524']],
-};
-
-const textureCache = new Map<string, THREE.CanvasTexture>();
-
-function planetTexture(look: PlanetLook, variant: number): THREE.CanvasTexture {
-  const key = `${look}:${variant}`;
-  const hit = textureCache.get(key);
-  if (hit) return hit;
-  const pal = PALETTES[look][variant % PALETTES[look].length];
-  const W = 256;
-  const H = 128;
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const g = c.getContext('2d')!;
-  const r = rng(hash(key));
-  if (look === 'gas') {
-    // Horizontal bands with soft wobble.
-    for (let y = 0; y < H; y++) {
-      const band = Math.floor((y / H) * 9 + Math.sin(y * 0.21) * 0.8);
-      g.fillStyle = pal[Math.abs(band) % pal.length];
-      g.fillRect(0, y, W, 1);
-    }
-    g.globalAlpha = 0.18;
-    for (let i = 0; i < 140; i++) {
-      g.fillStyle = pal[Math.floor(r() * pal.length)];
-      g.beginPath();
-      g.ellipse(r() * W, r() * H, 6 + r() * 26, 1 + r() * 3, 0, 0, Math.PI * 2);
-      g.fill();
-    }
-  } else {
-    g.fillStyle = pal[0];
-    g.fillRect(0, 0, W, H);
-    const blobs = look === 'ice' ? 60 : 90;
-    for (let i = 0; i < blobs; i++) {
-      g.globalAlpha = look === 'lava' ? 0.5 + r() * 0.5 : 0.35 + r() * 0.5;
-      g.fillStyle = pal[1 + Math.floor(r() * (pal.length - 1))];
-      g.beginPath();
-      g.ellipse(r() * W, H * 0.12 + r() * H * 0.76, 4 + r() * 22, 3 + r() * 12, r() * Math.PI, 0, Math.PI * 2);
-      g.fill();
-    }
-    if (look !== 'lava') {
-      // Polar caps.
-      g.globalAlpha = 0.85;
-      g.fillStyle = '#F8FAFC';
-      g.fillRect(0, 0, W, 7);
-      g.fillRect(0, H - 7, W, 7);
-    }
-  }
-  g.globalAlpha = 1;
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  textureCache.set(key, tex);
-  return tex;
-}
-
-function lookFor(body: CosmicBody): { look: PlanetLook; variant: number; ringed: boolean } {
-  const h = hash(body.id);
-  if (body.ring === 'idle') return { look: 'ice', variant: h % 2, ringed: h % 5 === 0 };
-  if (body.ring === 'now' && body.color.toLowerCase().startsWith('#f8') === false && h % 7 === 0)
-    return { look: 'lava', variant: 0, ringed: false };
-  if (body.moons.length >= 3 || h % 3 === 0) return { look: 'gas', variant: h % 3, ringed: true };
-  return { look: 'terrestrial', variant: h % 2, ringed: false };
 }
 
 // ---- Background: nebula shell ---------------------------------------------------------------------------
@@ -269,7 +182,7 @@ function Projector({
       const y = (-v.y * 0.5 + 0.5) * size.height;
       el.style.visibility = 'visible';
       el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, 0)`;
-      el.style.zIndex = String(Math.round((1 - v.z) * 10000));
+      el.style.zIndex = String(Math.max(1, Math.min(20, Math.round((1 - v.z) * 10))));
     }
   });
   return null;
@@ -488,22 +401,56 @@ function OrbitTrack({ ring, dim }: { ring: CosmicRing; dim: boolean }) {
   );
 }
 
-// ---- Planet + moons --------------------------------------------------------------------------------------
+// ---- Goal markers + sectors ------------------------------------------------------------------------------
+//
+// A goal is a small status marker sitting on its orbit, not a planet: one colour says what it is doing
+// (blue working, amber needs you, green finished and not seen yet, slate open). Its chats are tiny dots
+// circling it. Project sectors split the plane like a cockpit scope; only the sectors carry text.
 
-function Ripple({ color, period = 2.4, max = 2.4, delay = 0 }: { color: string; period?: number; max?: number; delay?: number }) {
+const STATUS_COLOR = { run: RUN_BLUE, now: '#FBBF24', done: DONE_GREEN, open: '#94A3B8', error: '#F87171' } as const;
+type MarkerStatus = keyof typeof STATUS_COLOR;
+
+function statusOf(body: CosmicBody): MarkerStatus {
+  if (body.ring === 'now') return 'now';
+  if (body.running) return 'run';
+  if (body.unseen > 0) return 'done';
+  if (body.moons.some((m) => m.error)) return 'error';
+  return 'open';
+}
+
+/** Degrees as the 2D radar uses them (-90 = top) to a point on the orbital plane. */
+function onPlane(deg: number, r: number): [number, number, number] {
+  const a = (deg * Math.PI) / 180;
+  return [Math.cos(a) * r, 0, Math.sin(a) * r];
+}
+
+/** A ring that grows and fades on the plane: the one animation that means "something is happening here". */
+function Ripple({
+  color,
+  period = 2.4,
+  max = 2.4,
+  delay = 0,
+  base = 0.1,
+}: {
+  color: string;
+  period?: number;
+  max?: number;
+  delay?: number;
+  base?: number;
+}) {
   const ref = useRef<THREE.Mesh>(null);
   const mat = useRef<THREE.MeshBasicMaterial>(null);
   useFrame(({ clock }) => {
     const p = ((clock.elapsedTime + delay) % period) / period;
     if (ref.current) ref.current.scale.setScalar(1 + p * (max - 1));
-    if (mat.current) mat.current.opacity = 0.75 * (1 - p);
+    if (mat.current) mat.current.opacity = 0.6 * (1 - p);
   });
   return (
     <mesh ref={ref} rotation-x={-Math.PI / 2}>
-      <ringGeometry args={[0.1, 0.112, 64]} />
+      <ringGeometry args={[base, base * 1.12, 64]} />
       <meshBasicMaterial
         ref={mat}
-        color={new THREE.Color(color).multiplyScalar(2)}
+        color={new THREE.Color(color).multiplyScalar(1.8)}
         transparent
         depthWrite={false}
         toneMapped={false}
@@ -513,204 +460,195 @@ function Ripple({ color, period = 2.4, max = 2.4, delay = 0 }: { color: string; 
   );
 }
 
-function Beam({ color, height }: { color: string; height: number }) {
-  const mat = useRef<THREE.MeshBasicMaterial>(null);
-  useFrame(({ clock }) => {
-    if (mat.current) mat.current.opacity = 0.14 + Math.sin(clock.elapsedTime * 2.4) * 0.05;
-  });
-  return (
-    <mesh position-y={height / 2}>
-      <cylinderGeometry args={[0.03, 0.2, height, 32, 1, true]} />
-      <meshBasicMaterial
-        ref={mat}
-        color={color}
-        transparent
-        depthWrite={false}
-        blending={THREE.AdditiveBlending}
-        side={THREE.DoubleSide}
-      />
-    </mesh>
-  );
-}
-
-function Moon({ moon, index, count, orbitR }: { moon: CosmicMoon; index: number; count: number; orbitR: number }) {
+function SessionDot({
+  moon,
+  index,
+  count,
+  orbitR,
+  reduced,
+}: {
+  moon: CosmicMoon;
+  index: number;
+  count: number;
+  orbitR: number;
+  reduced: boolean;
+}) {
   const ref = useRef<THREE.Mesh>(null);
-  const seed = useMemo(() => hash(moon.id), [moon.id]);
-  const tilt = ((seed % 40) - 20) * (Math.PI / 180);
-  const speed = moon.running ? 1.4 : 0.35;
+  const speed = moon.running ? 0.9 : 0.2;
   const phase = (index / Math.max(1, count)) * Math.PI * 2;
   useFrame(({ clock }) => {
     const a = phase + clock.elapsedTime * speed;
-    if (ref.current) {
-      ref.current.position.set(Math.cos(a) * orbitR, Math.sin(a) * orbitR * Math.sin(tilt), Math.sin(a) * orbitR * Math.cos(tilt));
-    }
+    if (ref.current) ref.current.position.set(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR);
   });
-  const color = moon.running ? RUN_BLUE : moon.error ? '#F87171' : moon.unseen ? DONE_GREEN : '#CBD5E1';
-  const body = (
-    <mesh ref={ref}>
-      <sphereGeometry args={[moon.running ? 0.045 : 0.035, 20, 20]} />
-      {moon.running || moon.unseen || moon.error ? (
-        <meshBasicMaterial color={new THREE.Color(color).multiplyScalar(2.4)} toneMapped={false} />
-      ) : (
-        <meshStandardMaterial color={color} roughness={0.9} />
-      )}
+  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#64748B';
+  return (
+    <mesh ref={ref} position={[Math.cos(phase) * orbitR, 0, Math.sin(phase) * orbitR]}>
+      <sphereGeometry args={[moon.running ? 0.022 : 0.017, 12, 12]} />
+      <meshBasicMaterial color={new THREE.Color(color).multiplyScalar(moon.running || moon.unseen ? 1.8 : 1)} toneMapped={false} />
     </mesh>
   );
-  if (!moon.running) return body;
+}
+
+function markerSize(ring: CosmicRing): number {
+  return ring === 'now' ? 0.05 : ring === 'run' ? 0.045 : 0.038;
+}
+
+function GoalMarker({
+  body,
+  onSelect,
+  interactive,
+  dim,
+  reduced,
+}: {
+  body: CosmicBody;
+  onSelect: (id: string) => void;
+  interactive: boolean;
+  dim: boolean;
+  reduced: boolean;
+}) {
+  const ctx = useContext(LabelCtx);
+  const hover = ctx?.hoverId === body.id;
+  const status = statusOf(body);
+  const color = STATUS_COLOR[status];
+  const s = markerSize(body.ring);
+  const hot = hover || body.locked;
+  const glow = useMemo(() => new THREE.Color(color).multiplyScalar(status === 'open' ? 1 : 1.7), [color, status]);
+  const [x, , z] = onPlane(body.angle, RING_R[body.ring]);
+  const fade = dim ? 0.25 : 1;
+
   return (
-    <Trail width={0.35} length={5} color={new THREE.Color(RUN_BLUE)} attenuation={(w) => w * w} decay={1.5}>
-      {body}
-    </Trail>
+    <group position={[x, 0.02, z]}>
+      {/* Always animate like the black hole does (no reduced-motion gate): running must be visible. */}
+      {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.8} base={s * 1.6} />}
+      {!dim && status === 'now' && <Ripple color={STATUS_COLOR.now} period={2.8} max={2.6} base={s * 1.6} delay={body.running ? 1.1 : 0} />}
+      {!dim && status === 'done' && <Ripple color={DONE_GREEN} period={2.6} max={2.4} base={s * 1.6} />}
+
+      {/* Core */}
+      <mesh scale={hot ? 1.3 : 1}>
+        <sphereGeometry args={[s, 24, 24]} />
+        <meshBasicMaterial color={glow} toneMapped={false} transparent opacity={fade} />
+      </mesh>
+      {/* Status ring flat on the plane */}
+      <mesh rotation-x={-Math.PI / 2} scale={hot ? 1.3 : 1}>
+        <ringGeometry args={[s * 1.75, s * 1.95, 48]} />
+        <meshBasicMaterial
+          color={glow}
+          toneMapped={false}
+          transparent
+          opacity={0.75 * fade}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+      {/* Selection bracket */}
+      {body.locked && (
+        <mesh rotation-x={-Math.PI / 2}>
+          <ringGeometry args={[s * 3.4, s * 3.55, 4, 1, Math.PI / 4]} />
+          <meshBasicMaterial color={new THREE.Color('#FFFFFF').multiplyScalar(1.6)} toneMapped={false} side={THREE.DoubleSide} />
+        </mesh>
+      )}
+
+      {!dim &&
+        body.moons.map((m, i) => (
+          <SessionDot key={m.id} moon={m} index={i} count={body.moons.length} orbitR={s * 3 + (i % 2) * 0.03} reduced={reduced} />
+        ))}
+
+      {/* Generous invisible hit area: small markers stay easy to click */}
+      <mesh
+        onClick={(e: ThreeEvent<MouseEvent>) => {
+          if (!interactive) return;
+          e.stopPropagation();
+          onSelect(body.id);
+        }}
+        onPointerOver={(e) => {
+          if (!interactive || ctx?.dragging.current) return;
+          e.stopPropagation();
+          ctx?.setHoverId(body.id);
+          document.body.style.cursor = 'pointer';
+        }}
+        onPointerOut={() => {
+          ctx?.setHoverId(null);
+          document.body.style.cursor = '';
+        }}
+      >
+        <sphereGeometry args={[0.17, 12, 12]} />
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
+      </mesh>
+
+      <Anchor id={body.id} position={[0, 0, 0]} />
+    </group>
   );
 }
 
-function planetSize(ring: CosmicRing): number {
-  return ring === 'now' ? 0.12 : ring === 'run' ? 0.11 : 0.085;
-}
+export type SectorStats = {
+  name: string;
+  start: number;
+  span: number;
+  working: number;
+  needs: number;
+  done: number;
+  goals: number;
+};
 
-/**
- * Same angles as the 2D radar, but on one track per orbit and pushed apart until neighbours no longer touch
- * (the flat radar staggers crowded sectors radially; in 3D that stacks planets on top of each other).
- */
-function spreadLayout(bodies: CosmicBody[]): Map<string, { x: number; z: number }> {
-  const out = new Map<string, { x: number; z: number }>();
-  for (const ring of ['now', 'run', 'idle'] as CosmicRing[]) {
-    const list = bodies
-      .filter((b) => b.ring === ring)
-      .map((b) => ({ id: b.id, a: (b.angle * Math.PI) / 180 }))
-      .sort((p, q) => p.a - q.a);
-    const R = RING_R[ring];
-    const n = list.length;
-    if (n === 0) continue;
-    // Wanted gap: planet + label room, capped so everything still fits around the circle.
-    const gap = Math.min((Math.PI * 2) / n, (planetSize(ring) * 2 + 0.34) / R);
-    for (let it = 0; it < 60 && n > 1; it++) {
-      let moved = false;
-      for (let i = 0; i < n; i++) {
-        const p = list[i];
-        const q = list[(i + 1) % n];
-        let d = q.a - p.a;
-        if (i === n - 1) d += Math.PI * 2;
-        if (d < gap - 1e-4) {
-          const push = (gap - d) / 2;
-          p.a -= push;
-          q.a += push;
-          moved = true;
-        }
-      }
-      if (!moved) break;
-    }
-    for (const p of list) out.set(p.id, { x: Math.cos(p.a) * R, z: Math.sin(p.a) * R });
-  }
-  return out;
-}
-
-function Planet({
-  body,
-  x,
-  z,
-  onSelect,
-  interactive,
-}: {
-  body: CosmicBody;
-  x: number;
-  z: number;
-  onSelect: (id: string) => void;
-  interactive: boolean;
-}) {
-  const spin = useRef<THREE.Mesh>(null);
-  const ctx = useContext(LabelCtx);
-  const hover = ctx?.hoverId === body.id;
-  const setHover = (on: boolean) => ctx?.setHoverId(on ? body.id : null);
-  const { look, variant, ringed } = useMemo(() => lookFor(body), [body]);
-  const tex = useMemo(() => planetTexture(look, variant), [look, variant]);
-  const size = planetSize(body.ring);
-  const axialTilt = useMemo(() => (((hash(body.id) >> 4) % 50) - 25) * (Math.PI / 180), [body.id]);
-  useFrame((_, dt) => {
-    if (spin.current) spin.current.rotation.y += dt * (body.running ? 0.6 : 0.18);
+/** Same slicing as the 2D radar: sector i spans [-90 + i*span, -90 + (i+1)*span) degrees. */
+export function sectorStats(sectors: string[], bodies: CosmicBody[]): SectorStats[] {
+  const span = 360 / Math.max(1, sectors.length);
+  return sectors.map((name, i) => {
+    const mine = bodies.filter((b) => b.sector.toLowerCase() === name.toLowerCase());
+    return {
+      name,
+      start: -90 + i * span,
+      span,
+      working: mine.filter((b) => statusOf(b) === 'run').length,
+      needs: mine.filter((b) => statusOf(b) === 'now').length,
+      done: mine.filter((b) => statusOf(b) === 'done').length,
+      goals: mine.length,
+    };
   });
-  const lift = 0.16;
-  const atmosphere = body.running ? RUN_BLUE : body.ring === 'now' ? URGENT_ORANGE : body.color;
+}
 
+const SECTOR_IN = 0.78;
+const SECTOR_OUT = 3.95;
+
+/** Scope grid: a divider per sector boundary and an outer arc tinted by what the sector is doing. */
+function SectorGrid({ sectors, focus }: { sectors: SectorStats[]; focus: string | null }) {
+  if (sectors.length === 0) return null;
+  const len = SECTOR_OUT - SECTOR_IN;
   return (
-    <group position={[x, 0, z]}>
-      {body.ring === 'now' && (
-        <>
-          <Ripple color={URGENT_ORANGE} />
-          <Ripple color={URGENT_ORANGE} delay={1.2} />
-        </>
-      )}
-      {body.running && (
-        <>
-          <Ripple color={RUN_BLUE} period={1.8} max={2.6} />
-          <Beam color={RUN_BLUE} height={1.6} />
-        </>
-      )}
-      {body.unseen > 0 && <Ripple color={DONE_GREEN} period={1.6} max={2.2} delay={0.4} />}
-
-      <group position-y={lift + size}>
-        <group rotation-z={axialTilt}>
-          <mesh
-            ref={spin}
-            onClick={(e: ThreeEvent<MouseEvent>) => {
-              if (!interactive) return;
-              e.stopPropagation();
-              onSelect(body.id);
-            }}
-            onPointerOver={(e) => {
-              if (!interactive || ctx?.dragging.current) return;
-              e.stopPropagation();
-              setHover(true);
-              document.body.style.cursor = 'pointer';
-            }}
-            onPointerOut={() => {
-              setHover(false);
-              document.body.style.cursor = '';
-            }}
-            scale={hover || body.locked ? 1.18 : 1}
-          >
-            <sphereGeometry args={[size, 48, 48]} />
-            <meshStandardMaterial
-              map={tex}
-              roughness={look === 'ice' ? 0.35 : 0.8}
-              metalness={0.05}
-              emissive={look === 'lava' ? '#EA580C' : '#000000'}
-              emissiveIntensity={look === 'lava' ? 0.6 : 0}
-            />
-          </mesh>
-          {/* Atmosphere rim */}
-          <mesh scale={(hover || body.locked ? 1.18 : 1) * 1.14}>
-            <sphereGeometry args={[size, 32, 32]} />
-            <meshBasicMaterial
-              color={atmosphere}
-              transparent
-              opacity={body.locked ? 0.3 : 0.14}
-              side={THREE.BackSide}
-              depthWrite={false}
-              blending={THREE.AdditiveBlending}
-            />
-          </mesh>
-          {ringed && (
-            <mesh rotation-x={Math.PI / 2.3}>
-              <ringGeometry args={[size * 1.35, size * 2.05, 64]} />
-              <meshBasicMaterial color="#F5E6C8" transparent opacity={0.35} side={THREE.DoubleSide} depthWrite={false} />
+    <group position-y={0.003}>
+      {sectors.length > 1 &&
+        sectors.map((sec) => (
+          <group key={'d' + sec.name} rotation-y={(-sec.start * Math.PI) / 180}>
+            <mesh position={[SECTOR_IN + len / 2, 0, 0]} rotation-x={-Math.PI / 2}>
+              <planeGeometry args={[len, 0.006]} />
+              <meshBasicMaterial color="#7DD3FC" transparent opacity={0.22} depthWrite={false} side={THREE.DoubleSide} />
             </mesh>
-          )}
-        </group>
-
-        {body.locked && (
-          <mesh rotation-x={-Math.PI / 2}>
-            <ringGeometry args={[size * 1.7, size * 1.78, 64]} />
-            <meshBasicMaterial color={new THREE.Color('#FFFFFF').multiplyScalar(2)} toneMapped={false} side={THREE.DoubleSide} />
-          </mesh>
-        )}
-
-        {body.moons.map((m, i) => (
-          <Moon key={m.id} moon={m} index={i} count={body.moons.length} orbitR={size * 1.9 + (i % 2) * 0.05} />
+          </group>
         ))}
-
-        <Anchor id={body.id} position={[0, -size - 0.07, 0]} />
-      </group>
+      {sectors.map((sec) => {
+        const tint = sec.needs > 0 ? STATUS_COLOR.now : sec.working > 0 ? RUN_BLUE : sec.done > 0 ? DONE_GREEN : '#475569';
+        const on = focus == null || focus.toLowerCase() === sec.name.toLowerCase();
+        const gap = Math.min(3, sec.span * 0.06);
+        const a0 = ((sec.start + gap) * Math.PI) / 180;
+        const a1 = ((sec.start + sec.span - gap) * Math.PI) / 180;
+        return (
+          <group key={'a' + sec.name}>
+            {/* Ring geometry runs counter-clockwise in its own plane; laid flat, its angle t lands on -t. */}
+            <mesh rotation-x={-Math.PI / 2}>
+              <ringGeometry args={[SECTOR_OUT, SECTOR_OUT + 0.035, 96, 1, -a1, a1 - a0]} />
+              <meshBasicMaterial
+                color={new THREE.Color(tint).multiplyScalar(sec.goals > 0 ? 1.5 : 0.8)}
+                toneMapped={false}
+                transparent
+                opacity={on ? (sec.goals > 0 ? 0.85 : 0.35) : 0.15}
+                depthWrite={false}
+                side={THREE.DoubleSide}
+              />
+            </mesh>
+            <Anchor id={'__sec_' + sec.name} position={onPlane(sec.start + sec.span / 2, SECTOR_OUT + 0.32)} />
+          </group>
+        );
+      })}
     </group>
   );
 }
@@ -1072,7 +1010,17 @@ function SystemDrift({ children }: { children: React.ReactNode }) {
   return <group ref={ref}>{children}</group>;
 }
 
-export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked = false, onSelect, onSun }: Props) {
+export default function CosmicStage({
+  bodies,
+  sectors,
+  focusSector = null,
+  onSector,
+  unsortedCount,
+  anyRunning,
+  parked = false,
+  onSelect,
+  onSun,
+}: Props) {
   const [reduced, setReduced] = useState(false);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [system, setSystem] = useState<SystemId>('main');
@@ -1097,10 +1045,8 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
     };
     setWarping(true);
   };
-  // Camera drag: no auto-spin while the user holds it, and a short rest before it resumes.
+  // Camera drag: hover is ignored while the user holds the view.
   const dragging = useRef(false);
-  const [userBusy, setUserBusy] = useState(false);
-  const resumeTimer = useRef<number | null>(null);
   const anchors = useRef(new Map<string, THREE.Object3D>());
   const labelEls = useRef(new Map<string, HTMLDivElement>());
   useEffect(() => {
@@ -1111,11 +1057,10 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
     return () => {
       mq.removeEventListener('change', on);
       document.body.style.cursor = '';
-      if (resumeTimer.current) window.clearTimeout(resumeTimer.current);
     };
   }, []);
   const ringsUsed = useMemo(() => new Set(bodies.map((b) => b.ring)), [bodies]);
-  const layout = useMemo(() => spreadLayout(bodies), [bodies]);
+  const sectorList = useMemo(() => sectorStats(sectors, bodies), [sectors, bodies]);
   const labelCtx = useMemo<LabelCtxValue>(
     () => ({
       register: (id, obj) => {
@@ -1135,14 +1080,14 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
 
   return (
     <div
-      className={`absolute inset-0 overflow-hidden ${parked ? 'pointer-events-none' : ''}`}
+      className={`absolute inset-0 overflow-hidden isolate z-0 ${parked ? 'pointer-events-none' : ''}`}
       // Keep the 2D radar's pan / wheel handlers on the stage out of the 3D camera's way.
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
       <Canvas
         dpr={[1, 2]}
-        camera={{ position: [0, 4.4, 6.2], fov: 42, near: 0.1, far: 200 }}
+        camera={{ position: [0, 6.4, 5.6], fov: 42, near: 0.1, far: 200 }}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
         onCreated={({ gl, camera }) => {
           gl.toneMapping = THREE.ACESFilmicToneMapping;
@@ -1176,10 +1121,17 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
                     <OrbitTrack key={ring} ring={ring} dim={!ringsUsed.has(ring)} />
                   ))}
                   <BlackHole active={anyRunning} unsorted={unsortedCount} onClick={onSun} />
-                  {bodies.map((b) => {
-                    const at = layout.get(b.id) ?? { x: 0, z: 0 };
-                    return <Planet key={b.id} body={b} x={at.x} z={at.z} onSelect={onSelect} interactive={!parked && !warping} />;
-                  })}
+                  <SectorGrid sectors={sectorList} focus={focusSector} />
+                  {bodies.map((b) => (
+                    <GoalMarker
+                      key={b.id}
+                      body={b}
+                      onSelect={onSelect}
+                      interactive={!parked && !warping}
+                      dim={focusSector != null && focusSector.toLowerCase() !== b.sector.toLowerCase()}
+                      reduced={reduced}
+                    />
+                  ))}
                 </>
               ) : (
                 <EmptySystem key={system} color={SYSTEMS[system].color} />
@@ -1203,18 +1155,15 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
               maxPolarAngle={1.35}
               onStart={() => {
                 dragging.current = true;
-                if (resumeTimer.current) window.clearTimeout(resumeTimer.current);
-                setUserBusy(true);
                 setHoverId(null);
                 document.body.style.cursor = 'grabbing';
               }}
               onEnd={() => {
                 dragging.current = false;
                 document.body.style.cursor = '';
-                resumeTimer.current = window.setTimeout(() => setUserBusy(false), 4000);
               }}
-              autoRotate={!reduced && !parked && !userBusy && !warping && hoverId == null}
-              autoRotateSpeed={0.12}
+              // No auto-spin: sectors keep their place on screen, so a glance always finds a project in the same spot.
+              autoRotate={false}
               target={[0, 0, 0]}
             />
 
@@ -1230,7 +1179,7 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
 
       {/* Labels: plain DOM, moved every frame by <Projector/>; hidden while warping so they don't hang in the air */}
       <div
-        className={`pointer-events-none absolute inset-0 transition-opacity ${
+        className={`pointer-events-none absolute inset-0 z-10 transition-opacity ${
           warping ? 'opacity-0 duration-150' : 'opacity-100 duration-500'
         }`}
       >
@@ -1259,35 +1208,89 @@ export default function CosmicStage({ bodies, unsortedCount, anyRunning, parked 
             </div>
           </div>
         )}
-        {system === 'main' && bodies.map((b) => {
-          const hover = hoverId === b.id;
-          const shown = b.label.length > 26 ? `${b.label.slice(0, 25)}…` : b.label;
-          return (
-            <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
-              <div className="flex flex-col items-center gap-0.5 whitespace-nowrap">
-                <div
-                  className={`flex items-center gap-1 rounded-full border px-2 py-[1px] font-mono text-[10px] tracking-wide backdrop-blur-sm transition-colors ${
-                    b.locked || hover ? 'border-white/45 bg-black/70 text-white' : 'border-white/12 bg-black/45 text-white/75'
-                  }`}
+        {/* Sector plates: the only always-on text. Name + what needs a glance (working / needs you / done). */}
+        {system === 'main' &&
+          sectorList.map((sec) => {
+            const on = focusSector == null || focusSector.toLowerCase() === sec.name.toLowerCase();
+            const quiet = sec.goals === 0;
+            return (
+              <div key={sec.name} ref={labelRef('__sec_' + sec.name)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSector?.(sec.name);
+                  }}
+                  title={focusSector?.toLowerCase() === sec.name.toLowerCase() ? 'Show every sector' : `Only ${sec.name}`}
+                  className={`${
+                    parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-black/75'
+                  } -translate-y-1/2 flex items-center gap-2 whitespace-nowrap border-l-2 bg-black/55 py-[3px] pl-2 pr-2.5 font-mono text-[10px] uppercase tracking-[0.18em] backdrop-blur-sm transition-opacity ${
+                    sec.needs > 0
+                      ? 'border-amber-300 text-amber-50'
+                      : sec.working > 0
+                        ? 'border-sky-400 text-sky-50'
+                        : sec.done > 0
+                          ? 'border-emerald-400 text-emerald-50'
+                          : 'border-white/20 text-white/55'
+                  } ${on ? (quiet ? 'opacity-60' : 'opacity-100') : 'opacity-30'}`}
                 >
-                  {b.queueRank != null && b.ring === 'now' && (
-                    <span className="text-[9px] font-bold text-orange-300">{b.queueRank}</span>
+                  <span className="max-w-[140px] truncate">{sec.name}</span>
+                  {sec.working > 0 && (
+                    <span className="flex items-center gap-1 tracking-normal text-sky-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse motion-reduce:animate-none" />
+                      {sec.working}
+                    </span>
                   )}
-                  {b.running && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />}
-                  {b.unseen > 0 && (
-                    <span className="rounded-full bg-emerald-400 px-1 text-[9px] font-bold text-black">{b.unseen}</span>
+                  {sec.needs > 0 && (
+                    <span className="flex items-center gap-1 tracking-normal text-amber-300">
+                      <span className="h-1.5 w-1.5 rotate-45 bg-amber-300" />
+                      {sec.needs}
+                    </span>
                   )}
-                  <span>{shown}</span>
-                </div>
-                {hover && b.title !== b.label && (
-                  <div className="max-w-[260px] truncate rounded-md bg-black/75 px-2 py-0.5 text-[10px] text-white/85">
-                    {b.title}
-                  </div>
-                )}
+                  {sec.done > 0 && (
+                    <span className="flex items-center gap-1 tracking-normal text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                      {sec.done}
+                    </span>
+                  )}
+                  {sec.working + sec.needs + sec.done === 0 && (
+                    <span className="tracking-normal text-white/40">{quiet ? '—' : sec.goals}</span>
+                  )}
+                </button>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        {/* Goal details only on hover: the map stays quiet until you look at something. */}
+        {system === 'main' &&
+          bodies
+            .filter((b) => b.id === hoverId)
+            .map((b) => (
+              <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
+                <div className="mt-4 flex max-w-[280px] flex-col gap-0.5 rounded-md border border-white/15 bg-black/80 px-2.5 py-1.5 backdrop-blur-sm">
+                  <span className="truncate text-[11.5px] font-medium text-white">{b.title}</span>
+                  <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/55">
+                    <span className="truncate">{b.sector}</span>
+                    {b.running && <span className="text-sky-300">working</span>}
+                    {b.ring === 'now' && <span className="text-amber-300">needs you</span>}
+                    {b.unseen > 0 && <span className="text-emerald-300">{b.unseen} done</span>}
+                    {b.moons.length > 0 && <span>{b.moons.length} chat{b.moons.length === 1 ? '' : 's'}</span>}
+                  </span>
+                </div>
+              </div>
+            ))}
+      </div>
+
+      {/* Cockpit canopy: corner brackets, edge scales and faint scanlines frame the view like a viewport. */}
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0">
+        <div className="absolute inset-0 opacity-[0.05] [background:repeating-linear-gradient(0deg,rgba(255,255,255,0.6)_0px,rgba(255,255,255,0.6)_1px,transparent_1px,transparent_3px)]" />
+        <div className="absolute inset-0 shadow-[inset_0_0_120px_40px_rgba(1,3,8,0.85)]" />
+        {(['left-3 top-3 border-l border-t', 'right-3 top-3 border-r border-t', 'left-3 bottom-3 border-l border-b', 'right-3 bottom-3 border-r border-b'] as const).map((c) => (
+          <div key={c} className={`absolute h-7 w-7 border-sky-300/35 ${c}`} />
+        ))}
+        <div className="absolute left-1.5 top-1/2 h-[46%] w-2 -translate-y-1/2 opacity-40 [background:repeating-linear-gradient(180deg,rgba(125,211,252,0.7)_0px,rgba(125,211,252,0.7)_1px,transparent_1px,transparent_14px)]" />
+        <div className="absolute right-1.5 top-1/2 h-[46%] w-2 -translate-y-1/2 opacity-40 [background:repeating-linear-gradient(180deg,rgba(125,211,252,0.7)_0px,rgba(125,211,252,0.7)_1px,transparent_1px,transparent_14px)]" />
+        <div className="absolute bottom-1.5 left-1/2 h-2 w-[40%] -translate-x-1/2 opacity-30 [background:repeating-linear-gradient(90deg,rgba(125,211,252,0.7)_0px,rgba(125,211,252,0.7)_1px,transparent_1px,transparent_18px)]" />
       </div>
 
       <div

@@ -79,7 +79,19 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     let reason = str_of("reason").unwrap_or("");
     match str_of("status") {
         Some(st @ ("done" | "dropped")) => {
+            let sids: Vec<String> = {
+                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'").map_err(e500)?;
+                let rows = st.query_map([id], |r| r.get(0)).map_err(e500)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
+            };
             db::close_goal(&c, id, st, &now).map_err(e500)?;
+            drop(c);
+            for sid in &sids {
+                crate::app::sessions::signal_stop(s, sid, crate::app::StopReason::UserStop);
+                crate::app::sessions::emit_session(s, sid);
+            }
+            changed(s);
+            return Ok(json!({ "ok": true }));
         }
         Some("open" | "reopened") if db::is_closed(&g.status) => {
             db::reopen_goal(&c, id, reason, None, &now).map_err(e500)?;
@@ -317,11 +329,48 @@ fn changes_since(before: HashMap<String, HashSet<String>>, started: SystemTime) 
 }
 
 fn save_claims(c: &rusqlite::Connection, session: &str, found: Vec<(String, Vec<String>, Vec<String>)>, now: &str) {
+    let session_project: Option<String> = c
+        .query_row("SELECT project FROM sessions WHERE id = ?1", [session], |r| r.get(0))
+        .ok()
+        .flatten();
+    let proj_allowed_links: Option<HashSet<String>> = session_project.as_ref().map(|p| {
+        let items = db::project_items_of(c, p).unwrap_or_default();
+        let mut names: HashSet<String> = items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r.to_lowercase()).collect();
+        names.insert(p.to_lowercase());
+        names
+    });
+    let links = db::list_links(c).unwrap_or_default();
+
     for (repo, dirty, touched) in found {
+        // If this session is assigned to a specific project, ensure this repo actually belongs to it
+        if let Some(ref allowed) = proj_allowed_links {
+            let link_name = links.iter().find(|l| {
+                l["path"].as_str().is_some_and(|p| {
+                    crate::infra::gitstatus::repo_root(Path::new(p))
+                        .is_some_and(|r| r.display().to_string().eq_ignore_ascii_case(&repo))
+                })
+            }).and_then(|l| l["name"].as_str());
+            match link_name {
+                Some(ln) if !allowed.contains(&ln.to_lowercase()) => continue,
+                None => continue,
+                _ => {}
+            }
+        }
+
         let dirty: HashSet<String> = dirty.into_iter().collect();
         let mut keep: Vec<String> = db::claimed_paths(c, session, &repo).unwrap_or_default().into_iter().filter(|p| dirty.contains(p)).collect();
+
+        // Files currently claimed by other live sessions in this repo
+        let since = (chrono::Utc::now() - chrono::Duration::hours(CLAIM_TTL_HOURS)).to_rfc3339();
+        let other_claims: HashSet<String> = db::claims_by_others(c, session, &repo, &since)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(_, _, _, paths)| paths)
+            .collect();
+
         for t in touched {
-            if !keep.contains(&t) {
+            // Don't claim a path that another active session on another goal already holds
+            if !keep.contains(&t) && !other_claims.contains(&t) {
                 keep.push(t);
             }
         }
@@ -452,6 +501,38 @@ mod claim_tests {
         let before = snapshot(&[root.clone()]).await;
         save_claims(&c, "s1", changes_since(before, SystemTime::now()), "later");
         assert!(db::claimed_paths(&c, "s1", &root).unwrap().is_empty());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn foreign_and_concurrent_claims_are_not_stolen() {
+        let ws = std::env::temp_dir().join(format!("relie-claims-iso-{}", std::process::id()));
+        let repo = ws.join("relie_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("file.rs"), "initial").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+        let c = db::open(&ws).unwrap();
+        let root = repo.display().to_string();
+        db::add_link(&c, "relie", &root, "now").unwrap();
+
+        // 1. Session s1 in project relie claims file.rs
+        db::create_session(&c, "s1", "Relie session", "claude", Some("relie"), "now").unwrap();
+        db::set_claims(&c, "s1", &root, &["file.rs".into()], "now").unwrap();
+
+        // 2. Session s2 in project Unad also runs and sees file.rs dirty
+        db::create_session(&c, "s2", "Unad session", "claude", Some("Unad"), "now").unwrap();
+        std::fs::write(repo.join("file.rs"), "modified").unwrap();
+
+        let found = vec![(root.clone(), vec!["file.rs".to_string()], vec!["file.rs".to_string()])];
+        save_claims(&c, "s2", found, "now");
+
+        // s2 must NOT have claimed file.rs (both because relie is not in Unad and s1 holds the active claim)
+        assert!(db::claimed_paths(&c, "s2", &root).unwrap().is_empty(), "s2 must not steal claim on foreign/active file");
+
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

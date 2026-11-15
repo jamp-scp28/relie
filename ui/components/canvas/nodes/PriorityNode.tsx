@@ -10,6 +10,7 @@ import { askNotifyPermission } from '@/lib/notify';
 import { chatEnter } from '@/lib/chatKeys';
 import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
+import { pasteImages, withPiece } from '../../drawer/shared';
 
 // A next step an agent proposed when it finished (its reply's <next-steps>), waiting for a go.
 // kind: 'step' | 'done' (the agent says the goal is met) | 'review' (the chain hit its depth cap)
@@ -570,6 +571,17 @@ export default function PriorityNode({ data }: { data: Data }) {
             <textarea
               value={customText}
               onChange={(e) => setProposalDetails((prev) => ({ ...prev, [p.id]: e.target.value }))}
+              onPaste={(e) =>
+                pasteImages(
+                  e,
+                  (ref) =>
+                    setProposalDetails((prev) => ({
+                      ...prev,
+                      [p.id]: withPiece(prev[p.id] ?? '', ref),
+                    })),
+                  setError
+                )
+              }
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                   e.preventDefault();
@@ -984,6 +996,16 @@ export default function PriorityNode({ data }: { data: Data }) {
               rows={3}
               value={goalChat.text}
               onChange={(e) => setGoalChat({ goal: g.id, text: e.target.value })}
+              onPaste={(e) =>
+                pasteImages(
+                  e,
+                  (ref) =>
+                    setGoalChat((cur) =>
+                      cur ? { ...cur, text: withPiece(cur.text, ref) } : { goal: g.id, text: withPiece('', ref) }
+                    ),
+                  setError
+                )
+              }
               onKeyDown={(e) => {
                 if (chatEnter(e) === 'send') startGoalChat(g.id, goalChat.text);
               }}

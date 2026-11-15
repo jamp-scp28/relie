@@ -43,7 +43,7 @@ import {
 import type { Session } from './nodes/DeskNode';
 import type { Approval } from '../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../drawer/ProjectTag';
-import { postJson } from '../drawer/shared';
+import { postJson, pasteImages, withPiece } from '../drawer/shared';
 import GoalDialog, { type GoalDialogState, type GoalDialogResult } from './GoalDialog';
 import CockpitHud from './CockpitHud';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
@@ -343,6 +343,40 @@ function describeArc(radius: number, startAngle: number, endAngle: number): stri
   const largeArc = endAngle - startAngle <= 180 ? 0 : 1;
   return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${radius} ${radius} 0 ${largeArc} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`;
 }
+
+// Parametric harmonic wavy path for the fluid solar corona/plasma waves
+function generateSunWavePath(baseR: number, amplitude: number, waves: number, points = 72): string {
+  let d = '';
+  for (let i = 0; i <= points; i++) {
+    const theta = (i / points) * 2 * Math.PI;
+    const r = baseR + Math.sin(theta * waves) * amplitude;
+    const x = Math.cos(theta) * r;
+    const y = Math.sin(theta) * r;
+    d += i === 0 ? `M ${x.toFixed(2)} ${y.toFixed(2)}` : ` L ${x.toFixed(2)} ${y.toFixed(2)}`;
+  }
+  return d + ' Z';
+}
+
+const SUN_WAVE_PATH_INNER = generateSunWavePath(33, 2.6, 8);
+const SUN_WAVE_PATH_OUTER = generateSunWavePath(41, 3.4, 11);
+
+const SUN_RAYS = Array.from({ length: 24 }, (_, i) => {
+  const deg = (i * 360) / 24;
+  const isMajor = i % 2 === 0;
+  const isCardinal = i % 6 === 0;
+  const rad = (deg * Math.PI) / 180;
+  const r0 = 29;
+  const r1 = isCardinal ? 52 : isMajor ? 45 : 37;
+  return {
+    id: i,
+    x1: Number((Math.cos(rad) * r0).toFixed(2)),
+    y1: Number((Math.sin(rad) * r0).toFixed(2)),
+    x2: Number((Math.cos(rad) * r1).toFixed(2)),
+    y2: Number((Math.sin(rad) * r1).toFixed(2)),
+    isMajor,
+    isCardinal,
+  };
+});
 
 async function apiCall(method: string, url: string, body?: object) {
   const res = await fetch(url, {
@@ -747,7 +781,7 @@ export default function CockpitRadarView({
     for (const s of Object.values(sessions)) {
       if (s.status !== 'error') continue;
       // A goal's failed chat shows inside its goal card (GoalSessions), not as a separate ring blip.
-      if (openGoalOf(s.goalId) != null) continue;
+      if (s.goalId != null) continue;
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1077,7 +1111,7 @@ export default function CockpitRadarView({
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
       // A goal's running chat shows under its goal (the goal blip is on the run ring and lists its sessions).
-      if (openGoalOf(s.goalId) != null) continue;
+      if (s.goalId != null) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1131,7 +1165,7 @@ export default function CockpitRadarView({
     // Without this they vanished from the cockpit the moment their turn ended (or before it started).
     for (const s of Object.values(sessions)) {
       if (s.status !== 'idle') continue;
-      if (openGoalOf(s.goalId) != null) continue;
+      if (s.goalId != null) continue;
       const targetId = `idle-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -2568,6 +2602,41 @@ export default function CockpitRadarView({
                   <stop offset="50%" stopColor="#FFFFFF" stopOpacity="0.48" />
                   <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.04" />
                 </linearGradient>
+
+                {/* Sun Photosphere, Corona & Wave Gradients */}
+                <radialGradient id="sunPhotosphere" cx="40%" cy="40%" r="60%">
+                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="1" />
+                  <stop offset="16%" stopColor="#FFFBEB" stopOpacity="1" />
+                  <stop offset="36%" stopColor="#FDE047" stopOpacity="1" />
+                  <stop offset="60%" stopColor="#F59E0B" stopOpacity="1" />
+                  <stop offset="82%" stopColor="#EA580C" stopOpacity="1" />
+                  <stop offset="94%" stopColor="#DC2626" stopOpacity="0.95" />
+                  <stop offset="100%" stopColor="#991B1B" stopOpacity="0.85" />
+                </radialGradient>
+
+                <radialGradient id="sunCoronaAura" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#FDE047" stopOpacity="0.55" />
+                  <stop offset="28%" stopColor="#F59E0B" stopOpacity="0.34" />
+                  <stop offset="58%" stopColor="#EA580C" stopOpacity="0.16" />
+                  <stop offset="82%" stopColor="#C2410C" stopOpacity="0.05" />
+                  <stop offset="100%" stopColor="#7C2D12" stopOpacity="0" />
+                </radialGradient>
+
+                <radialGradient id="sunWaveGrad" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#FEF08A" stopOpacity="0.9" />
+                  <stop offset="45%" stopColor="#F59E0B" stopOpacity="0.6" />
+                  <stop offset="100%" stopColor="#EA580C" stopOpacity="0.15" />
+                </radialGradient>
+
+                <filter id="sunCoreBloom" x="-50%" y="-50%" width="200%" height="200%">
+                  <feGaussianBlur stdDeviation="3.5" result="blur1" />
+                  <feGaussianBlur stdDeviation="9" result="blur2" />
+                  <feMerge>
+                    <feMergeNode in="blur2" />
+                    <feMergeNode in="blur1" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
               </defs>
 
               {/* 1. Ambient Nebula Halo */}
@@ -2726,74 +2795,163 @@ export default function CockpitRadarView({
                 </g>
               )}
 
-              {/* 7. CORE = "UNSORTED" BUCKET: everything without a goal collapses here. Click opens its list in place. */}
+              {/* 7. SOLAR CORE (Center Star with Animated Coronal Waves, Prominences & Flares) */}
               <g
                 onClick={(e) => {
                   e.stopPropagation();
                   if (bucketTargets.length > 0) openBucket();
                   else onOpenOmnibarModal?.();
                 }}
-                className="cursor-pointer group"
+                className="cursor-pointer group select-none"
                 role="button"
-                aria-label={`Unsorted: ${bucketTargets.length} item(s) without a goal`}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.stopPropagation();
+                    if (bucketTargets.length > 0) openBucket();
+                    else onOpenOmnibarModal?.();
+                  }
+                }}
+                aria-label={`Sun Core: ${bucketTargets.length} item(s) without a goal`}
               >
                 <title>
                   {bucketTargets.length > 0
-                    ? `Unsorted: ${bucketTargets.length} item(s) without a goal${bucketUrgent ? ` (${bucketUrgent} need you)` : ''}`
-                    : 'Nothing unsorted. Click to start something new.'}
+                    ? `Relie Solar Core · ${bucketTargets.length} unsorted item(s)${bucketUrgent ? ` (${bucketUrgent} need attention)` : ''}`
+                    : 'Relie Solar Core · All systems nominal (Click to open omnibar)'}
                 </title>
+
+                {/* A. Outer Corona Ambient Aura (Breathing Heat Halo) */}
+                <circle
+                  r="72"
+                  fill="url(#sunCoronaAura)"
+                  className="animate-sun-aura pointer-events-none"
+                />
+
+                {/* B. Propagating Solar Waves (Plasma Shockwaves Radiating Outward) */}
+                <g className="pointer-events-none" stroke="url(#sunWaveGrad)" fill="none">
+                  <circle r="34" className="animate-sun-wave-1" strokeWidth="1.6" />
+                  <circle r="34" className="animate-sun-wave-2" strokeWidth="1.5" />
+                  <circle r="34" className="animate-sun-wave-3" strokeWidth="1.3" />
+                  <circle r="34" className="animate-sun-wave-4" strokeWidth="1.1" />
+                </g>
+
+                {/* C. Urgent Solar Flare Alert Ripple (Active when urgent items need attention) */}
                 {bucketUrgent > 0 && (
-                  <circle r="56" fill="none" stroke="#FB923C" strokeWidth="1.2" className="animate-blip-ripple" />
+                  <circle
+                    r="58"
+                    fill="none"
+                    stroke="#EF4444"
+                    strokeWidth="1.4"
+                    className="animate-blip-ripple pointer-events-none"
+                  />
                 )}
+
+                {/* D. Counter-Rotating Undulating Coronal Plasma Waves */}
+                <g className="pointer-events-none">
+                  {/* Outer Harmonic Wave Layer (Counter-Clockwise) */}
+                  <path
+                    d={SUN_WAVE_PATH_OUTER}
+                    fill="none"
+                    stroke="#FB923C"
+                    strokeWidth="1.1"
+                    strokeOpacity="0.38"
+                    strokeDasharray="6 4"
+                    className="animate-sun-wave-ccw"
+                  />
+                  {/* Inner Harmonic Wave Layer (Clockwise) */}
+                  <path
+                    d={SUN_WAVE_PATH_INNER}
+                    fill="none"
+                    stroke="#FDE047"
+                    strokeWidth="1.3"
+                    strokeOpacity="0.5"
+                    className="animate-sun-wave-cw"
+                  />
+                </g>
+
+                {/* E. Coronal Magnetic Loops (Prominence Filaments) */}
+                <g className="animate-sun-wave-cw pointer-events-none">
+                  <path
+                    d="M -16 -18 Q 0 -34 16 -18"
+                    fill="none"
+                    stroke="#FEF08A"
+                    strokeWidth="1.2"
+                    strokeOpacity="0.55"
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M 18 -6 Q 34 8 16 20"
+                    fill="none"
+                    stroke="#FB923C"
+                    strokeWidth="1.1"
+                    strokeOpacity="0.5"
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M -12 18 Q 2 34 20 12"
+                    fill="none"
+                    stroke="#F59E0B"
+                    strokeWidth="1.0"
+                    strokeOpacity="0.45"
+                    strokeLinecap="round"
+                  />
+                </g>
+
+                {/* F. Radial Solar Rays / Corona Streamers (Slow Cosmic Rotation) */}
+                <g className="animate-sun-rays pointer-events-none">
+                  {SUN_RAYS.map((ray) => (
+                    <line
+                      key={ray.id}
+                      x1={ray.x1}
+                      y1={ray.y1}
+                      x2={ray.x2}
+                      y2={ray.y2}
+                      stroke={ray.isCardinal ? '#FEF08A' : ray.isMajor ? '#FDE047' : '#F59E0B'}
+                      strokeWidth={ray.isCardinal ? '1.4' : ray.isMajor ? '1.1' : '0.8'}
+                      strokeOpacity={ray.isCardinal ? '0.65' : ray.isMajor ? '0.45' : '0.25'}
+                      strokeLinecap="round"
+                    />
+                  ))}
+                </g>
+
+                {/* G. Selected / Focused Ring when Unsorted Bucket is Open */}
+                {bucketOpen && (
+                  <circle
+                    r="37"
+                    fill="none"
+                    stroke="#38BDF8"
+                    strokeWidth="1.5"
+                    strokeOpacity="0.75"
+                    strokeDasharray="4 4"
+                    className="animate-orbit-cw pointer-events-none"
+                  />
+                )}
+
+                {/* H. Photosphere (Main Glowing Solar Ball) */}
                 <circle
-                  r="52"
-                  fill="rgba(8, 13, 22, 0.55)"
-                  stroke={bucketOpen ? '#38BDF8' : 'rgba(255, 255, 255, 0.14)'}
-                  strokeWidth="1"
-                  className="transition-[stroke] group-hover:stroke-white/40"
+                  r="28"
+                  fill="url(#sunPhotosphere)"
+                  filter="url(#sunCoreBloom)"
+                  className="animate-sun-core transition-transform duration-300 group-hover:scale-105"
                 />
+
+                {/* I. Solar Chromosphere Rim Ring */}
                 <circle
-                  r="42"
+                  r="28"
                   fill="none"
-                  stroke={bucketUrgent > 0 ? '#FB923C' : '#38BDF8'}
-                  strokeOpacity="0.48"
-                  strokeWidth="1.3"
-                  strokeDasharray="12 6 3 6"
+                  stroke="#EA580C"
+                  strokeWidth="1.2"
+                  strokeOpacity="0.7"
+                  className="pointer-events-none"
                 />
+
+                {/* J. White-Hot Incandescent Solar Nucleus */}
                 <circle
-                  r="30"
-                  fill={bucketUrgent > 0 ? 'rgba(251, 146, 60, 0.1)' : 'rgba(56, 189, 248, 0.07)'}
-                  stroke="rgba(255, 255, 255, 0.1)"
-                  strokeWidth="0.8"
+                  r="12"
+                  fill="#FFFFFF"
+                  fillOpacity="0.9"
+                  className="animate-sun-core pointer-events-none transition-opacity duration-300 group-hover:opacity-100"
                 />
-                {bucketTargets.length > 0 ? (
-                  <text
-                    x="0"
-                    y="-2"
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fill={bucketUrgent > 0 ? '#FDBA74' : '#E0F2FE'}
-                    className="font-mono text-[19px] font-bold pointer-events-none"
-                  >
-                    {bucketTargets.length}
-                  </text>
-                ) : (
-                  <g stroke="rgba(255, 255, 255, 0.18)" strokeWidth="0.8">
-                    <line x1="-14" y1="0" x2="-5" y2="0" />
-                    <line x1="5" y1="0" x2="14" y2="0" />
-                    <line x1="0" y1="-14" x2="0" y2="-5" />
-                    <line x1="0" y1="5" x2="0" y2="14" />
-                  </g>
-                )}
-                <text
-                  x="0"
-                  y="21"
-                  textAnchor="middle"
-                  fill={bucketUrgent > 0 ? '#FDBA74' : '#BAE6FD'}
-                  className="font-mono text-[6.5px] font-semibold uppercase tracking-[0.2em] pointer-events-none"
-                >
-                  {bucketTargets.length > 0 ? 'UNSORTED' : 'ALL CLEAR'}
-                </text>
               </g>
 
               {ringTargets.length === 0 && (
@@ -2832,11 +2990,50 @@ export default function CockpitRadarView({
                 const hasUnseen =
                   target.id === `goal-${target.goalId}` && (goalUnseen[target.goalId ?? -1] ?? 0) > 0;
 
-                // Zoomed in: room for longer titles, and every label shows (not just urgent/hovered).
-                const maxChars = view.z > 1.2 ? Math.min(64, Math.round(20 + (view.z - 1) * 14)) : 21;
+                // Use associated project name as primary label on radar circles; fallback to title
+                const projectText = (target.project || target.goalObj?.project || '').trim();
+                const displayLabel = projectText || target.title;
+                const maxChars = view.z > 1.2 ? Math.min(48, Math.round(20 + (view.z - 1) * 14)) : 24;
                 const label =
-                  target.title.length > maxChars ? `${target.title.slice(0, maxChars - 1)}…` : target.title;
-                const pillW = view.z > 1.2 ? Math.max(148, Math.min(400, label.length * 6 + 30)) : 148;
+                  displayLabel.length > maxChars ? `${displayLabel.slice(0, maxChars - 1)}…` : displayLabel;
+                const pillW = Math.max(50, Math.min(260, label.length * 7.2 + 18));
+
+                // Sessions belonging to this goal / target
+                const targetSessions: Session[] =
+                  target.goalId != null
+                    ? Object.values(sessions).filter((s) => s.goalId === target.goalId && s.status !== 'closed')
+                    : target.sessionId && sessions[target.sessionId]
+                      ? [sessions[target.sessionId]]
+                      : [];
+                const resolvedSessions: Session[] =
+                  targetSessions.length > 0
+                    ? targetSessions
+                    : target.goalId != null
+                      ? Object.values(sessions).filter((s) => s.goalId === target.goalId)
+                      : [];
+                const sortedSessions = [...resolvedSessions].sort((a, b) => {
+                  const score = (s: Session) =>
+                    s.status === 'running' ? 3 : s.id in unseen ? 2 : s.status === 'error' ? 1 : 0;
+                  return score(b) - score(a) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+                });
+                const displayedSessions = sortedSessions.slice(0, 6);
+                const sessCount = displayedSessions.length;
+                const sessOrbitR = arcR + 7.5;
+                const sessDotR = sessCount === 1 ? 4.2 : 3.4;
+
+                // Orbit angles: 1 session -> 0 rad (floating right on the side); multiple -> distributed around sides
+                const sessionAngles =
+                  sessCount === 1
+                    ? [0]
+                    : sessCount === 2
+                      ? [0, Math.PI]
+                      : sessCount === 3
+                        ? [-0.55, 0.55, Math.PI]
+                        : sessCount === 4
+                          ? [-0.55, 0.55, Math.PI - 0.55, Math.PI + 0.55]
+                          : sessCount === 5
+                            ? [-0.7, 0, 0.7, Math.PI - 0.6, Math.PI + 0.6]
+                            : [-0.75, 0, 0.75, Math.PI - 0.75, Math.PI, Math.PI + 0.75];
 
                 return (
                   <g
@@ -2856,6 +3053,7 @@ export default function CockpitRadarView({
                     className="cursor-pointer group"
                   >
                     <g transform={`scale(${blipScale.toFixed(3)})`}>
+                    <title>{`${target.title}${projectText ? ` (${projectText})` : ''}`}</title>
                     {/* A chat in this goal finished and you haven't opened it yet: green ripple + count */}
                     {hasUnseen && (
                       <>
@@ -2984,7 +3182,99 @@ export default function CockpitRadarView({
                       </text>
                     )}
 
-                    {/* Sheer Translucent Floating Label Pill */}
+                    {/* Session Satellites: 1 session -> floating right on the side; multiple -> orbiting around */}
+                    {sessCount > 0 && (
+                      <g className="session-satellites">
+                        {/* Subtle orbital guide ring */}
+                        <circle
+                          r={sessOrbitR}
+                          fill="none"
+                          stroke={isActivelyRunning ? 'rgba(56, 189, 248, 0.28)' : 'rgba(255, 255, 255, 0.12)'}
+                          strokeDasharray="2 3"
+                          strokeWidth="0.8"
+                          className="pointer-events-none"
+                        />
+                        {displayedSessions.map((s, idx) => {
+                          const ang = sessionAngles[idx] ?? (idx * 2 * Math.PI) / sessCount;
+                          const sx = sessOrbitR * Math.cos(ang);
+                          const sy = sessOrbitR * Math.sin(ang);
+                          const isSessRunning = s.status === 'running';
+                          const isSessUnseen = s.id in unseen;
+                          const isSessError = s.status === 'error';
+                          const sessColor = isSessRunning
+                            ? '#38BDF8'
+                            : isSessUnseen
+                              ? '#34D399'
+                              : isSessError
+                                ? '#FB7185'
+                                : s.engine === 'claude'
+                                  ? '#F59E0B'
+                                  : s.engine === 'agy'
+                                    ? '#60A5FA'
+                                    : '#94A3B8';
+
+                          return (
+                            <g
+                              key={s.id}
+                              transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenSession(s.id);
+                              }}
+                              className="cursor-pointer group/sess transition-transform hover:scale-125"
+                            >
+                              <title>{`${s.title || 'Session'} [${s.status.toUpperCase()}] · Click to open chat`}</title>
+                              {/* Transparent hit area for easy clicking */}
+                              <circle r={sessDotR + 4} fill="transparent" />
+
+                              {/* Running sonar ping ripple */}
+                              {isSessRunning && (
+                                <circle
+                                  r={sessDotR + 2.8}
+                                  fill="none"
+                                  stroke="#38BDF8"
+                                  strokeWidth="1.2"
+                                  className="animate-run-ping"
+                                />
+                              )}
+
+                              {/* Unseen / finished pulse */}
+                              {isSessUnseen && !isSessRunning && (
+                                <circle
+                                  r={sessDotR + 2.2}
+                                  fill="none"
+                                  stroke="#34D399"
+                                  strokeWidth="1.2"
+                                  className="animate-done-ping"
+                                />
+                              )}
+
+                              {/* Satellite circle */}
+                              <circle
+                                r={sessDotR}
+                                fill={sessColor}
+                                stroke="#04070D"
+                                strokeWidth="1.2"
+                                className={
+                                  isSessRunning
+                                    ? 'animate-run-core'
+                                    : isSessUnseen
+                                      ? 'animate-done-breathe'
+                                      : undefined
+                                }
+                              />
+
+                              {/* Engine / status indicator dot in center for idle sessions */}
+                              {!isSessRunning && !isSessUnseen && !isSessError && (
+                                <circle r={sessDotR * 0.35} fill="#04070D" opacity="0.65" />
+                              )}
+                            </g>
+                          );
+                        })}
+                      </g>
+                    )}
+
+                    {/* Sheer Translucent Floating Label Pill (Associated Project) */}
                     <g
                       transform={`translate(0, ${y >= 0 ? arcR + 14 : -(arcR + 13)})`}
                       className={`transition-opacity ${
@@ -3009,7 +3299,7 @@ export default function CockpitRadarView({
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill={isLocked ? '#FFFFFF' : isActivelyRunning ? '#BAE6FD' : '#E2E8F0'}
-                        className="text-[10px] font-medium pointer-events-none"
+                        className="text-[9.5px] font-mono font-medium tracking-wide pointer-events-none"
                       >
                         {label}
                       </text>
@@ -3642,6 +3932,13 @@ export default function CockpitRadarView({
                                 rows={2}
                                 value={newGoalChatText}
                                 onChange={(e) => setNewGoalChatText(e.target.value)}
+                                onPaste={(e) =>
+                                  pasteImages(
+                                    e,
+                                    (ref) => setNewGoalChatText((cur) => withPiece(cur ?? '', ref)),
+                                    showToast
+                                  )
+                                }
                                 onKeyDown={(e) => {
                                   if (chatEnter(e) === 'send') e.currentTarget.form?.requestSubmit();
                                 }}
@@ -3963,6 +4260,17 @@ export default function CockpitRadarView({
                                   [prop.id]: e.target.value,
                                 }))
                               }
+                              onPaste={(e) =>
+                                pasteImages(
+                                  e,
+                                  (ref) =>
+                                    setProposalDetails((prev) => ({
+                                      ...prev,
+                                      [prop.id]: withPiece(prev[prop.id] ?? '', ref),
+                                    })),
+                                  showToast
+                                )
+                              }
                               placeholder="Add extra instructions, constraints, or context for the agent…"
                               className="w-full bg-black/35 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400 resize-y"
                             />
@@ -4167,6 +4475,9 @@ export default function CockpitRadarView({
                 ref={steerInputRef}
                 value={steerInput}
                 onChange={(e) => setSteerInput(e.target.value)}
+                onPaste={(e) =>
+                  pasteImages(e, (ref) => setSteerInput((cur) => withPiece(cur, ref)), showToast)
+                }
                 placeholder={`Steer ${currentTarget.project} directly…`}
                 className="flex-1 bg-black/30 backdrop-blur-md border border-white/14 rounded-2xl px-3 py-2 text-xs text-white placeholder-white/45 focus:outline-none focus:border-white/35"
               />

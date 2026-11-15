@@ -55,6 +55,12 @@ export default function GoalRadar({ goals, onPick }: { goals: Goal[]; onPick: (i
                 <animate attributeName="r" values={`${size + 1};${size + 5};${size + 1}`} dur="2.4s" repeatCount="indefinite" />
               </circle>
             )}
+            {g.status === 'working' && (
+              <circle cx={x} cy={y} r={size + 3} className="fill-azure" opacity="0.35">
+                <animate attributeName="r" values={`${size + 1};${size + 6};${size + 1}`} dur="2s" repeatCount="indefinite" />
+                <animate attributeName="opacity" values="0.45;0.1;0.45" dur="2s" repeatCount="indefinite" />
+              </circle>
+            )}
             <circle cx={x} cy={y} r={size} className={FILL[g.status] ?? 'fill-muted'} stroke="var(--color-card, #fff)" strokeWidth="1.2" />
           </g>
         ))}

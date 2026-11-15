@@ -8,6 +8,7 @@ use crate::infra::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -48,7 +49,7 @@ pub fn available_services(s: &AppState) -> Vec<String> {
     v
 }
 
-fn emit_session(s: &AppState, id: &str) {
+pub(crate) fn emit_session(s: &AppState, id: &str) {
     let session = db::get_session(&s.db.lock().unwrap(), id).ok().flatten();
     if let Some(session) = session {
         emit(s, json!({ "type": "session", "session": session }));
@@ -424,7 +425,17 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     }
     if taken.kind == "done" {
         if let Some(g) = taken.goal {
+            let sids: Vec<String> = {
+                let c = s.db.lock().unwrap();
+                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'").map_err(e500)?;
+                let rows = st.query_map([g], |r| r.get(0)).map_err(e500)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
+            };
             db::close_goal(&s.db.lock().unwrap(), g, "done", &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+            for sid in &sids {
+                signal_stop(s, sid, crate::app::StopReason::UserStop);
+                emit_session(s, sid);
+            }
             emit(s, json!({ "type": "goals" }));
             emit(s, json!({ "type": "proposals" }));
         }
@@ -542,7 +553,20 @@ pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engi
         Some((id, meta, _, _)) => {
             let same_engine = pick.as_deref().is_none_or(|e| e == meta.engine);
             let model = pick_model.or(if same_engine { meta.model } else { None });
-            (pick.or(Some(meta.engine)), model, meta.project.or(goal_project), meta.dirs, meta.mcp, Some(id))
+            let proj = meta.project.or(goal_project);
+            let dirs = if let Some(ref p) = proj {
+                let c = s.db.lock().unwrap();
+                let items = db::project_items_of(&c, p).unwrap_or_default();
+                let mut valid_names: Vec<String> = items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r).collect();
+                if !valid_names.iter().any(|n| n.eq_ignore_ascii_case(p)) {
+                    valid_names.push(p.clone());
+                }
+                let valid_paths: HashSet<String> = db::links_named(&c, &valid_names).unwrap_or_default().into_iter().map(|(_, path)| path).collect();
+                meta.dirs.into_iter().filter(|d| valid_paths.contains(d)).collect()
+            } else {
+                meta.dirs
+            };
+            (pick.or(Some(meta.engine)), model, proj, dirs, meta.mcp, Some(id))
         }
         None => (pick, pick_model, goal_project, Vec::new(), Vec::new(), None),
     };
@@ -641,7 +665,7 @@ pub fn close(s: &AppState, id: &str) {
     emit_session(s, id);
 }
 
-fn signal_stop(s: &AppState, id: &str, reason: crate::app::StopReason) {
+pub(crate) fn signal_stop(s: &AppState, id: &str, reason: crate::app::StopReason) {
     // The entry stays until the turn's task finishes, so no new turn can start mid-teardown.
     if let Some(tx) = s.procs.lock().unwrap().get_mut(id).and_then(Option::take) {
         let _ = tx.send(reason);
@@ -710,11 +734,24 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         (all, meta, lk)
     };
     // Also detect any known linked folder referenced in the prompt in plain text (without needing @)
-    let prompt_lower = prompt.to_ascii_lowercase();
+    // Only inspect the actual user instruction before synthetic context wrappers (\n\n[...).
+    // Never match the "relie" repository via plain-text unless this session's project is "relie",
+    // because "relie" is the application itself and appears in normal conversational prompts.
+    let user_input = prompt.split("\n\n[").next().unwrap_or(&prompt);
+    let user_input_lower = user_input.to_ascii_lowercase();
+    let is_relie_project = meta.project.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("relie"));
     for l in all_links {
         if let (Some(name), Some(path)) = (l["name"].as_str(), l["path"].as_str()) {
             let n_lower = name.to_ascii_lowercase();
-            let is_mentioned = prompt_lower
+            if n_lower == "relie" && !is_relie_project {
+                // Must be explicitly @relie if outside the relie project
+                continue;
+            }
+            // If the session has an assigned project (e.g. Unad), folders outside that project require explicit @mentions.
+            if meta.project.is_some() && !meta.project.as_deref().unwrap_or("").eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let is_mentioned = user_input_lower
                 .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
                 .any(|word| word == n_lower);
             if is_mentioned && !linked.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {

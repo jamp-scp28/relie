@@ -133,9 +133,21 @@ fn gather(c: &Connection, ws: &Path, session: &str) -> Option<(i64, Vec<RepoAsk>
         .filter_map(|l| Some((l["name"].as_str()?.to_string(), PathBuf::from(l["path"].as_str()?))))
         .collect();
     let created: String = c.query_row("SELECT created_at FROM goals WHERE id = ?1", [goal.id], |r| r.get(0)).ok()?;
+    let proj_links: Option<std::collections::HashSet<String>> = goal.project.as_ref().map(|p| {
+        let items = db::project_items_of(c, p).unwrap_or_default();
+        let mut names: std::collections::HashSet<String> = items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r.to_lowercase()).collect();
+        names.insert(p.to_lowercase());
+        names
+    });
     let mut asks = Vec::new();
     for root in gitstatus::repo_roots(&dirs) {
         let link = links.iter().find(|(_, p)| gitstatus::repo_root(p).is_some_and(|r| r.display().to_string() == root)).map(|(n, _)| n.clone());
+        if let (Some(ref allowed), Some(ref link_name)) = (&proj_links, &link) {
+            if !allowed.contains(&link_name.to_lowercase()) {
+                // Known linked repo that does NOT belong to this goal's project
+                continue;
+            }
+        }
         let name = link.clone().unwrap_or_else(|| Path::new(&root).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| root.clone()));
         let config = repo_config(ws, link.as_deref());
         let tag = config.promote.strip_prefix("tag ").map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
@@ -353,6 +365,39 @@ mod tests {
         let gates: i64 = c.query_row("SELECT COUNT(*) FROM proposals WHERE kind = 'gate'", [], |r| r.get(0)).unwrap();
         assert_eq!(gates, 0);
         assert_eq!(db::get_goal(&c, g).unwrap().unwrap().status, "open");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn foreign_repos_not_belonging_to_goal_project_raise_no_gates() {
+        let ws = std::env::temp_dir().join(format!("relie-foreign-gates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let repo = ws.join("relie_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "init"]);
+
+        let c = db::open(&ws).unwrap();
+        let root = repo.display().to_string();
+        db::add_link(&c, "relie", &root, "now").unwrap();
+
+        // Goal and session belong to project Unad (not relie)
+        let g = db::add_goal(&c, Some("Unad"), "Unad homework task", "", "", "2026-01-01T00:00:00Z").unwrap();
+        db::create_session(&c, "s_unad", "unad session", "claude", Some("Unad"), "now").unwrap();
+        db::set_lineage(&c, "s_unad", Some(g), None, 0).unwrap();
+        // Even if s_unad somehow had relie_repo in dirs:
+        db::set_dirs(&c, "s_unad", &[root.clone()]).unwrap();
+
+        let (goal_id, asks) = gather(&c, &ws, "s_unad").unwrap();
+        assert_eq!(goal_id, g);
+        // relie does not belong to project Unad, so asks must be empty!
+        assert!(asks.is_empty(), "foreign repo 'relie' must not be gate-checked for project 'Unad'");
+
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Target, X, CheckCircle2, Trash2, Pencil } from 'lucide-react';
+import { pasteImages, withPiece } from '../drawer/shared';
 
 // The Decisions panel's goal dialogs, in place of the browser's prompt()/confirm():
 // - create: make a proposed step a goal (asks "done when" and what's out of scope)
@@ -37,6 +38,7 @@ export default function GoalDialog({
   const [title, setTitle] = useState(state.mode === 'edit' ? state.title : '');
   const [doneWhen, setDoneWhen] = useState(state.mode === 'edit' ? state.doneWhen : '');
   const [nonGoals, setNonGoals] = useState(state.mode === 'edit' ? state.nonGoals : '');
+  const [pasteError, setPasteError] = useState<string | null>(null);
   const first = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
   useEffect(() => {
     const t = setTimeout(() => first.current?.focus(), 30);
@@ -156,6 +158,7 @@ export default function GoalDialog({
                   }}
                   value={doneWhen}
                   onChange={(e) => setDoneWhen(e.target.value)}
+                  onPaste={(e) => pasteImages(e, (ref) => setDoneWhen((cur) => withPiece(cur, ref)), setPasteError)}
                   onKeyDown={keys}
                   rows={2}
                   placeholder="e.g. tests pass and it's pushed to main"
@@ -170,6 +173,7 @@ export default function GoalDialog({
                 <textarea
                   value={nonGoals}
                   onChange={(e) => setNonGoals(e.target.value)}
+                  onPaste={(e) => pasteImages(e, (ref) => setNonGoals((cur) => withPiece(cur, ref)), setPasteError)}
                   onKeyDown={keys}
                   rows={2}
                   placeholder="e.g. no refactors, don't touch the server"
@@ -185,7 +189,7 @@ export default function GoalDialog({
               )}
             </>
           )}
-          {error && <p className="px-2.5 py-1.5 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-700">{error}</p>}
+          {(pasteError || error) && <p className="px-2.5 py-1.5 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-700">{pasteError || error}</p>}
         </div>
 
         {/* Footer */}

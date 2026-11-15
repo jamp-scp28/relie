@@ -46,8 +46,19 @@ export async function uploadFile(url: string, file: File) {
  * referenced as `[image: downloads/attachments/…]`, a workspace path the agent opens to see them. Text pastes are untouched.
  * `insert` adds the reference to the box; `onError` reports a failed save.
  */
-export function pasteImages(e: ClipboardEvent, insert: (text: string) => void, onError: (msg: string) => void) {
-  const images = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
+export function pasteImages(
+  e: ClipboardEvent<any> | React.ClipboardEvent<any>,
+  insert: (text: string) => void,
+  onError: (msg: string) => void
+) {
+  const fileList = e.clipboardData?.files ? Array.from(e.clipboardData.files) : [];
+  let images = fileList.filter((f) => f.type.startsWith('image/'));
+  if (!images.length && e.clipboardData?.items) {
+    images = Array.from(e.clipboardData.items)
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => f !== null);
+  }
   if (!images.length) return;
   e.preventDefault();
   const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');

@@ -48,6 +48,10 @@ import CockpitHud from './CockpitHud';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
 import { plain } from '@/lib/markdown';
 import { oneOf, usePersistedState } from '@/lib/persisted';
+import { chatEnter } from '@/lib/chatKeys';
+import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
+import { useUnseen } from '@/lib/unseen';
+import { GoalSessions, unseenByGoal } from './GoalSessions';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -142,6 +146,8 @@ export type RadarTarget = {
   diffStat?: string;
   meter: ('f' | 'r' | 'x' | '.')[];
   sessionId?: string;
+  // Last activity (ms since epoch), so the Unsorted list can show the latest first.
+  at?: number;
   proposalId?: number;
   taskId?: number;
   goalId?: number;
@@ -367,6 +373,9 @@ export default function CockpitRadarView({
   onToggleNotesModal,
 }: Props) {
   const [goals, setGoals] = useState<Goal[]>([]);
+  const unseen = useUnseen();
+  // Per goal: chats that finished since you last opened them (the goal glows until you look).
+  const goalUnseen = useMemo(() => unseenByGoal(sessions, unseen), [sessions, unseen]);
   const [parked, setParked] = useState<Parked[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -426,6 +435,8 @@ export default function CockpitRadarView({
   const [goalDialogBusy, setGoalDialogBusy] = useState(false);
   const [goalDialogError, setGoalDialogError] = useState<string | null>(null);
   const [newGoalChatText, setNewGoalChatText] = useState<string | null>(null);
+  // "New chat for goal" agent + model: '' = same as the goal's last chat, else "<engine>|<model id>".
+  const [newGoalChatAgent, setNewGoalChatAgent] = useState<string>('');
   const [reopenReason, setReopenReason] = useState<{ goalId: number; reason: string } | null>(null);
 
   // Interactive AskUserQuestion state inside Inspector
@@ -543,10 +554,29 @@ export default function CockpitRadarView({
     [showToast, fetchRadarData, onRefreshProjects]
   );
 
+  // Approving a step/gate or starting a goal chat launches the agent in the background: the panel stays
+  // where it is (pinned, same goal) and only its contents refresh. No jump to the session, no queue advance.
+  const afterAction = useCallback(
+    (id: string, message: string) => {
+      setPinnedId(id);
+      setHotChipIndex(-1);
+      setNewGoalChatText(null);
+      showToast(message);
+      fetchRadarData();
+      onRefreshProjects();
+    },
+    [showToast, fetchRadarData, onRefreshProjects]
+  );
+
   // Construct unified RadarTargets from live Relie state with full decision & status objects attached
   const allTargets = useMemo<RadarTarget[]>(() => {
     const out: RadarTarget[] = [];
     const nowDate = today();
+    // A session started inside an open goal belongs to that goal, not to Unsorted.
+    const openGoalOf = (id?: number | null): number | undefined =>
+      id != null && goals.some((g) => g.id === id && g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped')
+        ? id
+        : undefined;
 
     // 1. Active Approvals (AskUserQuestion or Tool Permissions) -> Inner Ring ('now')
     for (const a of approvals) {
@@ -570,6 +600,7 @@ export default function CockpitRadarView({
           doneWhen: 'Select an option or type a custom answer below',
           meter: ['f', 'f', 'f', '.', '.'],
           sessionId: a.session,
+          goalId: openGoalOf(sess?.goalId),
           approvalItem: a,
           evidence: [
             `Session: ${sess?.title ?? a.session}`,
@@ -608,6 +639,7 @@ export default function CockpitRadarView({
           doneWhen: 'Approve or deny tool permission',
           meter: ['f', 'f', 'r', '.', '.'],
           sessionId: a.session,
+          goalId: openGoalOf(sess?.goalId),
           approvalItem: a,
           evidence: [`Tool: ${a.tool}`, `Input: ${cmdOrPath}`],
           chips: [
@@ -669,6 +701,8 @@ export default function CockpitRadarView({
         doneWhen: 'Inspect error and steer recovery',
         meter: ['f', 'f', 'r', 'x', 'x'],
         sessionId: s.id,
+        at: Date.parse(s.updatedAt) || undefined,
+        goalId: openGoalOf(s.goalId),
         evidence: recentLogs.length > 0 ? recentLogs : [s.last || 'Session reported error status'],
         chips: [
           {
@@ -720,7 +754,8 @@ export default function CockpitRadarView({
     }
 
     for (const [groupKey, groupProps] of proposalsByGroup.entries()) {
-      const targetId = `prop-${groupKey}`;
+      // A goal's steps share the goal's own id, so the panel stays the same goal when its last step is approved.
+      const targetId = groupKey.startsWith('goal-') ? groupKey : `prop-${groupKey}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const first = groupProps[0];
       const hasGate = groupProps.some((p) => p.kind === 'gate');
@@ -776,7 +811,7 @@ export default function CockpitRadarView({
                 }),
               });
               if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-              markHandled(targetId, `Approved & launched (${chosenEngine}): ${plain(p.text).slice(0, 42)}…`);
+              afterAction(targetId, `Approved & launched (${chosenEngine}): ${plain(p.text).slice(0, 42)}…`);
             } finally {
               setBusyAction(false);
             }
@@ -836,10 +871,7 @@ export default function CockpitRadarView({
                   body: JSON.stringify({ prompt: '' }),
                 });
                 if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-                const data = await res.json();
-                markHandled(targetId, `Started agent on Goal #${g.id}`);
-                const sessId = data?.session?.id ?? data?.id;
-                if (sessId) onOpenSession(sessId);
+                afterAction(targetId, `Started agent on Goal #${g.id}`);
               } finally {
                 setBusyAction(false);
               }
@@ -958,6 +990,8 @@ export default function CockpitRadarView({
     // 6. Running Agent Sessions -> Middle Ring ('run' / 'running')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
+      // A goal's running chat shows under its goal (the goal blip is on the run ring and lists its sessions).
+      if (openGoalOf(s.goalId) != null) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -974,6 +1008,7 @@ export default function CockpitRadarView({
         doneWhen: 'Current autonomous turn finishes',
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: s.id,
+        at: Date.parse(s.updatedAt) || undefined,
         evidence: recentLogs.length > 0 ? recentLogs : ['Agent turn in progress…'],
         chips: [
           {
@@ -997,6 +1032,52 @@ export default function CockpitRadarView({
               try {
                 await actions.stop(s.id);
                 showToast(`Stopped ${s.title}`);
+              } finally {
+                setBusyAction(false);
+              }
+            },
+          },
+        ],
+      });
+    }
+
+    // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project) -> Unsorted.
+    // Without this they vanished from the cockpit the moment their turn ended (or before it started).
+    for (const s of Object.values(sessions)) {
+      if (s.status !== 'idle') continue;
+      if (openGoalOf(s.goalId) != null) continue;
+      const targetId = `idle-${s.id}`;
+      if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
+      const proj = matchSector(s.project, s.title);
+      const recentLogs = logs[s.id]?.slice(-4) ?? [];
+      out.push({
+        id: targetId,
+        title: s.title || 'Agent chat',
+        project: proj,
+        ring: 'idle',
+        kind: 'idle',
+        signal: `CHAT · IDLE · ${s.engine.toUpperCase()}`,
+        diagnosis: plain(s.last || recentLogs.at(-1) || 'Turn finished; waiting for your next message.'),
+        goalTitle: `Chat in ${proj}`,
+        doneWhen: 'Read the reply, then continue or close the chat',
+        meter: ['f', 'f', 'f', 'f', 'f'],
+        sessionId: s.id,
+        at: Date.parse(s.updatedAt) || undefined,
+        evidence: recentLogs.length > 0 ? recentLogs : [s.last || 'No output yet'],
+        chips: [
+          {
+            label: 'Open the chat transcript',
+            source: 'inspect',
+            action: () => onOpenSession(s.id),
+          },
+          {
+            label: 'Close this chat',
+            source: 'control',
+            action: async () => {
+              setBusyAction(true);
+              try {
+                await actions.close(s.id);
+                markHandled(targetId, `Closed ${s.title || 'chat'}`);
               } finally {
                 setBusyAction(false);
               }
@@ -1074,6 +1155,7 @@ export default function CockpitRadarView({
 
     return out;
   }, [
+    afterAction,
     handledIds,
     snoozedIds,
     activeSectors,
@@ -1120,12 +1202,31 @@ export default function CockpitRadarView({
   // The rings only carry goals. Anything without a goal (loose approvals, errors, running chats,
   // priorities, loose steps) collapses into the "Unsorted" bucket at the radar core.
   const ringTargets = useMemo(() => visibleTargets.filter((t) => t.goalId != null), [visibleTargets]);
-  const bucketTargets = useMemo(
-    () =>
-      visibleTargets
-        .filter((t) => t.goalId == null)
-        .sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]),
-    [visibleTargets]
+  // Unsorted shows the latest first; items with no timestamp (priorities, loose steps) go last, by kind.
+  const bucketTargets = useMemo(() => {
+    const when = (t: RadarTarget) =>
+      t.at ?? (t.sessionId ? Date.parse(sessions[t.sessionId]?.updatedAt ?? '') || 0 : 0);
+    return visibleTargets
+      .filter((t) => t.goalId == null)
+      .sort((a, b) => when(b) - when(a) || KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]);
+  }, [visibleTargets, sessions]);
+
+  // Quick close from the Unsorted list: closes the chat behind a row (running chats are stopped first).
+  const closeBucketSession = useCallback(
+    async (t: RadarTarget) => {
+      if (!t.sessionId) return;
+      setBusyAction(true);
+      try {
+        if (sessions[t.sessionId]?.status === 'running') await actions.stop(t.sessionId);
+        await actions.close(t.sessionId);
+        markHandled(t.id, `Closed ${t.title}`);
+      } catch {
+        showToast(`Couldn't close ${t.title}`);
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [sessions, actions, markHandled, showToast]
   );
   const ringQueue = useMemo(
     () => ringTargets.filter((t) => t.ring === 'now').sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]),
@@ -1187,6 +1288,8 @@ export default function CockpitRadarView({
     if (pinnedId) {
       const found = visibleTargets.find((t) => t.id === pinnedId) ?? allTargets.find((t) => t.id === pinnedId);
       if (found) return found;
+      // The pinned item is gone (its last step was approved/skipped): back to the overview, not a jump to another item.
+      return null;
     }
     if (cardDismissed) return null;
     return needsYouQueue[0] ?? runningTargets[0] ?? visibleTargets[0] ?? null;
@@ -2046,6 +2149,14 @@ export default function CockpitRadarView({
                               +{item.proposalsList.length}
                             </span>
                           )}
+                          {item.id === `goal-${item.goalId}` && (goalUnseen[item.goalId ?? -1] ?? 0) > 0 && (
+                            <span
+                              title="Chats in this goal finished since you last opened them"
+                              className="px-1.5 py-0.2 rounded-full bg-emerald-400 text-[#04070D] font-mono text-[9px] font-bold animate-pulse shadow-[0_0_10px_rgba(52,211,153,0.8)]"
+                            >
+                              {goalUnseen[item.goalId ?? -1]} new
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -2594,6 +2705,22 @@ export default function CockpitRadarView({
                     className="cursor-pointer group"
                   >
                     <g transform={`scale(${blipScale.toFixed(3)})`}>
+                    {/* A chat in this goal finished and you haven't opened it yet: green ripple + count */}
+                    {target.id === `goal-${target.goalId}` && (goalUnseen[target.goalId ?? -1] ?? 0) > 0 && (
+                      <>
+                        <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping" />
+                        <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping animate-done-ping-late" />
+                        <circle r={coreR + 4} fill="rgba(52, 211, 153, 0.08)" stroke="#34D399" className="animate-done-breathe" />
+                        <g transform={`translate(${coreR + 2}, ${-coreR - 2})`}>
+                          <g className="animate-done-badge">
+                            <circle r="7" fill="#34D399" />
+                            <text textAnchor="middle" dy="3" fontSize="9" fontWeight="700" fill="#04070D">
+                              {goalUnseen[target.goalId ?? -1]}
+                            </text>
+                          </g>
+                        </g>
+                      </>
+                    )}
                     {/* Slow ripple only on blips that need you */}
                     {isUrgent && (
                       <circle
@@ -2766,7 +2893,7 @@ export default function CockpitRadarView({
                     </span>
                   </div>
                   <p className="text-[11.5px] text-white/55 mt-1">
-                    Everything that isn&apos;t tied to a goal: loose questions, failed or running chats, steps and priorities.
+                    Everything that isn&apos;t tied to a goal, latest first: loose questions, chats, steps and priorities.
                   </p>
                 </div>
                 <button
@@ -2785,7 +2912,22 @@ export default function CockpitRadarView({
               ) : (
                 <ul className="flex flex-col gap-1.5">
                   {bucketTargets.map((t) => (
-                    <li key={t.id}>
+                    <li key={t.id} className="relative group">
+                      {t.sessionId && (t.kind === 'idle' || t.kind === 'drift' || t.kind === 'running') && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closeBucketSession(t);
+                          }}
+                          disabled={busyAction}
+                          title={t.kind === 'running' ? 'Stop and close this chat' : 'Close this chat'}
+                          aria-label={`Close ${t.title}`}
+                          className="absolute right-9 top-1/2 -translate-y-1/2 z-10 p-1.5 rounded-lg text-white/45 hover:text-rose-200 hover:bg-rose-500/20 opacity-60 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer disabled:opacity-30"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -2807,6 +2949,9 @@ export default function CockpitRadarView({
                           </span>
                         </span>
                         <span className="text-[10px] font-mono text-white/45 shrink-0">{t.project}</span>
+                        {t.sessionId && (t.kind === 'idle' || t.kind === 'drift' || t.kind === 'running') && (
+                          <span aria-hidden="true" className="w-6 shrink-0" />
+                        )}
                         <ChevronRight className="w-3.5 h-3.5 text-white/40 shrink-0" />
                       </button>
                     </li>
@@ -3301,21 +3446,26 @@ export default function CockpitRadarView({
                                 e.preventDefault();
                                 setBusyAction(true);
                                 try {
+                                  // '' keeps the last chat's agent and model; a model id of '' means the CLI default.
+                                  const [pickEngine, pickModel] = newGoalChatAgent
+                                    ? newGoalChatAgent.split('|')
+                                    : [undefined, undefined];
                                   const res = await fetch(`/api/goals/${g.id}/start`, {
                                     method: 'POST',
                                     headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ prompt: newGoalChatText.trim() }),
+                                    body: JSON.stringify({
+                                      prompt: newGoalChatText.trim(),
+                                      engine: pickEngine,
+                                      model: pickEngine ? pickModel || 'default' : undefined,
+                                    }),
                                   });
                                   if (!res.ok)
                                     throw new Error((await res.text()) || `HTTP ${res.status}`);
-                                  const d = await res.json();
                                   setNewGoalChatText(null);
-                                  markHandled(
+                                  afterAction(
                                     currentTarget.id,
                                     `Started new chat for Goal #${g.id}`
                                   );
-                                  const sid = d?.session?.id ?? d?.id;
-                                  if (sid) onOpenSession(sid);
                                 } finally {
                                   setBusyAction(false);
                                 }
@@ -3327,10 +3477,38 @@ export default function CockpitRadarView({
                                 rows={2}
                                 value={newGoalChatText}
                                 onChange={(e) => setNewGoalChatText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (chatEnter(e) === 'send') e.currentTarget.form?.requestSubmit();
+                                }}
                                 placeholder="Instructions for new goal chat (leave empty to auto-advance toward Done when)…"
                                 className="w-full bg-black/35 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400 resize-none"
                               />
-                              <div className="flex justify-end gap-1.5">
+                              <div className="flex items-center justify-end gap-1.5">
+                                <select
+                                  value={newGoalChatAgent}
+                                  onChange={(e) => setNewGoalChatAgent(e.target.value)}
+                                  title="Agent and model for the new chat"
+                                  aria-label="Agent and model for the new chat"
+                                  className="mr-auto max-w-[60%] bg-black/35 border border-white/15 rounded-lg px-2 py-1 text-[10.5px] font-mono text-white/80 focus:outline-none focus:border-sky-400 cursor-pointer"
+                                >
+                                  <option value="" className="bg-[#0B1220]">
+                                    Agent · model: same as last chat
+                                  </option>
+                                  <optgroup label="Claude" className="bg-[#0B1220]">
+                                    {CLAUDE_MODELS.map((m) => (
+                                      <option key={`c-${m.id}`} value={`claude|${m.id}`} className="bg-[#0B1220]">
+                                        ⚡ Claude · {m.id ? m.label : 'Default model'}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="Antigravity (agy)" className="bg-[#0B1220]">
+                                    {AGY_MODELS.map((m) => (
+                                      <option key={`a-${m.id}`} value={`agy|${m.id}`} className="bg-[#0B1220]">
+                                        🌀 agy · {m.id ? m.label : 'Default model'}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </select>
                                 <button
                                   type="button"
                                   onClick={() => setNewGoalChatText(null)}
@@ -3348,6 +3526,9 @@ export default function CockpitRadarView({
                               </div>
                             </form>
                           )}
+
+                          {/* The goal's chats: running, just finished (glows until opened), failed, viewed */}
+                          <GoalSessions goalId={g.id} sessions={sessions} onOpen={onOpenSession} />
 
                           {/* Goal Lifecycle Events History */}
                           {showGoalHistory && (
@@ -3400,7 +3581,7 @@ export default function CockpitRadarView({
                         for (const p of currentTarget.proposalsList!) {
                           await apiCall('DELETE', `/api/proposals/${p.id}`);
                         }
-                        markHandled(currentTarget.id, 'Dismissed all proposed steps');
+                        afterAction(currentTarget.id, 'Dismissed all proposed steps');
                       }}
                       className="text-white/50 hover:text-[#FE8585] cursor-pointer"
                     >
@@ -3580,12 +3761,10 @@ export default function CockpitRadarView({
                                     throw new Error(
                                       (await res.text()) || `HTTP ${res.status}`
                                     );
-                                  const d = await res.json();
-                                  markHandled(
+                                  afterAction(
                                     currentTarget.id,
                                     `Launched (${curEngine}): ${parsed.cleanText.slice(0, 38)}…`
                                   );
-                                  if (d?.session?.id) onOpenSession(d.session.id);
                                 } finally {
                                   setBusyAction(false);
                                 }
@@ -3775,6 +3954,7 @@ export default function CockpitRadarView({
             {(!currentTarget.proposalsList || currentTarget.proposalsList.length === 0) &&
               !currentTarget.approvalItem &&
               !currentTarget.taskObj &&
+              !currentTarget.goalObj /* a goal's actions live in its card above: one layout with or without steps */ &&
               currentTarget.chips.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-white/55">
@@ -3809,7 +3989,8 @@ export default function CockpitRadarView({
                 </div>
               )}
 
-            {/* 5. Direct Steer / Prompt Input */}
+            {/* 5. Direct Steer: only while this target's session is actually running */}
+            {currentTarget.sessionId && sessions[currentTarget.sessionId]?.status === 'running' && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -3833,6 +4014,7 @@ export default function CockpitRadarView({
                 <span>Send</span>
               </button>
             </form>
+            )}
 
             {/* 6. Evidence & Logs Footer Row */}
             <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/10 text-[10px] font-mono text-white/55">

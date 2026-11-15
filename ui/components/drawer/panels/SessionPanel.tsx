@@ -27,6 +27,7 @@ import FileViewer, { canView } from '../../viewer/FileViewer';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, pasteImages, withPiece } from '../shared';
+import { chatEnter } from '@/lib/chatKeys';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
@@ -1127,6 +1128,10 @@ export default function SessionPanel({
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  chatEnter(e); // Ctrl+Enter: new line
+                  return;
+                }
                 if (items.length > 0) {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                     e.preventDefault();
@@ -1145,7 +1150,7 @@ export default function SessionPanel({
                   }
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
+                  chatEnter(e);
                   if (!order.trim()) return;
                   const text = order.trim();
                   if (running) {
@@ -1161,8 +1166,8 @@ export default function SessionPanel({
                 running
                   ? 'Redirect agent midway… (Enter) or click Queue'
                   : s?.status === 'closed'
-                  ? 'Reopen with a new order… (Shift+Enter for new line)'
-                  : 'Give more orders… (Shift+Enter for new line)'
+                  ? 'Reopen with a new order… (Ctrl+Enter for new line)'
+                  : 'Give more orders… (Ctrl+Enter for new line)'
               }
               className="flex-1 min-w-0 bg-transparent px-3 py-2 text-xs text-ink placeholder-faint leading-5 resize-none focus:outline-none"
             />
@@ -1229,7 +1234,7 @@ export default function SessionPanel({
         </div>
         <div className="flex items-center justify-between px-1 gap-2 flex-wrap">
           <span className="text-[10px] font-mono text-faint">
-            {running ? 'Enter to redirect mid-turn · Queue to run next' : 'Enter to send · Shift+Enter for new line'}
+            {running ? 'Enter to redirect mid-turn · Queue to run next' : 'Enter to send · Ctrl+Enter for new line'}
           </span>
           {order.length > 0 && (
             <span className={`text-[10px] font-mono ${order.length > 6000 ? 'text-azure font-semibold' : 'text-faint'}`}>

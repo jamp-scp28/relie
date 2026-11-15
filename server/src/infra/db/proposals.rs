@@ -109,6 +109,8 @@ pub fn replace_proposals_in_goal(
         }
     }
 
+    // Commit/push chores: a goal's gates already ask for them; elsewhere one pending per project is enough.
+    let mut vcs_pending = goal.is_some() || existing.iter().any(|e| crate::domain::agents::is_vcs_step(e));
     let mut saved = Vec::new();
     for step in steps {
         let clean = step.trim();
@@ -117,6 +119,12 @@ pub fn replace_proposals_in_goal(
         }
         if saved.len() as i64 >= room {
             break;
+        }
+        if crate::domain::agents::is_vcs_step(clean) {
+            if vcs_pending {
+                continue;
+            }
+            vcs_pending = true;
         }
         // Check against existing items AND against steps already saved in this turn
         if crate::domain::agents::is_duplicate_step(clean, &existing) || crate::domain::agents::is_duplicate_step(clean, &saved) {

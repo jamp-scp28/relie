@@ -276,7 +276,7 @@ pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explic
     plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, before a session exists
     // `goal: ...` (+ `done when:` / `out of scope:` lines) in the prompt starts a goal this session works toward.
     let lineage = Lineage { new_goal: crate::domain::agents::goal_spec(&prompt), ..Default::default() };
-    create_with(s, prompt, engine, explicit_proj, &[], &[], lineage).await
+    create_with(s, prompt, engine, None, explicit_proj, &[], &[], lineage).await
 }
 
 /// Where a new session sits: its goal (an existing one, or one to create from the prompt), who proposed it, its depth.
@@ -289,11 +289,13 @@ struct Lineage {
 }
 
 /// `create`, starting with these linked folders and MCP servers already granted (an approved next step keeps its
-/// predecessor's access).
+/// predecessor's access). `model` pins this session's model (None = the engine's default in settings).
+#[allow(clippy::too_many_arguments)]
 async fn create_with(
     s: &AppState,
     prompt: String,
     engine: Option<String>,
+    model: Option<String>,
     explicit_proj: Option<String>,
     dirs: &[String],
     mcp: &[String],
@@ -339,6 +341,9 @@ async fn create_with(
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
         db::set_dirs(&c, &id, dirs).map_err(e500)?;
         db::set_mcp(&c, &id, mcp).map_err(e500)?;
+        if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            db::set_model(&c, &id, Some(m)).map_err(e500)?;
+        }
         let goal = match &lineage.new_goal {
             Some((t, d, n)) => Some(db::add_goal(&c, project.as_deref(), t, d, n, &now.to_rfc3339()).map_err(e500)?),
             None => lineage.goal,
@@ -470,7 +475,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
         }
     }
 
-    let target_engine = engine.unwrap_or(meta.engine);
+    let target_engine = engine.unwrap_or_else(|| meta.engine.clone());
     let prompt = if let Some(d) = details {
         format!(
             "{step}\n\n[User's additional instructions / details:]\n{d}\n\n[This is a next step the user approved with custom instructions. The agent of the session \"{title}\" proposed it when it finished; its last reply, for context:]\n{last}"
@@ -483,13 +488,16 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     };
     let depth = if review { 0 } else if gate { from_depth } else { from_depth + 1 };
     let lineage = Lineage { goal, new_goal: None, parent: Some(from), depth };
-    create_with(s, prompt, Some(target_engine), meta.project, &meta.dirs, &meta.mcp, lineage).await
+    // Same engine: the step keeps its predecessor's pinned model.
+    let model = if target_engine == meta.engine { meta.model } else { None };
+    create_with(s, prompt, Some(target_engine), model, meta.project, &meta.dirs, &meta.mcp, lineage).await
 }
 
 /// POST /goals/{id}/start: a new chat on an open goal, e.g. after its steps were all dismissed and its chats closed.
 /// It gets the goal's last chat's folders, services and engine (unless another is asked for), that chat's last reply
 /// for context, and a fresh chain budget. `instructions` says what to do; empty means "the next thing toward DONE WHEN".
-pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engine: Option<String>) -> Result<Value> {
+/// `model` pins the new chat's model; without one it keeps the last chat's (same engine) or the engine's default.
+pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engine: Option<String>, model: Option<String>) -> Result<Value> {
     let (goal, goal_project, prev) = {
         let c = s.db.lock().unwrap();
         let g = db::get_goal(&c, goal_id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
@@ -529,12 +537,17 @@ pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engi
         _ => prompt += "]",
     }
     let pick = engine.filter(|e| !e.trim().is_empty());
-    let (engine, project, dirs, mcp, parent) = match prev {
-        Some((id, meta, _, _)) => (pick.or(Some(meta.engine)), meta.project.or(goal_project), meta.dirs, meta.mcp, Some(id)),
-        None => (pick, goal_project, Vec::new(), Vec::new(), None),
+    let pick_model = model.filter(|m| !m.trim().is_empty());
+    let (engine, model, project, dirs, mcp, parent) = match prev {
+        Some((id, meta, _, _)) => {
+            let same_engine = pick.as_deref().is_none_or(|e| e == meta.engine);
+            let model = pick_model.or(if same_engine { meta.model } else { None });
+            (pick.or(Some(meta.engine)), model, meta.project.or(goal_project), meta.dirs, meta.mcp, Some(id))
+        }
+        None => (pick, pick_model, goal_project, Vec::new(), Vec::new(), None),
     };
     let lineage = Lineage { goal: Some(goal_id), new_goal: None, parent, depth: 0 };
-    let out = create_with(s, prompt, engine, project, &dirs, &mcp, lineage).await?;
+    let out = create_with(s, prompt, engine, model, project, &dirs, &mcp, lineage).await?;
     emit(s, json!({ "type": "goals" }));
     Ok(out)
 }
@@ -709,7 +722,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             }
         }
     }
-    let db::SessionMeta { engine, cli_id: _, project, mut dirs, mcp: mut services, permission_mode } = meta;
+    let db::SessionMeta { engine, cli_id: _, project, mut dirs, mcp: mut services, permission_mode, model: session_model } = meta;
     // A project's linked folders and tools come with it, as if @mentioned (tagging one is the grant); its library items are pointed to.
     let mut proj_files = Vec::new();
     let mut proj_tools = Vec::new();
@@ -956,7 +969,9 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let read_dirs = plugins::read_dirs(&plugins);
     let (default_perm, model) = {
         let st = s.settings.read().unwrap();
-        (st.permission_mode.clone(), st.model_for(&engine).map(String::from))
+        // A model picked for this session wins over the engine's default in settings.
+        let model = session_model.filter(|m| !m.trim().is_empty()).or_else(|| st.model_for(&engine).map(String::from));
+        (st.permission_mode.clone(), model)
     };
     let perm = permission_mode.as_deref().unwrap_or(&default_perm).to_string();
     if cli::acp_command(&engine, &dirs, Some(&perm)).is_none() {

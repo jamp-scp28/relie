@@ -199,12 +199,14 @@ pub struct StartForGoalReq {
     #[serde(default)]
     pub prompt: String,
     pub engine: Option<String>,
+    /// Model for the new chat (empty / missing = keep the last chat's or the engine's default).
+    pub model: Option<String>,
 }
 
 /// POST /goals/{id}/start: a new chat working toward this open goal.
 pub async fn start_for_goal(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
     let req = if body.is_empty() { StartForGoalReq::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
-    sessions::start_for_goal(&s, id, &req.prompt, req.engine).await.map(Json)
+    sessions::start_for_goal(&s, id, &req.prompt, req.engine, req.model).await.map(Json)
 }
 
 /// DELETE /proposals/{id}
@@ -278,6 +280,16 @@ pub async fn brief(State(s): State<AppState>, Query(q): Query<std::collections::
         Ok(text) => ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+/// GET /limits: every engine usage pool (claude, agy) with its status, remaining share and reset time.
+pub async fn limits(State(s): State<AppState>) -> Answer {
+    crate::app::limits::status(&s).map(Json)
+}
+
+/// POST /limits/refresh: re-reads agy usage now, then answers like GET /limits.
+pub async fn refresh_limits(State(s): State<AppState>) -> Answer {
+    crate::app::limits::refresh(&s).await.map(Json)
 }
 
 /// PATCH /goals/{id}: {title?, doneWhen?, nonGoals?, maxOpen?, autopilot?, status? (done | dropped | blocked | open), reason?}

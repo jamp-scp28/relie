@@ -139,6 +139,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "sessions", "goal_id", "INTEGER")?; // the goal it works toward (goals.id)
     add_column(&c, "sessions", "parent_id", "TEXT")?; // the session whose approved next step started it
     add_column(&c, "sessions", "depth", "INTEGER NOT NULL DEFAULT 0")?; // approved steps in its chain
+    add_column(&c, "sessions", "model", "TEXT")?; // model override for this session (NULL = the engine's default in settings)
     add_column(&c, "proposals", "goal_id", "INTEGER")?;
     add_column(&c, "proposals", "kind", "TEXT NOT NULL DEFAULT 'step'")?; // step | done (goal met?) | review (depth cap)
     add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires

@@ -10,6 +10,7 @@ import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
 import { startRecording, transcribe } from '@/lib/voice';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
+import { chatEnter } from '@/lib/chatKeys';
 
 const getJson = (url: string) => fetch(url).then((r) => r.json()).catch(() => ({}));
 
@@ -268,6 +269,10 @@ export default function Omnibar({
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      chatEnter(e); // Ctrl+Enter: new line
+      return;
+    }
     if (items.length > 0) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -290,10 +295,7 @@ export default function Omnibar({
       onClose();
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      void submitPrompt();
-    }
+    if (chatEnter(e) === 'send') void submitPrompt();
   };
 
   const removeDetectedProject = () => {
@@ -365,7 +367,7 @@ export default function Omnibar({
                   ? 'Transcribing…'
                   : 'Need help?'
               }
-              title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Shift+Enter for new line"
+              title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Ctrl+Enter for new line"
               className="flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base leading-6 py-0.5 pr-1 resize-none focus:outline-none"
             />
           </div>
@@ -378,7 +380,7 @@ export default function Omnibar({
                   📎 Long context ({query.length.toLocaleString()} chars) · auto-saved to workspace file
                 </span>
               ) : (
-                'Enter to send · Shift+Enter for new line'
+                'Enter to send · Ctrl+Enter for new line'
               )}
             </span>
             <div className="flex items-center gap-1.5 ml-auto">

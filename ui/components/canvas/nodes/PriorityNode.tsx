@@ -7,6 +7,7 @@ import GoalDialog, { type GoalDialogState, type GoalDialogResult } from '../Goal
 import { dueLabel, sortTasks, today, parseStepCategory, type Task, type DueTone } from '@/lib/priorities';
 import type { Session } from './DeskNode';
 import { askNotifyPermission } from '@/lib/notify';
+import { chatEnter } from '@/lib/chatKeys';
 import AgentQuestion, { type Approval } from '../../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../../drawer/ProjectTag';
 
@@ -282,7 +283,7 @@ export default function PriorityNode({ data }: { data: Data }) {
     });
   };
 
-  // Go: a new agent takes the step over (with custom instructions, engine choice, the proposing agent's reply and access); its desk opens.
+  // Go: a new agent takes the step over (with custom instructions, engine choice, the proposing agent's reply and access) in the background.
   const approveProposal = (p: Proposal, customDetails?: string, engineOverride?: 'claude' | 'agy') => {
     setBusyProposal(p.id);
     setError(null);
@@ -295,9 +296,8 @@ export default function PriorityNode({ data }: { data: Data }) {
     })
       .then(async (r) => {
         if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        // The agent starts in the background; its desk doesn't open (the session list shows it working).
         const res = await r.json();
-        const id = res?.session?.id;
-        if (id) data.openSession(id);
         if (res?.continued) setError(null);
       })
       .catch((e) => setError(e.message))
@@ -313,11 +313,9 @@ export default function PriorityNode({ data }: { data: Data }) {
     })
       .then(async (r) => {
         if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
-        const res = await r.json();
-        const id = res?.session?.id ?? res?.id;
+        await r.json();
         setGoalChat(null);
         setError(null);
-        if (id) data.openSession(id);
       })
       .catch((e) => setError(e.message))
       .finally(() => setGoalChatBusy(false));
@@ -987,10 +985,7 @@ export default function PriorityNode({ data }: { data: Data }) {
               value={goalChat.text}
               onChange={(e) => setGoalChat({ goal: g.id, text: e.target.value })}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                  e.preventDefault();
-                  startGoalChat(g.id, goalChat.text);
-                }
+                if (chatEnter(e) === 'send') startGoalChat(g.id, goalChat.text);
               }}
               placeholder="What should the new chat do for this goal? Leave empty to let it pick the next step toward Done when."
               className="w-full resize-none rounded-xl border border-line bg-paper/60 px-2.5 py-1.5 text-[11.5px] text-ink placeholder:text-muted focus:outline-none focus:border-azure-line"

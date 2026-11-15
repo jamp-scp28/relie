@@ -122,10 +122,11 @@ pub const NEXT_STEPS_RULE: &str = "
 When you end this turn (a project is never finished), close your reply with a <next-steps> block:
 - Only 1-2 high-impact moves, strictly relevant to what you just worked on (up to 4 only for genuinely distinct high-value tasks or critical findings). No generic side-quests, trivial chores, duplicates or speculative fluff.
 - Always include critical/high/medium bugs, regressions, unhandled exceptions or architectural hazards you uncovered, so they aren't lost.
-- Prefix each with a category: [Immediate] blocker, commit/push, critical/high finding or prerequisite; [Next] main continuation or medium finding; [Verify] test or validation check; [Optional] skippable polish or cleanup.
+- Prefix each with a category: [Immediate] blocker, critical/high finding or prerequisite; [Next] main continuation or medium finding; [Verify] test or validation check; [Optional] skippable polish or cleanup.
+- At most one commit/push step, and none when one is already pending on the board.
 - One per line, each a self-contained instruction for an autonomous agent:
 <next-steps>
-- [Immediate] Commit deploy/restore.sh and push to main
+- [Immediate] Fix the restore crash when the backup folder is missing
 - [Next] Implement session restore handler in engine
 - [Optional] Add log telemetry for failed restores
 </next-steps>
@@ -303,7 +304,7 @@ pub fn goal_rule(title: &str, done_when: &str, non_goals: &str, depth: i64, max_
             "\nWhen you end this turn, close your reply with a <next-steps> block of at most {} step(s) that move THIS goal \
              toward DONE WHEN, one per line, prefixed [Immediate] / [Next] / [Verify], each a self-contained instruction for an \
              autonomous agent. Critical/high bugs you found that block the goal count; polish, refactors and new features \
-             don't.\nIf DONE WHEN is met, the block holds exactly one line: `- [Done] <evidence: tests run, files, commit>`.",
+             don't. No commit / push / stage steps: Relie raises the goal's commit and push gates itself.\nIf DONE WHEN is met, the block holds exactly one line: `- [Done] <evidence: tests run, files, commit>`.",
             room.min(2)
         );
     }
@@ -377,8 +378,43 @@ pub fn is_duplicate_step(candidate: &str, existing: &[String]) -> bool {
                 return true;
             }
         }
-        false
+        same_words(&norm_candidate, &norm_ex)
     })
+}
+
+/// Rewordings of one step ("Add a hover x to Unsorted rows in CockpitRadarView" / "In CockpitRadarView add a hover x on
+/// each Unsorted row"): at least 4 meaningful words each, and 60%+ of them shared.
+fn same_words(a: &str, b: &str) -> bool {
+    const STOP: &[&str] = &["the", "and", "for", "with", "that", "this", "into", "from", "each", "its", "via", "then"];
+    let words = |s: &str| -> std::collections::HashSet<String> {
+        s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '"' | '`'))
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| w.chars().count() >= 3 && !STOP.contains(&w.as_str()))
+            .collect()
+    };
+    let (wa, wb) = (words(a), words(b));
+    if wa.len() < 4 || wb.len() < 4 {
+        return false;
+    }
+    let shared = wa.intersection(&wb).count() as f64;
+    shared * 2.0 / (wa.len() + wb.len()) as f64 >= 0.6
+}
+
+/// A commit / push / stage chore ("[Immediate] In relie, commit the goal #4 files...", "Push main"). Goal sessions get
+/// commit and push gates from Relie, so these steps only repeat them.
+pub fn is_vcs_step(step: &str) -> bool {
+    let n = normalize_step(step);
+    let mut t = n.as_str();
+    // "in relie, commit ..." / "in relie: push ..."
+    if let Some(rest) = t.strip_prefix("in ") {
+        if let Some(i) = rest.find([',', ':']).filter(|&i| i < 40) {
+            t = rest[i + 1..].trim_start();
+        }
+    }
+    let t = t.strip_prefix("git ").unwrap_or(t);
+    ["commit", "push", "stage", "amend", "squash"]
+        .iter()
+        .any(|v| t.strip_prefix(v).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric())))
 }
 
 /// The @name for an MCP server: "claude_ai_Google_Calendar" → "google-calendar", "jira" → "jira".
@@ -832,6 +868,19 @@ mod tests {
         assert!(is_duplicate_step("Run cargo test -p relie-server.", &existing));
         assert!(!is_duplicate_step("Create a new unit test for jobs", &existing));
         assert!(!is_duplicate_step("[Optional] Create a new unit test for jobs", &existing));
+        let row = vec!["In CockpitRadarView.tsx add a hover dismiss button on each Unsorted row".to_string()];
+        assert!(is_duplicate_step("[Next] Add a hover dismiss button to every Unsorted row in CockpitRadarView.tsx", &row));
+        assert!(!is_duplicate_step("[Next] Add a Clear all button to the History list in CockpitRadarView.tsx", &row));
+    }
+
+    #[test]
+    fn vcs_steps() {
+        assert!(is_vcs_step("[Immediate] Commit deploy/restore.sh and push to main"));
+        assert!(is_vcs_step("[Immediate] In relie, commit the goal #4 files: ui/a.tsx"));
+        assert!(is_vcs_step("- Push relie: 8 commit(s) ahead of origin/main."));
+        assert!(is_vcs_step("git commit the session's edits"));
+        assert!(!is_vcs_step("[Next] Committed-state badge in the goal panel"));
+        assert!(!is_vcs_step("[Next] Show the commit list in the goal panel"));
     }
 }
 

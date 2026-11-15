@@ -45,11 +45,13 @@ pub struct SessionMeta {
     pub mcp: Vec<String>,
     /// Permission mode override ("acceptEdits" | "bypassPermissions" | None).
     pub permission_mode: Option<String>,
+    /// Model override (None = the engine's default model from settings).
+    pub model: Option<String>,
 }
 
 /// What's needed to run the next turn of a session.
 pub fn session_meta(c: &Connection, session: &str) -> rusqlite::Result<SessionMeta> {
-    c.query_row("SELECT engine, cli_id, dirs, mcp, project, permission_mode FROM sessions WHERE id = ?1", [session], |r| {
+    c.query_row("SELECT engine, cli_id, dirs, mcp, project, permission_mode, model FROM sessions WHERE id = ?1", [session], |r| {
         let (dirs, mcp): (String, String) = (r.get(2)?, r.get(3)?);
         Ok(SessionMeta {
             engine: r.get(0)?,
@@ -58,8 +60,14 @@ pub fn session_meta(c: &Connection, session: &str) -> rusqlite::Result<SessionMe
             mcp: serde_json::from_str(&mcp).unwrap_or_default(),
             project: r.get(4)?,
             permission_mode: r.get(5)?,
+            model: r.get(6)?,
         })
     })
+}
+
+pub fn set_model(c: &Connection, session: &str, model: Option<&str>) -> rusqlite::Result<()> {
+    c.execute("UPDATE sessions SET model = ?2 WHERE id = ?1", params![session, model])?;
+    Ok(())
 }
 
 pub fn set_mcp(c: &Connection, session: &str, mcp: &[String]) -> rusqlite::Result<()> {
@@ -78,7 +86,7 @@ pub fn set_permission_mode(c: &Connection, session: &str, mode: Option<&str>) ->
 }
 
 pub const SESSION_COLS: &str = "id, title, engine, status, created_at, updated_at, project,
-  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1), permission_mode";
+  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1), permission_mode, goal_id";
 
 pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -87,6 +95,7 @@ pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "project": r.get::<_, Option<String>>(6)?,
         "last": r.get::<_, Option<String>>(7)?,
         "permissionMode": r.get::<_, Option<String>>(8)?,
+        "goalId": r.get::<_, Option<i64>>(9)?,
     }))
 }
 

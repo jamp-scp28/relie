@@ -39,6 +39,7 @@ import { type Clock } from '../bars/ClockBar';
 import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
+import { markFinished, markSeen, pruneUnseen } from '@/lib/unseen';
 import { plain } from '@/lib/markdown';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 
@@ -96,6 +97,12 @@ export type SessionActions = {
 export default function CanvasDashboard() {
   // Drawer selection: either a Brain Hub id ('projects', 'plugins', etc.) or a session id when opened in slide-over
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The session open on screen: a turn ending there counts as seen, and opening one clears its "just finished" mark.
+  const selectedRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedRef.current = selectedId;
+    if (selectedId?.startsWith('sess-')) markSeen(selectedId);
+  }, [selectedId]);
   // Focused Project View (Layer 2 Deep-Dive inside the Bento workspace)
   const [focusedProject, setFocusedProject] = useState<string | null>(null);
   const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
@@ -296,6 +303,7 @@ export default function CanvasDashboard() {
     const { sessions: list = [] } = await fetch('/api/sessions').then((r) => r.json());
     for (const s of list as Session[]) statusRef.current[s.id] = s.status;
     setSessions(Object.fromEntries(list.map((s: Session) => [s.id, s])));
+    pruneUnseen((list as Session[]).map((s) => s.id));
   }, []);
 
   const upsert = useCallback((s: Session) => {
@@ -325,6 +333,7 @@ export default function CanvasDashboard() {
         const was = statusRef.current[s.id];
         statusRef.current[s.id] = s.status;
         if (was === 'running' && (s.status === 'idle' || s.status === 'error')) {
+          markFinished(s.id, selectedRef.current);
           alertUser({
             tone: s.status === 'idle' ? 'done' : 'error',
             title: `${s.status === 'idle' ? '✓ Done' : '✗ Failed'}: ${s.title.slice(0, 60)}`,
@@ -377,41 +386,9 @@ export default function CanvasDashboard() {
     return () => es.close();
   }, [refreshHubs, loadSessions, loadSettings, upsert, alertUser]);
 
-  const resolveCanonicalProject = useCallback(
-    (rawProj?: string | null): string => {
-      const trimmed = rawProj?.trim();
-      if (!trimmed || trimmed.toLowerCase() === 'general') return GENERAL;
-      const lower = trimmed.toLowerCase();
-      const matchMeta = projectMetaList.find((m) => m.name.toLowerCase() === lower);
-      if (matchMeta) return matchMeta.name;
-      const matchName = projectNames.find((n) => n.toLowerCase() === lower);
-      if (matchName) return matchName;
-      return trimmed;
-    },
-    [projectMetaList, projectNames]
-  );
-
-  const focusSession = useCallback(
-    (s: Session) => {
-      const proj = resolveCanonicalProject(s.project);
-      setSelectedId(null);
-      setFocusedProject(proj);
-      setFocusedSessionId(s.id);
-    },
-    [resolveCanonicalProject]
-  );
-
-  const openSessionById = useCallback(
-    (id: string) => {
-      const s = sessions[id];
-      if (s) {
-        focusSession(s);
-      } else {
-        setSelectedId(id);
-      }
-    },
-    [sessions, focusSession]
-  );
+  // A session always opens in the side drawer (one view). The full-height project desk is only for
+  // browsing a project, so opening a session never switches between the two layouts.
+  const openSessionById = useCallback((id: string) => setSelectedId(id), []);
 
   const actions = useMemo<SessionActions>(
     () => ({
@@ -433,10 +410,7 @@ export default function CanvasDashboard() {
       },
       send: (id, prompt, options) =>
         post(`/api/sessions/${id}/messages`, { prompt, redirect: options?.redirect, queue: options?.queue }).then((res) => {
-          if (res?.session) {
-            upsert(res.session);
-            focusSession(res.session);
-          }
+          if (res?.session) upsert(res.session);
         }),
       stop: (id) => post(`/api/sessions/${id}/stop`),
       close: async (id) => {
@@ -449,7 +423,7 @@ export default function CanvasDashboard() {
         refreshHubs();
       },
     }),
-    [engine, upsert, focusSession, refreshHubs]
+    [engine, upsert, refreshHubs]
   );
 
   // Hotkeys:

@@ -12,6 +12,7 @@ export type Session = {
   project?: string | null;
   last: string | null;
   permissionMode?: 'acceptEdits' | 'bypassPermissions' | null;
+  goalId?: number | null;
   createdAt: string;
   updatedAt: string;
 };

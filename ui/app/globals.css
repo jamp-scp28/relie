@@ -831,6 +831,37 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   transform-origin: center;
 }
 
+/* A goal whose chat just finished (unseen): soft sonar rings + a breathing ring, calm but noticeable. */
+@keyframes donePing {
+  0% { transform: scale(0.85); opacity: 0.6; }
+  70% { opacity: 0.12; }
+  100% { transform: scale(2.1); opacity: 0; }
+}
+.animate-done-ping {
+  animation: donePing 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.animate-done-ping-late { animation-delay: 1.6s; }
+@keyframes doneBreathe {
+  0%, 100% { transform: scale(1); opacity: 0.55; stroke-width: 1.4px; }
+  50% { transform: scale(1.12); opacity: 1; stroke-width: 2.2px; }
+}
+.animate-done-breathe {
+  animation: doneBreathe 3.2s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+@keyframes doneBadge {
+  0%, 100% { transform: scale(1); filter: drop-shadow(0 0 0 rgba(52, 211, 153, 0)); }
+  50% { transform: scale(1.14); filter: drop-shadow(0 0 4px rgba(52, 211, 153, 0.85)); }
+}
+.animate-done-badge {
+  animation: doneBadge 3.2s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
 @keyframes corePulse {
   0%, 100% { opacity: 0.45; transform: scale(0.97); }
   50% { opacity: 0.85; transform: scale(1.03); }
@@ -861,5 +892,8 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-blip-ripple,
+  .animate-done-ping,
+  .animate-done-breathe,
+  .animate-done-badge,
   .animate-star-twinkle { animation: none; }
 }

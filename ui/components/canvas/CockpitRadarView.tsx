@@ -163,7 +163,17 @@ export type RadarTarget = {
   goalId?: number;
   stepIndex?: number;
   stepRawText?: string;
+  // A goalless chat filed under a project: it stays in that project's sector until closed.
+  projectChat?: boolean;
 };
+
+// What the rings (and the ops table) show; everything else retires into the Unsorted core bucket.
+const onRing = (t: RadarTarget, unseen: Record<string, unknown>) =>
+  t.goalId != null ||
+  t.ring === 'run' ||
+  t.ring === 'now' ||
+  !!t.projectChat ||
+  (t.sessionId != null && t.sessionId in unseen);
 
 type Props = {
   version: number;
@@ -881,8 +891,17 @@ export default function CockpitRadarView({
 
     // 3. Open Proposals (<next-steps>, Gates, Reviews, Done) grouped by Goal or Session -> Inner/Middle Ring
     const proposalsByGroup = new Map<string, Proposal[]>();
+    // Steps a goalless chat proposed land in the project's Loose group on the server. While that chat is still
+    // open they ride on the chat's own item (6b) instead of a second "Loose" item pointing at the same session.
+    const chatProposals = new Map<string, Proposal[]>();
     for (const p of proposals) {
       const openGoal = openGoalOf(p.goal);
+      const chat = openGoal == null && p.session ? sessions[p.session] : undefined;
+      // (While the chat is running a new turn its old steps wait; they come back on the chat when it's idle.)
+      if (chat && chat.goalId == null && (chat.status === 'idle' || chat.status === 'running')) {
+        chatProposals.set(chat.id, [...(chatProposals.get(chat.id) ?? []), p]);
+        continue;
+      }
       if (openGoal == null && p.project && archivedSet.has(p.project.toLowerCase())) continue;
       const key = openGoal != null ? `goal-${openGoal}` : p.group ? `group-${p.group}` : `sess-${p.session || p.id}`;
       const list = proposalsByGroup.get(key) ?? [];
@@ -1230,7 +1249,8 @@ export default function CockpitRadarView({
     // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project).
     // Sessions tied to a goal (open or closed) belong to that goal's lifecycle, never Unsorted.
     // Freshly finished chats stay on the NOW ring with an unseen indicator until opened;
-    // once viewed with no pending steps, they retire gracefully into Unsorted.
+    // once viewed, a chat filed under a (non-archived) project stays in that project's sector on the outer
+    // ring until it's closed; only chats with no project retire into Unsorted.
     for (const s of Object.values(sessions)) {
       if (s.status !== 'idle') continue;
       if (s.goalId != null) continue;
@@ -1239,13 +1259,22 @@ export default function CockpitRadarView({
       const proj = matchSector(s.project, s.title);
       const recentLogs = logs[s.id]?.slice(-4) ?? [];
       const isUnseen = s.id in unseen;
+      const steps = chatProposals.get(s.id) ?? [];
       out.push({
         id: targetId,
         title: s.title || 'Agent chat',
         project: proj,
-        ring: isUnseen ? 'now' : 'idle',
-        kind: isUnseen ? 'running' : 'idle',
-        signal: isUnseen ? `CHAT · JUST FINISHED · ${s.engine.toUpperCase()}` : `CHAT · IDLE · ${s.engine.toUpperCase()}`,
+        projectChat:
+          !!s.project && s.project.toLowerCase() !== 'general' && !archivedSet.has(s.project.toLowerCase()),
+        ring: isUnseen || steps.length > 0 ? 'now' : 'idle',
+        kind: isUnseen ? 'running' : steps.length > 0 ? 'steps' : 'idle',
+        signal: isUnseen
+          ? `CHAT · JUST FINISHED · ${s.engine.toUpperCase()}`
+          : steps.length > 0
+            ? `CHAT · ${steps.length} NEXT STEP${steps.length > 1 ? 'S' : ''} READY`
+            : `CHAT · IDLE · ${s.engine.toUpperCase()}`,
+        proposalId: steps[0]?.id,
+        proposalsList: steps.length > 0 ? steps : undefined,
         diagnosis: plain(s.last || recentLogs.at(-1) || 'Turn finished; waiting for your next message.'),
         goalTitle: `Chat in ${proj}`,
         doneWhen: 'Read the reply, then continue or close the chat',
@@ -1424,18 +1453,8 @@ export default function CockpitRadarView({
   );
 
   // The rings carry goals, active running sessions, items that need attention ('now'), and freshly finished chats.
-  // Only already-viewed idle items without a goal retire into the Unsorted core bucket.
-  const ringTargets = useMemo(
-    () =>
-      visibleTargets.filter(
-        (t) =>
-          t.goalId != null ||
-          t.ring === 'run' ||
-          t.ring === 'now' ||
-          (t.sessionId != null && t.sessionId in unseen)
-      ),
-    [visibleTargets, unseen]
-  );
+  // Only already-viewed idle items with neither a goal nor a project retire into the Unsorted core bucket.
+  const ringTargets = useMemo(() => visibleTargets.filter((t) => onRing(t, unseen)), [visibleTargets, unseen]);
   // Unsorted shows items not displayed on the rings; latest first.
   const bucketTargets = useMemo(() => {
     const when = (t: RadarTarget) =>
@@ -1592,14 +1611,7 @@ export default function CockpitRadarView({
   // empty out on focus, reflowed the grid under the camera, and left the synthetic "Other" zone with nothing.
   const opsRingTargets = useMemo(
     () =>
-      allTargets.filter(
-        (t) =>
-          (orbitFilter === 'all' || t.ring === orbitFilter) &&
-          (t.goalId != null ||
-            t.ring === 'run' ||
-            t.ring === 'now' ||
-            (t.sessionId != null && t.sessionId in unseen))
-      ),
+      allTargets.filter((t) => (orbitFilter === 'all' || t.ring === orbitFilter) && onRing(t, unseen)),
     [allTargets, orbitFilter, unseen]
   );
 

@@ -295,18 +295,18 @@ function GoalMarker({
 }) {
   const status = statusOf(body);
   const color = STATUS_COLOR[status];
-  const s = status === 'now' ? 0.055 : status === 'open' ? 0.04 : 0.05;
+  const s = status === 'now' ? 0.055 : status === 'open' ? 0.045 : 0.05;
   const hot = hover || body.locked;
-  const glow = lighten(color, status === 'open' ? 1 : 1.8);
+  const glow = lighten(color, status === 'open' ? 1.15 : 1.8);
   const fade = dim ? 0.25 : 1;
 
   return (
     <g transform={`translate(${position[0].toFixed(4)} ${position[1].toFixed(4)})`}>
-      {!dim && status !== 'open' && (
+      {!dim && (
         <Halo
           color={color}
-          r={(status === 'now' ? 0.95 : 0.7) / 2}
-          strength={status === 'now' ? 0.85 : status === 'error' ? 0.5 : 0.6}
+          r={(status === 'now' ? 0.95 : status === 'open' ? 0.5 : 0.7) / 2}
+          strength={status === 'now' ? 0.85 : status === 'error' ? 0.5 : status === 'open' ? 0.28 : 0.6}
           pulse={status === 'now' ? 2.2 : 0}
         />
       )}

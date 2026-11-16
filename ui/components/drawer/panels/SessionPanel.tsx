@@ -28,6 +28,7 @@ import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, pasteImages, withPiece } from '../shared';
 import { chatEnter } from '@/lib/chatKeys';
+import { replyNeedsInput } from '@/lib/goalReply';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
 // Agent replies were re-parsed from Markdown on every render of this panel (each streamed log line, each
@@ -509,7 +510,16 @@ export default function SessionPanel({
   const isBypass = (permissions?.permissionMode ?? s?.permissionMode) === 'bypassPermissions';
   const totalGrants = (permissions?.dirs.length ?? 0) + (permissions?.mcp.length ?? 0);
 
-  const statusColor = running ? 'text-apricot' : s?.status === 'error' ? 'text-red-700' : s?.status === 'closed' ? 'text-faint' : 'text-emerald-700';
+  const awaitingReply = s?.status === 'idle' && replyNeedsInput(s.last);
+  const statusColor = running
+    ? 'text-apricot'
+    : s?.status === 'error'
+      ? 'text-red-700'
+      : s?.status === 'closed'
+        ? 'text-faint'
+        : awaitingReply
+          ? 'text-amber-600 dark:text-amber-300'
+          : 'text-emerald-700';
 
   return (
     <>
@@ -521,7 +531,9 @@ export default function SessionPanel({
             {s.project}
           </span>
         )}
-        <span className={statusColor}>{s?.status === 'idle' ? 'done · waiting for orders' : s?.status}</span>
+        <span className={statusColor}>
+          {s?.status === 'idle' ? (awaitingReply ? 'waiting for reply' : 'done · waiting for orders') : s?.status}
+        </span>
 
         {/* Permissions manager button */}
         <button

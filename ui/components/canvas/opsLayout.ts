@@ -115,5 +115,13 @@ export function placeBodies(zone: Zone): Map<string, [number, number, number]> {
 }
 
 export function zoneTint(z: Zone): string {
-  return z.needs > 0 ? NEED_AMBER : z.working > 0 ? RUN_BLUE : z.done > 0 ? DONE_GREEN : '#64748B';
+  return z.needs > 0
+    ? NEED_AMBER
+    : z.working > 0
+      ? RUN_BLUE
+      : z.done > 0
+        ? DONE_GREEN
+        : z.bodies.length > 0
+          ? '#93C5FD'
+          : '#64748B';
 }

@@ -53,6 +53,7 @@ import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
 import { useModels } from '../../lib/models';
 import { useUnseen, markSeen } from '@/lib/unseen';
+import { extractReplyOptions, replyNeedsInput, type ReplyOption } from '@/lib/goalReply';
 import { GoalSessions, unseenByGoal } from './GoalSessions';
 import dynamic from 'next/dynamic';
 import type { CosmicBody } from './CosmicStage';
@@ -148,6 +149,7 @@ export type RadarTarget = {
   chips: PrescriptionChip[];
   proposalsList?: Proposal[];
   approvalItem?: Approval;
+  replyOptions?: ReplyOption[];
   goalObj?: Goal;
   taskObj?: Task;
   evidence: string[];
@@ -974,32 +976,56 @@ export default function CockpitRadarView({
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(g.project, g.title);
       const isWorking = isGoalWorking(g);
-      const isBlockedOrWaiting =
-        g.status === 'blocked' || g.status === 'waiting' || g.status === 'reopened' || (g.gates ?? 0) > 0;
-      const ring: OrbitRing = isWorking ? 'run' : isBlockedOrWaiting ? 'now' : 'idle';
       const gSessions = Object.values(sessions).filter((s) => s.goalId === g.id);
       const latestSess = [...gSessions].sort(
         (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
       )[0];
+      const errSess = gSessions.find((s) => s.status === 'error');
       const sessLogs = latestSess ? logs[latestSess.id] : undefined;
       const gProps = proposals.filter((p) => openGoalOf(p.goal) === g.id);
+      const needsReply =
+        !isWorking &&
+        !errSess &&
+        latestSess?.status === 'idle' &&
+        gProps.length === 0 &&
+        (latestSess.id in unseen || replyNeedsInput(latestSess.last));
+      const replyOptions = needsReply ? extractReplyOptions(latestSess?.last) : [];
+      const isBlockedOrWaiting =
+        g.status === 'blocked' ||
+        g.status === 'waiting' ||
+        g.status === 'reopened' ||
+        (g.gates ?? 0) > 0 ||
+        !!errSess ||
+        needsReply;
+      const ring: OrbitRing = isWorking ? 'run' : isBlockedOrWaiting ? 'now' : 'idle';
+      const displayStatus = isWorking ? 'working' : errSess ? 'blocked' : needsReply ? 'waiting' : g.status;
 
       out.push({
         id: targetId,
         title: g.title,
         project: proj,
         ring,
-        kind: isWorking ? 'running' : isBlockedOrWaiting ? 'ask' : 'goal',
-        signal: `GOAL · ${(isWorking ? 'working' : g.status).toUpperCase()} · ${g.sessions} SESS`,
-        diagnosis: g.doneWhen || 'Active goal tracked in Relie.',
+        kind: isWorking ? 'running' : errSess ? 'drift' : isBlockedOrWaiting ? 'ask' : 'goal',
+        signal: errSess
+          ? `GOAL · SESSION ERROR · ${g.sessions} SESS`
+          : needsReply
+            ? `GOAL · WAITING FOR REPLY · ${g.sessions} SESS`
+            : `GOAL · ${(isWorking ? 'working' : g.status).toUpperCase()} · ${g.sessions} SESS`,
+        diagnosis: errSess
+          ? plain(errSess.last || 'Turn halted with an error.')
+          : needsReply && latestSess?.last
+            ? plain(latestSess.last)
+            : g.doneWhen || 'Active goal tracked in Relie.',
         goalTitle: g.title,
-        goalStatus: isWorking ? 'working' : g.status,
+        goalStatus: displayStatus,
         doneWhen: g.doneWhen || 'Goal criteria satisfied',
         nonGoals: g.nonGoals || undefined,
         depthInfo: `Chain ${g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0}/${g.maxDepth}${
           g.reopenCount ? ` · ↺${g.reopenCount}` : ''
         }`,
         meter: isWorking ? ['f', 'f', 'f', '.', '.'] : ['f', 'f', '.', '.', '.'],
+        sessionId: (errSess ?? latestSess)?.id,
+        replyOptions: replyOptions.length > 0 ? replyOptions : undefined,
         goalId: g.id,
         goalObj: g,
         evidence: [
@@ -1477,7 +1503,10 @@ export default function CockpitRadarView({
       (g) => g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped'
     );
     return {
-      waiting: activeGoals.filter((g) => g.status === 'waiting').length + approvals.length,
+      waiting:
+        activeGoals.filter((g) => g.status === 'waiting').length +
+        approvals.length +
+        allTargets.filter((t) => t.goalObj && t.goalObj.status === 'open' && t.ring === 'now').length,
       blocked: activeGoals.filter((g) => g.status === 'blocked').length,
       reopened: activeGoals.filter((g) => g.status === 'reopened').length,
       working:
@@ -1489,7 +1518,7 @@ export default function CockpitRadarView({
       priorities: tasks.filter((t) => !t.doneAt).length,
       parked: parked.length,
     };
-  }, [goals, approvals.length, sessions, proposals, tasks, parked.length]);
+  }, [goals, approvals.length, allTargets, sessions, proposals, tasks, parked.length]);
 
   // Currently locked target
   const currentTarget = useMemo<RadarTarget | null>(() => {
@@ -1761,8 +1790,17 @@ export default function CockpitRadarView({
       setBusyAction(true);
       try {
         if (currentTarget.sessionId && sessions[currentTarget.sessionId]) {
-          await actions.send(currentTarget.sessionId, trimmed, { queue: true });
-          afterAction(currentTarget.id, `Steered ${currentTarget.title} → delivered to session`);
+          const targetSess = sessions[currentTarget.sessionId];
+          const isRunning = targetSess.status === 'running';
+          await actions.send(currentTarget.sessionId, trimmed, { queue: isRunning });
+          markSeen(currentTarget.sessionId);
+          setSteerInput('');
+          afterAction(
+            currentTarget.id,
+            isRunning
+              ? `Steered ${currentTarget.title} → queued for session`
+              : `Replied to ${currentTarget.title} → agent resumed`
+          );
         } else if (currentTarget.goalId) {
           const res = await fetch(`/api/goals/${currentTarget.goalId}/start`, {
             method: 'POST',
@@ -2431,7 +2469,7 @@ export default function CockpitRadarView({
                   const isSelected = pinnedId === item.id;
                   const palette = KIND_COLOR[item.kind];
                   const g = item.goalObj;
-                  const gStatus = g ? GOAL_STATUS_BADGE[g.status] ?? GOAL_STATUS_BADGE.open : null;
+                  const gStatus = g ? GOAL_STATUS_BADGE[item.goalStatus ?? g.status] ?? GOAL_STATUS_BADGE.open : null;
                   const chainDone = g ? (g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0) : 0;
                   const chainMax = g ? g.maxDepth || 4 : 0;
 
@@ -3243,6 +3281,57 @@ export default function CockpitRadarView({
             )}
 
             {/* =========================================================== */}
+            {/* 3A-bis. QUICK-REPLY OPTIONS WHEN AN IDLE SESSION ASKED [1]  */}
+            {/* =========================================================== */}
+            {!currentTarget.approvalItem &&
+              currentTarget.replyOptions &&
+              currentTarget.replyOptions.length > 0 &&
+              currentTarget.sessionId &&
+              sessions[currentTarget.sessionId] &&
+              sessions[currentTarget.sessionId].status !== 'running' && (
+                <div className="cockpit-glass-card rounded-2xl p-3.5 space-y-2.5 border border-amber-400/35">
+                  <div className="flex items-center justify-between text-[11px] font-mono text-amber-300">
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <HelpCircle className="w-3.5 h-3.5" />
+                      <span>AGENT QUESTION · QUICK REPLY</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSession(currentTarget.sessionId!)}
+                      className="text-[10px] text-sky-300 hover:underline cursor-pointer"
+                    >
+                      Session ↗
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {currentTarget.replyOptions.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={busyAction}
+                        onClick={async () => {
+                          setBusyAction(true);
+                          try {
+                            await actions.send(currentTarget.sessionId!, `${opt.key}: ${opt.label}`);
+                            markSeen(currentTarget.sessionId);
+                            afterAction(currentTarget.id, `Replied "${opt.key}" → agent resumed`);
+                          } finally {
+                            setBusyAction(false);
+                          }
+                        }}
+                        className="w-full text-left rounded-xl p-2.5 border text-xs transition flex items-start gap-2.5 cursor-pointer bg-black/25 text-white/90 border-white/12 hover:bg-white/[0.08] hover:border-white/25 disabled:opacity-45"
+                      >
+                        <kbd className="px-1.5 py-0.5 rounded bg-white/10 border border-white/15 font-mono text-[10px] font-bold text-amber-300 shrink-0">
+                          {opt.key}
+                        </kbd>
+                        <span className="min-w-0 flex-1 font-medium leading-snug">{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+            {/* =========================================================== */}
             {/* 3B. GOAL DETAILS, STATUS TELEMETRY, CHAIN BAR & CONTROLS    */}
             {/* =========================================================== */}
             {(currentTarget.goalObj || currentTarget.goalTitle || currentTarget.doneWhen || currentTarget.nonGoals) && (
@@ -3949,8 +4038,8 @@ export default function CockpitRadarView({
                 </div>
               )}
 
-            {/* 5. Direct Steer: only while this target's session is actually running */}
-            {currentTarget.sessionId && sessions[currentTarget.sessionId]?.status === 'running' && (
+            {/* 5. Direct Steer / Reply: works while running (queues/steers) or when idle/error (resumes session) */}
+            {currentTarget.sessionId && sessions[currentTarget.sessionId] && sessions[currentTarget.sessionId].status !== 'closed' && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -3965,7 +4054,11 @@ export default function CockpitRadarView({
                 onPaste={(e) =>
                   pasteImages(e, (ref) => setSteerInput((cur) => withPiece(cur, ref)), showToast)
                 }
-                placeholder={`Steer ${currentTarget.project} directly…`}
+                placeholder={
+                  sessions[currentTarget.sessionId]?.status === 'running'
+                    ? `Steer ${currentTarget.project} directly…`
+                    : `Reply to ${currentTarget.project} session…`
+                }
                 className="flex-1 bg-black/30 backdrop-blur-md border border-white/14 rounded-2xl px-3 py-2 text-xs text-white placeholder-white/45 focus:outline-none focus:border-white/35"
               />
               <button
@@ -3974,7 +4067,7 @@ export default function CockpitRadarView({
                 className="px-3.5 py-2 rounded-2xl bg-[#FD6E6E]/90 hover:bg-[#FE8585] disabled:opacity-35 text-[#04070D] font-mono text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
               >
                 <Send className="w-3 h-3" />
-                <span>Send</span>
+                <span>{sessions[currentTarget.sessionId]?.status === 'running' ? 'Send' : 'Reply'}</span>
               </button>
             </form>
             )}

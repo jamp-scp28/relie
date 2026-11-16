@@ -1253,18 +1253,18 @@ const GoalMarker = memo(function GoalMarker({
   const hover = inFocus && hovered;
   const status = statusOf(body);
   const color = STATUS_COLOR[status];
-  const s = status === 'now' ? 0.055 : status === 'open' ? 0.04 : 0.05;
+  const s = status === 'now' ? 0.055 : status === 'open' ? 0.045 : 0.05;
   const hot = hover || body.locked;
-  const glow = useMemo(() => bright(color, status === 'open' ? 1 : 1.8), [color, status]);
+  const glow = useMemo(() => bright(color, status === 'open' ? 1.15 : 1.8), [color, status]);
   const fade = dim ? 0.25 : 1;
 
   return (
     <group position={position}>
-      {!dim && status !== 'open' && (
+      {!dim && (
         <Halo
           color={color}
-          size={status === 'now' ? 0.95 : 0.7}
-          strength={status === 'now' ? 0.85 : status === 'error' ? 0.5 : 0.6}
+          size={status === 'now' ? 0.95 : status === 'open' ? 0.5 : 0.7}
+          strength={status === 'now' ? 0.85 : status === 'error' ? 0.5 : status === 'open' ? 0.28 : 0.6}
           pulse={status === 'now' ? 2.2 : 0}
         />
       )}

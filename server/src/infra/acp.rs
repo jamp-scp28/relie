@@ -736,7 +736,7 @@ async fn wait_for_response(
             if method == "session/request_permission" {
                 let params = &msg["params"];
                 let (tool_name, input) = normalize_permission_request(params, tracked_tools);
-                let allow = if auto_approve && tool_name != "AskUserQuestion" {
+                let allow = if auto_approve && tool_name != "AskUserQuestion" && tool_name != "ask_question" {
                     true
                 } else {
                     emit(

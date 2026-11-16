@@ -42,6 +42,7 @@ import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
 import { markFinished, markSeen, pruneUnseen } from '@/lib/unseen';
 import { plain } from '@/lib/markdown';
+import { replyNeedsInput } from '@/lib/goalReply';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 
 type Toast = { key: number; tone: 'done' | 'error' | 'reminder'; title: string; body: string; sessionId?: string };
@@ -575,8 +576,20 @@ export default function CanvasDashboard() {
       const bRunning = grouped[b].some((s) => s.status === 'running') ? 1 : 0;
       if (aRunning !== bRunning) return bRunning - aRunning;
 
-      const aHasApproval = grouped[a].some((s) => activeApprovals.some((ap) => ap.session === s.id)) ? 1 : 0;
-      const bHasApproval = grouped[b].some((s) => activeApprovals.some((ap) => ap.session === s.id)) ? 1 : 0;
+      const aHasApproval = grouped[a].some(
+        (s) =>
+          activeApprovals.some((ap) => ap.session === s.id) ||
+          (s.goalId != null && s.status === 'idle' && replyNeedsInput(s.last))
+      )
+        ? 1
+        : 0;
+      const bHasApproval = grouped[b].some(
+        (s) =>
+          activeApprovals.some((ap) => ap.session === s.id) ||
+          (s.goalId != null && s.status === 'idle' && replyNeedsInput(s.last))
+      )
+        ? 1
+        : 0;
       if (aHasApproval !== bHasApproval) return bHasApproval - aHasApproval;
 
       if (a === GENERAL) return 1;
@@ -1056,6 +1069,10 @@ export default function CanvasDashboard() {
                     const workingCount = list.filter((s) => s.status === 'running').length;
                     const status = activeSess ? deskStatus(activeSess, logs[activeSess.id]?.at(-1)) : null;
                     const hasApproval = list.some((s) => activeApprovals.some((a) => a.session === s.id));
+                    const hasAwaitingReply =
+                      !hasApproval &&
+                      list.some((s) => s.goalId != null && s.status === 'idle' && replyNeedsInput(s.last));
+                    const needsAttention = hasApproval || hasAwaitingReply;
                     const ctx = contextOf(name);
                     const nextStep = ctx?.next?.find((st) => !st.done);
                     const remainingSteps = ctx?.next?.filter((st) => !st.done).length ?? 0;
@@ -1064,11 +1081,11 @@ export default function CanvasDashboard() {
                     const isGeneral = name === GENERAL;
                     const relTime = formatRelativeTime(lastActiveOf(name));
 
-                    const sceneState = hasApproval ? 'error' : workingCount > 0 ? 'working' : status?.state ?? 'done';
+                    const sceneState = needsAttention ? 'error' : workingCount > 0 ? 'working' : status?.state ?? 'done';
                     const sceneEngine = activeSess?.engine ?? engine;
                     const initial = name.charAt(0).toUpperCase();
 
-                    const borderClass = hasApproval
+                    const borderClass = needsAttention
                       ? 'border-2 border-sun ring-2 ring-apricot-soft'
                       : workingCount > 0
                         ? 'border-2 border-sun shadow-[0_10px_28px_-10px_color-mix(in_srgb,var(--color-sun)_45%,transparent)]'
@@ -1147,7 +1164,7 @@ export default function CanvasDashboard() {
                         {/* 2. Integrated Cockpit Stage (Fixed 108px Height — Rock Solid!) */}
                         <div
                           className={`office-floor rounded-2xl border p-2 sm:p-2.5 grid grid-cols-[105px_1fr] sm:grid-cols-[120px_1fr] items-center gap-2 sm:gap-2.5 h-[108px] overflow-hidden ${
-                            hasApproval
+                            needsAttention
                               ? 'border-amber-300'
                               : workingCount > 0
                                 ? 'border-apricot-line bg-apricot-soft/30'
@@ -1182,6 +1199,11 @@ export default function CanvasDashboard() {
                                   <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
                                   <span>APPROVAL</span>
                                 </span>
+                              ) : hasAwaitingReply ? (
+                                <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-bold text-amber-600 font-mono whitespace-nowrap shrink-0">
+                                  <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                  <span>WAITING</span>
+                                </span>
                               ) : workingCount > 0 ? (
                                 <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-bold text-apricot font-mono whitespace-nowrap shrink-0">
                                   <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-sun animate-ping shrink-0" />
@@ -1198,7 +1220,7 @@ export default function CanvasDashboard() {
                             {/* FIXED HEIGHT SPEECH BUBBLE (h-[50px] — ZERO LAYOUT SHIFT!) */}
                             <div
                               className={`h-[50px] w-full bg-card rounded-xl px-2 sm:px-2.5 py-1.5 border text-xs text-ink font-medium leading-snug shadow-2xs flex items-center overflow-hidden ${
-                                hasApproval
+                                needsAttention
                                   ? 'border-amber-300'
                                   : workingCount > 0
                                     ? 'border-line'

@@ -427,9 +427,10 @@ export default function CockpitRadarView({
     (v): v is string | null => v === null || typeof v === 'string'
   );
   // 3D universe (planets, moons, starfield) or the classic flat 2D radar.
+  // Default to the lightweight 2D radar; users can switch to 3D ops via the bottom-left toggle.
   const [universe, setUniverse] = usePersistedState<boolean>(
     'relie_cockpit_universe',
-    true,
+    false,
     (v): v is boolean => typeof v === 'boolean'
   );
   const [leftTab, setLeftTab] = usePersistedState<'all' | 'decisions' | 'goals' | 'priorities'>(

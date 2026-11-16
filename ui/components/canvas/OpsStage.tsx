@@ -16,7 +16,6 @@
 import { createContext, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import { OrbitControls, Sparkles, Stars } from '@react-three/drei';
-import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import type { CosmicBody, CosmicMoon, CosmicRing } from './CosmicStage';
 import {
@@ -270,16 +269,17 @@ function Nebula() {
 // active tier and the hot start run on rAF. Animations read the `anim` clock, which skips the time the map
 // slept, so waking up continues every motion smoothly instead of snapping it forward.
 
-const HOT_MS = 2500;
-const BLUR_FREEZE_MS = 20_000;
+const HOT_MS = 1500;
+const BLUR_FREEZE_MS = 5_000;
 // No pointer, wheel or key input for this long: drop the ambient animation to a slow pulse, then stop it.
-const IDLE_SLOW_MS = 10_000;
-const IDLE_STOP_MS = 60_000;
+const IDLE_SLOW_MS = 5_000;
+const IDLE_STOP_MS = 20_000;
 const SLOW_FPS = 4;
-// Pointer, wheel or key input within this long: the ambient animation runs smooth (ACTIVE_FPS, paced on the
-// display refresh) so sweeps, ripples and beams don't stutter right after the map wakes up.
-const ACTIVE_MS = 3000;
-const ACTIVE_FPS = 60;
+// Pointer-down, wheel or key input within this long: ambient animation runs at ACTIVE_FPS.
+// Camera drags/glides and hover changes invalidate directly via OrbitControls/React, so mere mouse moves
+// do not need to wake the ambient loop to high FPS.
+const ACTIVE_MS = 2000;
+const ACTIVE_FPS = 30;
 // Gaps longer than this between two drawn frames (the map was asleep or stopped) count as one normal frame
 // for the animations: the sweeps, ripples and the camera glide continue from where they were instead of
 // jumping by however long the map slept.
@@ -289,8 +289,8 @@ const MAX_ANIM_GAP_S = 0.3;
 // map sleeps, so waking up never makes the radar sweeps or the camera snap. Advanced once per drawn frame by
 // FrameGovernor (useFrame priority -1, before every other frame callback).
 const anim = { t: 0, dt: 0 };
-// Shortest gap between two drawn frames: every other frame on a 144 Hz display (72 fps), every frame at 60 Hz.
-const MIN_FRAME_MS = 12.5;
+// Shortest gap between two drawn frames: cap at ~60 fps even on 144 Hz displays.
+const MIN_FRAME_MS = 16;
 
 // Debug counters for the FPS probe below. Plain module state: bumped from the render loop, read once a
 // second, never through React (a re-render per frame would itself cost frames).
@@ -342,6 +342,7 @@ function FrameGovernor({
     let sleep = 0;
     let last = 0;
     let lastInput = performance.now();
+    let lastMove = 0;
     let blurredAt = document.hasFocus() ? 0 : performance.now();
     // Every redraw request in the scene (OrbitControls on each camera change, R3F on each prop change, the
     // nebula bake) goes through the store's invalidate. Swap it for one that only marks the scene dirty; the
@@ -358,13 +359,15 @@ function FrameGovernor({
       if (coveredRef.current) return 0;
       if (now < hotUntil.current) return Infinity;
       const idle = now - lastInput;
-      // Moving the pointer over the map counts as activity even when Relie isn't the focused window (hovering
-      // it from another app): before, the blurred tier kept it at 4 fps under a moving cursor.
-      if (idle < ACTIVE_MS) return parkedRef.current ? 30 : ACTIVE_FPS;
-      if (blurredAt && lastInput < blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
-      if (idle > IDLE_STOP_MS) return 0;
-      if (idle > IDLE_SLOW_MS) return SLOW_FPS;
-      return parkedRef.current ? 20 : 30;
+      if (idle < ACTIVE_MS) return parkedRef.current ? 15 : ACTIVE_FPS;
+      const moveIdle = now - lastMove;
+      if (blurredAt && lastInput < blurredAt && lastMove < blurredAt) {
+        return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
+      }
+      const effectiveIdle = Math.min(idle, moveIdle);
+      if (effectiveIdle > IDLE_STOP_MS) return 0;
+      if (effectiveIdle > IDLE_SLOW_MS) return SLOW_FPS;
+      return parkedRef.current ? 8 : 12;
     };
     const tick = (now: number) => {
       raf = 0;
@@ -425,7 +428,11 @@ function FrameGovernor({
     // other driver: the camera glide after a focus change and the moment after a data refresh (props above).
     const wakeFrom = (src: string) => {
       countWake(src);
-      if (src !== 'props' && src !== 'visible') lastInput = performance.now();
+      if (src === 'pointermove') {
+        lastMove = performance.now();
+      } else if (src !== 'props' && src !== 'visible') {
+        lastInput = performance.now();
+      }
       start();
     };
     let lastX = NaN;
@@ -1591,8 +1598,8 @@ export default function OpsStage({
 
             {/* Nebula dome + twinkling stars + stellar dust sparkles */}
             <Nebula />
-            <Stars radius={75} depth={40} count={1600} factor={2.6} saturation={0.3} fade speed={0.35} />
-            <Sparkles count={80} scale={[36, 10, 36]} size={2.2} speed={0.25} opacity={0.32} color="#7DD3FC" />
+            <Stars radius={75} depth={40} count={900} factor={2.6} saturation={0.3} fade speed={0.35} />
+            <Sparkles count={40} scale={[36, 10, 36]} size={2.2} speed={0.25} opacity={0.32} color="#7DD3FC" />
 
             {/* Boundless Open Ground Field: no encapsulating boxes, soft radial fade */}
             <OpenGroundField
@@ -1679,10 +1686,6 @@ export default function OpsStage({
               dragging={dragging}
             />
 
-            <EffectComposer multisampling={0}>
-              <Bloom mipmapBlur intensity={0.8} luminanceThreshold={0.58} luminanceSmoothing={0.2} radius={0.65} />
-              <Vignette eskil={false} offset={0.28} darkness={0.8} />
-            </EffectComposer>
             <Projector anchors={anchors} els={labelEls} hoverId={hoverId} />
             <FpsProbe />
           </Suspense>

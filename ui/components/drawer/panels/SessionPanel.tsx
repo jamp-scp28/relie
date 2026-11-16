@@ -30,6 +30,21 @@ import { useApi, pasteImages, withPiece } from '../shared';
 import { chatEnter } from '@/lib/chatKeys';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
+// Agent replies were re-parsed from Markdown on every render of this panel (each streamed log line, each
+// scroll-state flip, each keystroke in the composer), for every turn in the chat. A reply's text never changes
+// once it's in the transcript, so its HTML is cached by text. Bounded so a long-lived app doesn't grow forever.
+const mdCache = new Map<string, string>();
+const MD_CACHE_MAX = 400;
+function markdownHtml(text: string): string {
+  let html = mdCache.get(text);
+  if (html === undefined) {
+    html = renderMarkdown(text);
+    if (mdCache.size >= MD_CACHE_MAX) mdCache.delete(mdCache.keys().next().value as string);
+    mdCache.set(text, html);
+  }
+  return html;
+}
+
 type Turn = { id: number; role: 'user' | 'agent' | 'error'; text: string; createdAt: string };
 
 type Mode = 'acceptEdits' | 'auto' | 'bypassPermissions';
@@ -985,7 +1000,7 @@ export default function SessionPanel({
                 </>
               ) : (
                 // agent replies are Markdown; renderMarkdown escapes raw HTML and drops unsafe links
-                <div dangerouslySetInnerHTML={{ __html: renderMarkdown(t.text) }} />
+                <div dangerouslySetInnerHTML={{ __html: markdownHtml(t.text) }} />
               )}
             </div>
           );

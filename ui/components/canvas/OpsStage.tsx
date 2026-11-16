@@ -45,6 +45,8 @@ type Props = {
   anyRunning: boolean;
   /** A card is open beside the table: stop interaction and let clicks fall through. */
   parked?: boolean;
+  /** Something blurred covers the whole map (a chat, the console, a goal card): stop drawing. */
+  covered?: boolean;
   onSelect: (id: string) => void;
   /** Clicking a chat dot orbiting a goal opens that conversation. */
   onOpenSession?: (sessionId: string) => void;
@@ -237,10 +239,12 @@ function Nebula() {
 // The Canvas runs frameloop="demand": nothing is drawn unless something asks. This drives the ambient
 // animation (beams, sparkles, twinkle, ground pulse) at a rate that fits what the user is doing, instead of
 // redrawing the whole scene at the display's refresh rate (144 Hz on the user's laptop) forever:
-//   focus change / park flip / data refresh (2.5 s after)                        -> every display frame
+//   first 2.5 s after mount                                                      -> every display frame
+//   camera glide into/out of a sector (OrbitControls drives it, not this)        -> every display frame
 //   idle or interacting, window focused (drags/zooms draw via OrbitControls)    -> 30 fps ambient
 //   a card or panel is open over the map (parked)                                -> 20 fps
 //   window not focused (another app in front)                                    -> 12 fps, frozen after 60 s
+//   a chat, the console or a goal card covers the whole map (covered)           -> stopped
 //   page hidden (minimized, tray, another tab)                                   -> stopped
 // Anything that changes the scene through React props (hover, data refresh) still invalidates on its own,
 // and OrbitControls invalidates on every camera change, so a lower ambient rate never drops a reaction.
@@ -258,19 +262,34 @@ const countWake = (src: string) => {
 // labels moving under a still cursor, otherwise kept it at full frame rate forever.
 const WAKE_MOVE_PX = 3;
 
-function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: unknown; root: React.RefObject<HTMLDivElement | null> }) {
+function FrameGovernor({
+  parked,
+  covered,
+  wakeKey,
+  root,
+}: {
+  parked: boolean;
+  covered: boolean;
+  wakeKey: unknown;
+  root: React.RefObject<HTMLDivElement | null>;
+}) {
   const invalidate = useThree((s) => s.invalidate);
   const hotUntil = useRef(performance.now() + HOT_MS);
   const parkedRef = useRef(parked);
   parkedRef.current = parked;
+  const coveredRef = useRef(covered);
+  coveredRef.current = covered;
   const kick = useRef<() => void>(() => {});
 
-  // A focus change (camera glide), a parked flip or a data refresh: run at full rate for a moment.
+  // A focus change or a parked flip: restart the loop at the ambient rate, never hot. The camera glide into or
+  // out of a sector calls controls.update() every frame, and OrbitControls invalidates on each change, so the
+  // glide already draws at the display rate on its own and stops asking the moment the camera arrives; going hot
+  // here only kept drawing every display frame for the rest of the 2.5 s after it had landed. Hot is now only
+  // the first 2.5 s after mount (textures and the nebula bake settling).
   useEffect(() => {
-    hotUntil.current = performance.now() + HOT_MS;
     countWake('props');
     kick.current();
-  }, [wakeKey, parked]);
+  }, [wakeKey, parked, covered]);
 
   useEffect(() => {
     let raf = 0;
@@ -279,6 +298,10 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
 
     const fps = (now: number): number => {
       if (document.visibilityState === 'hidden') return 0;
+      // A chat, the console or a goal card covers the map behind a full-screen blur: every map frame made the
+      // GPU redo that blur (and the panel's glass) across the whole screen, which is what made scrolling a chat
+      // stutter. The last frame stays on screen; uncovering kicks the loop again (props effect above).
+      if (coveredRef.current) return 0;
       if (now < hotUntil.current) return Infinity;
       if (blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : 12;
       return parkedRef.current ? 20 : 30;
@@ -286,7 +309,7 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
     const tick = (now: number) => {
       raf = 0;
       const rate = fps(now);
-      fpsStats.mode = rate === 0 ? 'stopped' : rate === Infinity ? 'hot' : `${rate} fps${blurredAt ? ' (blurred)' : parkedRef.current ? ' (parked)' : ''}`;
+      fpsStats.mode = rate === 0 ? (coveredRef.current ? 'stopped (covered)' : 'stopped') : rate === Infinity ? 'hot' : `${rate} fps${blurredAt ? ' (blurred)' : parkedRef.current ? ' (parked)' : ''}`;
       if (rate === 0) return; // stopped until an event below restarts the loop
       if (rate === Infinity || now - last >= 1000 / rate - 4) {
         last = now;
@@ -387,6 +410,19 @@ function FpsProbe() {
     let el: HTMLDivElement | null = null;
     let timer = 0;
     let last = performance.now();
+    // Page-level smoothness, independent of the 3D scene: how many requestAnimationFrame callbacks the page gets
+    // (drops below the display rate when the main thread or the compositor can't keep up, e.g. a janky chat
+    // scroll), and main-thread long tasks (> 50 ms of script/layout). Long tasks during a janky scroll = our
+    // JavaScript/React is the cost; no long tasks but low page fps = painting/compositing (GPU) is the cost.
+    let pageRaf = 0;
+    let pageFrames = 0;
+    let longN = 0;
+    let longMs = 0;
+    let longObs: PerformanceObserver | null = null;
+    const pageTick = () => {
+      pageFrames++;
+      pageRaf = requestAnimationFrame(pageTick);
+    };
     const show = () => {
       if (el) return;
       el = document.createElement('div');
@@ -399,6 +435,19 @@ function FpsProbe() {
       fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
       fpsStats.wakes = {};
       last = performance.now();
+      pageFrames = longN = longMs = 0;
+      pageRaf = requestAnimationFrame(pageTick);
+      try {
+        longObs = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) {
+            longN++;
+            longMs += e.duration;
+          }
+        });
+        longObs.observe({ type: 'longtask', buffered: false });
+      } catch {
+        longObs = null; // longtask not supported: the line shows n/a
+      }
       timer = window.setInterval(() => {
         const now = performance.now();
         const k = 1000 / Math.max(1, now - last);
@@ -422,13 +471,21 @@ function FpsProbe() {
 ` +
             `wakes/s     ${wakes}
 ` +
+            `page fps    ${(pageFrames * k).toFixed(0)}  · long tasks ${
+              longObs ? `${(longN * k).toFixed(0)}/s, ${(longMs * k).toFixed(0)} ms/s` : 'n/a'
+            }
+` +
             `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState}`;
         fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
         fpsStats.wakes = {};
+        pageFrames = longN = longMs = 0;
       }, 1000);
     };
     const hide = () => {
       window.clearInterval(timer);
+      cancelAnimationFrame(pageRaf);
+      longObs?.disconnect();
+      longObs = null;
       el?.remove();
       el = null;
     };
@@ -1217,6 +1274,7 @@ export default function OpsStage({
   unsortedCount,
   anyRunning,
   parked = false,
+  covered = false,
   onSelect,
   onOpenSession,
   onSun,
@@ -1305,7 +1363,7 @@ export default function OpsStage({
           gl.setClearColor('#02040A');
         }}
       >
-        <FrameGovernor parked={!!parked} wakeKey={focusSector} root={rootRef} />
+        <FrameGovernor parked={!!parked} covered={covered} wakeKey={focusSector} root={rootRef} />
         <LabelCtx.Provider value={labelCtx}>
           <Suspense fallback={null}>
             {/* Cosmic sky fog & starlight ambiance */}

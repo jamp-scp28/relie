@@ -832,6 +832,7 @@ export default function CanvasDashboard() {
                 engine={engine}
                 actions={actions}
                 onOpenSession={openSessionById}
+                mapCovered={!!selectedId || omnibarOpen}
                 onFocusProject={openProjectDesk}
                 onRefreshProjects={refreshHubs}
                 hyperfocus={hyperfocus}

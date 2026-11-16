@@ -175,6 +175,8 @@ type Props = {
   engine: Engine;
   actions: SessionActions;
   onOpenSession: (id: string) => void;
+  /** A full-screen dialog (chat, Brain Console, omnibar) is open over the cockpit: the 3D map stops drawing. */
+  mapCovered?: boolean;
   onFocusProject: (name: string) => void;
   onRefreshProjects: () => void;
   hyperfocus: boolean;
@@ -2692,6 +2694,7 @@ export default function CockpitRadarView({
                 unsortedCount={bucketTargets.length}
                 anyRunning={hasAnyRunningSession}
                 parked={inPlace || leftPanelOpen}
+                covered={mapCovered || inPlace}
                 onSelect={(id) => {
                   setBucketOpen(false);
                   setCardDismissed(false);

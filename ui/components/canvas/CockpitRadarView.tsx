@@ -364,6 +364,7 @@ export default function CockpitRadarView({
   engine,
   actions,
   onOpenSession,
+  mapCovered = false,
   onFocusProject,
   onRefreshProjects,
   hyperfocus,

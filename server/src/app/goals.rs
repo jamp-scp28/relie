@@ -369,13 +369,16 @@ fn save_claims(c: &rusqlite::Connection, session: &str, found: Vec<(String, Vec<
             .collect();
 
         for t in touched {
-            // Don't claim a path that another active session on another goal already holds
+            // Don't claim a path a running session holds; an idle session's claim moves to this one
             if !keep.contains(&t) && !other_claims.contains(&t) {
                 keep.push(t);
             }
         }
         keep.truncate(200);
-        if let Err(e) = db::set_claims(c, session, &repo, &keep, now) {
+        let saved = db::drop_clean_claims(c, &repo, &dirty)
+            .and_then(|_| db::set_claims(c, session, &repo, &keep, now))
+            .and_then(|_| db::take_over_claims(c, session, &repo, &keep));
+        if let Err(e) = saved {
             eprintln!("[relie] claims for {session}: {e}");
         }
     }

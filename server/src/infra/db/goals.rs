@@ -395,12 +395,13 @@ pub fn claimed_paths(c: &Connection, session: &str, repo: &str) -> rusqlite::Res
     rows.collect()
 }
 
-/// Claims other live sessions hold on `repo`, newer than `since`: (session, title, goal title, paths).
+/// Claims other sessions hold on `repo`, newer than `since`, while they're running a turn: (session, title, goal title, paths).
+/// An idle session isn't working on anything: its claims stay (commit gates use them) but block no one.
 pub fn claims_by_others(c: &Connection, session: &str, repo: &str, since: &str) -> rusqlite::Result<Vec<(String, String, Option<String>, Vec<String>)>> {
     let mut st = c.prepare(
         "SELECT cl.session_id, s.title, g.title, cl.path FROM claims cl JOIN sessions s ON s.id = cl.session_id
          LEFT JOIN goals g ON g.id = s.goal_id
-         WHERE cl.repo = ?2 AND cl.session_id != ?1 AND s.status != 'closed' AND cl.at >= ?3
+         WHERE cl.repo = ?2 AND cl.session_id != ?1 AND s.status = 'running' AND cl.at >= ?3
          ORDER BY cl.session_id, cl.path",
     )?;
     let rows = st.query_map(params![session, repo, since], |r| {
@@ -415,6 +416,28 @@ pub fn claims_by_others(c: &Connection, session: &str, repo: &str, since: &str) 
         }
     }
     Ok(out)
+}
+
+/// `session` now holds `paths` in `repo`: idle sessions' claims on them move over (no file has two owners).
+pub fn take_over_claims(c: &Connection, session: &str, repo: &str, paths: &[String]) -> rusqlite::Result<()> {
+    for p in paths {
+        c.execute(
+            "DELETE FROM claims WHERE repo = ?1 AND path = ?2 AND session_id != ?3
+             AND session_id NOT IN (SELECT id FROM sessions WHERE status = 'running')",
+            params![repo, p, session],
+        )?;
+    }
+    Ok(())
+}
+
+/// A repo's claims on files that aren't dirty anymore (committed or reverted) go, whoever held them.
+pub fn drop_clean_claims(c: &Connection, repo: &str, dirty: &std::collections::HashSet<String>) -> rusqlite::Result<()> {
+    let mut st = c.prepare("SELECT DISTINCT path FROM claims WHERE repo = ?1")?;
+    let paths: Vec<String> = st.query_map([repo], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for p in paths.iter().filter(|p| !dirty.contains(*p)) {
+        c.execute("DELETE FROM claims WHERE repo = ?1 AND path = ?2", params![repo, p])?;
+    }
+    Ok(())
 }
 
 /// Every claim of a session goes (it closed).
@@ -507,6 +530,8 @@ mod tests {
         set_lineage(&c, "a", Some(g), None, 0).unwrap();
         set_dirs(&c, "a", &["C:/repo".into()]).unwrap();
         set_claims(&c, "a", "C:/repo", &["src/a.rs".into(), "src/b.rs".into()], "2026-11-12T10:00:00Z").unwrap();
+        assert!(claims_by_others(&c, "b", "C:/repo", "2026-11-11T00:00:00Z").unwrap().is_empty(), "an idle session blocks no one");
+        set_status(&c, "a", "running", "now").unwrap();
         let seen = claims_by_others(&c, "b", "C:/repo", "2026-11-11T00:00:00Z").unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!((seen[0].1.as_str(), seen[0].2.as_deref(), seen[0].3.len()), ("Fix parser", Some("G"), 2));
@@ -514,6 +539,17 @@ mod tests {
         assert!(claims_by_others(&c, "b", "C:/repo", "2026-11-13T00:00:00Z").unwrap().is_empty(), "stale claims expire");
         assert_eq!(live_goal_session(&c, g, &["c:/REPO".into()]).unwrap().as_deref(), Some("a"));
         assert_eq!(live_goal_session(&c, g, &["C:/other".into()]).unwrap(), None);
+        // a running owner keeps its claim; once idle, the claim moves to whoever edits the file next
+        take_over_claims(&c, "b", "C:/repo", &["src/a.rs".into()]).unwrap();
+        assert_eq!(claimed_paths(&c, "a", "C:/repo").unwrap().len(), 2);
+        set_status(&c, "a", "idle", "now").unwrap();
+        take_over_claims(&c, "b", "C:/repo", &["src/a.rs".into()]).unwrap();
+        assert_eq!(claimed_paths(&c, "a", "C:/repo").unwrap(), vec!["src/b.rs"]);
+        // committed files stop being claimed by anyone
+        drop_clean_claims(&c, "C:/repo", &std::collections::HashSet::new()).unwrap();
+        assert!(claimed_paths(&c, "a", "C:/repo").unwrap().is_empty());
+        set_claims(&c, "a", "C:/repo", &["src/a.rs".into()], "2026-11-12T10:00:00Z").unwrap();
+        set_status(&c, "a", "running", "now").unwrap();
         set_status(&c, "a", "closed", "now").unwrap();
         assert!(claims_by_others(&c, "b", "C:/repo", "2026-11-11T00:00:00Z").unwrap().is_empty());
         assert_eq!(live_goal_session(&c, g, &[]).unwrap(), None);

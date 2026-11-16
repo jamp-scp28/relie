@@ -244,25 +244,178 @@ const nebulaFragment = /* glsl */ `
   }
 `;
 
+// Dome: samples the baked texture raw (no tone mapping / color space), like the live shader wrote it.
+const nebulaDomeVertex = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+const nebulaDomeFragment = /* glsl */ `
+  varying vec2 vUv;
+  uniform sampler2D uTex;
+  void main() { gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0); }
+`;
+
 function Nebula() {
-  const mat = useRef<THREE.ShaderMaterial>(null);
-  const uniforms = useMemo(() => ({ uTime: { value: 0 } }), []);
-  useFrame((_, dt) => {
-    if (mat.current) mat.current.uniforms.uTime.value += dt;
-  });
+  const gl = useThree((s) => s.gl);
+  const invalidate = useThree((s) => s.invalidate);
+  // Half float: the sky is dark gradients (0.005..0.25) that 8 bits would band. 2048x1024 is plenty for
+  // noise this soft on a dome that fills the view at ~40 degrees fov.
+  const target = useMemo(
+    () =>
+      new THREE.WebGLRenderTarget(2048, 1024, {
+        type: THREE.HalfFloatType,
+        depthBuffer: false,
+        generateMipmaps: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        wrapS: THREE.RepeatWrapping,
+      }),
+    [],
+  );
+  const uniforms = useMemo(() => ({ uTex: { value: target.texture } }), [target]);
+
+  useEffect(() => {
+    const bakeScene = new THREE.Scene();
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    const quadMat = new THREE.ShaderMaterial({
+      vertexShader: nebulaBakeVertex,
+      fragmentShader: nebulaBakeFragment,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const quad = new THREE.Mesh(quadGeo, quadMat);
+    quad.frustumCulled = false;
+    bakeScene.add(quad);
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const bake = () => {
+      const prev = gl.getRenderTarget();
+      gl.setRenderTarget(target);
+      gl.render(bakeScene, cam);
+      gl.setRenderTarget(prev);
+      invalidate();
+    };
+    bake();
+    // A lost-and-restored WebGL context (driver reset, GPU switch) wipes render target contents: bake again.
+    const el = gl.domElement;
+    el.addEventListener('webglcontextrestored', bake);
+    return () => {
+      el.removeEventListener('webglcontextrestored', bake);
+      quadGeo.dispose();
+      quadMat.dispose();
+    };
+  }, [gl, target, invalidate]);
+  useEffect(() => () => target.dispose(), [target]);
+
   return (
     <mesh raycast={noRaycast}>
       <sphereGeometry args={[95, 48, 32]} />
       <shaderMaterial
-        ref={mat}
         side={THREE.BackSide}
         depthWrite={false}
         uniforms={uniforms}
-        vertexShader={nebulaVertex}
-        fragmentShader={nebulaFragment}
+        vertexShader={nebulaDomeVertex}
+        fragmentShader={nebulaDomeFragment}
       />
     </mesh>
   );
+}
+
+// ---- Frame governor -----------------------------------------------------------------------------------------
+//
+// The Canvas runs frameloop="demand": nothing is drawn unless something asks. This drives the ambient
+// animation (beams, sparkles, twinkle, ground pulse) at a rate that fits what the user is doing, instead of
+// redrawing the whole scene at the display's refresh rate (144 Hz on the user's laptop) forever:
+//   interacting (pointer, wheel, keys, camera glide; 2.5 s after the last one)  -> every display frame
+//   idle, window focused                                                         -> 30 fps
+//   a card or panel is open over the map (parked)                                -> 20 fps
+//   window not focused (another app in front)                                    -> 12 fps, frozen after 60 s
+//   page hidden (minimized, tray, another tab)                                   -> stopped
+// Anything that changes the scene through React props (hover, data refresh) still invalidates on its own,
+// and OrbitControls invalidates on every camera change, so a lower ambient rate never drops a reaction.
+
+const HOT_MS = 2500;
+const BLUR_FREEZE_MS = 60_000;
+
+function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: unknown; root: React.RefObject<HTMLDivElement | null> }) {
+  const invalidate = useThree((s) => s.invalidate);
+  const hotUntil = useRef(performance.now() + HOT_MS);
+  const parkedRef = useRef(parked);
+  parkedRef.current = parked;
+  const kick = useRef<() => void>(() => {});
+
+  // A focus change (camera glide), a parked flip or a data refresh: run at full rate for a moment.
+  useEffect(() => {
+    hotUntil.current = performance.now() + HOT_MS;
+    kick.current();
+  }, [wakeKey, parked]);
+
+  useEffect(() => {
+    let raf = 0;
+    let last = 0;
+    let blurredAt = document.hasFocus() ? 0 : performance.now();
+
+    const fps = (now: number): number => {
+      if (document.visibilityState === 'hidden') return 0;
+      if (now < hotUntil.current) return Infinity;
+      if (blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : 12;
+      return parkedRef.current ? 20 : 30;
+    };
+    const tick = (now: number) => {
+      raf = 0;
+      const rate = fps(now);
+      if (rate === 0) return; // stopped until an event below restarts the loop
+      if (rate === Infinity || now - last >= 1000 / rate - 4) {
+        last = now;
+        invalidate();
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    const start = () => {
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    kick.current = start;
+    const wake = () => {
+      hotUntil.current = performance.now() + HOT_MS;
+      start();
+    };
+    const onFocus = () => {
+      blurredAt = 0;
+      wake();
+    };
+    const onBlur = () => {
+      blurredAt = performance.now();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') wake();
+    };
+
+    const el = root.current;
+    const opts = { passive: true } as const;
+    el?.addEventListener('pointermove', wake, opts);
+    el?.addEventListener('pointerdown', wake, opts);
+    el?.addEventListener('wheel', wake, opts);
+    window.addEventListener('keydown', wake);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    start();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      kick.current = () => {};
+      el?.removeEventListener('pointermove', wake);
+      el?.removeEventListener('pointerdown', wake);
+      el?.removeEventListener('wheel', wake);
+      window.removeEventListener('keydown', wake);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [invalidate, root]);
+
+  return null;
 }
 
 // ---- Open Tactical Ground Expanse (Boundless & Scalable) ----------------------------------------------------

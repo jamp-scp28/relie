@@ -93,6 +93,17 @@ fn main() {
                 .title("Relie")
                 .inner_size(1440.0, 900.0)
                 .maximized(true)
+                // Paint the window and webview in the 3D stage's clear color (#02040A), so a frame the GPU drops
+                // shows the scene's own dark instead of a black (or white) flash.
+                .background_color(tauri::window::Color(2, 4, 10, 255))
+                // Windows: when the window sat idle (screen off, lock, another window on top), Chromium's occlusion
+                // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
+                // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
+                // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
+                .additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+                     --disable-backgrounding-occluded-windows",
+                )
                 // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
                 // web goes to the default browser.
                 .on_new_window(move |url, _| {

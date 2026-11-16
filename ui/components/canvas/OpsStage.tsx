@@ -184,12 +184,10 @@ const nebulaDomeFragment = /* glsl */ `
 function Nebula() {
   const gl = useThree((s) => s.gl);
   const invalidate = useThree((s) => s.invalidate);
-  // Half float: the sky is dark gradients (0.005..0.25) that 8 bits would band. 2048x1024 is plenty for
-  // noise this soft on a dome that fills the view at ~40 degrees fov.
   const target = useMemo(
     () =>
-      new THREE.WebGLRenderTarget(2048, 1024, {
-        type: THREE.HalfFloatType,
+      new THREE.WebGLRenderTarget(1024, 512, {
+        type: THREE.UnsignedByteType,
         depthBuffer: false,
         generateMipmaps: false,
         minFilter: THREE.LinearFilter,
@@ -271,9 +269,10 @@ function Nebula() {
 
 const HOT_MS = 1500;
 const BLUR_FREEZE_MS = 30_000;
-// No pointer, wheel or key input for 1 minute: smoothly fade motion & lights down over FADE_OUT_MS, then stop.
-// Stopping only pauses rAF (the WebGL context and scene stay resident, so waking back up is instant).
+// No pointer, wheel or key input for 1 minute while active: smoothly fade motion & lights down, then stop.
+// When no session is running, settle to static (0 fps) 3 s after the last input so idle reading costs 0% GPU.
 const IDLE_STOP_MS = 60_000;
+const IDLE_STATIC_MS = 3_000;
 const FADE_OUT_MS = 3_000;
 // Pointer-down, wheel or key input within this long: ambient animation runs at 60 fps.
 const ACTIVE_MS = 2500;
@@ -304,11 +303,13 @@ const WAKE_MOVE_PX = 3;
 function FrameGovernor({
   parked,
   covered,
+  anyRunning,
   wakeKey,
   root,
 }: {
   parked: boolean;
   covered: boolean;
+  anyRunning: boolean;
   wakeKey: unknown;
   root: React.RefObject<HTMLDivElement | null>;
 }) {
@@ -319,6 +320,8 @@ function FrameGovernor({
   parkedRef.current = parked;
   const coveredRef = useRef(covered);
   coveredRef.current = covered;
+  const runningRef = useRef(anyRunning);
+  runningRef.current = anyRunning;
   const kick = useRef<() => void>(() => {});
 
   const targetPower = useRef(1);
@@ -345,7 +348,7 @@ function FrameGovernor({
   useEffect(() => {
     countWake('props');
     kick.current();
-  }, [wakeKey, parked, covered]);
+  }, [wakeKey, parked, covered, anyRunning]);
 
   useEffect(() => {
     let raf = 0;
@@ -377,6 +380,10 @@ function FrameGovernor({
       }
       const moveIdle = now - lastMove;
       const effectiveIdle = Math.min(idle, moveIdle);
+      if (!runningRef.current && effectiveIdle > IDLE_STATIC_MS) {
+        targetPower.current = 1;
+        return 0;
+      }
       const blurElapsed = blurredAt && lastInput < blurredAt && lastMove < blurredAt ? now - blurredAt : 0;
       const timeUntilStop = Math.min(
         IDLE_STOP_MS - effectiveIdle,
@@ -388,10 +395,10 @@ function FrameGovernor({
       }
       if (timeUntilStop < FADE_OUT_MS) {
         targetPower.current = Math.max(0, timeUntilStop / FADE_OUT_MS);
-        return parkedRef.current ? 20 : 30;
+        return parkedRef.current ? 15 : 20;
       }
       targetPower.current = 1;
-      return parkedRef.current ? 15 : 30;
+      return parkedRef.current ? 12 : 20;
     };
     const tick = (now: number) => {
       raf = 0;
@@ -702,7 +709,7 @@ const landBakeFragment = /* glsl */ `
     gl_FragColor = vec4(fbm(p * 0.28 + 3.1), 0.0, 0.0, 1.0);
   }
 `;
-const LAND_TEX = 2048;
+const LAND_TEX = 1024;
 const groundFragment = /* glsl */ `
   uniform float uTime;
   uniform float uActive;
@@ -736,19 +743,20 @@ const groundFragment = /* glsl */ `
     col += vec3(0.12, 0.32, 0.50) * grid(p, 1.0, 1.3) * 0.28;
     col += vec3(0.18, 0.45, 0.68) * grid(p, 5.0, 1.5) * 0.22;
 
-    // Circuit sparkles
-    vec2 cell = floor(p * 7.0);
-    vec2 f = fract(p * 7.0) - 0.5;
-    float lit = step(0.82, hash(cell)) * mask;
-    float dotv = 1.0 - smoothstep(0.05, 0.12, length(f));
-    float tw = 0.6 + 0.4 * sin(uTime * (0.6 + hash(cell + 7.0) * 1.8) + hash(cell) * 30.0);
-    col += vec3(0.22, 0.55, 0.85) * dotv * lit * tw * 0.35;
+    // Circuit sparkles & expanding radar wave: only compute per-pixel when active
+    if (uActive > 0.005) {
+      vec2 cell = floor(p * 7.0);
+      vec2 f = fract(p * 7.0) - 0.5;
+      float lit = step(0.82, hash(cell)) * mask;
+      float dotv = 1.0 - smoothstep(0.05, 0.12, length(f));
+      float tw = 0.6 + 0.4 * sin(uTime * (0.6 + hash(cell + 7.0) * 1.8) + hash(cell) * 30.0);
+      col += vec3(0.22, 0.55, 0.85) * dotv * lit * tw * 0.35 * uActive;
 
-    // Gentle expanding radar wave from origin when any session is active
-    float waveR = fract(uTime * 0.05) * uRadius * 0.85;
-    float ringD = abs(dist - waveR);
-    float wavePulse = exp(-pow(ringD * 0.7, 2.0));
-    col += vec3(0.08, 0.25, 0.42) * wavePulse * (0.15 + 0.35 * uActive);
+      float waveR = fract(uTime * 0.05) * uRadius * 0.85;
+      float ringD = abs(dist - waveR);
+      float wavePulse = exp(-pow(ringD * 0.7, 2.0));
+      col += vec3(0.08, 0.25, 0.42) * wavePulse * 0.5 * uActive;
+    }
 
     col *= fade;
     gl_FragColor = vec4(col, fade);
@@ -770,7 +778,7 @@ function OpenGroundField({
   const land = useMemo(
     () =>
       new THREE.WebGLRenderTarget(LAND_TEX, LAND_TEX, {
-        type: THREE.HalfFloatType,
+        type: THREE.UnsignedByteType,
         depthBuffer: false,
         generateMipmaps: false,
         minFilter: THREE.LinearFilter,
@@ -1600,7 +1608,7 @@ export default function OpsStage({
     >
       <Canvas
         frameloop="demand"
-        dpr={[1, 1.5]}
+        dpr={1}
         camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
         gl={{ antialias: true, powerPreference: 'default', stencil: false }}
         onCreated={({ gl }) => {
@@ -1608,7 +1616,7 @@ export default function OpsStage({
           gl.setClearColor('#02040A');
         }}
       >
-        <FrameGovernor parked={!!parked} covered={covered} wakeKey={focusSector} root={rootRef} />
+        <FrameGovernor parked={!!parked} covered={covered} anyRunning={!!anyRunning} wakeKey={focusSector} root={rootRef} />
         <LabelCtx.Provider value={labelCtx}>
           <Suspense fallback={null}>
             {/* Cosmic sky fog & starlight ambiance */}

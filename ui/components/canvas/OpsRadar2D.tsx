@@ -873,7 +873,7 @@ export default function OpsRadar2D({
 
       {/* Focus HUD (same as the 3D table) */}
       {focusSector && (
-        <div className="pointer-events-auto absolute top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 rounded-full border border-sky-400/40 bg-black/85 px-4 py-1.5 shadow-[0_0_20px_rgba(56,189,248,0.3)] backdrop-blur-md">
+        <div className="pointer-events-auto absolute top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 rounded-full border border-sky-400/40 bg-black/90 px-4 py-1.5 shadow-[0_0_20px_rgba(56,189,248,0.3)]">
           <span className="font-mono text-[11px] uppercase tracking-wider text-sky-300">
             Sector: <span className="text-white font-bold">{focusSector}</span>
           </span>
@@ -908,9 +908,9 @@ export default function OpsRadar2D({
               if (unsortedCount > 0) onSun();
             }}
             className={`${
-              parked || unsortedCount === 0 ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-black/80'
-            } mt-1 whitespace-nowrap rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] backdrop-blur-sm ${
-              unsortedCount > 0 ? 'border-orange-300/40 bg-black/60 text-orange-100' : 'border-white/10 bg-black/40 text-white/35'
+              parked || unsortedCount === 0 ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-black/90'
+            } mt-1 whitespace-nowrap rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] ${
+              unsortedCount > 0 ? 'border-orange-300/40 bg-black/80 text-orange-100' : 'border-white/10 bg-black/70 text-white/35'
             }`}
           >
             {unsortedCount > 0 ? `Intake · ${unsortedCount} unsorted` : 'Intake · clear'}
@@ -936,14 +936,14 @@ export default function OpsRadar2D({
                 title={focused ? 'Show all sectors' : `Focus ${z.name}`}
                 className={`${
                   parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
-                } -translate-y-1/2 flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] uppercase tracking-wider backdrop-blur-md transition-colors ${
+                } -translate-y-1/2 flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] uppercase tracking-wider transition-colors ${
                   focused
-                    ? 'border-sky-400 bg-sky-950/90 text-white shadow-[0_0_15px_rgba(56,189,248,0.45)] ring-1 ring-sky-400'
+                    ? 'border-sky-400 bg-sky-950/95 text-white shadow-[0_0_15px_rgba(56,189,248,0.45)] ring-1 ring-sky-400'
                     : isHovered
-                      ? 'border-white/50 bg-black/85 text-white shadow-lg'
+                      ? 'border-white/50 bg-black/90 text-white shadow-lg'
                       : on
-                        ? 'border-white/20 bg-black/70 text-white/80 hover:border-white/40 hover:text-white'
-                        : 'border-white/10 bg-black/40 text-white/40'
+                        ? 'border-white/20 bg-black/80 text-white/80 hover:border-white/40 hover:text-white'
+                        : 'border-white/10 bg-black/65 text-white/40'
                 }`}
               >
                 <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: zoneTint(z) }} />
@@ -963,7 +963,7 @@ export default function OpsRadar2D({
             const moon = hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon : null;
             return (
               <div key={b.id} data-ops-label={b.id} className="absolute left-0 top-0 pointer-events-none" style={{ visibility: 'hidden' }}>
-                <div className="relative -translate-y-full -mt-5 flex max-w-[280px] flex-col gap-1 rounded-md border border-white/20 bg-black/90 p-2.5 shadow-2xl backdrop-blur-md">
+                <div className="relative -translate-y-full -mt-5 flex max-w-[280px] flex-col gap-1 rounded-md border border-white/20 bg-black/95 p-2.5 shadow-2xl">
                   <span className="truncate text-[12px] font-medium text-white">{b.title}</span>
                   <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/60">
                     <span className="truncate text-white/80">{b.sector}</span>
@@ -1012,7 +1012,7 @@ export default function OpsRadar2D({
                 title={b.title}
                 className={`${
                   parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-125'
-                } mt-5 flex max-w-[170px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-1.5 py-[1px] text-[10px] backdrop-blur-sm ${tone}`}
+                } mt-5 flex max-w-[170px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-1.5 py-[1px] text-[10px] ${tone}`}
               >
                 {status === 'done' ? (
                   <span className="font-mono text-emerald-300">✓</span>

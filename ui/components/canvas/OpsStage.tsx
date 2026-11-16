@@ -19,6 +19,19 @@ import { OrbitControls, Sparkles, Stars } from '@react-three/drei';
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import type { CosmicBody, CosmicMoon, CosmicRing } from './CosmicStage';
+import {
+  DONE_GREEN,
+  NEED_AMBER,
+  RUN_BLUE,
+  SCOPE_R,
+  STATUS_COLOR,
+  ago,
+  layoutZones,
+  placeBodies,
+  statusOf,
+  zoneTint,
+  type Zone,
+} from './opsLayout';
 
 type Props = {
   bodies: CosmicBody[];
@@ -41,29 +54,6 @@ type Props = {
 
 // ---- Shared language ---------------------------------------------------------------------------------------
 
-const RUN_BLUE = '#38BDF8';
-const NEED_AMBER = '#FB923C';
-const DONE_GREEN = '#34D399';
-const STATUS_COLOR = { run: RUN_BLUE, now: NEED_AMBER, done: DONE_GREEN, open: '#94A3B8', error: '#F87171' } as const;
-type Status = keyof typeof STATUS_COLOR;
-
-function statusOf(b: CosmicBody): Status {
-  if (b.ring === 'now') return 'now';
-  if (b.running) return 'run';
-  if (b.unseen > 0) return 'done';
-  if (b.moons.some((m) => m.error)) return 'error';
-  return 'open';
-}
-
-/** "now", "4m", "2h", "3d": compact age for plates and tags. */
-function ago(ms: number, now: number): string {
-  const m = Math.max(0, Math.round((now - ms) / 60000));
-  if (m < 1) return 'now';
-  if (m < 60) return `${m}m`;
-  const h = Math.round(m / 60);
-  return h < 24 ? `${h}h` : `${Math.round(h / 24)}d`;
-}
-
 const noRaycast = () => null;
 /** A click that ended a camera drag (rotate/pan) is not a click: it must not toggle focus. */
 const wasDrag = (e: ThreeEvent<MouseEvent>) => e.delta > 6;
@@ -71,91 +61,6 @@ const wasDrag = (e: ThreeEvent<MouseEvent>) => e.delta > 6;
  *  and these coplanar decals swapped order as the camera moved (the flicker). renderOrder pins them. */
 const LAYER = { ground: -10, disk: -6, halo: -5, rings: -4, sweep: -3, beacon: -2 } as const;
 const bright = (c: string, k: number) => new THREE.Color(c).multiplyScalar(k);
-
-// ---- Zones layout (Scalable Open Tactical Expanse) ----------------------------------------------------------
-
-const TILE_SIZE = 3.2; // Generous circular sector hub footprint
-const GAP = 0.65;
-const SCOPE_R: Record<CosmicRing, number> = { now: 0.35, run: 0.68, idle: 1.05 };
-
-type Zone = {
-  name: string;
-  cx: number;
-  cz: number;
-  bodies: CosmicBody[];
-  working: number;
-  needs: number;
-  done: number;
-};
-
-/** Dynamic column allocation that smoothly distributes 1 to 50+ projects into an expansive, balanced field */
-function columnsFor(n: number): number {
-  if (n <= 1) return 1;
-  if (n <= 2) return 2;
-  if (n <= 4) return 2;
-  if (n <= 6) return 3;
-  if (n <= 9) return 3;
-  if (n <= 12) return 4;
-  if (n <= 16) return 4;
-  if (n <= 20) return 5;
-  if (n <= 25) return 5;
-  if (n <= 30) return 6;
-  return Math.max(4, Math.ceil(Math.sqrt(n * 1.35)));
-}
-
-function layoutZones(sectors: string[], bodies: CosmicBody[]): { zones: Zone[]; w: number; d: number } {
-  const dedupedMap = new Map<string, string>();
-  for (const s of sectors) {
-    const k = s.toLowerCase();
-    if (!dedupedMap.has(k)) dedupedMap.set(k, s);
-  }
-  const names = Array.from(dedupedMap.values());
-  const known = new Set(names.map((n) => n.toLowerCase()));
-  if (bodies.some((b) => !known.has(b.sector.toLowerCase()))) names.push('Other');
-  const cols = columnsFor(names.length);
-  const rows = Math.max(1, Math.ceil(names.length / cols));
-  const w = cols * TILE_SIZE + (cols - 1) * GAP;
-  const d = rows * TILE_SIZE + (rows - 1) * GAP;
-  const zones = names.map((name, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const inRow = row === rows - 1 ? names.length - row * cols : cols;
-    const rowW = inRow * TILE_SIZE + (inRow - 1) * GAP;
-    const cx = -rowW / 2 + TILE_SIZE / 2 + col * (TILE_SIZE + GAP);
-    const cz = -d / 2 + TILE_SIZE / 2 + row * (TILE_SIZE + GAP);
-    const mine =
-      name === 'Other' && !known.has('other')
-        ? bodies.filter((b) => !known.has(b.sector.toLowerCase()))
-        : bodies.filter((b) => b.sector.toLowerCase() === name.toLowerCase());
-    return {
-      name,
-      cx,
-      cz,
-      bodies: mine,
-      working: mine.filter((b) => statusOf(b) === 'run').length,
-      needs: mine.filter((b) => statusOf(b) === 'now').length,
-      done: mine.filter((b) => statusOf(b) === 'done').length,
-    };
-  });
-  return { zones, w, d };
-}
-
-/** Where each goal sits inside its zone's scope: centered concentrically per ring */
-function placeBodies(zone: Zone): Map<string, [number, number, number]> {
-  const out = new Map<string, [number, number, number]>();
-  const offset: Record<CosmicRing, number> = { now: -90, run: -60, idle: -75 };
-  for (const ring of ['now', 'run', 'idle'] as CosmicRing[]) {
-    const list = zone.bodies.filter((b) => b.ring === ring).sort((a, b) => a.id.localeCompare(b.id));
-    list.forEach((b, i) => {
-      const n = list.length;
-      const deg = n === 1 && ring === 'now' ? 0 : offset[ring] + (360 / n) * i;
-      const r = n === 1 && ring === 'now' ? 0 : SCOPE_R[ring];
-      const a = (deg * Math.PI) / 180;
-      out.set(b.id, [zone.cx + Math.cos(a) * r, 0.02, zone.cz + Math.sin(a) * r]);
-    });
-  }
-  return out;
-}
 
 // ---- Labels (DOM projected over the canvas) ------------------------------------------------------------------
 
@@ -590,10 +495,6 @@ function Bar({ x, z, w, d, color, opacity }: { x: number; z: number; w: number; 
       <meshBasicMaterial color={color} transparent opacity={opacity} toneMapped={false} depthWrite={false} />
     </mesh>
   );
-}
-
-function zoneTint(z: Zone): string {
-  return z.needs > 0 ? NEED_AMBER : z.working > 0 ? RUN_BLUE : z.done > 0 ? DONE_GREEN : '#64748B';
 }
 
 function Sweep({ r, color, speed }: { r: number; color: string; speed: number }) {

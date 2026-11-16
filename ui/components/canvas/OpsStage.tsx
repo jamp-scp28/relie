@@ -13,7 +13,7 @@
  * - Orbiting session dots stay strictly static on their radius so they are effortless to click.
  */
 
-import { createContext, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import { OrbitControls, Sparkles, Stars } from '@react-three/drei';
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
@@ -66,11 +66,14 @@ const bright = (c: string, k: number) => new THREE.Color(c).multiplyScalar(k);
 
 // ---- Labels (DOM projected over the canvas) ------------------------------------------------------------------
 
+// Stable for the life of the stage: hover state is NOT in here. It used to be, so every hover change re-rendered
+// every consumer (each Anchor, marker and chat dot) on top of the whole scene; now the stage passes `hovered` /
+// `heldMoonId` to the one marker that changed and the memoized rest skip the render.
 type LabelCtxValue = {
   register: (id: string, obj: THREE.Object3D | null) => void;
-  hoverId: string | null;
   setHoverId: (id: string | null) => void;
-  hoverMoon: CosmicMoon | null;
+  /** The chat dot under the pointer; read in pointer handlers (a ref, so reading it doesn't subscribe). */
+  hoverMoonRef: React.RefObject<CosmicMoon | null>;
   setHoverMoon: (m: CosmicMoon | null) => void;
   dragging: React.RefObject<boolean>;
 };
@@ -78,7 +81,8 @@ const LabelCtx = createContext<LabelCtxValue | null>(null);
 
 function Anchor({ id, position }: { id: string; position: [number, number, number] }) {
   const ctx = useContext(LabelCtx);
-  return <object3D position={position} ref={(o: THREE.Object3D | null) => ctx?.register(id, o)} />;
+  const ref = useCallback((o: THREE.Object3D | null) => ctx?.register(id, o), [ctx, id]);
+  return <object3D position={position} ref={ref} />;
 }
 
 function Projector({
@@ -91,23 +95,32 @@ function Projector({
   hoverId: string | null;
 }) {
   const v = useMemo(() => new THREE.Vector3(), []);
+  // Last values written per label: frames where the camera didn't move (ambient animation, hover) write nothing,
+  // so the page doesn't restyle every label on every frame.
+  const lastRef = useRef(new WeakMap<HTMLDivElement, { vis: string; tf: string; z: string }>());
   useFrame(({ camera, size }) => {
+    const last = lastRef.current;
     for (const [id, el] of els.current) {
+      let prev = last.get(el);
+      if (!prev) {
+        prev = { vis: '', tf: '', z: '' };
+        last.set(el, prev);
+      }
       const o = anchors.current.get(id);
-      if (!o) {
-        el.style.visibility = 'hidden';
-        continue;
+      let vis = 'hidden';
+      if (o) {
+        o.getWorldPosition(v).project(camera);
+        if (v.z <= 1) {
+          vis = 'visible';
+          const x = (v.x * 0.5 + 0.5) * size.width;
+          const y = (-v.y * 0.5 + 0.5) * size.height;
+          const tf = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, 0)`;
+          const z = id === hoverId ? '100' : String(Math.max(1, Math.min(20, Math.round((1 - v.z) * 10))));
+          if (tf !== prev.tf) el.style.transform = prev.tf = tf;
+          if (z !== prev.z) el.style.zIndex = prev.z = z;
+        }
       }
-      o.getWorldPosition(v).project(camera);
-      if (v.z > 1) {
-        el.style.visibility = 'hidden';
-        continue;
-      }
-      const x = (v.x * 0.5 + 0.5) * size.width;
-      const y = (-v.y * 0.5 + 0.5) * size.height;
-      el.style.visibility = 'visible';
-      el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, 0)`;
-      el.style.zIndex = id === hoverId ? '100' : String(Math.max(1, Math.min(20, Math.round((1 - v.z) * 10))));
+      if (vis !== prev.vis) el.style.visibility = prev.vis = vis;
     }
   });
   return null;
@@ -251,10 +264,12 @@ function Nebula() {
 
 const HOT_MS = 2500;
 const BLUR_FREEZE_MS = 60_000;
+// Shortest gap between two drawn frames: every other frame on a 144 Hz display (72 fps), every frame at 60 Hz.
+const MIN_FRAME_MS = 12.5;
 
 // Debug counters for the FPS probe below. Plain module state: bumped from the render loop, read once a
 // second, never through React (a re-render per frame would itself cost frames).
-const fpsStats = { frames: 0, governor: 0, controls: 0, mode: 'idle', wakes: {} as Record<string, number> };
+const fpsStats = { frames: 0, governor: 0, controls: 0, requests: 0, mode: 'idle', wakes: {} as Record<string, number> };
 const countWake = (src: string) => {
   fpsStats.wakes[src] = (fpsStats.wakes[src] ?? 0) + 1;
 };
@@ -273,7 +288,8 @@ function FrameGovernor({
   wakeKey: unknown;
   root: React.RefObject<HTMLDivElement | null>;
 }) {
-  const invalidate = useThree((s) => s.invalidate);
+  const set = useThree((s) => s.set);
+  const get = useThree((s) => s.get);
   const hotUntil = useRef(performance.now() + HOT_MS);
   const parkedRef = useRef(parked);
   parkedRef.current = parked;
@@ -295,6 +311,12 @@ function FrameGovernor({
     let raf = 0;
     let last = 0;
     let blurredAt = document.hasFocus() ? 0 : performance.now();
+    // Every redraw request in the scene (OrbitControls on each camera change, R3F on each prop change, the
+    // nebula bake) goes through the store's invalidate. Swap it for one that only marks the scene dirty; the
+    // loop below draws it at most once per MIN_FRAME_MS. On the 144 Hz display a drag or a sector glide drew
+    // 144 frames a second; capped, it draws every other display frame (72 fps, evenly paced).
+    const base = get().invalidate;
+    let pending = 0;
 
     const fps = (now: number): number => {
       if (document.visibilityState === 'hidden') return 0;
@@ -310,18 +332,34 @@ function FrameGovernor({
       raf = 0;
       const rate = fps(now);
       fpsStats.mode = rate === 0 ? (coveredRef.current ? 'stopped (covered)' : 'stopped') : rate === Infinity ? 'hot' : `${rate} fps${blurredAt ? ' (blurred)' : parkedRef.current ? ' (parked)' : ''}`;
-      if (rate === 0) return; // stopped until an event below restarts the loop
-      if (rate === Infinity || now - last >= 1000 / rate - 4) {
-        last = now;
-        fpsStats.governor++;
-        invalidate();
+      if (pending > 0) fpsStats.mode += ' · moving';
+      const since = now - last;
+      if (since >= MIN_FRAME_MS) {
+        if (pending > 0) {
+          // Something asked for a frame (camera, hover, data): draw it, capped.
+          last = now;
+          base(pending);
+          pending = 0;
+        } else if (rate > 0 && (rate === Infinity || since >= 1000 / rate - 4)) {
+          // Nothing asked: the ambient animation (beams, sparkles, ground pulse) at the governed rate.
+          last = now;
+          fpsStats.governor++;
+          base();
+        }
       }
+      if (rate === 0 && pending === 0) return; // stopped until a request or an event below restarts the loop
       raf = requestAnimationFrame(tick);
     };
     const start = () => {
       if (!raf) raf = requestAnimationFrame(tick);
     };
     kick.current = start;
+    const throttled = (frames = 1) => {
+      pending = Math.max(pending, frames);
+      fpsStats.requests++;
+      start();
+    };
+    set({ invalidate: throttled });
     // Input (pointer, wheel, keys, focus) only restarts the loop at the ambient rate; it never goes hot.
     // While the user drags or zooms, OrbitControls invalidates on every camera change by itself (and keeps
     // doing so while damping settles), and hover changes invalidate through React, so going hot on input only
@@ -370,6 +408,7 @@ function FrameGovernor({
     return () => {
       if (raf) cancelAnimationFrame(raf);
       kick.current = () => {};
+      set({ invalidate: base });
       el?.removeEventListener('pointermove', onPointerMove);
       el?.removeEventListener('pointerdown', onPointerDown);
       el?.removeEventListener('wheel', onWheel);
@@ -378,7 +417,7 @@ function FrameGovernor({
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [invalidate, root]);
+  }, [set, get, root]);
 
   return null;
 }
@@ -432,7 +471,7 @@ function FpsProbe() {
         'padding:6px 8px;border:1px solid rgba(125,211,252,.35);border-radius:6px';
       el.textContent = 'fps probe: measuring…';
       document.body.appendChild(el);
-      fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
+      fpsStats.frames = fpsStats.governor = fpsStats.controls = fpsStats.requests = 0;
       fpsStats.wakes = {};
       last = performance.now();
       pageFrames = longN = longMs = 0;
@@ -467,7 +506,7 @@ function FpsProbe() {
 ` +
             `controls/s  ${c.toFixed(0)}
 ` +
-            `other/s     ${Math.max(0, f - Math.min(f, g + c)).toFixed(0)}
+            `requests/s  ${(fpsStats.requests * k).toFixed(0)} asked → ${Math.max(0, f - g).toFixed(0)} drawn (cap ${Math.round(1000 / MIN_FRAME_MS)})
 ` +
             `wakes/s     ${wakes}
 ` +
@@ -476,7 +515,7 @@ function FpsProbe() {
             }
 ` +
             `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState}`;
-        fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
+        fpsStats.frames = fpsStats.governor = fpsStats.controls = fpsStats.requests = 0;
         fpsStats.wakes = {};
         pageFrames = longN = longMs = 0;
       }, 1000);
@@ -530,12 +569,17 @@ const groundVertex = /* glsl */ `
     gl_Position = projectionMatrix * viewMatrix * w;
   }
 `;
-const groundFragment = /* glsl */ `
-  uniform float uTime;
-  uniform float uActive;
-  uniform float uRadius;
-  varying vec3 vW;
+// The land/coast pattern is static in world space, but it was a 5-octave noise (20 hashes) evaluated for every
+// ground pixel on every frame, and the ground fills most of the screen. It is baked once into a half-float
+// texture over the faded disk (|x|,|z| <= radius) and sampled; the coast smoothstep still runs per pixel on the
+// interpolated value, so the thin coast line stays sharp. Re-baked when the radius changes or the context is lost.
+const groundHashGlsl = /* glsl */ `
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+`;
+const landBakeFragment = /* glsl */ `
+  uniform float uRadius;
+  varying vec2 vUv;
+  ${groundHashGlsl}
   float noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -546,6 +590,19 @@ const groundFragment = /* glsl */ `
     for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; }
     return v;
   }
+  void main() {
+    vec2 p = (vUv * 2.0 - 1.0) * uRadius;
+    gl_FragColor = vec4(fbm(p * 0.28 + 3.1), 0.0, 0.0, 1.0);
+  }
+`;
+const LAND_TEX = 2048;
+const groundFragment = /* glsl */ `
+  uniform float uTime;
+  uniform float uActive;
+  uniform float uRadius;
+  uniform sampler2D uLand;
+  varying vec3 vW;
+  ${groundHashGlsl}
   float grid(vec2 p, float step, float w) {
     vec2 q = p / step;
     vec2 g = abs(fract(q - 0.5) - 0.5) / fwidth(q);
@@ -560,7 +617,7 @@ const groundFragment = /* glsl */ `
     if (fade <= 0.001) discard;
 
     vec3 col = vec3(0.007, 0.016, 0.034);
-    float land = fbm(p * 0.28 + 3.1);
+    float land = texture2D(uLand, p / (2.0 * uRadius) + 0.5).r;
     float mask = smoothstep(0.5, 0.56, land);
     col += vec3(0.012, 0.036, 0.062) * mask;
 
@@ -601,10 +658,54 @@ function OpenGroundField({
   onResetFocus?: () => void;
 }) {
   const mat = useRef<THREE.ShaderMaterial>(null);
-  const uniforms = useMemo(
-    () => ({ uTime: { value: 0 }, uRadius: { value: radius }, uActive: { value: 0 } }),
-    [radius]
+  const gl = useThree((s) => s.gl);
+  const invalidate = useThree((s) => s.invalidate);
+  const land = useMemo(
+    () =>
+      new THREE.WebGLRenderTarget(LAND_TEX, LAND_TEX, {
+        type: THREE.HalfFloatType,
+        depthBuffer: false,
+        generateMipmaps: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      }),
+    []
   );
+  useEffect(() => () => land.dispose(), [land]);
+  const uniforms = useMemo(
+    () => ({ uTime: { value: 0 }, uRadius: { value: radius }, uActive: { value: 0 }, uLand: { value: land.texture } }),
+    [radius, land]
+  );
+  useEffect(() => {
+    const scene = new THREE.Scene();
+    const geo = new THREE.PlaneGeometry(2, 2);
+    const bakeMat = new THREE.ShaderMaterial({
+      vertexShader: nebulaBakeVertex,
+      fragmentShader: landBakeFragment,
+      uniforms: { uRadius: { value: radius } },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const quad = new THREE.Mesh(geo, bakeMat);
+    quad.frustumCulled = false;
+    scene.add(quad);
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const bake = () => {
+      const prev = gl.getRenderTarget();
+      gl.setRenderTarget(land);
+      gl.render(scene, cam);
+      gl.setRenderTarget(prev);
+      invalidate();
+    };
+    bake();
+    const el = gl.domElement;
+    el.addEventListener('webglcontextrestored', bake);
+    return () => {
+      el.removeEventListener('webglcontextrestored', bake);
+      geo.dispose();
+      bakeMat.dispose();
+    };
+  }, [gl, land, radius, invalidate]);
   useFrame((_, dt) => {
     if (!mat.current) return;
     mat.current.uniforms.uTime.value += dt;
@@ -714,20 +815,20 @@ function Sweep({ r, color, speed }: { r: number; color: string; speed: number })
   );
 }
 
-function ZoneFloor({
+const ZoneFloor = memo(function ZoneFloor({
   zone,
   dim,
   focused,
   isHovered,
-  onHover,
-  onSelect,
+  onHoverSector,
+  onPickSector,
 }: {
   zone: Zone;
   dim: boolean;
   focused: boolean;
   isHovered: boolean;
-  onHover: (hovered: boolean) => void;
-  onSelect: () => void;
+  onHoverSector: (name: string | null) => void;
+  onPickSector: (name: string, focused: boolean) => void;
 }) {
   const tint = zoneTint(zone);
   const quiet = zone.bodies.length === 0;
@@ -744,15 +845,15 @@ function ZoneFloor({
         onClick={(e) => {
           e.stopPropagation();
           if (wasDrag(e)) return;
-          onSelect();
+          onPickSector(zone.name, focused);
         }}
         onPointerOver={(e) => {
           e.stopPropagation();
-          onHover(true);
+          onHoverSector(zone.name);
           document.body.style.cursor = 'pointer';
         }}
         onPointerOut={() => {
-          onHover(false);
+          onHoverSector(null);
           document.body.style.cursor = '';
         }}
       >
@@ -806,7 +907,7 @@ function ZoneFloor({
       <Anchor id={'__zone_' + zone.name} position={[0, 0, -(SCOPE_R.idle + 0.28)]} />
     </group>
   );
-}
+});
 
 // ---- Goal Markers & Orbiting Sessions ------------------------------------------------------------------------
 
@@ -926,6 +1027,7 @@ function SessionDot({
   count,
   orbitR,
   interactive,
+  held,
   onOpen,
 }: {
   moon: CosmicMoon;
@@ -933,12 +1035,12 @@ function SessionDot({
   count: number;
   orbitR: number;
   interactive: boolean;
+  held: boolean;
   onOpen?: (sessionId: string) => void;
 }) {
   const ref = useRef<THREE.Mesh>(null);
   const ctx = useContext(LabelCtx);
   const phase = (index / Math.max(1, count)) * Math.PI * 2;
-  const held = ctx?.hoverMoon?.id === moon.id;
   // Static radial position on the orbit ring so active sessions stay static and easy to click
   const staticPos: [number, number, number] = useMemo(
     () => [Math.cos(phase) * orbitR, 0.01, Math.sin(phase) * orbitR],
@@ -998,7 +1100,7 @@ function moonUnder(e: ThreeEvent<PointerEvent | MouseEvent>): CosmicMoon | null 
   return null;
 }
 
-function GoalMarker({
+const GoalMarker = memo(function GoalMarker({
   body,
   zoneName,
   position,
@@ -1008,6 +1110,8 @@ function GoalMarker({
   interactive,
   dim,
   inFocus,
+  hovered,
+  heldMoonId,
 }: {
   body: CosmicBody;
   /** The zone this goal is drawn in: "Other" when its project isn't a sector. */
@@ -1019,9 +1123,12 @@ function GoalMarker({
   interactive: boolean;
   dim: boolean;
   inFocus: boolean;
+  hovered: boolean;
+  /** The hovered chat dot when it belongs to this goal, else null (so only this marker re-renders). */
+  heldMoonId: string | null;
 }) {
   const ctx = useContext(LabelCtx);
-  const hover = inFocus && ctx?.hoverId === body.id;
+  const hover = inFocus && hovered;
   const status = statusOf(body);
   const color = STATUS_COLOR[status];
   const s = status === 'now' ? 0.055 : status === 'open' ? 0.04 : 0.05;
@@ -1070,6 +1177,7 @@ function GoalMarker({
             count={body.moons.length}
             orbitR={s * 3 + (i % 2) * 0.035}
             interactive={interactive}
+            held={heldMoonId === m.id}
             onOpen={onOpenSession}
           />
         ))}
@@ -1098,7 +1206,7 @@ function GoalMarker({
           if (!interactive || ctx?.dragging.current) return;
           if (!inFocus) return;
           const m = moonUnder(e);
-          if ((m?.id ?? null) !== (ctx?.hoverMoon?.id ?? null)) ctx?.setHoverMoon(m);
+          if ((m?.id ?? null) !== (ctx?.hoverMoonRef.current?.id ?? null)) ctx?.setHoverMoon(m);
         }}
         onPointerOut={() => {
           if (!inFocus) return;
@@ -1114,7 +1222,7 @@ function GoalMarker({
       <Anchor id={body.id} position={[0, 0, 0]} />
     </group>
   );
-}
+});
 
 function IntakePad({ z, count, interactive, onClick }: { z: number; count: number; interactive: boolean; onClick: () => void }) {
   const has = count > 0;
@@ -1311,24 +1419,54 @@ export default function OpsStage({
   const dragging = useRef(false);
   const anchors = useRef(new Map<string, THREE.Object3D>());
   const labelEls = useRef(new Map<string, HTMLDivElement>());
+  // Kept current by setHoverMoon below (the only writer), so pointer handlers can read it without subscribing.
+  const hoverMoonRef = useRef<CosmicMoon | null>(null);
   const labelCtx = useMemo<LabelCtxValue>(
     () => ({
       register: (id, obj) => {
         if (obj) anchors.current.set(id, obj);
         else anchors.current.delete(id);
       },
-      hoverId,
       setHoverId,
-      hoverMoon,
-      setHoverMoon,
+      hoverMoonRef,
+      setHoverMoon: (m) => {
+        hoverMoonRef.current = m;
+        setHoverMoon(m);
+      },
       dragging,
     }),
-    [hoverId, hoverMoon]
+    []
   );
-  const labelRef = (id: string) => (el: HTMLDivElement | null) => {
-    if (el) labelEls.current.set(id, el);
-    else labelEls.current.delete(id);
-  };
+  // One ref callback per label id for the life of the stage: a fresh closure each render made React detach and
+  // re-attach every label on every render (hover, data refresh).
+  const labelRef = useMemo(() => {
+    const fns = new Map<string, (el: HTMLDivElement | null) => void>();
+    return (id: string) => {
+      let fn = fns.get(id);
+      if (!fn) {
+        fn = (el: HTMLDivElement | null) => {
+          if (el) labelEls.current.set(id, el);
+          else labelEls.current.delete(id);
+        };
+        fns.set(id, fn);
+      }
+      return fn;
+    };
+  }, []);
+
+  // The parent passes fresh inline callbacks on every one of its renders. Route them through a ref so the
+  // memoized markers and zones get the same functions every time and skip re-rendering.
+  const cb = useRef({ onSelect, onOpenSession, onSector, resetFocus });
+  useLayoutEffect(() => {
+    cb.current = { onSelect, onOpenSession, onSector, resetFocus };
+  });
+  const selectGoal = useCallback((id: string) => cb.current.onSelect(id), []);
+  const openSession = useCallback((sid: string) => cb.current.onOpenSession?.(sid), []);
+  const focusSectorCb = useCallback((name: string) => cb.current.onSector?.(name), []);
+  const pickSector = useCallback((name: string, isFocused: boolean) => {
+    if (isFocused) cb.current.resetFocus();
+    else cb.current.onSector?.(name);
+  }, []);
 
   const interactive = !parked;
   const intakeZ = d / 2 + 1.2;
@@ -1394,11 +1532,8 @@ export default function OpsStage({
                   dim={isDim(z.name)}
                   focused={focused}
                   isHovered={hoverSector?.toLowerCase() === z.name.toLowerCase()}
-                  onHover={(h) => setHoverSector(h ? z.name : null)}
-                  onSelect={() => {
-                    if (focused) resetFocus();
-                    else onSector?.(z.name);
-                  }}
+                  onHoverSector={setHoverSector}
+                  onPickSector={pickSector}
                 />
               );
             })}
@@ -1412,12 +1547,14 @@ export default function OpsStage({
                   body={b}
                   zoneName={z.name}
                   position={places.get(b.id) ?? [z.cx, 0.02, z.cz]}
-                  onSelect={onSelect}
-                  onOpenSession={onOpenSession}
-                  onFocusSector={onSector}
+                  onSelect={selectGoal}
+                  onOpenSession={onOpenSession ? openSession : undefined}
+                  onFocusSector={focusSectorCb}
                   interactive={interactive}
                   dim={isDim(z.name)}
                   inFocus={focused}
+                  hovered={hoverId === b.id}
+                  heldMoonId={hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon.id : null}
                 />
               ));
             })}
@@ -1430,7 +1567,9 @@ export default function OpsStage({
               makeDefault
               enabled={!parked}
               enableDamping
-              dampingFactor={0.18}
+              // Damping is per drawn frame, not per second: 0.18 was tuned at 144 fps. Frames are capped at ~72 now
+              // (MIN_FRAME_MS), so 1 - 0.82^2 keeps the same glide-out time after a drag.
+              dampingFactor={0.32}
               rotateSpeed={0.35}
               zoomSpeed={0.6}
               panSpeed={0.65}
@@ -1491,7 +1630,9 @@ export default function OpsStage({
         </div>
       )}
 
-      {/* Projected DOM Labels */}
+      {/* Projected DOM Labels. No backdrop-filter on these: they move with the camera over a canvas that changes
+          every frame, so each blurred label made the compositor re-blur its patch of the map on every frame of a
+          drag or glide. Their dark fills already keep the text readable. */}
       <div className="pointer-events-none absolute inset-0 z-10">
         {zones.length === 0 && (
           <div ref={labelRef('__empty')} className="absolute left-0 top-0" style={{ visibility: 'hidden' }}>
@@ -1509,7 +1650,7 @@ export default function OpsStage({
             }}
             className={`${
               parked || unsortedCount === 0 ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:bg-black/80'
-            } mt-1 whitespace-nowrap rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] backdrop-blur-sm ${
+            } mt-1 whitespace-nowrap rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] ${
               unsortedCount > 0 ? 'border-orange-300/40 bg-black/60 text-orange-100' : 'border-white/10 bg-black/40 text-white/35'
             }`}
           >
@@ -1538,7 +1679,7 @@ export default function OpsStage({
                 title={focused ? 'Show all sectors' : `Focus ${z.name}`}
                 className={`${
                   parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
-                } flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] uppercase tracking-wider backdrop-blur-md transition-all ${
+                } flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] uppercase tracking-wider transition-colors ${
                   focused
                     ? 'border-sky-400 bg-sky-950/90 text-white shadow-[0_0_15px_rgba(56,189,248,0.45)] ring-1 ring-sky-400'
                     : isHovered
@@ -1569,7 +1710,7 @@ export default function OpsStage({
             return (
               <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0 pointer-events-none" style={{ visibility: 'hidden' }}>
                 {/* Positioned strictly ABOVE the anchor circle with downward pointer notch */}
-                <div className="relative -translate-y-full -mt-3.5 flex max-w-[280px] flex-col gap-1 rounded-md border border-white/20 bg-black/90 p-2.5 shadow-2xl backdrop-blur-md pointer-events-auto">
+                <div className="relative -translate-y-full -mt-3.5 flex max-w-[280px] flex-col gap-1 rounded-md border border-white/20 bg-black/90 p-2.5 shadow-2xl pointer-events-auto">
                   <span className="truncate text-[12px] font-medium text-white">{b.title}</span>
                   <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/60">
                     <span className="truncate text-white/80">{b.sector}</span>
@@ -1619,7 +1760,7 @@ export default function OpsStage({
                 title={b.title}
                 className={`${
                   parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-125'
-                } mt-3 flex max-w-[170px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-1.5 py-[1px] text-[10px] backdrop-blur-sm ${tone}`}
+                } mt-3 flex max-w-[170px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-1.5 py-[1px] text-[10px] ${tone}`}
               >
                 {status === 'done' ? (
                   <span className="font-mono text-emerald-300">✓</span>

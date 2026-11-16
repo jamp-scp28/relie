@@ -3,18 +3,17 @@
 /**
  * OpsStage: the cockpit as a 3D operations table (three.js via react-three-fiber).
  *
- * - A cosmic operations table under a starlit nebula and sky fog. Every project sector is its own zone on it.
- * - Each zone is a radar scope: needs-you goals on the inner ring, working goals on the middle ring, the rest
- *   on the outer ring.
- * - Goal markers use cockpit colors: amber target with ripples = needs you, blue light column = working,
- *   green pulse = finished, slate = open, red = chat failed. Chats orbit their goal as small dots.
- * - Clean sector tags: non-invasive tags showing the sector name and count.
- * - Smooth camera focus: hovering over a sector indicates focusability, and clicking smoothly glides and expands
- *   into that sector so the user can easily navigate through its goals.
- * - Hover details cards float above the circle tag with a downward pointer notch and high z-index.
+ * - A boundless, open cosmic operations expanse under a starlit nebula and sky fog.
+ *   Free from encapsulating border lines or fixed rectangular canvas enclosures.
+ * - Dynamic organic layout that scales gracefully whether you have 3, 20, or 50+ projects.
+ * - General View: clean, non-invasive sector tags and open orbital hubs without cluttering
+ *   goal/session summaries or chips.
+ * - Entered Sector View: clicking or focusing a sector smoothly glides and zooms into it, revealing
+ *   its active goals, goal title tags, hovering detail cards, and orbiting session dots.
+ * - Orbiting session dots stay strictly static on their radius so they are effortless to click.
  */
 
-import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import { OrbitControls, Sparkles, Stars } from '@react-three/drei';
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
@@ -28,6 +27,7 @@ type Props = {
   /** A sector picked in the filter: the other zones fade. */
   focusSector?: string | null;
   onSector?: (name: string) => void;
+  onResetFocus?: () => void;
   unsortedCount: number;
   anyRunning: boolean;
   /** A card is open beside the table: stop interaction and let clicks fall through. */
@@ -67,14 +67,11 @@ function ago(ms: number, now: number): string {
 const noRaycast = () => null;
 const bright = (c: string, k: number) => new THREE.Color(c).multiplyScalar(k);
 
-// ---- Zones layout ----------------------------------------------------------------------------------------------
+// ---- Zones layout (Scalable Open Tactical Expanse) ----------------------------------------------------------
 
-const TILE_W = 2.7;
-const TILE_D = 3.3;
-const GAP = 0.4;
-/** The radar inside a zone sits a little toward the front, leaving the back band for the tag. */
-const SCOPE_DZ = 0.6;
-const SCOPE_R: Record<CosmicRing, number> = { now: 0.28, run: 0.54, idle: 0.8 };
+const TILE_SIZE = 3.2; // Generous circular sector hub footprint
+const GAP = 0.65;
+const SCOPE_R: Record<CosmicRing, number> = { now: 0.35, run: 0.68, idle: 1.05 };
 
 type Zone = {
   name: string;
@@ -86,28 +83,41 @@ type Zone = {
   done: number;
 };
 
+/** Dynamic column allocation that smoothly distributes 1 to 50+ projects into an expansive, balanced field */
 function columnsFor(n: number): number {
   if (n <= 1) return 1;
+  if (n <= 2) return 2;
   if (n <= 4) return 2;
+  if (n <= 6) return 3;
   if (n <= 9) return 3;
-  return 4;
+  if (n <= 12) return 4;
+  if (n <= 16) return 4;
+  if (n <= 20) return 5;
+  if (n <= 25) return 5;
+  if (n <= 30) return 6;
+  return Math.max(4, Math.ceil(Math.sqrt(n * 1.35)));
 }
 
 function layoutZones(sectors: string[], bodies: CosmicBody[]): { zones: Zone[]; w: number; d: number } {
-  const names = [...sectors];
+  const dedupedMap = new Map<string, string>();
+  for (const s of sectors) {
+    const k = s.toLowerCase();
+    if (!dedupedMap.has(k)) dedupedMap.set(k, s);
+  }
+  const names = Array.from(dedupedMap.values());
   const known = new Set(names.map((n) => n.toLowerCase()));
   if (bodies.some((b) => !known.has(b.sector.toLowerCase()))) names.push('Other');
   const cols = columnsFor(names.length);
   const rows = Math.max(1, Math.ceil(names.length / cols));
-  const w = cols * TILE_W + (cols - 1) * GAP;
-  const d = rows * TILE_D + (rows - 1) * GAP;
+  const w = cols * TILE_SIZE + (cols - 1) * GAP;
+  const d = rows * TILE_SIZE + (rows - 1) * GAP;
   const zones = names.map((name, i) => {
     const col = i % cols;
     const row = Math.floor(i / cols);
     const inRow = row === rows - 1 ? names.length - row * cols : cols;
-    const rowW = inRow * TILE_W + (inRow - 1) * GAP;
-    const cx = -rowW / 2 + TILE_W / 2 + col * (TILE_W + GAP);
-    const cz = -d / 2 + TILE_D / 2 + row * (TILE_D + GAP);
+    const rowW = inRow * TILE_SIZE + (inRow - 1) * GAP;
+    const cx = -rowW / 2 + TILE_SIZE / 2 + col * (TILE_SIZE + GAP);
+    const cz = -d / 2 + TILE_SIZE / 2 + row * (TILE_SIZE + GAP);
     const mine =
       name === 'Other' && !known.has('other')
         ? bodies.filter((b) => !known.has(b.sector.toLowerCase()))
@@ -125,7 +135,7 @@ function layoutZones(sectors: string[], bodies: CosmicBody[]): { zones: Zone[]; 
   return { zones, w, d };
 }
 
-/** Where each goal sits inside its zone's scope: spread evenly per ring, in a stable order. */
+/** Where each goal sits inside its zone's scope: centered concentrically per ring */
 function placeBodies(zone: Zone): Map<string, [number, number, number]> {
   const out = new Map<string, [number, number, number]>();
   const offset: Record<CosmicRing, number> = { now: -90, run: -60, idle: -75 };
@@ -136,7 +146,7 @@ function placeBodies(zone: Zone): Map<string, [number, number, number]> {
       const deg = n === 1 && ring === 'now' ? 0 : offset[ring] + (360 / n) * i;
       const r = n === 1 && ring === 'now' ? 0 : SCOPE_R[ring];
       const a = (deg * Math.PI) / 180;
-      out.set(b.id, [zone.cx + Math.cos(a) * r, 0.02, zone.cz + SCOPE_DZ + Math.sin(a) * r]);
+      out.set(b.id, [zone.cx + Math.cos(a) * r, 0.02, zone.cz + Math.sin(a) * r]);
     });
   }
   return out;
@@ -237,7 +247,7 @@ function Nebula() {
   });
   return (
     <mesh raycast={noRaycast}>
-      <sphereGeometry args={[75, 48, 32]} />
+      <sphereGeometry args={[95, 48, 32]} />
       <shaderMaterial
         ref={mat}
         side={THREE.BackSide}
@@ -250,9 +260,9 @@ function Nebula() {
   );
 }
 
-// ---- The Operations Table -----------------------------------------------------------------------------------
+// ---- Open Tactical Ground Expanse (Boundless & Scalable) ----------------------------------------------------
 
-const tableVertex = /* glsl */ `
+const groundVertex = /* glsl */ `
   varying vec3 vW;
   void main() {
     vec4 w = modelMatrix * vec4(position, 1.0);
@@ -260,10 +270,10 @@ const tableVertex = /* glsl */ `
     gl_Position = projectionMatrix * viewMatrix * w;
   }
 `;
-const tableFragment = /* glsl */ `
+const groundFragment = /* glsl */ `
   uniform float uTime;
-  uniform vec2 uSize;
   uniform float uActive;
+  uniform float uRadius;
   varying vec3 vW;
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float noise(vec2 p) {
@@ -283,94 +293,85 @@ const tableFragment = /* glsl */ `
   }
   void main() {
     vec2 p = vW.xz;
-    vec3 col = vec3(0.010, 0.022, 0.045);
-    float land = fbm(p * 0.32 + 3.1);
+    float dist = length(p);
+
+    // Smooth radial fade into infinite cosmic space - no encapsulating rectangle lines!
+    float fade = 1.0 - smoothstep(14.0, uRadius, dist);
+    if (fade <= 0.001) discard;
+
+    vec3 col = vec3(0.007, 0.016, 0.034);
+    float land = fbm(p * 0.28 + 3.1);
     float mask = smoothstep(0.5, 0.56, land);
-    col += vec3(0.012, 0.04, 0.07) * mask;
+    col += vec3(0.012, 0.036, 0.062) * mask;
+
     float coastD = abs(land - 0.53);
-    col += vec3(0.10, 0.32, 0.50) * (1.0 - smoothstep(0.0, 0.01, coastD)) * 0.28;
-    float c = land * 10.0;
-    float contour = 1.0 - min(abs(fract(c) - 0.5) / fwidth(c) / 1.2, 1.0);
-    col += vec3(0.05, 0.15, 0.24) * contour * mask * 0.6;
-    vec2 cell = floor(p * 9.0);
-    vec2 f = fract(p * 9.0) - 0.5;
-    float lit = step(0.78, hash(cell)) * mask;
-    float dotv = 1.0 - smoothstep(0.05, 0.13, length(f));
+    col += vec3(0.08, 0.26, 0.42) * (1.0 - smoothstep(0.0, 0.01, coastD)) * 0.24;
+
+    // Tactical Coordinate Grids
+    col += vec3(0.05, 0.16, 0.26) * grid(p, 0.25, 1.0) * 0.18;
+    col += vec3(0.12, 0.32, 0.50) * grid(p, 1.0, 1.3) * 0.28;
+    col += vec3(0.18, 0.45, 0.68) * grid(p, 5.0, 1.5) * 0.22;
+
+    // Circuit sparkles
+    vec2 cell = floor(p * 7.0);
+    vec2 f = fract(p * 7.0) - 0.5;
+    float lit = step(0.82, hash(cell)) * mask;
+    float dotv = 1.0 - smoothstep(0.05, 0.12, length(f));
     float tw = 0.6 + 0.4 * sin(uTime * (0.6 + hash(cell + 7.0) * 1.8) + hash(cell) * 30.0);
-    col += vec3(0.25, 0.62, 0.9) * dotv * lit * tw * 0.42;
-    col += vec3(0.07, 0.20, 0.32) * grid(p, 0.25, 1.0) * 0.22;
-    col += vec3(0.14, 0.38, 0.58) * grid(p, 1.0, 1.3) * 0.32;
-    col += vec3(0.2, 0.5, 0.75) * grid(p, 0.05, 1.0) * grid(p, 1.0, 6.0) * 0.18;
-    float z = clamp(p.y / uSize.y + 0.5, 0.0, 1.0);
-    float band = fract(uTime * 0.07);
-    float s = exp(-pow((z - (1.0 - band)) * 60.0, 2.0));
-    col += vec3(0.06, 0.2, 0.34) * s * (0.12 + 0.22 * uActive);
-    vec2 e = abs(p) / (uSize * 0.5);
-    col *= smoothstep(1.02, 0.86, max(e.x, e.y)) * 0.85 + 0.15;
-    gl_FragColor = vec4(col, 1.0);
+    col += vec3(0.22, 0.55, 0.85) * dotv * lit * tw * 0.35;
+
+    // Gentle expanding radar wave from origin when any session is active
+    float waveR = fract(uTime * 0.05) * uRadius * 0.85;
+    float ringD = abs(dist - waveR);
+    float wavePulse = exp(-pow(ringD * 0.7, 2.0));
+    col += vec3(0.08, 0.25, 0.42) * wavePulse * (0.15 + 0.35 * uActive);
+
+    col *= fade;
+    gl_FragColor = vec4(col, fade);
   }
 `;
 
-function Table({
-  w,
-  d,
+function OpenGroundField({
+  radius,
   active,
   onResetFocus,
 }: {
-  w: number;
-  d: number;
+  radius: number;
   active: boolean;
   onResetFocus?: () => void;
 }) {
-  const W = w + 1.6;
-  const D = d + 2.4;
   const mat = useRef<THREE.ShaderMaterial>(null);
   const uniforms = useMemo(
-    () => ({ uTime: { value: 0 }, uSize: { value: new THREE.Vector2(W, D) }, uActive: { value: 0 } }),
-    []
+    () => ({ uTime: { value: 0 }, uRadius: { value: radius }, uActive: { value: 0 } }),
+    [radius]
   );
   useFrame((_, dt) => {
     if (!mat.current) return;
     mat.current.uniforms.uTime.value += dt;
-    mat.current.uniforms.uSize.value.set(W, D);
+    mat.current.uniforms.uRadius.value = radius;
     const u = mat.current.uniforms.uActive;
     u.value += ((active ? 1 : 0) - u.value) * Math.min(1, dt * 2);
   });
-  const rim = bright('#7DD3FC', 1.3);
+
   return (
-    <group>
-      <mesh
-        rotation-x={-Math.PI / 2}
-        position-z={0.4}
-        onClick={(e) => {
-          e.stopPropagation();
-          onResetFocus?.();
-        }}
-      >
-        <planeGeometry args={[W, D]} />
-        <shaderMaterial ref={mat} uniforms={uniforms} vertexShader={tableVertex} fragmentShader={tableFragment} />
-      </mesh>
-      {/* Bezel: a dark slab with a lit rim */}
-      <mesh position={[0, -0.09, 0.4]} raycast={noRaycast}>
-        <boxGeometry args={[W + 0.24, 0.16, D + 0.24]} />
-        <meshStandardMaterial color="#0B1220" metalness={0.7} roughness={0.45} />
-      </mesh>
-      {[
-        [0, -D / 2 - 0.12 + 0.4, W + 0.24, 0.012],
-        [0, D / 2 + 0.12 + 0.4, W + 0.24, 0.012],
-      ].map(([x, z, lw, ld], i) => (
-        <mesh key={'h' + i} position={[x, 0.004, z]} rotation-x={-Math.PI / 2} raycast={noRaycast}>
-          <planeGeometry args={[lw, ld]} />
-          <meshBasicMaterial color={rim} transparent opacity={0.55} toneMapped={false} />
-        </mesh>
-      ))}
-      {[-1, 1].map((s) => (
-        <mesh key={'v' + s} position={[s * (W / 2 + 0.12), 0.004, 0.4]} rotation-x={-Math.PI / 2} raycast={noRaycast}>
-          <planeGeometry args={[0.012, D + 0.24]} />
-          <meshBasicMaterial color={rim} transparent opacity={0.55} toneMapped={false} />
-        </mesh>
-      ))}
-    </group>
+    <mesh
+      rotation-x={-Math.PI / 2}
+      position={[0, 0, 0]}
+      onClick={(e) => {
+        e.stopPropagation();
+        onResetFocus?.();
+      }}
+    >
+      <planeGeometry args={[radius * 2.3, radius * 2.3]} />
+      <shaderMaterial
+        ref={mat}
+        uniforms={uniforms}
+        vertexShader={groundVertex}
+        fragmentShader={groundFragment}
+        transparent
+        depthWrite={false}
+      />
+    </mesh>
   );
 }
 
@@ -416,7 +417,7 @@ function Halo({ color, size, strength = 1, pulse = 0 }: { color: string; size: n
   );
 }
 
-// ---- Zone (Project Sector) ----------------------------------------------------------------------------------
+// ---- Zone (Open Circular Project Sector - No Encapsulating Box Lines) ----------------------------------------
 
 function Bar({ x, z, w, d, color, opacity }: { x: number; z: number; w: number; d: number; color: THREE.Color; opacity: number }) {
   return (
@@ -473,25 +474,13 @@ function ZoneFloor({
   const tint = zoneTint(zone);
   const quiet = zone.bodies.length === 0;
   const k = dim ? 0.16 : 1;
-  const line = useMemo(
-    () => bright(tint, focused ? 2.4 : isHovered ? 1.9 : quiet ? 0.7 : 1.5),
-    [tint, focused, isHovered, quiet]
-  );
-  const ringC = useMemo(() => bright(focused ? '#BAE6FD' : '#7DD3FC', focused ? 1.4 : 1.1), [focused]);
-  const hw = TILE_W / 2;
-  const hd = TILE_D / 2;
-  const L = focused ? 0.44 : 0.32;
-  const t = 0.014;
-  const edgeO = (focused ? 0.9 : isHovered ? 0.75 : quiet ? 0.25 : 0.45) * k;
-  const cornerO = (focused ? 1.0 : isHovered ? 0.95 : quiet ? 0.45 : 0.95) * k;
-  const sx = zone.cx;
-  const sz = zone.cz + SCOPE_DZ;
+  const ringC = useMemo(() => bright(focused ? '#BAE6FD' : '#7DD3FC', focused ? 1.5 : 1.1), [focused]);
 
   return (
-    <group>
-      {/* Interactive sector area: hover indicator & clickable to focus/select */}
+    <group position={[zone.cx, 0, zone.cz]}>
+      {/* Interactive sector area: circular floor disk with soft hover glow */}
       <mesh
-        position={[zone.cx, 0.003, zone.cz]}
+        position={[0, 0.003, 0]}
         rotation-x={-Math.PI / 2}
         onClick={(e) => {
           e.stopPropagation();
@@ -507,58 +496,59 @@ function ZoneFloor({
           document.body.style.cursor = '';
         }}
       >
-        <planeGeometry args={[TILE_W, TILE_D]} />
+        <circleGeometry args={[SCOPE_R.idle + 0.35, 48]} />
         <meshBasicMaterial
           color={tint}
           transparent
-          opacity={(focused ? 0.05 : isHovered ? 0.035 : quiet ? 0.01 : 0.022) * k}
+          opacity={(focused ? 0.065 : isHovered ? 0.045 : quiet ? 0.01 : 0.02) * k}
           depthWrite={false}
         />
       </mesh>
 
-      {/* Perimeter lines */}
-      <Bar x={zone.cx} z={zone.cz - hd} w={TILE_W} d={t * 0.6} color={line} opacity={edgeO} />
-      <Bar x={zone.cx} z={zone.cz + hd} w={TILE_W} d={t * 0.6} color={line} opacity={edgeO} />
-      <Bar x={zone.cx - hw} z={zone.cz} w={t * 0.6} d={TILE_D} color={line} opacity={edgeO} />
-      <Bar x={zone.cx + hw} z={zone.cz} w={t * 0.6} d={TILE_D} color={line} opacity={edgeO} />
-
-      {/* Corner brackets */}
-      {[-1, 1].flatMap((ix) =>
-        [-1, 1].map((iz) => (
-          <group key={`${ix}${iz}`}>
-            <Bar x={zone.cx + ix * (hw - L / 2)} z={zone.cz + iz * hd} w={L} d={t * 2} color={line} opacity={cornerO} />
-            <Bar x={zone.cx + ix * hw} z={zone.cz + iz * (hd - L / 2)} w={t * 2} d={L} color={line} opacity={cornerO} />
-          </group>
-        ))
+      {/* Soft circular aura on the ground when focused or hovered */}
+      {(focused || isHovered) && (
+        <Halo
+          color={tint}
+          size={(SCOPE_R.idle + 0.45) * 2}
+          strength={(focused ? 0.35 : 0.2) * k}
+        />
       )}
 
-      {/* Scope rings + crosshairs */}
-      <group position={[sx, 0.005, sz]}>
+      {/* Concentric Scope rings + crosshairs */}
+      <group position={[0, 0.005, 0]}>
         {(['now', 'run', 'idle'] as CosmicRing[]).map((ring) => (
           <mesh key={ring} rotation-x={-Math.PI / 2} raycast={noRaycast}>
             <ringGeometry args={[SCOPE_R[ring] - 0.005, SCOPE_R[ring] + 0.005, 96]} />
             <meshBasicMaterial
               color={ringC}
               transparent
-              opacity={(focused ? 0.5 : 0.28) * k}
+              opacity={(focused ? 0.55 : 0.28) * k}
               toneMapped={false}
               depthWrite={false}
               side={THREE.DoubleSide}
             />
           </mesh>
         ))}
-        <Bar x={0} z={0} w={SCOPE_R.idle * 2.15} d={0.005} color={ringC} opacity={(focused ? 0.25 : 0.14) * k} />
-        <Bar x={0} z={0} w={0.005} d={SCOPE_R.idle * 2.15} color={ringC} opacity={(focused ? 0.25 : 0.14) * k} />
+        <Bar x={0} z={0} w={SCOPE_R.idle * 2.15} d={0.005} color={ringC} opacity={(focused ? 0.28 : 0.14) * k} />
+        <Bar x={0} z={0} w={0.005} d={SCOPE_R.idle * 2.15} color={ringC} opacity={(focused ? 0.28 : 0.14) * k} />
         {!dim && !quiet && <Sweep r={SCOPE_R.idle + 0.04} color={tint} speed={zone.working > 0 ? 1.4 : 0.5} />}
       </group>
 
-      {/* Sector tag anchor placed on the back edge of the zone */}
-      <Anchor id={'__zone_' + zone.name} position={[zone.cx, 0, zone.cz - hd + 0.06]} />
+      {/* Focused outer orbital beacon ring */}
+      {focused && (
+        <mesh position={[0, 0.006, 0]} rotation-x={-Math.PI / 2} raycast={noRaycast}>
+          <ringGeometry args={[SCOPE_R.idle + 0.18, SCOPE_R.idle + 0.20, 96]} />
+          <meshBasicMaterial color={bright('#38BDF8', 1.8)} transparent opacity={0.8} toneMapped={false} side={THREE.DoubleSide} />
+        </mesh>
+      )}
+
+      {/* Sector tag anchor placed on the outer edge */}
+      <Anchor id={'__zone_' + zone.name} position={[0, 0, -(SCOPE_R.idle + 0.28)]} />
     </group>
   );
 }
 
-// ---- Goal Markers ---------------------------------------------------------------------------------------------
+// ---- Goal Markers & Orbiting Sessions ------------------------------------------------------------------------
 
 function Ripple({ color, period = 2.4, max = 2.4, delay = 0, base = 0.1 }: { color: string; period?: number; max?: number; delay?: number; base?: number }) {
   const ref = useRef<THREE.Mesh>(null);
@@ -682,21 +672,33 @@ function SessionDot({
 }) {
   const ref = useRef<THREE.Mesh>(null);
   const ctx = useContext(LabelCtx);
-  const speed = moon.running ? 0.9 : 0.2;
   const phase = (index / Math.max(1, count)) * Math.PI * 2;
   const held = ctx?.hoverMoon?.id === moon.id;
-  const angle = useRef(phase);
-  useFrame((_, dt) => {
-    if (!held) angle.current += dt * speed;
-    const a = angle.current;
-    if (ref.current) ref.current.position.set(Math.cos(a) * orbitR, 0.01, Math.sin(a) * orbitR);
+  // Static radial position on the orbit ring so active sessions stay static and easy to click
+  const staticPos: [number, number, number] = useMemo(
+    () => [Math.cos(phase) * orbitR, 0.01, Math.sin(phase) * orbitR],
+    [phase, orbitR]
+  );
+
+  useFrame(({ clock }) => {
+    if (!ref.current) return;
+    if (moon.running) {
+      // Gentle breathing scale pulse only; position is strictly static
+      const pulse = 1 + 0.15 * Math.sin(clock.getElapsedTime() * 3.5);
+      const baseScale = held ? 1.6 : 1.0;
+      ref.current.scale.setScalar(baseScale * pulse);
+    } else {
+      ref.current.scale.setScalar(held ? 1.6 : 1.0);
+    }
   });
+
   const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#64748B';
   const c = useMemo(() => bright(color, moon.running || moon.unseen ? 1.8 : 1), [color, moon.running, moon.unseen]);
   return (
-    <mesh ref={ref} position={[Math.cos(phase) * orbitR, 0.01, Math.sin(phase) * orbitR]} scale={held ? 1.6 : 1}>
-      <sphereGeometry args={[moon.running ? 0.024 : 0.019, 12, 12]} />
+    <mesh ref={ref} position={staticPos}>
+      <sphereGeometry args={[moon.running ? 0.026 : 0.02, 16, 16]} />
       <meshBasicMaterial color={c} toneMapped={false} />
+      {/* Generous hit area: clicking or hovering this dot operates reliably */}
       <mesh
         userData={{ moon }}
         onClick={(e: ThreeEvent<MouseEvent>) => {
@@ -704,8 +706,19 @@ function SessionDot({
           e.stopPropagation();
           onOpen(moon.id);
         }}
+        onPointerOver={(e) => {
+          if (!interactive || ctx?.dragging.current) return;
+          e.stopPropagation();
+          ctx?.setHoverMoon(moon);
+          document.body.style.cursor = 'pointer';
+        }}
+        onPointerOut={(e) => {
+          e.stopPropagation();
+          ctx?.setHoverMoon(null);
+          document.body.style.cursor = '';
+        }}
       >
-        <sphereGeometry args={[0.06, 10, 10]} />
+        <sphereGeometry args={[0.08, 12, 12]} />
         <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
       </mesh>
     </mesh>
@@ -725,18 +738,22 @@ function GoalMarker({
   position,
   onSelect,
   onOpenSession,
+  onFocusSector,
   interactive,
   dim,
+  inFocus,
 }: {
   body: CosmicBody;
   position: [number, number, number];
   onSelect: (id: string) => void;
   onOpenSession?: (sessionId: string) => void;
+  onFocusSector?: (sec: string) => void;
   interactive: boolean;
   dim: boolean;
+  inFocus: boolean;
 }) {
   const ctx = useContext(LabelCtx);
-  const hover = ctx?.hoverId === body.id;
+  const hover = inFocus && ctx?.hoverId === body.id;
   const status = statusOf(body);
   const color = STATUS_COLOR[status];
   const s = status === 'now' ? 0.055 : status === 'open' ? 0.04 : 0.05;
@@ -775,7 +792,8 @@ function GoalMarker({
         </mesh>
       )}
 
-      {!dim &&
+      {/* Orbiting sessions: strictly shown ONLY when entered into the sector! */}
+      {inFocus && !dim &&
         body.moons.map((m, i) => (
           <SessionDot
             key={m.id}
@@ -792,22 +810,29 @@ function GoalMarker({
         onClick={(e: ThreeEvent<MouseEvent>) => {
           if (!interactive) return;
           e.stopPropagation();
+          if (!inFocus) {
+            onFocusSector?.(body.sector);
+            return;
+          }
           const m = onOpenSession ? moonUnder(e) : null;
           if (m) onOpenSession!(m.id);
           else onSelect(body.id);
         }}
         onPointerOver={(e) => {
           if (!interactive || ctx?.dragging.current) return;
+          if (!inFocus) return; // In general view, do not hover individual goals
           e.stopPropagation();
           ctx?.setHoverId(body.id);
           document.body.style.cursor = 'pointer';
         }}
         onPointerMove={(e) => {
           if (!interactive || ctx?.dragging.current) return;
+          if (!inFocus) return;
           const m = moonUnder(e);
           if ((m?.id ?? null) !== (ctx?.hoverMoon?.id ?? null)) ctx?.setHoverMoon(m);
         }}
         onPointerOut={() => {
+          if (!inFocus) return;
           ctx?.setHoverId(null);
           ctx?.setHoverMoon(null);
           document.body.style.cursor = '';
@@ -864,36 +889,46 @@ function SmoothCameraController({
   d,
   zones,
   focusSector,
+  onResetFocus,
   dragging,
 }: {
   w: number;
   d: number;
   zones: Zone[];
   focusSector: string | null;
+  onResetFocus?: () => void;
   dragging: React.RefObject<boolean>;
 }) {
   const camera = useThree((s) => s.camera);
   const controls = useThree((s) => s.controls) as unknown as { target: THREE.Vector3; update: () => void } | null;
+  const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
   const aspect = size.width / Math.max(1, size.height);
 
   const ext = Math.max((w / Math.min(aspect, 2)) * 1.25, d * 1.25);
-  const dist = ext * 1.05 + 2.2;
-  const overviewTarget = useMemo(() => new THREE.Vector3(0, 0, 0.6), []);
-  const overviewPos = useMemo(() => new THREE.Vector3(0, dist * 0.66, dist * 0.78 + 0.6), [dist]);
+  const dist = ext * 1.1 + 2.4;
+  const overviewTarget = useMemo(() => new THREE.Vector3(0, 0, 0.2), []);
+  const overviewPos = useMemo(() => new THREE.Vector3(0, dist * 0.72, dist * 0.78 + 0.2), [dist]);
 
-  const targetLookAt = useRef(new THREE.Vector3(0, 0, 0.6));
-  const targetCamPos = useRef(new THREE.Vector3(0, dist * 0.66, dist * 0.78 + 0.6));
+  const targetLookAt = useRef(new THREE.Vector3(0, 0, 0.2));
+  const targetCamPos = useRef(new THREE.Vector3(0, dist * 0.72, dist * 0.78 + 0.2));
+  const animating = useRef(true);
+  const hasArrivedInSector = useRef(false);
+  const userZoomOutTicks = useRef(0);
 
   useEffect(() => {
+    userZoomOutTicks.current = 0;
+    hasArrivedInSector.current = false;
+    animating.current = true;
+
     if (!focusSector) {
       targetLookAt.current.copy(overviewTarget);
       targetCamPos.current.copy(overviewPos);
     } else {
       const z = zones.find((item) => item.name.toLowerCase() === focusSector.toLowerCase());
       if (z) {
-        targetLookAt.current.set(z.cx, 0, z.cz + SCOPE_DZ);
-        targetCamPos.current.set(z.cx, 2.3, z.cz + SCOPE_DZ + 2.5);
+        targetLookAt.current.set(z.cx, 0, z.cz);
+        targetCamPos.current.set(z.cx, 2.3, z.cz + 2.5);
       } else {
         targetLookAt.current.copy(overviewTarget);
         targetCamPos.current.copy(overviewPos);
@@ -901,12 +936,59 @@ function SmoothCameraController({
     }
   }, [focusSector, zones, overviewTarget, overviewPos]);
 
+  // Listen to mouse wheel zoom on the canvas to detect deliberate zoom out
+  useEffect(() => {
+    const el = gl.domElement;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (focusSector && e.deltaY > 0) {
+        userZoomOutTicks.current += 1;
+        const currentDist = camera.position.distanceTo(controls?.target ?? targetLookAt.current);
+        if (hasArrivedInSector.current || currentDist > 4.1 || userZoomOutTicks.current >= 3) {
+          userZoomOutTicks.current = 0;
+          hasArrivedInSector.current = false;
+          onResetFocus?.();
+        }
+      } else if (e.deltaY < 0) {
+        userZoomOutTicks.current = 0;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [gl, focusSector, onResetFocus, camera, controls]);
+
   useFrame((_, dt) => {
-    if (dragging.current || !controls) return;
-    const factor = 1 - Math.exp(-5.5 * dt);
-    controls.target.lerp(targetLookAt.current, factor);
-    camera.position.lerp(targetCamPos.current, factor);
-    controls.update();
+    if (!controls) return;
+    if (dragging.current) {
+      animating.current = false;
+      return;
+    }
+
+    if (animating.current) {
+      const factor = 1 - Math.exp(-5.5 * dt);
+      controls.target.lerp(targetLookAt.current, factor);
+      camera.position.lerp(targetCamPos.current, factor);
+      controls.update();
+
+      const distPos = camera.position.distanceTo(targetCamPos.current);
+      const distTarget = controls.target.distanceTo(targetLookAt.current);
+      if (distPos < 0.08 && distTarget < 0.08) {
+        animating.current = false;
+        if (focusSector) {
+          hasArrivedInSector.current = true;
+        }
+      }
+    } else if (focusSector) {
+      // While a sector is in focus, detect continuous zoom out past threshold
+      const currentDist = camera.position.distanceTo(controls.target);
+      if (currentDist < 3.8) {
+        hasArrivedInSector.current = true;
+      }
+      if (hasArrivedInSector.current && currentDist > 4.75) {
+        hasArrivedInSector.current = false;
+        onResetFocus?.();
+      }
+    }
   });
 
   return null;
@@ -919,6 +1001,7 @@ export default function OpsStage({
   sectors,
   focusSector = null,
   onSector,
+  onResetFocus,
   unsortedCount,
   anyRunning,
   parked = false,
@@ -930,6 +1013,11 @@ export default function OpsStage({
   const [hoverMoon, setHoverMoon] = useState<CosmicMoon | null>(null);
   const [hoverSector, setHoverSector] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+
+  const resetFocus = useCallback(() => {
+    if (onResetFocus) onResetFocus();
+    else if (focusSector) onSector?.(focusSector);
+  }, [onResetFocus, onSector, focusSector]);
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -946,6 +1034,7 @@ export default function OpsStage({
     return m;
   }, [zones]);
 
+  const groundRadius = useMemo(() => Math.max(30, Math.max(w, d) * 1.6), [w, d]);
   const isDim = (sector: string) => focusSector != null && focusSector.toLowerCase() !== sector.toLowerCase();
   const zoneOf = (b: CosmicBody) => zones.find((z) => z.bodies.includes(b))?.name ?? b.sector;
 
@@ -972,7 +1061,7 @@ export default function OpsStage({
   };
 
   const interactive = !parked;
-  const intakeZ = d / 2 + 0.75;
+  const intakeZ = d / 2 + 1.2;
 
   return (
     <div
@@ -982,7 +1071,7 @@ export default function OpsStage({
     >
       <Canvas
         dpr={[1, 2]}
-        camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 140 }}
+        camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
         onCreated={({ gl }) => {
           gl.toneMapping = THREE.ACESFilmicToneMapping;
@@ -992,53 +1081,59 @@ export default function OpsStage({
         <LabelCtx.Provider value={labelCtx}>
           <Suspense fallback={null}>
             {/* Cosmic sky fog & starlight ambiance */}
-            <fog attach="fog" args={['#02040A', 16, 65]} />
+            <fog attach="fog" args={['#02040A', 16, 75]} />
             <ambientLight intensity={0.4} color="#8FB4E8" />
             <directionalLight position={[-5, 9, 4]} intensity={0.65} color="#BFE3FF" />
-            <pointLight position={[0, 4, 0]} intensity={8} distance={14} decay={1.6} color="#38BDF8" />
+            <pointLight position={[0, 4, 0]} intensity={8} distance={16} decay={1.6} color="#38BDF8" />
 
             {/* Nebula dome + twinkling stars + stellar dust sparkles */}
             <Nebula />
-            <Stars radius={60} depth={35} count={1400} factor={2.6} saturation={0.3} fade speed={0.35} />
-            <Sparkles count={70} scale={[28, 8, 28]} size={2.2} speed={0.25} opacity={0.32} color="#7DD3FC" />
+            <Stars radius={75} depth={40} count={1600} factor={2.6} saturation={0.3} fade speed={0.35} />
+            <Sparkles count={80} scale={[36, 10, 36]} size={2.2} speed={0.25} opacity={0.32} color="#7DD3FC" />
 
-            {/* Operations table */}
-            <Table
-              w={w}
-              d={d}
+            {/* Boundless Open Ground Field: no encapsulating boxes, soft radial fade */}
+            <OpenGroundField
+              radius={groundRadius}
               active={anyRunning}
-              onResetFocus={() => {
-                if (focusSector) onSector?.(focusSector);
-              }}
+              onResetFocus={resetFocus}
             />
 
-            {/* Sector zones */}
-            {zones.map((z) => (
-              <ZoneFloor
-                key={z.name}
-                zone={z}
-                dim={isDim(z.name)}
-                focused={focusSector?.toLowerCase() === z.name.toLowerCase()}
-                isHovered={hoverSector?.toLowerCase() === z.name.toLowerCase()}
-                onHover={(h) => setHoverSector(h ? z.name : null)}
-                onSelect={() => onSector?.(z.name)}
-              />
-            ))}
+            {/* Sector zones: open circular hubs */}
+            {zones.map((z) => {
+              const focused = focusSector?.toLowerCase() === z.name.toLowerCase();
+              return (
+                <ZoneFloor
+                  key={z.name}
+                  zone={z}
+                  dim={isDim(z.name)}
+                  focused={focused}
+                  isHovered={hoverSector?.toLowerCase() === z.name.toLowerCase()}
+                  onHover={(h) => setHoverSector(h ? z.name : null)}
+                  onSelect={() => {
+                    if (focused) resetFocus();
+                    else onSector?.(z.name);
+                  }}
+                />
+              );
+            })}
 
             {/* Goal markers */}
-            {zones.flatMap((z) =>
-              z.bodies.map((b) => (
+            {zones.flatMap((z) => {
+              const focused = focusSector?.toLowerCase() === z.name.toLowerCase();
+              return z.bodies.map((b) => (
                 <GoalMarker
                   key={b.id}
                   body={b}
                   position={places.get(b.id) ?? [z.cx, 0.02, z.cz]}
                   onSelect={onSelect}
                   onOpenSession={onOpenSession}
+                  onFocusSector={onSector}
                   interactive={interactive}
                   dim={isDim(z.name)}
+                  inFocus={focused}
                 />
-              ))
-            )}
+              ));
+            })}
 
             {/* Intake Pad */}
             <IntakePad z={intakeZ} count={unsortedCount} interactive={interactive} onClick={onSun} />
@@ -1051,14 +1146,14 @@ export default function OpsStage({
               dampingFactor={0.18}
               rotateSpeed={0.35}
               zoomSpeed={0.6}
-              panSpeed={0.6}
-              screenSpacePanning={false}
-              minDistance={2.2}
-              maxDistance={Math.max(15, w * 2.8)}
+              panSpeed={0.65}
+              screenSpacePanning={true}
+              minDistance={2.0}
+              maxDistance={Math.max(25, Math.max(w, d) * 3)}
               minPolarAngle={0.25}
               maxPolarAngle={1.15}
-              minAzimuthAngle={-0.6}
-              maxAzimuthAngle={0.6}
+              minAzimuthAngle={-0.8}
+              maxAzimuthAngle={0.8}
               onStart={() => {
                 dragging.current = true;
                 setHoverId(null);
@@ -1070,7 +1165,14 @@ export default function OpsStage({
               }}
             />
 
-            <SmoothCameraController w={w} d={d + 1.5} zones={zones} focusSector={focusSector} dragging={dragging} />
+            <SmoothCameraController
+              w={w}
+              d={d + 1.5}
+              zones={zones}
+              focusSector={focusSector}
+              onResetFocus={resetFocus}
+              dragging={dragging}
+            />
 
             <EffectComposer multisampling={0}>
               <Bloom mipmapBlur intensity={0.8} luminanceThreshold={0.58} luminanceSmoothing={0.2} radius={0.65} />
@@ -1092,7 +1194,7 @@ export default function OpsStage({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onSector?.(focusSector);
+              resetFocus();
             }}
             className="font-mono text-[10px] uppercase tracking-widest text-white/70 hover:text-white hover:underline cursor-pointer flex items-center gap-1"
           >
@@ -1127,7 +1229,7 @@ export default function OpsStage({
           </button>
         </div>
 
-        {/* Clean, Non-Invasive Sector Tags */}
+        {/* Clean, Non-Invasive Sector Tags: only tag name & status dot; no summary numbers in general view */}
         {zones.map((z) => {
           const on = !isDim(z.name);
           const focused = focusSector?.toLowerCase() === z.name.toLowerCase();
@@ -1140,7 +1242,8 @@ export default function OpsStage({
                 tabIndex={-1}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSector?.(z.name);
+                  if (focused) resetFocus();
+                  else onSector?.(z.name);
                 }}
                 onPointerEnter={() => setHoverSector(z.name)}
                 onPointerLeave={() => setHoverSector((cur) => (cur === z.name ? null : cur))}
@@ -1159,18 +1262,19 @@ export default function OpsStage({
               >
                 <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: zoneTint(z) }} />
                 <span className="font-semibold">{z.name}</span>
-                {z.bodies.length > 0 && <span className="text-[9.5px] opacity-60">({z.bodies.length})</span>}
               </button>
             </div>
           );
         })}
 
-        {/* Goal Hover Cards (Above Circle) & Goal Tags */}
+        {/* Goal Hover Cards (Above Circle) & Goal Tags - ONLY rendered when entered into the sector! */}
         {bodies.map((b) => {
           const status = statusOf(b);
           const secName = zoneOf(b);
-          const dim = isDim(secName);
           const inFocus = focusSector != null && focusSector.toLowerCase() === secName.toLowerCase();
+
+          // General overview view does not show any goal summary or goal tags
+          if (!inFocus) return null;
 
           if (b.id === hoverId) {
             const moon = hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon : null;
@@ -1203,9 +1307,6 @@ export default function OpsStage({
               </div>
             );
           }
-
-          if (dim) return null;
-          if (!inFocus && status === 'open') return null;
 
           const tone =
             status === 'done'
@@ -1251,12 +1352,9 @@ export default function OpsStage({
         })}
       </div>
 
-      {/* Atmospheric vignette & framing */}
+      {/* Atmospheric vignette */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
-        <div className="absolute inset-0 shadow-[inset_0_0_120px_40px_rgba(2,4,10,0.8)]" />
-        {(['left-3 top-3 border-l border-t', 'right-3 top-3 border-r border-t', 'left-3 bottom-3 border-l border-b', 'right-3 bottom-3 border-r border-b'] as const).map((c) => (
-          <div key={c} className={`absolute h-6 w-6 border-sky-300/30 ${c}`} />
-        ))}
+        <div className="absolute inset-0 shadow-[inset_0_0_140px_50px_rgba(2,4,10,0.85)]" />
       </div>
     </div>
   );

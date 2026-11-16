@@ -563,27 +563,40 @@ export default function CockpitRadarView({
     [archivedProjects]
   );
 
-  // Build canonical list of active projects for radar sectors from real Rust API data only
+  // Build canonical list of active projects for radar sectors from real Rust API data only (case-insensitive dedup)
   const activeSectors = useMemo(() => {
-    const set = new Set<string>();
+    const map = new Map<string, string>();
     for (const p of allProjectsList) {
-      if (!archivedSet.has(p.toLowerCase()) && p !== 'General') {
-        set.add(p);
+      if (!archivedSet.has(p.toLowerCase()) && p.toLowerCase() !== 'general') {
+        const k = p.toLowerCase();
+        if (!map.has(k)) map.set(k, p);
       }
     }
     for (const g of goals) {
-      if (g.project && !archivedSet.has(g.project.toLowerCase())) set.add(g.project);
+      if (g.project && !archivedSet.has(g.project.toLowerCase()) && g.project.toLowerCase() !== 'general') {
+        const k = g.project.toLowerCase();
+        if (!map.has(k)) map.set(k, g.project);
+      }
     }
     for (const p of proposals) {
-      if (p.project && !archivedSet.has(p.project.toLowerCase())) set.add(p.project);
+      if (p.project && !archivedSet.has(p.project.toLowerCase()) && p.project.toLowerCase() !== 'general') {
+        const k = p.project.toLowerCase();
+        if (!map.has(k)) map.set(k, p.project);
+      }
     }
     for (const t of tasks) {
-      if (!t.doneAt && t.project && !archivedSet.has(t.project.toLowerCase())) set.add(t.project);
+      if (!t.doneAt && t.project && !archivedSet.has(t.project.toLowerCase()) && t.project.toLowerCase() !== 'general') {
+        const k = t.project.toLowerCase();
+        if (!map.has(k)) map.set(k, t.project);
+      }
     }
     for (const s of Object.values(sessions)) {
-      if (s.project && !archivedSet.has(s.project.toLowerCase())) set.add(s.project);
+      if (s.project && !archivedSet.has(s.project.toLowerCase()) && s.project.toLowerCase() !== 'general') {
+        const k = s.project.toLowerCase();
+        if (!map.has(k)) map.set(k, s.project);
+      }
     }
-    return Array.from(set).slice(0, 10);
+    return Array.from(map.values());
   }, [allProjectsList, archivedSet, goals, proposals, tasks, sessions]);
 
   const matchSector = useCallback(
@@ -1613,6 +1626,12 @@ export default function CockpitRadarView({
         const k = v.z / nz;
         return clampView({ z: nz, cx: pt.x - (pt.x - v.cx) * k, cy: pt.y - (pt.y - v.cy) * k });
       });
+      if (sectorFilter && e.deltaY > 0) {
+        setView((v) => {
+          if (v.z <= 1.08) setSectorFilter(null);
+          return v;
+        });
+      }
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
     return () => stage.removeEventListener('wheel', onWheel);
@@ -2662,6 +2681,7 @@ export default function CockpitRadarView({
                 sectors={activeSectors}
                 focusSector={sectorFilter}
                 onSector={(sec) => setSectorFilter(sectorFilter?.toLowerCase() === sec.toLowerCase() ? null : sec)}
+                onResetFocus={() => setSectorFilter(null)}
                 unsortedCount={bucketTargets.length}
                 anyRunning={hasAnyRunningSession}
                 parked={inPlace || leftPanelOpen}
@@ -2861,21 +2881,29 @@ export default function CockpitRadarView({
                         textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
                         dominantBaseline="middle"
                         fill={isSecSelected ? '#38BDF8' : '#F8FAFC'}
-                        className="text-[12px] font-medium tracking-wide transition-colors"
+                        className={`${
+                          activeSectors.length > 16
+                            ? 'text-[9.5px]'
+                            : activeSectors.length > 10
+                            ? 'text-[11px]'
+                            : 'text-[12px]'
+                        } font-medium tracking-wide transition-colors`}
                       >
                         {sec}
                       </text>
-                      <text
-                        x={lx}
-                        y={ly + 13}
-                        textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                        dominantBaseline="middle"
-                        fill="#CBD5E1"
-                        fillOpacity="0.45"
-                        className="font-mono text-[8.5px]"
-                      >
-                        {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
-                      </text>
+                      {activeSectors.length <= 16 && (
+                        <text
+                          x={lx}
+                          y={ly + 13}
+                          textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
+                          dominantBaseline="middle"
+                          fill="#CBD5E1"
+                          fillOpacity="0.45"
+                          className="font-mono text-[8.5px]"
+                        >
+                          {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
+                        </text>
+                      )}
                     </g>
                   </g>
                 );

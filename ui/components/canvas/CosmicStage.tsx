@@ -589,20 +589,30 @@ function SessionDot({
 }) {
   const ref = useRef<THREE.Mesh>(null);
   const ctx = useContext(LabelCtx);
-  const speed = moon.running ? 0.9 : 0.2;
   const phase = (index / Math.max(1, count)) * Math.PI * 2;
-  // Hovered dots stop so they stay under the cursor long enough to click.
   const held = ctx?.hoverMoon?.id === moon.id;
-  const angle = useRef(phase);
-  useFrame((_, dt) => {
-    if (!held) angle.current += dt * speed;
-    const a = angle.current;
-    if (ref.current) ref.current.position.set(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR);
+  // Static radial position on the orbit ring so active sessions stay static and easy to click
+  const staticPos: [number, number, number] = useMemo(
+    () => [Math.cos(phase) * orbitR, 0, Math.sin(phase) * orbitR],
+    [phase, orbitR]
+  );
+
+  useFrame(({ clock }) => {
+    if (!ref.current) return;
+    if (moon.running) {
+      // Gentle breathing scale pulse only; position is strictly static
+      const pulse = 1 + 0.15 * Math.sin(clock.getElapsedTime() * 3.5);
+      const baseScale = held ? 1.6 : 1.0;
+      ref.current.scale.setScalar(baseScale * pulse);
+    } else {
+      ref.current.scale.setScalar(held ? 1.6 : 1.0);
+    }
   });
+
   const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#64748B';
   return (
-    <mesh ref={ref} position={[Math.cos(phase) * orbitR, 0, Math.sin(phase) * orbitR]} scale={held ? 1.6 : 1}>
-      <sphereGeometry args={[moon.running ? 0.022 : 0.017, 12, 12]} />
+    <mesh ref={ref} position={staticPos}>
+      <sphereGeometry args={[moon.running ? 0.024 : 0.018, 14, 14]} />
       <meshBasicMaterial color={new THREE.Color(color).multiplyScalar(moon.running || moon.unseen ? 1.8 : 1)} toneMapped={false} />
       {/* Hit area: clicking a chat dot opens that conversation */}
       <mesh
@@ -612,8 +622,19 @@ function SessionDot({
           e.stopPropagation();
           onOpen(moon.id);
         }}
+        onPointerOver={(e) => {
+          if (!interactive || ctx?.dragging.current) return;
+          e.stopPropagation();
+          ctx?.setHoverMoon(moon);
+          document.body.style.cursor = 'pointer';
+        }}
+        onPointerOut={(e) => {
+          e.stopPropagation();
+          ctx?.setHoverMoon(null);
+          document.body.style.cursor = '';
+        }}
       >
-        <sphereGeometry args={[0.055, 10, 10]} />
+        <sphereGeometry args={[0.075, 10, 10]} />
         <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
       </mesh>
     </mesh>

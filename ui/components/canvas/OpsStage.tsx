@@ -208,16 +208,18 @@ function Projector({
 
 // ---- Cosmic Background (Nebula + Stars + Fog) --------------------------------------------------------------
 
-const nebulaVertex = /* glsl */ `
-  varying vec3 vDir;
+// Bake pass: a fullscreen quad over the 2:1 render target. Each texel maps back to the dome direction that
+// samples it (the inverse of SphereGeometry's uv), so the dome shows the same sky the live shader drew.
+const nebulaBakeVertex = /* glsl */ `
+  varying vec2 vUv;
   void main() {
-    vDir = normalize(position);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
   }
 `;
-const nebulaFragment = /* glsl */ `
-  varying vec3 vDir;
-  uniform float uTime;
+const nebulaBakeFragment = /* glsl */ `
+  varying vec2 vUv;
+  const float PI = 3.141592653589793;
   float hash(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
   float noise(vec3 p) {
     vec3 i = floor(p); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -227,8 +229,10 @@ const nebulaFragment = /* glsl */ `
   }
   float fbm(vec3 p) { float v = 0.0; float a = 0.5; for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; } return v; }
   void main() {
-    vec3 d = normalize(vDir);
-    float t = uTime * 0.0035;
+    float phi = vUv.x * 2.0 * PI;
+    float theta = (1.0 - vUv.y) * PI;
+    vec3 d = vec3(-cos(phi) * sin(theta), cos(theta), sin(phi) * sin(theta));
+    float t = 0.0;
     float n = fbm(d * 2.2 + vec3(t, 0.0, -t));
     float m = fbm(d * 3.8 - vec3(0.0, t, t) + n);
     vec3 deep = vec3(0.005, 0.009, 0.022);

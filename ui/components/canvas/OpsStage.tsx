@@ -25,9 +25,11 @@ import {
   SCOPE_R,
   STATUS_COLOR,
   ago,
+  focusHubRadius,
   layoutZones,
   placeBodies,
   placeSessions,
+  placeSideHubBox,
   splitSideHubGoals,
   statusOf,
   zoneTint,
@@ -94,6 +96,8 @@ function Projector({
   leaderRefs,
   hubItemRefs,
   hubSides,
+  hubContainerRefs,
+  focusRing,
   rootRef,
 }: {
   anchors: React.RefObject<Map<string, THREE.Object3D>>;
@@ -102,12 +106,16 @@ function Projector({
   leaderRefs: React.RefObject<Map<string, { path: SVGPathElement; dot: SVGCircleElement }>>;
   hubItemRefs: React.RefObject<Map<string, HTMLButtonElement>>;
   hubSides: React.RefObject<Map<string, 'left' | 'right'>>;
+  hubContainerRefs: React.RefObject<{ left: HTMLDivElement | null; right: HTMLDivElement | null }>;
+  focusRing: { cx: number; cz: number; r: number } | null;
   rootRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const v = useMemo(() => new THREE.Vector3(), []);
+  const rightVec = useMemo(() => new THREE.Vector3(), []);
   // Last values written per label: frames where the camera didn't move (ambient animation, hover) write nothing,
   // so the page doesn't restyle every label on every frame.
   const lastRef = useRef(new WeakMap<HTMLDivElement, { vis: string; tf: string; z: string }>());
+  const lastHubRef = useRef(new WeakMap<HTMLDivElement, { vis: string; tf: string }>());
   const lastLeaderRef = useRef(new WeakMap<SVGPathElement, { vis: string; d: string; gx: string; gy: string }>());
   useFrame(({ camera, size }) => {
     const last = lastRef.current;
@@ -136,6 +144,46 @@ function Projector({
 
     const root = rootRef.current;
     const rootRect = root ? root.getBoundingClientRect() : null;
+    if (focusRing && rootRect) {
+      rightVec.set(1, 0, 0).applyQuaternion(camera.quaternion);
+      const rLen = Math.hypot(rightVec.x, rightVec.z) || 1;
+      const rx = (rightVec.x / rLen) * focusRing.r;
+      const rz = (rightVec.z / rLen) * focusRing.r;
+      v.set(focusRing.cx, 0.02, focusRing.cz).project(camera);
+      const centerVis = v.z <= 1;
+      const centerY = (-v.y * 0.5 + 0.5) * size.height;
+
+      const lastH = lastHubRef.current;
+      for (const side of ['left', 'right'] as const) {
+        const box = hubContainerRefs.current[side];
+        if (!box) continue;
+        let prevH = lastH.get(box);
+        if (!prevH) {
+          prevH = { vis: '', tf: '' };
+          lastH.set(box, prevH);
+        }
+        const sign = side === 'left' ? -1 : 1;
+        v.set(focusRing.cx + sign * rx, 0.02, focusRing.cz + sign * rz).project(camera);
+        let vis = 'hidden';
+        if (centerVis && v.z <= 1) {
+          vis = 'visible';
+          const edgeX = (v.x * 0.5 + 0.5) * size.width;
+          const pos = placeSideHubBox(
+            side,
+            edgeX,
+            centerY,
+            box.offsetWidth,
+            box.offsetHeight,
+            rootRect.width,
+            rootRect.height
+          );
+          const tf = `translate(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px) translate(0, -50%)`;
+          if (tf !== prevH.tf) box.style.transform = prevH.tf = tf;
+        }
+        if (vis !== prevH.vis) box.style.visibility = prevH.vis = vis;
+      }
+    }
+
     const lastL = lastLeaderRef.current;
     for (const [id, refs] of leaderRefs.current) {
       let prev = lastL.get(refs.path);
@@ -1599,6 +1647,10 @@ export default function OpsStage({
     () => (focusedZone ? splitSideHubGoals(focusedZone, places) : { left: [], right: [] }),
     [focusedZone, places]
   );
+  const focusRing = useMemo(
+    () => (focusedZone ? { cx: focusedZone.cx, cz: focusedZone.cz, r: focusHubRadius(focusedSessions.length) } : null),
+    [focusedZone, focusedSessions.length]
+  );
 
   const groundRadius = useMemo(() => Math.max(30, Math.max(w, d) * 1.6), [w, d]);
   const isDim = (sector: string) => focusSector != null && focusSector.toLowerCase() !== sector.toLowerCase();
@@ -1609,6 +1661,10 @@ export default function OpsStage({
   const leaderRefs = useRef(new Map<string, { path: SVGPathElement; dot: SVGCircleElement }>());
   const hubItemRefs = useRef(new Map<string, HTMLButtonElement>());
   const hubSides = useRef(new Map<string, 'left' | 'right'>());
+  const hubContainerRefs = useRef<{ left: HTMLDivElement | null; right: HTMLDivElement | null }>({
+    left: null,
+    right: null,
+  });
 
   useLayoutEffect(() => {
     const m = hubSides.current;
@@ -1819,6 +1875,8 @@ export default function OpsStage({
               leaderRefs={leaderRefs}
               hubItemRefs={hubItemRefs}
               hubSides={hubSides}
+              hubContainerRefs={hubContainerRefs}
+              focusRing={focusRing}
               rootRef={rootRef}
             />
             <FpsProbe />
@@ -1958,8 +2016,12 @@ export default function OpsStage({
           return (
             <div
               key={side}
-              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
-                side === 'left' ? 'left-3 items-start' : 'right-3 items-end'
+              ref={(el) => {
+                hubContainerRefs.current[side] = el;
+              }}
+              style={{ visibility: 'hidden' }}
+              className={`pointer-events-none absolute left-0 top-0 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
+                side === 'left' ? 'items-end' : 'items-start'
               }`}
             >
               {list.map((b) => {

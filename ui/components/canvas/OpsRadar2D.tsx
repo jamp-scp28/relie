@@ -24,9 +24,11 @@ import {
   SCOPE_R,
   STATUS_COLOR,
   ago,
+  focusHubRadius,
   layoutZones,
   placeBodies,
   placeSessions,
+  placeSideHubBox,
   splitSideHubGoals,
   statusOf,
   zoneTint,
@@ -484,6 +486,14 @@ export default function OpsRadar2D({
   const leaderRefs = useRef(new Map<string, { path: SVGPathElement; dot: SVGCircleElement }>());
   const hubItemRefs = useRef(new Map<string, HTMLButtonElement>());
   const hubSides = useRef(new Map<string, 'left' | 'right'>());
+  const hubContainerRefs = useRef<{ left: HTMLDivElement | null; right: HTMLDivElement | null }>({
+    left: null,
+    right: null,
+  });
+  const focusRingRef = useRef<{ cx: number; cz: number; r: number } | null>(null);
+  focusRingRef.current = focusedZone
+    ? { cx: focusedZone.cx, cz: focusedZone.cz, r: focusHubRadius(focusedSessions.length) }
+    : null;
 
   useLayoutEffect(() => {
     const m = hubSides.current;
@@ -552,6 +562,20 @@ export default function OpsRadar2D({
 
     const root = rootRef.current;
     const rootRect = root ? root.getBoundingClientRect() : null;
+    const ring = focusRingRef.current;
+    if (ring && rootRect) {
+      const centerY = (ring.cz - y0) * k;
+      for (const side of ['left', 'right'] as const) {
+        const box = hubContainerRefs.current[side];
+        if (!box) continue;
+        const sign = side === 'left' ? -1 : 1;
+        const edgeX = (ring.cx + sign * ring.r - x0) * k;
+        const hp = placeSideHubBox(side, edgeX, centerY, box.offsetWidth, box.offsetHeight, rootRect.width, rootRect.height);
+        box.style.transform = `translate(${hp.x.toFixed(1)}px, ${hp.y.toFixed(1)}px) translate(0, -50%)`;
+        box.style.visibility = 'visible';
+      }
+    }
+
     for (const [id, refs] of leaderRefs.current) {
       const p = pos.get(id);
       const btn = hubItemRefs.current.get(id);
@@ -1068,8 +1092,12 @@ export default function OpsRadar2D({
           return (
             <div
               key={side}
-              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
-                side === 'left' ? 'left-3 items-start' : 'right-3 items-end'
+              ref={(el) => {
+                hubContainerRefs.current[side] = el;
+              }}
+              style={{ visibility: 'hidden' }}
+              className={`pointer-events-none absolute left-0 top-0 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
+                side === 'left' ? 'items-end' : 'items-start'
               }`}
             >
               {list.map((b) => {

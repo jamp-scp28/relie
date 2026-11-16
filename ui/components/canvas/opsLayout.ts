@@ -138,22 +138,25 @@ export type PlacedSession = {
   angle: number;
 };
 
+export const MAX_SESSIONS_PER_GOAL = 3;
+
 /**
- * Places all session nodes for a focused sector on the outer perimeter around the sector ring,
- * near the side of their parent goal, with curved Bezier control points for dotted links.
+ * Places up to the latest 3 session nodes per goal for a focused sector on the outer perimeter around
+ * the sector ring, near the side of their parent goal, with curved Bezier control points for dotted links.
  */
 export function placeSessions(zone: Zone, bodyPos: Map<string, [number, number, number]>): PlacedSession[] {
   type Raw = { moon: CosmicMoon; body: CosmicBody; gx: number; gz: number; desired: number };
   const raw: Raw[] = [];
   const sortedBodies = [...zone.bodies].sort((a, b) => a.id.localeCompare(b.id));
   for (const body of sortedBodies) {
-    if (body.moons.length === 0) continue;
+    const moons = body.moons.slice(0, MAX_SESSIONS_PER_GOAL);
+    if (moons.length === 0) continue;
     const [gx, , gz] = bodyPos.get(body.id) ?? [zone.cx, 0.02, zone.cz];
     const dx = gx - zone.cx;
     const dz = gz - zone.cz;
     const baseAngle = Math.hypot(dx, dz) < 0.02 ? -Math.PI / 6 : Math.atan2(dz, dx);
-    const n = body.moons.length;
-    body.moons.forEach((moon, idx) => {
+    const n = moons.length;
+    moons.forEach((moon, idx) => {
       const spread = (idx - (n - 1) / 2) * 0.24;
       raw.push({ moon, body, gx, gz, desired: baseAngle + spread });
     });
@@ -245,4 +248,37 @@ export function splitSideHubGoals(
   left.sort(byZ);
   right.sort(byZ);
   return { left, right };
+}
+
+/** World-space radius outside the focused sector's session ring where the side title hubs anchor. */
+export function focusHubRadius(sessionCount: number): number {
+  if (sessionCount === 0) return SCOPE_R.idle + 0.30;
+  return SCOPE_R.idle + (sessionCount > 14 ? 0.84 : 0.58);
+}
+
+/** Clamps a side-hub container's screen-space (x, y) next to the focused sector ring, clear of edge HUDs. */
+export function placeSideHubBox(
+  side: 'left' | 'right',
+  ringEdgeX: number,
+  ringCenterY: number,
+  boxW: number,
+  boxH: number,
+  viewW: number,
+  viewH: number
+): { x: number; y: number } {
+  const padLeft = 68; // Clear the left-3.5 vertical toolbar
+  const padRight = 16;
+  const gap = 16;
+  const rawX = side === 'left' ? ringEdgeX - gap - boxW : ringEdgeX + gap;
+  const maxX = Math.max(padLeft, viewW - boxW - padRight);
+  const x = Math.max(padLeft, Math.min(maxX, rawX));
+
+  const padTop = 64;
+  const padBottom = 76;
+  const halfH = boxH / 2;
+  const minY = padTop + halfH;
+  const maxY = viewH - padBottom - halfH;
+  const y = minY <= maxY ? Math.max(minY, Math.min(maxY, ringCenterY)) : viewH / 2;
+
+  return { x, y };
 }

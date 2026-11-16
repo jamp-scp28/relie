@@ -237,8 +237,8 @@ function Nebula() {
 // The Canvas runs frameloop="demand": nothing is drawn unless something asks. This drives the ambient
 // animation (beams, sparkles, twinkle, ground pulse) at a rate that fits what the user is doing, instead of
 // redrawing the whole scene at the display's refresh rate (144 Hz on the user's laptop) forever:
-//   interacting (pointer, wheel, keys, camera glide; 2.5 s after the last one)  -> every display frame
-//   idle, window focused                                                         -> 30 fps
+//   focus change / park flip / data refresh (2.5 s after)                        -> every display frame
+//   idle or interacting, window focused (drags/zooms draw via OrbitControls)    -> 30 fps ambient
 //   a card or panel is open over the map (parked)                                -> 20 fps
 //   window not focused (another app in front)                                    -> 12 fps, frozen after 60 s
 //   page hidden (minimized, tray, another tab)                                   -> stopped
@@ -299,9 +299,13 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
       if (!raf) raf = requestAnimationFrame(tick);
     };
     kick.current = start;
+    // Input (pointer, wheel, keys, focus) only restarts the loop at the ambient rate; it never goes hot.
+    // While the user drags or zooms, OrbitControls invalidates on every camera change by itself (and keeps
+    // doing so while damping settles), and hover changes invalidate through React, so going hot on input only
+    // kept the whole scene at the display rate for 2.5 s after every move for nothing. Hot is for what has no
+    // other driver: the camera glide after a focus change and the moment after a data refresh (props above).
     const wakeFrom = (src: string) => {
       countWake(src);
-      hotUntil.current = performance.now() + HOT_MS;
       start();
     };
     let lastX = NaN;

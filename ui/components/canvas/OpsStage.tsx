@@ -27,8 +27,11 @@ import {
   ago,
   layoutZones,
   placeBodies,
+  placeSessions,
+  splitSideHubGoals,
   statusOf,
   zoneTint,
+  type PlacedSession,
   type Zone,
 } from './opsLayout';
 
@@ -88,15 +91,24 @@ function Projector({
   anchors,
   els,
   hoverId,
+  leaderRefs,
+  hubItemRefs,
+  hubSides,
+  rootRef,
 }: {
   anchors: React.RefObject<Map<string, THREE.Object3D>>;
   els: React.RefObject<Map<string, HTMLDivElement>>;
   hoverId: string | null;
+  leaderRefs: React.RefObject<Map<string, { path: SVGPathElement; dot: SVGCircleElement }>>;
+  hubItemRefs: React.RefObject<Map<string, HTMLButtonElement>>;
+  hubSides: React.RefObject<Map<string, 'left' | 'right'>>;
+  rootRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const v = useMemo(() => new THREE.Vector3(), []);
   // Last values written per label: frames where the camera didn't move (ambient animation, hover) write nothing,
   // so the page doesn't restyle every label on every frame.
   const lastRef = useRef(new WeakMap<HTMLDivElement, { vis: string; tf: string; z: string }>());
+  const lastLeaderRef = useRef(new WeakMap<SVGPathElement, { vis: string; d: string; gx: string; gy: string }>());
   useFrame(({ camera, size }) => {
     const last = lastRef.current;
     for (const [id, el] of els.current) {
@@ -120,6 +132,46 @@ function Projector({
         }
       }
       if (vis !== prev.vis) el.style.visibility = prev.vis = vis;
+    }
+
+    const root = rootRef.current;
+    const rootRect = root ? root.getBoundingClientRect() : null;
+    const lastL = lastLeaderRef.current;
+    for (const [id, refs] of leaderRefs.current) {
+      let prev = lastL.get(refs.path);
+      if (!prev) {
+        prev = { vis: '', d: '', gx: '', gy: '' };
+        lastL.set(refs.path, prev);
+      }
+      const o = anchors.current.get(id);
+      const btn = hubItemRefs.current.get(id);
+      let vis = 'hidden';
+      if (o && btn && rootRect) {
+        o.getWorldPosition(v).project(camera);
+        if (v.z <= 1) {
+          vis = 'visible';
+          const gx = (v.x * 0.5 + 0.5) * size.width;
+          const gy = (-v.y * 0.5 + 0.5) * size.height;
+          const br = btn.getBoundingClientRect();
+          const side = hubSides.current.get(id) ?? 'left';
+          const tx = (side === 'left' ? br.right : br.left) - rootRect.left;
+          const ty = br.top + br.height / 2 - rootRect.top;
+          const dx = tx - gx;
+          const cx1 = gx + dx * 0.45;
+          const cx2 = gx + dx * 0.55;
+          const d = `M ${gx.toFixed(1)} ${gy.toFixed(1)} C ${cx1.toFixed(1)} ${gy.toFixed(1)}, ${cx2.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+          const gxs = gx.toFixed(1);
+          const gys = gy.toFixed(1);
+          if (d !== prev.d) refs.path.setAttribute('d', (prev.d = d));
+          if (gxs !== prev.gx) refs.dot.setAttribute('cx', (prev.gx = gxs));
+          if (gys !== prev.gy) refs.dot.setAttribute('cy', (prev.gy = gys));
+        }
+      }
+      if (vis !== prev.vis) {
+        prev.vis = vis;
+        refs.path.style.visibility = vis;
+        refs.dot.style.visibility = vis;
+      }
     }
   });
   return null;
@@ -1143,56 +1195,93 @@ function LightColumn({ color, height = BEAM_HEIGHT, base = BEAM_BASE }: { color:
   );
 }
 
-function SessionDot({
-  moon,
-  index,
-  count,
-  orbitR,
+function SessionLink3D({ session, held }: { session: PlacedSession; held: boolean }) {
+  const { moon, goalX, goalZ, cx, cz, x, z } = session;
+  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#7DD3FC';
+  const c = useMemo(() => bright(color, held ? 2.0 : moon.running || moon.unseen ? 1.5 : 1.05), [color, held, moon.running, moon.unseen]);
+
+  const dots = useMemo(() => {
+    const pts: [number, number, number][] = [];
+    const count = 15;
+    for (let i = 1; i <= count; i++) {
+      const t = 0.08 + (i / (count + 1)) * 0.82;
+      const mt = 1 - t;
+      const px = mt * mt * goalX + 2 * mt * t * cx + t * t * x;
+      const pz = mt * mt * goalZ + 2 * mt * t * cz + t * t * z;
+      pts.push([px, 0.014, pz]);
+    }
+    return pts;
+  }, [goalX, goalZ, cx, cz, x, z]);
+
+  return (
+    <group>
+      {dots.map((pos, i) => (
+        <mesh key={i} position={pos} rotation-x={-Math.PI / 2} raycast={noRaycast}>
+          <circleGeometry args={[held ? 0.011 : 0.008, 8]} />
+          <meshBasicMaterial color={c} transparent opacity={held ? 0.95 : 0.55} toneMapped={false} depthWrite={false} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+function SessionNode3D({
+  session,
   interactive,
   held,
   onOpen,
 }: {
-  moon: CosmicMoon;
-  index: number;
-  count: number;
-  orbitR: number;
+  session: PlacedSession;
   interactive: boolean;
   held: boolean;
   onOpen?: (sessionId: string) => void;
 }) {
-  const ref = useRef<THREE.Mesh>(null);
+  const { moon, x, z } = session;
+  const ref = useRef<THREE.Group>(null);
   const ctx = useContext(LabelCtx);
-  const phase = (index / Math.max(1, count)) * Math.PI * 2;
-  // Static radial position on the orbit ring so active sessions stay static and easy to click
-  const staticPos: [number, number, number] = useMemo(
-    () => [Math.cos(phase) * orbitR, 0.01, Math.sin(phase) * orbitR],
-    [phase, orbitR]
-  );
 
   useFrame(() => {
     if (!ref.current) return;
     if (moon.running) {
-      // Gentle breathing scale pulse only; position is strictly static
-      const pulse = 1 + 0.15 * Math.sin(anim.t * 3.5);
-      const baseScale = held ? 1.6 : 1.0;
+      const pulse = 1 + 0.1 * Math.sin(anim.t * 3.5);
+      const baseScale = held ? 1.24 : 1.0;
       ref.current.scale.setScalar(baseScale * pulse);
     } else {
-      ref.current.scale.setScalar(held ? 1.6 : 1.0);
+      ref.current.scale.setScalar(held ? 1.24 : 1.0);
     }
   });
 
-  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#64748B';
-  const c = useMemo(() => bright(color, moon.running || moon.unseen ? 1.8 : 1), [color, moon.running, moon.unseen]);
+  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#7DD3FC';
+  const ringC = useMemo(() => bright(color, held ? 2.1 : moon.running || moon.unseen ? 1.7 : 1.15), [color, held, moon.running, moon.unseen]);
+  const coreC = useMemo(() => bright(moon.running ? '#E0F2FE' : moon.error ? '#FECACA' : moon.unseen ? '#A7F3D0' : '#FDE68A', 1.6), [moon.running, moon.error, moon.unseen]);
+
   return (
-    <mesh ref={ref} position={staticPos}>
-      <sphereGeometry args={[moon.running ? 0.026 : 0.02, 16, 16]} />
-      <meshBasicMaterial color={c} toneMapped={false} />
-      {/* Generous hit area: clicking or hovering this dot operates reliably */}
+    <group ref={ref} position={[x, 0.016, z]}>
+      {/* Dark tactical disc base */}
+      <mesh rotation-x={-Math.PI / 2} raycast={noRaycast}>
+        <circleGeometry args={[0.086, 24]} />
+        <meshBasicMaterial color="#050914" transparent opacity={0.86} depthWrite={false} />
+      </mesh>
+      {/* Glowing outer ring */}
+      <mesh rotation-x={-Math.PI / 2} position={[0, 0.001, 0]} raycast={noRaycast}>
+        <ringGeometry args={[0.08, 0.098, 32]} />
+        <meshBasicMaterial color={ringC} transparent opacity={held ? 1 : 0.82} toneMapped={false} side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+      {/* Inner character/agent emblem: glowing core + shoulders arc */}
+      <mesh position={[0, 0.014, -0.012]} raycast={noRaycast}>
+        <sphereGeometry args={[0.022, 14, 14]} />
+        <meshBasicMaterial color={coreC} toneMapped={false} />
+      </mesh>
+      <mesh rotation-x={-Math.PI / 2} position={[0, 0.004, 0.016]} raycast={noRaycast}>
+        <ringGeometry args={[0.024, 0.044, 16, 1, 0, Math.PI]} />
+        <meshBasicMaterial color={coreC} transparent opacity={0.9} toneMapped={false} side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+      {/* Generous hit area */}
       <mesh
-        userData={{ moon }}
         onClick={(e: ThreeEvent<MouseEvent>) => {
           if (!interactive || !onOpen) return;
           e.stopPropagation();
+          if (wasDrag(e)) return;
           onOpen(moon.id);
         }}
         onPointerOver={(e) => {
@@ -1207,19 +1296,11 @@ function SessionDot({
           document.body.style.cursor = '';
         }}
       >
-        <sphereGeometry args={[0.08, 12, 12]} />
+        <sphereGeometry args={[0.135, 12, 12]} />
         <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
       </mesh>
-    </mesh>
+    </group>
   );
-}
-
-function moonUnder(e: ThreeEvent<PointerEvent | MouseEvent>): CosmicMoon | null {
-  for (const i of e.intersections) {
-    const m = i.object.userData?.moon as CosmicMoon | undefined;
-    if (m) return m;
-  }
-  return null;
 }
 
 const GoalMarker = memo(function GoalMarker({
@@ -1227,27 +1308,22 @@ const GoalMarker = memo(function GoalMarker({
   zoneName,
   position,
   onSelect,
-  onOpenSession,
   onFocusSector,
   interactive,
   dim,
   inFocus,
   hovered,
-  heldMoonId,
 }: {
   body: CosmicBody;
   /** The zone this goal is drawn in: "Other" when its project isn't a sector. */
   zoneName: string;
   position: [number, number, number];
   onSelect: (id: string) => void;
-  onOpenSession?: (sessionId: string) => void;
   onFocusSector?: (sec: string) => void;
   interactive: boolean;
   dim: boolean;
   inFocus: boolean;
   hovered: boolean;
-  /** The hovered chat dot when it belongs to this goal, else null (so only this marker re-renders). */
-  heldMoonId: string | null;
 }) {
   const ctx = useContext(LabelCtx);
   const hover = inFocus && hovered;
@@ -1289,21 +1365,6 @@ const GoalMarker = memo(function GoalMarker({
         </mesh>
       )}
 
-      {/* Orbiting sessions: strictly shown ONLY when entered into the sector! */}
-      {inFocus && !dim &&
-        body.moons.map((m, i) => (
-          <SessionDot
-            key={m.id}
-            moon={m}
-            index={i}
-            count={body.moons.length}
-            orbitR={s * 3 + (i % 2) * 0.035}
-            interactive={interactive}
-            held={heldMoonId === m.id}
-            onOpen={onOpenSession}
-          />
-        ))}
-
       <mesh
         onClick={(e: ThreeEvent<MouseEvent>) => {
           if (!interactive) return;
@@ -1313,9 +1374,7 @@ const GoalMarker = memo(function GoalMarker({
             onFocusSector?.(zoneName);
             return;
           }
-          const m = onOpenSession ? moonUnder(e) : null;
-          if (m) onOpenSession!(m.id);
-          else onSelect(body.id);
+          onSelect(body.id);
         }}
         onPointerOver={(e) => {
           if (!interactive || ctx?.dragging.current) return;
@@ -1324,20 +1383,13 @@ const GoalMarker = memo(function GoalMarker({
           ctx?.setHoverId(body.id);
           document.body.style.cursor = 'pointer';
         }}
-        onPointerMove={(e) => {
-          if (!interactive || ctx?.dragging.current) return;
-          if (!inFocus) return;
-          const m = moonUnder(e);
-          if ((m?.id ?? null) !== (ctx?.hoverMoonRef.current?.id ?? null)) ctx?.setHoverMoon(m);
-        }}
         onPointerOut={() => {
           if (!inFocus) return;
           ctx?.setHoverId(null);
-          ctx?.setHoverMoon(null);
           document.body.style.cursor = '';
         }}
       >
-        <sphereGeometry args={[0.19, 12, 12]} />
+        <sphereGeometry args={[inFocus ? s * 2.1 : 0.19, 12, 12]} />
         <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
       </mesh>
 
@@ -1535,13 +1587,35 @@ export default function OpsStage({
     return m;
   }, [zones]);
 
+  const focusedZone = useMemo(
+    () => (focusSector ? zones.find((z) => z.name.toLowerCase() === focusSector.toLowerCase()) ?? null : null),
+    [zones, focusSector]
+  );
+  const focusedSessions = useMemo(
+    () => (focusedZone ? placeSessions(focusedZone, places) : []),
+    [focusedZone, places]
+  );
+  const sideHub = useMemo(
+    () => (focusedZone ? splitSideHubGoals(focusedZone, places) : { left: [], right: [] }),
+    [focusedZone, places]
+  );
+
   const groundRadius = useMemo(() => Math.max(30, Math.max(w, d) * 1.6), [w, d]);
   const isDim = (sector: string) => focusSector != null && focusSector.toLowerCase() !== sector.toLowerCase();
-  const zoneOf = (b: CosmicBody) => zones.find((z) => z.bodies.includes(b))?.name ?? b.sector;
 
   const dragging = useRef(false);
   const anchors = useRef(new Map<string, THREE.Object3D>());
   const labelEls = useRef(new Map<string, HTMLDivElement>());
+  const leaderRefs = useRef(new Map<string, { path: SVGPathElement; dot: SVGCircleElement }>());
+  const hubItemRefs = useRef(new Map<string, HTMLButtonElement>());
+  const hubSides = useRef(new Map<string, 'left' | 'right'>());
+
+  useLayoutEffect(() => {
+    const m = hubSides.current;
+    m.clear();
+    for (const b of sideHub.left) m.set(b.id, 'left');
+    for (const b of sideHub.right) m.set(b.id, 'right');
+  }, [sideHub]);
   // Kept current by setHoverMoon below (the only writer), so pointer handlers can read it without subscribing.
   const hoverMoonRef = useRef<CosmicMoon | null>(null);
   const labelCtx = useMemo<LabelCtxValue>(
@@ -1675,16 +1749,27 @@ export default function OpsStage({
                   zoneName={z.name}
                   position={places.get(b.id) ?? [z.cx, 0.02, z.cz]}
                   onSelect={selectGoal}
-                  onOpenSession={onOpenSession ? openSession : undefined}
                   onFocusSector={focusSectorCb}
                   interactive={interactive}
                   dim={isDim(z.name)}
                   inFocus={focused}
                   hovered={hoverId === b.id}
-                  heldMoonId={hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon.id : null}
                 />
               ));
             })}
+
+            {/* Focused sector sessions: little character tokens on the outer perimeter linked by curved dotted lines */}
+            {focusedSessions.map((s) => (
+              <group key={s.moon.id}>
+                <SessionLink3D session={s} held={hoverMoon?.id === s.moon.id} />
+                <SessionNode3D
+                  session={s}
+                  interactive={interactive}
+                  held={hoverMoon?.id === s.moon.id}
+                  onOpen={onOpenSession ? openSession : undefined}
+                />
+              </group>
+            ))}
 
             {/* Intake Pad */}
             <IntakePad z={intakeZ} count={unsortedCount} interactive={interactive} onClick={onSun} />
@@ -1727,7 +1812,15 @@ export default function OpsStage({
               dragging={dragging}
             />
 
-            <Projector anchors={anchors} els={labelEls} hoverId={hoverId} />
+            <Projector
+              anchors={anchors}
+              els={labelEls}
+              hoverId={hoverId}
+              leaderRefs={leaderRefs}
+              hubItemRefs={hubItemRefs}
+              hubSides={hubSides}
+              rootRef={rootRef}
+            />
             <FpsProbe />
           </Suspense>
         </LabelCtx.Provider>
@@ -1819,90 +1912,108 @@ export default function OpsStage({
           );
         })}
 
-        {/* Goal Hover Cards (Above Circle) & Goal Tags - ONLY rendered when entered into the sector! */}
-        {bodies.map((b) => {
-          const status = statusOf(b);
-          const secName = zoneOf(b);
-          const inFocus = focusSector != null && focusSector.toLowerCase() === secName.toLowerCase();
+      </div>
 
-          // General overview view does not show any goal summary or goal tags
-          if (!inFocus) return null;
-
-          if (b.id === hoverId) {
-            const moon = hoverMoon && b.moons.some((m) => m.id === hoverMoon.id) ? hoverMoon : null;
+      {/* Dotted leader lines from focused goals to their side-hub titles */}
+      {focusedZone && focusedZone.bodies.length > 0 && (
+        <svg className="pointer-events-none absolute inset-0 z-10 h-full w-full overflow-visible">
+          {focusedZone.bodies.map((b) => {
+            const status = statusOf(b);
+            const stroke = STATUS_COLOR[status];
+            const hot = hoverId === b.id || b.locked;
             return (
-              <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0 pointer-events-none" style={{ visibility: 'hidden' }}>
-                {/* Positioned strictly ABOVE the anchor circle with downward pointer notch */}
-                <div className="relative -translate-y-full -mt-3.5 flex max-w-[280px] flex-col gap-1 rounded-md border border-white/20 bg-black/90 p-2.5 shadow-2xl pointer-events-auto">
-                  <span className="truncate text-[12px] font-medium text-white">{b.title}</span>
-                  <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-wider text-white/60">
-                    <span className="truncate text-white/80">{b.sector}</span>
-                    {b.running && <span className="text-sky-300 font-semibold">working</span>}
-                    {b.ring === 'now' && <span className="text-orange-300 font-semibold">needs you</span>}
-                    {b.unseen > 0 && (
-                      <span className="text-emerald-300 font-semibold">
-                        {b.unseen} done{b.doneAt ? ` · ${ago(b.doneAt, now)}` : ''}
-                      </span>
-                    )}
-                    {b.moons.length > 0 && <span>{b.moons.length} chat{b.moons.length === 1 ? '' : 's'}</span>}
-                  </span>
-                  {moon ? (
-                    <span className="mt-0.5 truncate border-t border-white/10 pt-1 text-[11px] text-sky-200">
-                      ↳ {moon.title || 'Untitled chat'} <span className="text-white/45">· click to open</span>
-                    </span>
-                  ) : (
-                    b.moons.length > 0 && <span className="text-[10px] text-white/40">Click a dot to open its chat</span>
-                  )}
-                  {/* Indicator notch pointing directly to the circle below */}
-                  <div className="pointer-events-none absolute left-1/2 -bottom-1 -translate-x-1/2 h-2 w-2 rotate-45 border-b border-r border-white/20 bg-black/90" />
-                </div>
-              </div>
-            );
-          }
-
-          const tone =
-            status === 'done'
-              ? 'border-emerald-400/35 bg-black/65 text-emerald-100/90'
-              : status === 'now'
-                ? 'border-orange-300/45 bg-black/65 text-orange-50'
-                : status === 'run'
-                  ? 'border-sky-400/40 bg-black/65 text-sky-50'
-                  : 'border-white/15 bg-black/55 text-white/70';
-
-          return (
-            <div key={b.id} ref={labelRef(b.id)} className="absolute left-0 top-0 pointer-events-none" style={{ visibility: 'hidden' }}>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelect(b.id);
+              <g
+                key={b.id}
+                ref={(el) => {
+                  if (el) {
+                    const path = el.querySelector('path');
+                    const dot = el.querySelector('circle');
+                    if (path && dot) leaderRefs.current.set(b.id, { path, dot });
+                  } else {
+                    leaderRefs.current.delete(b.id);
+                  }
                 }}
-                onPointerEnter={() => setHoverId(b.id)}
-                onPointerLeave={() => setHoverId(null)}
-                title={b.title}
-                className={`${
-                  parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-125'
-                } mt-3 flex max-w-[170px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-1.5 py-[1px] text-[10px] ${tone}`}
               >
-                {status === 'done' ? (
-                  <span className="font-mono text-emerald-300">✓</span>
-                ) : status === 'now' ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-orange-400" />
-                ) : status === 'run' ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.9)]" />
-                ) : (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/40" />
-                )}
-                <span className="truncate">{b.title}</span>
-                {status === 'done' && b.doneAt && (
-                  <span className="shrink-0 font-mono text-[9px] opacity-70">{ago(b.doneAt, now)}</span>
-                )}
-              </button>
+                <path
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={hot ? 1.5 : 1}
+                  strokeOpacity={hot ? 0.9 : 0.42}
+                  strokeDasharray="3 4"
+                  strokeLinecap="round"
+                  style={{ visibility: 'hidden' }}
+                />
+                <circle r={hot ? 3 : 2} fill={stroke} fillOpacity={hot ? 0.95 : 0.65} style={{ visibility: 'hidden' }} />
+              </g>
+            );
+          })}
+        </svg>
+      )}
+
+      {/* Side title hubs: ONLY for the entered sector's goal titles */}
+      {focusedZone &&
+        (['left', 'right'] as const).map((side) => {
+          const list = sideHub[side];
+          if (list.length === 0) return null;
+          return (
+            <div
+              key={side}
+              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
+                side === 'left' ? 'left-3 items-start' : 'right-3 items-end'
+              }`}
+            >
+              {list.map((b) => {
+                const status = statusOf(b);
+                const hot = hoverId === b.id || b.locked;
+                const tone =
+                  status === 'done'
+                    ? 'border-emerald-400/40 bg-black/75 text-emerald-100/95'
+                    : status === 'now'
+                      ? 'border-orange-300/50 bg-black/75 text-orange-50'
+                      : status === 'run'
+                        ? 'border-sky-400/45 bg-black/75 text-sky-50'
+                        : 'border-white/15 bg-black/70 text-white/75';
+                return (
+                  <button
+                    key={b.id}
+                    ref={(el) => {
+                      if (el) hubItemRefs.current.set(b.id, el);
+                      else hubItemRefs.current.delete(b.id);
+                    }}
+                    type="button"
+                    tabIndex={-1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelect(b.id);
+                    }}
+                    onPointerEnter={() => setHoverId(b.id)}
+                    onPointerLeave={() => setHoverId(null)}
+                    title={b.title}
+                    className={`${
+                      parked ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-125'
+                    } flex max-w-[210px] items-center gap-1.5 whitespace-nowrap rounded-sm border px-2 py-1 text-[11px] transition-all ${tone} ${
+                      hot ? 'ring-1 ring-white/40 brightness-125' : ''
+                    }`}
+                  >
+                    {status === 'done' ? (
+                      <span className="font-mono text-emerald-300">✓</span>
+                    ) : status === 'now' ? (
+                      <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-orange-400" />
+                    ) : status === 'run' ? (
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.9)]" />
+                    ) : (
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/40" />
+                    )}
+                    <span className="truncate">{b.title}</span>
+                    {status === 'done' && b.doneAt && (
+                      <span className="shrink-0 font-mono text-[9px] opacity-70">{ago(b.doneAt, now)}</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           );
         })}
-      </div>
 
       {/* Atmospheric vignette */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">

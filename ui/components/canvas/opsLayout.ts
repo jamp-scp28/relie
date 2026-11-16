@@ -4,7 +4,7 @@
  * No three.js here: the 2D radar must not pull the WebGL bundle in.
  */
 
-import type { CosmicBody, CosmicRing } from './CosmicStage';
+import type { CosmicBody, CosmicMoon, CosmicRing } from './CosmicStage';
 
 export const RUN_BLUE = '#38BDF8';
 export const NEED_AMBER = '#FB923C';
@@ -124,4 +124,125 @@ export function zoneTint(z: Zone): string {
         : z.bodies.length > 0
           ? '#93C5FD'
           : '#64748B';
+}
+
+export type PlacedSession = {
+  moon: CosmicMoon;
+  body: CosmicBody;
+  goalX: number;
+  goalZ: number;
+  x: number;
+  z: number;
+  cx: number;
+  cz: number;
+  angle: number;
+};
+
+/**
+ * Places all session nodes for a focused sector on the outer perimeter around the sector ring,
+ * near the side of their parent goal, with curved Bezier control points for dotted links.
+ */
+export function placeSessions(zone: Zone, bodyPos: Map<string, [number, number, number]>): PlacedSession[] {
+  type Raw = { moon: CosmicMoon; body: CosmicBody; gx: number; gz: number; desired: number };
+  const raw: Raw[] = [];
+  const sortedBodies = [...zone.bodies].sort((a, b) => a.id.localeCompare(b.id));
+  for (const body of sortedBodies) {
+    if (body.moons.length === 0) continue;
+    const [gx, , gz] = bodyPos.get(body.id) ?? [zone.cx, 0.02, zone.cz];
+    const dx = gx - zone.cx;
+    const dz = gz - zone.cz;
+    const baseAngle = Math.hypot(dx, dz) < 0.02 ? -Math.PI / 6 : Math.atan2(dz, dx);
+    const n = body.moons.length;
+    body.moons.forEach((moon, idx) => {
+      const spread = (idx - (n - 1) / 2) * 0.24;
+      raw.push({ moon, body, gx, gz, desired: baseAngle + spread });
+    });
+  }
+  if (raw.length === 0) return [];
+
+  // Normalize angles to [-PI, PI) and sort so links don't tangle
+  const norm = (a: number) => {
+    let x = (a + Math.PI) % (Math.PI * 2);
+    if (x < 0) x += Math.PI * 2;
+    return x - Math.PI;
+  };
+  raw.sort((a, b) => norm(a.desired) - norm(b.desired) || a.body.id.localeCompare(b.body.id) || a.moon.id.localeCompare(b.moon.id));
+
+  const n = raw.length;
+  const minGap = Math.min(0.32, (Math.PI * 2) / n);
+  const angles = raw.map((r) => norm(r.desired));
+
+  // Relax angles forward to guarantee minimum angular separation
+  for (let i = 1; i < n; i++) {
+    if (angles[i] - angles[i - 1] < minGap) {
+      angles[i] = angles[i - 1] + minGap;
+    }
+  }
+  // If the last node wrapped past the first node, distribute evenly around the mean
+  if (n > 1 && angles[n - 1] - angles[0] > Math.PI * 2 - minGap) {
+    const step = (Math.PI * 2) / n;
+    const start = angles[0];
+    for (let i = 0; i < n; i++) angles[i] = start + i * step;
+  }
+
+  return raw.map((item, i) => {
+    const angle = angles[i];
+    const r = n > 14 ? SCOPE_R.idle + (i % 2 === 0 ? 0.44 : 0.72) : SCOPE_R.idle + 0.46;
+    const x = zone.cx + Math.cos(angle) * r;
+    const z = zone.cz + Math.sin(angle) * r;
+    const mx = (item.gx + x) / 2;
+    const mz = (item.gz + z) / 2;
+    const vx = x - item.gx;
+    const vz = z - item.gz;
+    const len = Math.hypot(vx, vz) || 1;
+    let px = -vz / len;
+    let pz = vx / len;
+    // Bow outward away from sector center
+    if (px * (mx - zone.cx) + pz * (mz - zone.cz) < 0) {
+      px = -px;
+      pz = -pz;
+    }
+    const bend = Math.min(0.28, len * 0.22);
+    return {
+      moon: item.moon,
+      body: item.body,
+      goalX: item.gx,
+      goalZ: item.gz,
+      x,
+      z,
+      cx: mx + px * bend,
+      cz: mz + pz * bend,
+      angle,
+    };
+  });
+}
+
+/** Splits a focused zone's goals into left and right side-hub lists, sorted top-to-bottom. */
+export function splitSideHubGoals(
+  zone: Zone,
+  bodyPos: Map<string, [number, number, number]>
+): { left: CosmicBody[]; right: CosmicBody[] } {
+  const left: CosmicBody[] = [];
+  const right: CosmicBody[] = [];
+  const center: CosmicBody[] = [];
+
+  for (const b of zone.bodies) {
+    const [gx] = bodyPos.get(b.id) ?? [zone.cx, 0.02, zone.cz];
+    if (gx < zone.cx - 0.02) left.push(b);
+    else if (gx > zone.cx + 0.02) right.push(b);
+    else center.push(b);
+  }
+  for (const b of center) {
+    if (right.length <= left.length) right.push(b);
+    else left.push(b);
+  }
+
+  const byZ = (a: CosmicBody, b: CosmicBody) => {
+    const az = bodyPos.get(a.id)?.[2] ?? zone.cz;
+    const bz = bodyPos.get(b.id)?.[2] ?? zone.cz;
+    return az - bz || a.id.localeCompare(b.id);
+  };
+  left.sort(byZ);
+  right.sort(byZ);
+  return { left, right };
 }

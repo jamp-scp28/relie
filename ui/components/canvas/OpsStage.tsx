@@ -254,7 +254,8 @@ function Nebula() {
 // redrawing the whole scene at the display's refresh rate (144 Hz on the user's laptop) forever:
 //   first 2.5 s after mount                                                      -> every display frame
 //   camera glide into/out of a sector (OrbitControls drives it, not this)        -> every display frame
-//   interacting, window focused (drags/zooms draw via OrbitControls)            -> 30 fps ambient
+//   pointer/wheel/key input in the last 3 s (focused or not)                     -> 60 fps on rAF (30 if parked)
+//   no input for 3 s, window focused                                             -> 30 fps ambient
 //   a card or panel is open over the map (parked)                                -> 20 fps
 //   no input for 10 s (focused)                                                  -> 4 fps (slow pulse)
 //   no input for 60 s (focused)                                                  -> stopped
@@ -265,8 +266,9 @@ function Nebula() {
 // and OrbitControls invalidates on every camera change, so a lower ambient rate never drops a reaction.
 // Between ambient frames the loop sleeps on a timer, not on requestAnimationFrame: a rAF loop that only
 // draws every Nth callback still wakes the page and WebView2's compositor on every display refresh (the
-// probe showed page fps ~93 with the map drawing 12). Only requested frames (camera, hover, data) and the
-// hot start run on rAF.
+// probe showed page fps ~93 with the map drawing 12). Only requested frames (camera, hover, data), the
+// active tier and the hot start run on rAF. Animations read the `anim` clock, which skips the time the map
+// slept, so waking up continues every motion smoothly instead of snapping it forward.
 
 const HOT_MS = 2500;
 const BLUR_FREEZE_MS = 20_000;
@@ -274,6 +276,19 @@ const BLUR_FREEZE_MS = 20_000;
 const IDLE_SLOW_MS = 10_000;
 const IDLE_STOP_MS = 60_000;
 const SLOW_FPS = 4;
+// Pointer, wheel or key input within this long: the ambient animation runs smooth (ACTIVE_FPS, paced on the
+// display refresh) so sweeps, ripples and beams don't stutter right after the map wakes up.
+const ACTIVE_MS = 3000;
+const ACTIVE_FPS = 60;
+// Gaps longer than this between two drawn frames (the map was asleep or stopped) count as one normal frame
+// for the animations: the sweeps, ripples and the camera glide continue from where they were instead of
+// jumping by however long the map slept.
+const MAX_ANIM_GAP_S = 0.3;
+
+// Animation clock shared by everything that moves in the scene. Unlike R3F's clock it doesn't run while the
+// map sleeps, so waking up never makes the radar sweeps or the camera snap. Advanced once per drawn frame by
+// FrameGovernor (useFrame priority -1, before every other frame callback).
+const anim = { t: 0, dt: 0 };
 // Shortest gap between two drawn frames: every other frame on a 144 Hz display (72 fps), every frame at 60 Hz.
 const MIN_FRAME_MS = 12.5;
 
@@ -307,6 +322,11 @@ function FrameGovernor({
   coveredRef.current = covered;
   const kick = useRef<() => void>(() => {});
 
+  useFrame((_, raw) => {
+    anim.dt = raw > MAX_ANIM_GAP_S ? 1 / 60 : raw;
+    anim.t += anim.dt;
+  }, -1);
+
   // A focus change or a parked flip: restart the loop at the ambient rate, never hot. The camera glide into or
   // out of a sector calls controls.update() every frame, and OrbitControls invalidates on each change, so the
   // glide already draws at the display rate on its own and stops asking the moment the camera arrives; going hot
@@ -337,8 +357,11 @@ function FrameGovernor({
       // stutter. The last frame stays on screen; uncovering kicks the loop again (props effect above).
       if (coveredRef.current) return 0;
       if (now < hotUntil.current) return Infinity;
-      if (blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
       const idle = now - lastInput;
+      // Moving the pointer over the map counts as activity even when Relie isn't the focused window (hovering
+      // it from another app): before, the blurred tier kept it at 4 fps under a moving cursor.
+      if (idle < ACTIVE_MS) return parkedRef.current ? 30 : ACTIVE_FPS;
+      if (blurredAt && lastInput < blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
       if (idle > IDLE_STOP_MS) return 0;
       if (idle > IDLE_SLOW_MS) return SLOW_FPS;
       return parkedRef.current ? 20 : 30;
@@ -351,7 +374,7 @@ function FrameGovernor({
           ? coveredRef.current ? 'stopped (covered)' : 'stopped'
           : rate === Infinity
           ? 'hot'
-          : `${rate} fps${blurredAt ? ' (blurred)' : rate === SLOW_FPS ? ' (idle)' : parkedRef.current ? ' (parked)' : ''}`;
+          : `${rate} fps${blurredAt ? ' (blurred)' : rate === SLOW_FPS ? ' (idle)' : rate === ACTIVE_FPS ? ' (active)' : parkedRef.current ? ' (parked)' : ''}`;
       if (pending > 0) fpsStats.mode += ' · moving';
       const since = now - last;
       if (since >= MIN_FRAME_MS) {
@@ -367,8 +390,10 @@ function FrameGovernor({
           base();
         }
       }
-      if (pending > 0 || rate === Infinity) {
-        raf = requestAnimationFrame(tick); // something to draw now: next display frame
+      if (pending > 0 || rate >= ACTIVE_FPS) {
+        // Something to draw now, or the smooth active tier: run on the display refresh so frames land evenly
+        // (a timer between frames lands on alternating vsync gaps, which reads as judder in the sweeps).
+        raf = requestAnimationFrame(tick);
         return;
       }
       if (rate === 0) return; // stopped until a request or an event below restarts the loop
@@ -755,8 +780,9 @@ function OpenGroundField({
       bakeMat.dispose();
     };
   }, [gl, land, radius, invalidate]);
-  useFrame((_, dt) => {
+  useFrame(() => {
     if (!mat.current) return;
+    const dt = anim.dt;
     mat.current.uniforms.uTime.value += dt;
     mat.current.uniforms.uRadius.value = radius;
     const u = mat.current.uniforms.uActive;
@@ -809,8 +835,8 @@ function Halo({ color, size, strength = 1, pulse = 0 }: { color: string; size: n
   const mat = useRef<THREE.MeshBasicMaterial>(null);
   const tex = useMemo(() => glowTexture(), []);
   const c = useMemo(() => new THREE.Color(color), [color]);
-  useFrame(({ clock }) => {
-    if (mat.current && pulse > 0) mat.current.opacity = strength * (0.75 + 0.25 * Math.sin(clock.elapsedTime * pulse));
+  useFrame(() => {
+    if (mat.current && pulse > 0) mat.current.opacity = strength * (0.75 + 0.25 * Math.sin(anim.t * pulse));
   });
   return (
     <mesh rotation-x={-Math.PI / 2} position-y={0.004} raycast={noRaycast} renderOrder={LAYER.halo}>
@@ -842,8 +868,8 @@ function Bar({ x, z, w, d, color, opacity }: { x: number; z: number; w: number; 
 
 function Sweep({ r, color, speed }: { r: number; color: string; speed: number }) {
   const ref = useRef<THREE.Group>(null);
-  useFrame((_, dt) => {
-    if (ref.current) ref.current.rotation.z -= dt * speed;
+  useFrame(() => {
+    if (ref.current) ref.current.rotation.z -= anim.dt * speed;
   });
   const c = useMemo(() => bright(color, 1.4), [color]);
   return (
@@ -964,8 +990,8 @@ function Ripple({ color, period = 2.4, max = 2.4, delay = 0, base = 0.1 }: { col
   const ref = useRef<THREE.Mesh>(null);
   const mat = useRef<THREE.MeshBasicMaterial>(null);
   const c = useMemo(() => bright(color, 1.8), [color]);
-  useFrame(({ clock }) => {
-    const p = ((clock.elapsedTime + delay) % period) / period;
+  useFrame(() => {
+    const p = ((anim.t + delay) % period) / period;
     if (ref.current) ref.current.scale.setScalar(1 + p * (max - 1));
     if (mat.current) mat.current.opacity = 0.65 * (1 - p);
   });
@@ -1021,8 +1047,8 @@ function LightColumn({ color, height = BEAM_HEIGHT, base = BEAM_BASE }: { color:
   const core = useMemo(() => ({ uTime: { value: 0 }, uColor: { value: new THREE.Color('#E0F2FE') }, uPower: { value: 0.85 } }), []);
   const outerMat = useRef<THREE.ShaderMaterial>(null);
   const coreMat = useRef<THREE.ShaderMaterial>(null);
-  useFrame(({ clock }) => {
-    const t = clock.elapsedTime;
+  useFrame(() => {
+    const t = anim.t;
     if (outerMat.current) outerMat.current.uniforms.uTime.value = t;
     if (coreMat.current) coreMat.current.uniforms.uTime.value = 0.7 + t * 1.3;
   });
@@ -1037,10 +1063,10 @@ function LightColumn({ color, height = BEAM_HEIGHT, base = BEAM_BASE }: { color:
   } as const;
   const emitter = useRef<THREE.Group>(null);
   const ec = useMemo(() => bright(color, 2), [color]);
-  useFrame(({ clock }) => {
+  useFrame(() => {
     if (!emitter.current) return;
-    emitter.current.rotation.y = clock.elapsedTime * 0.8;
-    emitter.current.position.y = height + 0.05 + Math.sin(clock.elapsedTime * 1.6) * 0.03;
+    emitter.current.rotation.y = anim.t * 0.8;
+    emitter.current.position.y = height + 0.05 + Math.sin(anim.t * 1.6) * 0.03;
   });
   return (
     <group>
@@ -1096,11 +1122,11 @@ function SessionDot({
     [phase, orbitR]
   );
 
-  useFrame(({ clock }) => {
+  useFrame(() => {
     if (!ref.current) return;
     if (moon.running) {
       // Gentle breathing scale pulse only; position is strictly static
-      const pulse = 1 + 0.15 * Math.sin(clock.getElapsedTime() * 3.5);
+      const pulse = 1 + 0.15 * Math.sin(anim.t * 3.5);
       const baseScale = held ? 1.6 : 1.0;
       ref.current.scale.setScalar(baseScale * pulse);
     } else {
@@ -1383,8 +1409,9 @@ function SmoothCameraController({
     return () => el.removeEventListener('wheel', onWheel);
   }, [gl, focusSector, onResetFocus]);
 
-  useFrame((_, dt) => {
+  useFrame(() => {
     if (!controls) return;
+    const dt = anim.dt;
     if (dragging.current) {
       animating.current = false;
       return;

@@ -273,13 +273,11 @@ const HOT_MS = 1500;
 const BLUR_FREEZE_MS = 5_000;
 // No pointer, wheel or key input for this long: drop the ambient animation to a slow pulse, then stop it.
 const IDLE_SLOW_MS = 5_000;
-const IDLE_STOP_MS = 20_000;
+const IDLE_STOP_MS = 15_000;
 const SLOW_FPS = 4;
-// Pointer-down, wheel or key input within this long: ambient animation runs at ACTIVE_FPS.
-// Camera drags/glides and hover changes invalidate directly via OrbitControls/React, so mere mouse moves
-// do not need to wake the ambient loop to high FPS.
-const ACTIVE_MS = 2000;
-const ACTIVE_FPS = 30;
+// Pointer-down, wheel or key input within this long: ambient animation runs at 60 fps.
+const ACTIVE_MS = 2500;
+const ACTIVE_FPS = 60;
 // Gaps longer than this between two drawn frames (the map was asleep or stopped) count as one normal frame
 // for the animations: the sweeps, ripples and the camera glide continue from where they were instead of
 // jumping by however long the map slept.
@@ -367,7 +365,7 @@ function FrameGovernor({
       const effectiveIdle = Math.min(idle, moveIdle);
       if (effectiveIdle > IDLE_STOP_MS) return 0;
       if (effectiveIdle > IDLE_SLOW_MS) return SLOW_FPS;
-      return parkedRef.current ? 8 : 12;
+      return parkedRef.current ? 15 : 30;
     };
     const tick = (now: number) => {
       raf = 0;
@@ -1574,14 +1572,9 @@ export default function OpsStage({
     >
       <Canvas
         frameloop="demand"
-        // 1x: at 125-150% Windows scaling the old 1.5x cap still filled up to 2.25x the pixels on every frame,
-        // through Bloom's blur passes too, which the Intel iGPU pays in memory bandwidth. No MSAA on the default
-        // framebuffer either: the EffectComposer renders the scene off-screen, so it never applied.
-        dpr={1}
+        dpr={[1, 1.5]}
         camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
-        // low-power: the map is light geometry; on a laptop this keeps it on the integrated GPU and lets the
-        // driver clock it down. No stencil buffer: nothing in the scene or the composer uses one.
-        gl={{ antialias: false, powerPreference: 'low-power', stencil: false }}
+        gl={{ antialias: true, powerPreference: 'default', stencil: false }}
         onCreated={({ gl }) => {
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.setClearColor('#02040A');

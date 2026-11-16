@@ -248,6 +248,16 @@ function Nebula() {
 const HOT_MS = 2500;
 const BLUR_FREEZE_MS = 60_000;
 
+// Debug counters for the FPS probe below. Plain module state: bumped from the render loop, read once a
+// second, never through React (a re-render per frame would itself cost frames).
+const fpsStats = { frames: 0, governor: 0, controls: 0, mode: 'idle', wakes: {} as Record<string, number> };
+const countWake = (src: string) => {
+  fpsStats.wakes[src] = (fpsStats.wakes[src] ?? 0) + 1;
+};
+// Pointer moves smaller than this (px) don't wake the map: a resting cursor on a jittery touchpad or mouse, or
+// labels moving under a still cursor, otherwise kept it at full frame rate forever.
+const WAKE_MOVE_PX = 3;
+
 function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: unknown; root: React.RefObject<HTMLDivElement | null> }) {
   const invalidate = useThree((s) => s.invalidate);
   const hotUntil = useRef(performance.now() + HOT_MS);
@@ -258,6 +268,7 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
   // A focus change (camera glide), a parked flip or a data refresh: run at full rate for a moment.
   useEffect(() => {
     hotUntil.current = performance.now() + HOT_MS;
+    countWake('props');
     kick.current();
   }, [wakeKey, parked]);
 
@@ -275,9 +286,11 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
     const tick = (now: number) => {
       raf = 0;
       const rate = fps(now);
+      fpsStats.mode = rate === 0 ? 'stopped' : rate === Infinity ? 'hot' : `${rate} fps${blurredAt ? ' (blurred)' : parkedRef.current ? ' (parked)' : ''}`;
       if (rate === 0) return; // stopped until an event below restarts the loop
       if (rate === Infinity || now - last >= 1000 / rate - 4) {
         last = now;
+        fpsStats.governor++;
         invalidate();
       }
       raf = requestAnimationFrame(tick);
@@ -286,27 +299,43 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
       if (!raf) raf = requestAnimationFrame(tick);
     };
     kick.current = start;
-    const wake = () => {
+    const wakeFrom = (src: string) => {
+      countWake(src);
       hotUntil.current = performance.now() + HOT_MS;
       start();
     };
+    let lastX = NaN;
+    let lastY = NaN;
+    const onPointerMove = (e: PointerEvent) => {
+      if (Math.abs(e.clientX - lastX) < WAKE_MOVE_PX && Math.abs(e.clientY - lastY) < WAKE_MOVE_PX) return;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      wakeFrom('pointermove');
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      lastX = e.clientX;
+      lastY = e.clientY;
+      wakeFrom('pointerdown');
+    };
+    const onWheel = () => wakeFrom('wheel');
+    const onKey = () => wakeFrom('keydown');
     const onFocus = () => {
       blurredAt = 0;
-      wake();
+      wakeFrom('focus');
     };
     const onBlur = () => {
       blurredAt = performance.now();
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') wake();
+      if (document.visibilityState === 'visible') wakeFrom('visible');
     };
 
     const el = root.current;
     const opts = { passive: true } as const;
-    el?.addEventListener('pointermove', wake, opts);
-    el?.addEventListener('pointerdown', wake, opts);
-    el?.addEventListener('wheel', wake, opts);
-    window.addEventListener('keydown', wake);
+    el?.addEventListener('pointermove', onPointerMove, opts);
+    el?.addEventListener('pointerdown', onPointerDown, opts);
+    el?.addEventListener('wheel', onWheel, opts);
+    window.addEventListener('keydown', onKey);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
@@ -314,15 +343,118 @@ function FrameGovernor({ parked, wakeKey, root }: { parked: boolean; wakeKey: un
     return () => {
       if (raf) cancelAnimationFrame(raf);
       kick.current = () => {};
-      el?.removeEventListener('pointermove', wake);
-      el?.removeEventListener('pointerdown', wake);
-      el?.removeEventListener('wheel', wake);
-      window.removeEventListener('keydown', wake);
+      el?.removeEventListener('pointermove', onPointerMove);
+      el?.removeEventListener('pointerdown', onPointerDown);
+      el?.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onKey);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [invalidate, root]);
+
+  return null;
+}
+
+// ---- FPS probe (debug) ----------------------------------------------------------------------------------------
+//
+// Ctrl+Shift+F toggles a small overlay (remembered in localStorage `relie.fps`) that shows, per second: frames
+// actually rendered, how many invalidates came from the FrameGovernor, how many OrbitControls change events
+// fired, and the rest (React prop changes, Nebula bake, anything else calling invalidate). The installed
+// WebView has no devtools, so this is how to see who keeps the map drawing.
+
+function FpsProbe() {
+  const controls = useThree((s) => s.controls) as unknown as THREE.EventDispatcher<{ change: object }> | null;
+
+  useFrame(() => {
+    fpsStats.frames++;
+  });
+
+  useEffect(() => {
+    if (!controls) return;
+    const onChange = () => {
+      fpsStats.controls++;
+    };
+    controls.addEventListener('change', onChange);
+    return () => controls.removeEventListener('change', onChange);
+  }, [controls]);
+
+  useEffect(() => {
+    let el: HTMLDivElement | null = null;
+    let timer = 0;
+    let last = performance.now();
+    const show = () => {
+      if (el) return;
+      el = document.createElement('div');
+      el.style.cssText =
+        'position:fixed;left:8px;bottom:8px;z-index:2147483647;pointer-events:none;white-space:pre;' +
+        'font:11px/1.35 ui-monospace,Consolas,monospace;color:#9EF;background:rgba(0,0,0,.78);' +
+        'padding:6px 8px;border:1px solid rgba(125,211,252,.35);border-radius:6px';
+      el.textContent = 'fps probe: measuring…';
+      document.body.appendChild(el);
+      fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
+      fpsStats.wakes = {};
+      last = performance.now();
+      timer = window.setInterval(() => {
+        const now = performance.now();
+        const k = 1000 / Math.max(1, now - last);
+        last = now;
+        const f = fpsStats.frames * k;
+        const g = fpsStats.governor * k;
+        const c = fpsStats.controls * k;
+        const wakes =
+          Object.entries(fpsStats.wakes)
+            .map(([src, n]) => `${src} ${(n * k).toFixed(0)}`)
+            .join(' · ') || 'none';
+        if (el)
+          el.textContent =
+            `frames/s    ${f.toFixed(0)}
+` +
+            `governor/s  ${g.toFixed(0)}  (${fpsStats.mode})
+` +
+            `controls/s  ${c.toFixed(0)}
+` +
+            `other/s     ${Math.max(0, f - Math.min(f, g + c)).toFixed(0)}
+` +
+            `wakes/s     ${wakes}
+` +
+            `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState}`;
+        fpsStats.frames = fpsStats.governor = fpsStats.controls = 0;
+        fpsStats.wakes = {};
+      }, 1000);
+    };
+    const hide = () => {
+      window.clearInterval(timer);
+      el?.remove();
+      el = null;
+    };
+    const read = () => {
+      try {
+        return !!localStorage.getItem('relie.fps');
+      } catch {
+        return false;
+      }
+    };
+    if (read()) show();
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f'))) return;
+      e.preventDefault();
+      const on = !el;
+      try {
+        if (on) localStorage.setItem('relie.fps', '1');
+        else localStorage.removeItem('relie.fps');
+      } catch {
+        /* storage blocked: toggle for this session only */
+      }
+      if (on) show();
+      else hide();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      hide();
+    };
+  }, []);
 
   return null;
 }
@@ -1272,6 +1404,7 @@ export default function OpsStage({
               <Vignette eskil={false} offset={0.28} darkness={0.8} />
             </EffectComposer>
             <Projector anchors={anchors} els={labelEls} hoverId={hoverId} />
+            <FpsProbe />
           </Suspense>
         </LabelCtx.Provider>
       </Canvas>

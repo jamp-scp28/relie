@@ -322,6 +322,7 @@ export default function CanvasDashboard() {
     es.onopen = () => {
       refreshHubs();
       loadSessions().catch(() => {});
+      setTasksVersion((v) => v + 1);
       fetch('/api/clock').then((r) => r.json()).then(setClock).catch(() => {});
       loadSettings();
       fetch('/api/approvals').then((r) => r.json()).then(setApprovals).catch(() => {});
@@ -398,7 +399,9 @@ export default function CanvasDashboard() {
       create: async (prompt) => {
         askNotifyPermission();
         const { session } = await post('/api/sessions', { prompt, engine });
+        if (session?.id) statusRef.current[session.id] = session.status;
         upsert(session);
+        if (session?.goalId != null) setTasksVersion((v) => v + 1);
         // A new session sends you back to the home cockpit instead of opening its desk;
         // the toast links to it if you do want to look.
         setOmnibarOpen(false);

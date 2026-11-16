@@ -657,12 +657,22 @@ pub fn close(s: &AppState, id: &str) {
     if let Some(list) = q.get_mut(id) {
         list.clear();
     }
-    {
+    let goal_settled = {
+        let now = chrono::Utc::now().to_rfc3339();
         let c = s.db.lock().unwrap();
-        let _ = db::set_status(&c, id, "closed", &chrono::Utc::now().to_rfc3339());
+        let _ = db::set_status(&c, id, "closed", &now);
         let _ = db::release_claims(&c, id);
-    }
+        if let Ok((Some(g), _, _)) = db::session_lineage(&c, id) {
+            let _ = db::settle_status(&c, g, Some(id), &now);
+            true
+        } else {
+            false
+        }
+    };
     emit_session(s, id);
+    if goal_settled {
+        emit(s, json!({ "type": "goals" }));
+    }
 }
 
 pub(crate) fn signal_stop(s: &AppState, id: &str, reason: crate::app::StopReason) {
@@ -1036,9 +1046,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         db::set_mcp(&c, id, &services).map_err(e500)?;
         db::set_status(&c, id, "running", &now).map_err(e500)?;
         if let Ok((Some(g), _, _)) = db::session_lineage(&c, id) {
-            if db::auto_status(&c, g, "working", Some(id), &now).unwrap_or(false) {
-                emit(s, json!({ "type": "goals" }));
-            }
+            let _ = db::auto_status(&c, g, "working", Some(id), &now);
+            emit(s, json!({ "type": "goals" }));
         }
     }
     emit_session(s, id);
@@ -1568,6 +1577,36 @@ mod tests {
         assert!(summary.contains("**Agent**: First answer"));
         assert!(summary.contains("**User**: Follow-up question"));
         assert!(!summary.contains(REDIRECTED));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn closing_running_goal_session_settles_goal_status() {
+        let (s, ws) = test_app_state("close-goal");
+        let mut rx = s.events.subscribe();
+        let g = {
+            let c = s.db.lock().unwrap();
+            let g = db::add_goal(&c, Some("Alpha"), "Goal", "", "", "t0").unwrap();
+            db::create_session(&c, "sess-1", "t", "claude", Some("Alpha"), "t0").unwrap();
+            db::set_lineage(&c, "sess-1", Some(g), None, 0).unwrap();
+            db::set_status(&c, "sess-1", "running", "t1").unwrap();
+            db::auto_status(&c, g, "working", Some("sess-1"), "t1").unwrap();
+            g
+        };
+
+        close(&s, "sess-1");
+
+        let goal = db::get_goal(&s.db.lock().unwrap(), g).unwrap().unwrap();
+        assert_eq!(goal.status, "open");
+        let mut types = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            if let Some(t) = v["type"].as_str() {
+                types.push(t.to_string());
+            }
+        }
+        assert!(types.contains(&"session".to_string()));
+        assert!(types.contains(&"goals".to_string()));
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

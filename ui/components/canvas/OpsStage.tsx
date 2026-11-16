@@ -323,6 +323,7 @@ function FrameGovernor({
   const runningRef = useRef(anyRunning);
   runningRef.current = anyRunning;
   const kick = useRef<() => void>(() => {});
+  const wakeActive = useRef<() => void>(() => {});
 
   const targetPower = useRef(1);
 
@@ -340,14 +341,15 @@ function FrameGovernor({
     }
   }, -1);
 
-  // A focus change or a parked flip: restart the loop at the ambient rate, never hot. The camera glide into or
-  // out of a sector calls controls.update() every frame, and OrbitControls invalidates on each change, so the
-  // glide already draws at the display rate on its own and stops asking the moment the camera arrives; going hot
-  // here only kept drawing every display frame for the rest of the 2.5 s after it had landed. Hot is now only
-  // the first 2.5 s after mount (textures and the nebula bake settling).
+  // Waking from prop changes (e.g. a new running goal landing or Omnibar closing) resets the idle clock so
+  // the blue running animation starts immediately instead of staying stuck in standby.
   useEffect(() => {
     countWake('props');
-    kick.current();
+    if (!covered && document.visibilityState === 'visible') {
+      wakeActive.current();
+    } else {
+      kick.current();
+    }
   }, [wakeKey, parked, covered, anyRunning]);
 
   useEffect(() => {
@@ -385,10 +387,8 @@ function FrameGovernor({
         return 0;
       }
       const blurElapsed = blurredAt && lastInput < blurredAt && lastMove < blurredAt ? now - blurredAt : 0;
-      const timeUntilStop = Math.min(
-        IDLE_STOP_MS - effectiveIdle,
-        blurElapsed > 0 ? BLUR_FREEZE_MS - blurElapsed : Infinity
-      );
+      // While a session is running in the focused window, keep the blue ambient motion alive; only freeze when blurred.
+      const timeUntilStop = blurElapsed > 0 ? BLUR_FREEZE_MS - blurElapsed : runningRef.current ? Infinity : IDLE_STOP_MS - effectiveIdle;
       if (timeUntilStop <= 0) {
         targetPower.current = 0;
         return 0;
@@ -448,6 +448,11 @@ function FrameGovernor({
       if (!raf) raf = requestAnimationFrame(tick);
     };
     kick.current = start;
+    wakeActive.current = () => {
+      lastInput = performance.now();
+      if (document.hasFocus()) blurredAt = 0;
+      start();
+    };
     const throttled = (frames = 1) => {
       pending = Math.max(pending, frames);
       fpsStats.requests++;
@@ -508,6 +513,7 @@ function FrameGovernor({
       if (raf) cancelAnimationFrame(raf);
       if (sleep) window.clearTimeout(sleep);
       kick.current = () => {};
+      wakeActive.current = () => {};
       set({ invalidate: base });
       el?.removeEventListener('pointermove', onPointerMove);
       el?.removeEventListener('pointerdown', onPointerDown);
@@ -1616,7 +1622,13 @@ export default function OpsStage({
           gl.setClearColor('#02040A');
         }}
       >
-        <FrameGovernor parked={!!parked} covered={covered} anyRunning={!!anyRunning} wakeKey={focusSector} root={rootRef} />
+        <FrameGovernor
+          parked={!!parked}
+          covered={covered}
+          anyRunning={!!anyRunning}
+          wakeKey={`${focusSector ?? ''}:${bodies.length}:${bodies.filter((b) => b.running).length}`}
+          root={rootRef}
+        />
         <LabelCtx.Provider value={labelCtx}>
           <Suspense fallback={null}>
             {/* Cosmic sky fog & starlight ambiance */}

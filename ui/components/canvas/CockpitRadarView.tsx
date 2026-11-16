@@ -390,8 +390,10 @@ export default function CockpitRadarView({
     return out;
   }, [sessions]);
   const hasAnyRunningSession = useMemo(
-    () => Object.values(sessions).some((s) => s.status === 'running'),
-    [sessions]
+    () =>
+      Object.values(sessions).some((s) => s.status === 'running') ||
+      goals.some((g) => g.kind !== 'group' && (g.status === 'working' || g.liveSessions > 0)),
+    [sessions, goals]
   );
   const [parked, setParked] = useState<Parked[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -525,8 +527,11 @@ export default function CockpitRadarView({
     toastTimerRef.current = setTimeout(() => setStatusToast(null), 2800);
   }, []);
 
+  const fetchSeqRef = useRef({ goals: 0, proposals: 0, tasks: 0 });
+
   // Fetch live goals, parked ideas, proposals, and tasks whenever version changes
   const fetchRadarData = useCallback(() => {
+    const gSeq = ++fetchSeqRef.current.goals;
     fetch('/api/goals')
       .then((r) => {
         if (r.status === 401 || r.status === 403) {
@@ -537,23 +542,58 @@ export default function CockpitRadarView({
         return r.json();
       })
       .then((d) => {
+        if (gSeq !== fetchSeqRef.current.goals) return;
         setGoals(d.goals ?? []);
         setParked(d.parked ?? []);
       })
       .catch(() => {});
+    const pSeq = ++fetchSeqRef.current.proposals;
     fetch('/api/proposals')
       .then((r) => (r.ok ? r.json() : { proposals: [] }))
-      .then((d) => setProposals(d.proposals ?? []))
+      .then((d) => {
+        if (pSeq !== fetchSeqRef.current.proposals) return;
+        setProposals(d.proposals ?? []);
+      })
       .catch(() => {});
+    const tSeq = ++fetchSeqRef.current.tasks;
     fetch('/api/tasks')
       .then((r) => (r.ok ? r.json() : { tasks: [] }))
-      .then((d) => setTasks(d.tasks ?? []))
+      .then((d) => {
+        if (tSeq !== fetchSeqRef.current.tasks) return;
+        setTasks(d.tasks ?? []);
+      })
       .catch(() => {});
   }, []);
 
   useEffect(() => {
     fetchRadarData();
   }, [version, fetchRadarData]);
+
+  // If a session arrives with a goalId not yet in `goals` (or running while `goals` still looks idle),
+  // refetch once so the goal lands in its sector immediately even if an SSE event raced or was missed.
+  const missingGoalSig = useMemo(() => {
+    const missing: string[] = [];
+    for (const s of Object.values(sessions)) {
+      if (s.status === 'closed' || s.goalId == null) continue;
+      const g = goals.find((x) => x.id === s.goalId);
+      if (!g) {
+        missing.push(`m:${s.goalId}`);
+      } else if (s.status === 'running' && g.kind !== 'group' && g.status !== 'working' && g.liveSessions === 0) {
+        missing.push(`w:${s.goalId}:${g.status}`);
+      }
+    }
+    return missing.sort().join(',');
+  }, [sessions, goals]);
+  const lastMissingSigRef = useRef('');
+  useEffect(() => {
+    if (!missingGoalSig) {
+      lastMissingSigRef.current = '';
+      return;
+    }
+    if (lastMissingSigRef.current === missingGoalSig) return;
+    lastMissingSigRef.current = missingGoalSig;
+    fetchRadarData();
+  }, [missingGoalSig, fetchRadarData]);
 
   const archivedSet = useMemo(
     () => new Set((archivedProjects ?? []).map((p) => p.toLowerCase())),
@@ -657,6 +697,12 @@ export default function CockpitRadarView({
       const g = goals.find((x) => x.id === id);
       if (!g) return id;
       return g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped' ? id : undefined;
+    };
+    // Only suppress a session's own ring blip once its open goal is actually loaded in `goals`.
+    const hasKnownOpenGoal = (id?: number | null): boolean => {
+      if (id == null) return false;
+      const g = goals.find((x) => x.id === id);
+      return !!g && g.kind !== 'group' && g.status !== 'done' && g.status !== 'dropped';
     };
     const isGoalWorking = (g?: Goal): boolean =>
       !!g &&
@@ -773,7 +819,7 @@ export default function CockpitRadarView({
       if (s.status !== 'error') continue;
       // A goal's failed chat shows inside its goal card (GoalSessions), not as a separate ring blip.
       // A closed goal has no card, so its chats fall through instead of vanishing.
-      if (openGoalOf(s.goalId) != null) continue;
+      if (hasKnownOpenGoal(s.goalId)) continue;
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -852,7 +898,9 @@ export default function CockpitRadarView({
       const hasReview = groupProps.some((p) => p.kind === 'review');
       const openGoal = openGoalOf(first.goal);
       const linkedGoal = openGoal != null ? goals.find((g) => g.id === openGoal) : undefined;
-      const goalWorking = isGoalWorking(linkedGoal);
+      const goalWorking =
+        isGoalWorking(linkedGoal) ||
+        (openGoal != null && Object.values(sessions).some((s) => s.goalId === openGoal && s.status === 'running'));
       const proj = matchSector(linkedGoal?.project ?? first.project, linkedGoal?.title || first.title || first.text);
       out.push({
         id: targetId,
@@ -883,7 +931,7 @@ export default function CockpitRadarView({
         meter: ['f', 'f', 'f', 'f', '.'],
         sessionId: first.session,
         proposalId: first.id,
-        goalId: linkedGoal?.id,
+        goalId: linkedGoal?.id ?? openGoal,
         goalObj: linkedGoal,
         proposalsList: groupProps,
         evidence: [
@@ -1102,8 +1150,8 @@ export default function CockpitRadarView({
     // 6. Running Agent Sessions -> Middle Ring ('run' / 'running')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
-      // A goal's running chat shows under its goal (the goal blip is on the run ring and lists its sessions).
-      if (openGoalOf(s.goalId) != null) continue;
+      // A goal's running chat shows under its goal once the goal is loaded (or represented by open proposals).
+      if (s.goalId != null && (hasKnownOpenGoal(s.goalId) || proposalsByGroup.has(`goal-${s.goalId}`))) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);

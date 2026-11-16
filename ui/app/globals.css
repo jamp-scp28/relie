@@ -1083,3 +1083,52 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   /* sun-rotate, sun-aura, run-ping, run-halo, run-orbit, done-ping, and
      radar-ring-run use transform, opacity or lightweight dash rotation and keep running. */
 }
+
+/* ---- 2D ops radar (OpsRadar2D): the flat twin of the 3D ops table ----------------------------------
+   Transform/opacity animations only (compositor-friendly, no filters). .ops2d-paused stops all of them
+   while a card is open, the page is hidden or the window has been in the background for a minute. */
+.ops2d-sky {
+  background:
+    radial-gradient(ellipse 60% 45% at 22% 18%, rgba(18, 13, 56, 0.85), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 82% 28%, rgba(5, 36, 64, 0.7), transparent 70%),
+    radial-gradient(ellipse 42% 32% at 72% 86%, rgba(61, 20, 10, 0.42), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 28% 82%, rgba(5, 36, 64, 0.45), transparent 70%),
+    #02040a;
+}
+.ops2d-paused * { animation-play-state: paused !important; }
+/* One screen pixel whatever the zoom: --upx is world units per pixel, set by the camera. */
+.ops2d-hair { stroke-width: calc(var(--upx, 0.01) * 1px); }
+@keyframes ops2d-spin { to { transform: rotate(360deg); } }
+.ops2d-spin { animation: ops2d-spin var(--dur, 6s) linear infinite; }
+@keyframes ops2d-ripple {
+  0% { transform: scale(1); opacity: 0.65; }
+  100% { transform: scale(var(--max, 2.4)); opacity: 0; }
+}
+.ops2d-ripple { animation: ops2d-ripple var(--dur, 2.4s) linear infinite; animation-delay: calc(var(--delay, 0s) * -1); }
+@keyframes ops2d-pulse {
+  0%, 100% { opacity: var(--lo, 0.5); }
+  50% { opacity: var(--hi, 1); }
+}
+.ops2d-pulse { animation: ops2d-pulse var(--dur, 2.8s) ease-in-out infinite; }
+@keyframes ops2d-breathe {
+  0%, 100% { transform: scale(0.87); }
+  50% { transform: scale(1.15); }
+}
+.ops2d-breathe { animation: ops2d-breathe var(--dur, 1.8s) ease-in-out infinite; }
+@keyframes ops2d-wave {
+  0% { transform: scale(0.02); opacity: 0; }
+  8% { opacity: 1; }
+  100% { transform: scale(1); opacity: 0; }
+}
+.ops2d-wave { animation: ops2d-wave 20s linear infinite; }
+@keyframes ops2d-twinkle {
+  0%, 100% { opacity: var(--o, 0.3); }
+  50% { opacity: calc(var(--o, 0.3) * 0.25); }
+}
+.ops2d-twinkle { animation: ops2d-twinkle 5s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  /* Decorative motion off; ripples and pulses carry status and keep running. */
+  .ops2d-spin,
+  .ops2d-wave,
+  .ops2d-twinkle { animation: none; }
+}

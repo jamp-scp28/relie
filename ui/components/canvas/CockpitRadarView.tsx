@@ -59,6 +59,7 @@ import type { CosmicBody } from './CosmicStage';
 
 // three.js only runs in the browser; load the 3D operations table on demand.
 const OpsStage = dynamic(() => import('./OpsStage'), { ssr: false });
+import OpsRadar2D from './OpsRadar2D';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -199,8 +200,6 @@ const UNIVERSE_STARS = Array.from({ length: 45 }, (_, i) => {
   return { id: i, x: gx.toFixed(2), y: gy.toFixed(2), r, opacity, color, twinkle, delay };
 });
 
-const HORIZON_TICKS = Array.from({ length: 72 }, (_, i) => i * 5);
-
 const RING_RADIUS: Record<OrbitRing, number> = {
   now: 148,
   run: 248,
@@ -340,13 +339,6 @@ const PRIORITY_META = {
 function polarToCartesian(angleDeg: number, radius: number): [number, number] {
   const rad = (angleDeg * Math.PI) / 180;
   return [Math.cos(rad) * radius, Math.sin(rad) * radius];
-}
-
-function describeArc(radius: number, startAngle: number, endAngle: number): string {
-  const [x0, y0] = polarToCartesian(startAngle, radius);
-  const [x1, y1] = polarToCartesian(endAngle, radius);
-  const largeArc = endAngle - startAngle <= 180 ? 0 : 1;
-  return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${radius} ${radius} 0 ${largeArc} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`;
 }
 
 async function apiCall(method: string, url: string, body?: object) {
@@ -1395,7 +1387,6 @@ export default function CockpitRadarView({
     () => ringTargets.filter((t) => t.ring === 'now').sort((a, b) => KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind]),
     [ringTargets]
   );
-  const bucketUrgent = useMemo(() => bucketTargets.filter((t) => t.ring === 'now').length, [bucketTargets]);
 
   // Filtered list for the Left Mission & Goals Matrix Panel
   const matrixTargets = useMemo(() => {
@@ -1531,7 +1522,6 @@ export default function CockpitRadarView({
 
   // The same layout as 3D planets: same angles / orbits, with each goal's sessions as moons.
   const cosmicBodies = useMemo<CosmicBody[]>(() => {
-    if (!universe) return [];
     const placed = new Map(positionedTargets.map((p) => [p.target.id, p]));
     return opsRingTargets.map((target) => {
       const pos = placed.get(target.id);
@@ -1590,7 +1580,7 @@ export default function CockpitRadarView({
         moons,
       };
     });
-  }, [universe, opsRingTargets, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
+  }, [opsRingTargets, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
 
   // ---- Radar camera (zoom + pan) ----------------------------------------------------------
   const clampView = useCallback((v: { cx: number; cy: number; z: number }) => {
@@ -1671,17 +1661,6 @@ export default function CockpitRadarView({
       if (viewAnimRef.current) cancelAnimationFrame(viewAnimRef.current);
     },
     []
-  );
-
-  const radarViewBox = `${view.cx - RADAR_HALF_W / view.z} ${view.cy - RADAR_HALF_H / view.z} ${
-    (RADAR_HALF_W * 2) / view.z
-  } ${(RADAR_HALF_H * 2) / view.z}`;
-  // Blips grow slower than the map so zooming spreads them apart instead of just enlarging them.
-  const blipScale = 1 / Math.sqrt(view.z);
-
-  const lockedPosition = useMemo(
-    () => positionedTargets.find((p) => p.target.id === currentTarget?.id) ?? null,
-    [positionedTargets, currentTarget]
   );
 
   // Submit GoalDialog (create goal from proposal, edit goal, or close/drop goal)
@@ -1945,7 +1924,6 @@ export default function CockpitRadarView({
     toggleMatrix,
   ]);
 
-  const sectorSpan = 360 / Math.max(1, activeSectors.length);
   const currentTargetIdx = currentTarget ? visibleTargets.findIndex((t) => t.id === currentTarget.id) : -1;
 
   // A goal (or the Unsorted bucket) is open: its details show as a centered modal over a blurred
@@ -2743,706 +2721,31 @@ export default function CockpitRadarView({
             </button>
           )}
           {!universe && (
-          <div
-            className={`relative h-full max-w-full aspect-square flex items-center justify-center ${
-              inPlace ? '[&_svg]:pointer-events-none' : ''
-            }`}
-          >
-            <svg
-              ref={radarSvgRef}
-              viewBox={radarViewBox}
-              className="w-full h-full overflow-visible select-none"
-            >
-              <defs>
-                <radialGradient id="cockpitCoreAura" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FB923C" stopOpacity="0.14" />
-                  <stop offset="48%" stopColor="#38BDF8" stopOpacity="0.08" />
-                  <stop offset="100%" stopColor="#04070D" stopOpacity="0" />
-                </radialGradient>
-                <linearGradient id="horizonArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.04" />
-                  <stop offset="50%" stopColor="#FFFFFF" stopOpacity="0.48" />
-                  <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.04" />
-                </linearGradient>
-
-                {/* Sun Photosphere, Corona & Wave Gradients */}
-                <radialGradient id="sunPhotosphere" cx="40%" cy="40%" r="60%">
-                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="1" />
-                  <stop offset="16%" stopColor="#FFFBEB" stopOpacity="1" />
-                  <stop offset="38%" stopColor="#FDE047" stopOpacity="1" />
-                  <stop offset="62%" stopColor="#F59E0B" stopOpacity="1" />
-                  <stop offset="84%" stopColor="#EA580C" stopOpacity="1" />
-                  <stop offset="96%" stopColor="#DC2626" stopOpacity="0.95" />
-                  <stop offset="100%" stopColor="#991B1B" stopOpacity="0.85" />
-                </radialGradient>
-
-                <radialGradient id="sunCoronaAura" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FDE047" stopOpacity="0.5" />
-                  <stop offset="30%" stopColor="#F59E0B" stopOpacity="0.25" />
-                  <stop offset="65%" stopColor="#EA580C" stopOpacity="0.08" />
-                  <stop offset="100%" stopColor="#7C2D12" stopOpacity="0" />
-                </radialGradient>
-
-                <radialGradient id="sunWaveGrad" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FEF08A" stopOpacity="0.75" />
-                  <stop offset="50%" stopColor="#F59E0B" stopOpacity="0.4" />
-                  <stop offset="100%" stopColor="#EA580C" stopOpacity="0" />
-                </radialGradient>
-
-                <filter id="sunCoreBloom" x="-50%" y="-50%" width="200%" height="200%">
-                  <feGaussianBlur stdDeviation="2" result="blur1" />
-                  <feGaussianBlur stdDeviation="5" result="blur2" />
-                  <feMerge>
-                    <feMergeNode in="blur2" />
-                    <feMergeNode in="blur1" />
-                    <feMergeNode in="SourceGraphic" />
-                  </feMerge>
-                </filter>
-              </defs>
-
-              {/* 1. Ambient Nebula Halo */}
-              <circle r={RING_RADIUS.idle + 38} fill="url(#cockpitCoreAura)" />
-
-              {/* 2. SpaceX-inspired Upper Horizon Dome Arc & Static 360° Degree Ticks */}
-              <path
-                d={describeArc(RING_RADIUS.idle + 22, -162, -18)}
-                fill="none"
-                stroke="url(#horizonArcGrad)"
-                strokeWidth="1.6"
-              />
-              <g stroke="#CBD5E1" strokeOpacity="0.22">
-                {HORIZON_TICKS.map((deg) => {
-                  const isMajor = deg % 30 === 0;
-                  const [tx0, ty0] = polarToCartesian(deg, RING_RADIUS.idle + 4);
-                  const [tx1, ty1] = polarToCartesian(deg, RING_RADIUS.idle + (isMajor ? 12 : 7));
-                  return (
-                    <line
-                      key={deg}
-                      x1={tx0}
-                      y1={ty0}
-                      x2={tx1}
-                      y2={ty1}
-                      strokeWidth={isMajor ? '1.25' : '0.7'}
-                      strokeOpacity={isMajor ? '0.42' : '0.16'}
-                    />
-                  );
-                })}
-              </g>
-
-              {/* 3. Subtle Outer Corner Reticle Crosshairs */}
-              <g stroke="#CBD5E1" strokeOpacity="0.2" strokeWidth="1" fill="none">
-                <path d="M -395 -385 L -375 -385 M -385 -395 L -385 -375" />
-                <path d="M 375 -385 L 395 -385 M 385 -395 L 385 -375" />
-                <path d="M -395 385 L -375 385 M -385 375 L -385 395" />
-                <path d="M 375 385 L 395 385 M 385 375 L 385 395" />
-              </g>
-
-              {/* 4. Concentric Orbit Rings (static) */}
-              <circle
-                r={RING_RADIUS.idle}
-                fill="none"
-                stroke="#CBD5E1"
-                strokeOpacity={orbitFilter === 'now' ? 0.1 : 0.18}
-                strokeWidth="1.1"
-                vectorEffect="non-scaling-stroke"
-              />
-              <circle
-                r={RING_RADIUS.run}
-                fill="none"
-                stroke="#38BDF8"
-                strokeOpacity={hasAnyRunningSession ? 0.55 : orbitFilter === 'now' ? 0.14 : 0.32}
-                strokeWidth={hasAnyRunningSession ? '1.8' : '1.35'}
-                strokeDasharray="6 8"
-                className={hasAnyRunningSession ? 'animate-radar-ring-run' : undefined}
-                vectorEffect="non-scaling-stroke"
-              />
-              <circle
-                r={RING_RADIUS.now}
-                fill="none"
-                stroke={ringQueue.length > 0 ? '#FB923C' : '#38BDF8'}
-                strokeOpacity="0.62"
-                strokeWidth="1.75"
-                strokeDasharray="3 9"
-                strokeLinecap="round"
-                vectorEffect="non-scaling-stroke"
-              />
-
-              {/* Orbit Labels (goal counts only; loose items are in the core bucket) */}
-              <g className="font-mono text-[9px] uppercase tracking-widest" fill="#CBD5E1" fillOpacity="0.55">
-                <text x="-8" y={-RING_RADIUS.now - 7} textAnchor="end" fill="#FDBA74">
-                  NEEDS YOU ({ringQueue.length})
-                </text>
-                <text x="-8" y={-RING_RADIUS.run - 7} textAnchor="end" fill="#7DD3FC">
-                  WORKING ({ringTargets.filter((t) => t.ring === 'run').length})
-                </text>
-                <text x="-8" y={-RING_RADIUS.idle - 7} textAnchor="end">
-                  OPEN GOALS ({ringTargets.filter((t) => t.ring === 'idle').length})
-                </text>
-              </g>
-
-              {/* 5. Fixed Project Sectors & Perimeter Labels */}
-              {activeSectors.map((sec, idx) => {
-                const startAngle = -90 + idx * sectorSpan;
-                const midAngle = startAngle + sectorSpan / 2;
-                const [x0, y0] = polarToCartesian(startAngle, 58);
-                const [x1, y1] = polarToCartesian(startAngle, RING_RADIUS.idle + 4);
-                const [lx, ly] = polarToCartesian(midAngle, RING_RADIUS.idle + 40);
-                const isSecSelected = sectorFilter?.toLowerCase() === sec.toLowerCase();
-
-                return (
-                  <g key={sec}>
-                    <line
-                      x1={x0}
-                      y1={y0}
-                      x2={x1}
-                      y2={y1}
-                      stroke="#CBD5E1"
-                      strokeOpacity="0.12"
-                      strokeWidth="0.85"
-                    />
-                    <g
-                      onClick={() => setSectorFilter(isSecSelected ? null : sec)}
-                      className="cursor-pointer group"
-                    >
-                      <text
-                        x={lx}
-                        y={ly}
-                        textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                        dominantBaseline="middle"
-                        fill={isSecSelected ? '#38BDF8' : '#F8FAFC'}
-                        className={`${
-                          activeSectors.length > 16
-                            ? 'text-[9.5px]'
-                            : activeSectors.length > 10
-                            ? 'text-[11px]'
-                            : 'text-[12px]'
-                        } font-medium tracking-wide transition-colors`}
-                      >
-                        {sec}
-                      </text>
-                      {activeSectors.length <= 16 && (
-                        <text
-                          x={lx}
-                          y={ly + 13}
-                          textAnchor={lx > 45 ? 'start' : lx < -45 ? 'end' : 'middle'}
-                          dominantBaseline="middle"
-                          fill="#CBD5E1"
-                          fillOpacity="0.45"
-                          className="font-mono text-[8.5px]"
-                        >
-                          {String(Math.round((idx * sectorSpan) % 360)).padStart(3, '0')}°
-                        </text>
-                      )}
-                    </g>
-                  </g>
-                );
-              })}
-
-              {/* 6. Tether Beam from Central Core to Selected Blip */}
-              {lockedPosition && (
-                <g>
-                  <line
-                    x1={0}
-                    y1={0}
-                    x2={lockedPosition.x}
-                    y2={lockedPosition.y}
-                    stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                    strokeWidth="1.8"
-                    strokeDasharray="5 6"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                  <circle
-                    cx={lockedPosition.x}
-                    cy={lockedPosition.y}
-                    r={(lockedPosition.target.ring === 'now' ? 30 : 25) * blipScale}
-                    vectorEffect="non-scaling-stroke"
-                    fill="none"
-                    stroke={KIND_COLOR[lockedPosition.target.kind].hex}
-                    strokeWidth="1.4"
-                    strokeOpacity="0.65"
-                  />
-                </g>
-              )}
-
-              {/* 7. SOLAR CORE (Compact, elegant star with animated coronal waves & breathing plasma core) */}
-              <g
-                onClick={(e) => {
-                  e.stopPropagation();
+            <div className="absolute inset-0 z-0 isolate">
+              <OpsRadar2D
+                bodies={cosmicBodies}
+                sectors={activeSectors}
+                focusSector={sectorFilter}
+                onSector={(sec) => setSectorFilter(sectorFilter?.toLowerCase() === sec.toLowerCase() ? null : sec)}
+                onResetFocus={() => setSectorFilter(null)}
+                unsortedCount={bucketTargets.length}
+                anyRunning={hasAnyRunningSession}
+                parked={inPlace || leftPanelOpen}
+                onSelect={(id) => {
+                  setBucketOpen(false);
+                  setCardDismissed(false);
+                  setPinnedId(id);
+                  setShowEvidence(false);
+                  setHotChipIndex(-1);
+                }}
+                onOpenSession={onOpenSession}
+                onSun={() => {
                   if (bucketTargets.length > 0) openBucket();
-                  else onOpenOmnibarModal?.();
                 }}
-                className="cursor-pointer group select-none"
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.stopPropagation();
-                    if (bucketTargets.length > 0) openBucket();
-                    else onOpenOmnibarModal?.();
-                  }
-                }}
-                aria-label={`Sun Core: ${bucketTargets.length} item(s) without a goal`}
-              >
-                <title>
-                  {bucketTargets.length > 0
-                    ? `Relie Solar Core · ${bucketTargets.length} unsorted item(s)${bucketUrgent ? ` (${bucketUrgent} need attention)` : ''}`
-                    : 'Relie Solar Core · All systems nominal (Click to open omnibar)'}
-                </title>
-
-                {/* A. Outer Corona Ambient Aura (Soft breathing heat halo) */}
-                <circle
-                  r="28"
-                  fill="url(#sunCoronaAura)"
-                  className="animate-sun-aura pointer-events-none"
-                />
-
-                {/* B. Propagating Solar Waves (Subtle expanding plasma shockwaves) */}
-                <g className="pointer-events-none" stroke="url(#sunWaveGrad)" fill="none">
-                  <circle r="15" className="animate-sun-wave-1" />
-                  <circle r="15" className="animate-sun-wave-2" />
-                </g>
-
-                {/* C. Urgent Solar Flare Alert Ripple (Active when urgent items need attention) */}
-                {bucketUrgent > 0 && (
-                  <circle
-                    r="26"
-                    fill="none"
-                    stroke="#EF4444"
-                    strokeWidth="1.2"
-                    className="animate-blip-ripple pointer-events-none"
-                  />
-                )}
-
-                {/* D. Dual Counter-Rotating Coronal Rings (Delicate celestial telemetry) */}
-                <g className="pointer-events-none">
-                  {/* Outer delicate segmented coronal halo */}
-                  <circle
-                    r="19"
-                    fill="none"
-                    stroke="#FB923C"
-                    strokeWidth="1"
-                    strokeOpacity="0.4"
-                    strokeDasharray="4 6"
-                    className="animate-sun-rotate-cw"
-                  />
-                  {/* Inner fine coronal orbit */}
-                  <circle
-                    r="16.5"
-                    fill="none"
-                    stroke="#FDE047"
-                    strokeWidth="0.8"
-                    strokeOpacity="0.45"
-                    strokeDasharray="2 4"
-                    className="animate-sun-rotate-ccw"
-                  />
-                </g>
-
-                {/* E. Selected / Focused Ring when Unsorted Bucket is Open */}
-                {bucketOpen && (
-                  <circle
-                    r="22"
-                    fill="none"
-                    stroke="#38BDF8"
-                    strokeWidth="1.4"
-                    strokeOpacity="0.8"
-                    strokeDasharray="3 3"
-                    className="animate-orbit-cw pointer-events-none"
-                  />
-                )}
-
-                {/* F. Photosphere (Glowing Solar Core) */}
-                <circle
-                  r="13.5"
-                  fill="url(#sunPhotosphere)"
-                  filter="url(#sunCoreBloom)"
-                  className="animate-sun-core transition-transform duration-300 group-hover:scale-110"
-                />
-
-                {/* G. Solar Chromosphere Rim Ring */}
-                <circle
-                  r="13.5"
-                  fill="none"
-                  stroke="#EA580C"
-                  strokeWidth="1"
-                  strokeOpacity="0.6"
-                  className="pointer-events-none"
-                />
-
-                {/* H. White-Hot Incandescent Solar Nucleus */}
-                <circle
-                  r="5.5"
-                  fill="#FFFFFF"
-                  fillOpacity="0.95"
-                  className="animate-sun-core pointer-events-none transition-opacity duration-300 group-hover:opacity-100"
-                />
-              </g>
-
-              {ringTargets.length === 0 && (
-                <text
-                  x="0"
-                  y={RING_RADIUS.now - 40}
-                  textAnchor="middle"
-                  fill="#CBD5E1"
-                  fillOpacity="0.5"
-                  className="font-mono text-[9px] uppercase tracking-widest pointer-events-none"
-                >
-                  No open goals
-                </text>
-              )}
-
-              {/* 8. RADAR BLIPS (Staggered Multi-Track with Ripple Animations) */}
-              {positionedTargets.map(({ target, x, y, queueRank }) => {
-                const isLocked = currentTarget?.id === target.id;
-                const isUrgent = target.ring === 'now';
-                const isWorking = target.ring === 'run';
-                const palette = KIND_COLOR[target.kind];
-                const coreR = isUrgent ? 13.5 : isWorking ? 11 : 8.5;
-                const arcR = isUrgent ? 19.5 : 15;
-
-                const liveSessionsCount =
-                  target.goalId != null
-                    ? (goalRunning[target.goalId] ?? 0) || (target.goalObj?.liveSessions ?? 0)
-                    : target.sessionId && sessions[target.sessionId]?.status === 'running'
-                      ? 1
-                      : 0;
-                const isActivelyRunning =
-                  liveSessionsCount > 0 ||
-                  Boolean(target.sessionId && sessions[target.sessionId]?.status === 'running') ||
-                  (target.kind === 'running' && isWorking) ||
-                  (target.goalId != null && (target.goalStatus === 'working' || isWorking));
-                const hasUnseen =
-                  (target.goalId != null && (goalUnseen[target.goalId] ?? 0) > 0) ||
-                  Boolean(target.sessionId && target.sessionId in unseen);
-
-                // Use associated project name as primary label on radar circles; fallback to title
-                const projectText = (target.project || target.goalObj?.project || '').trim();
-                const displayLabel = projectText || target.title;
-                const maxChars = view.z > 1.2 ? Math.min(48, Math.round(20 + (view.z - 1) * 14)) : 24;
-                const label =
-                  displayLabel.length > maxChars ? `${displayLabel.slice(0, maxChars - 1)}…` : displayLabel;
-                const pillW = Math.max(50, Math.min(260, label.length * 7.2 + 18));
-
-                // Sessions belonging to this goal / target
-                const targetSessions: Session[] =
-                  target.goalId != null
-                    ? Object.values(sessions).filter((s) => s.goalId === target.goalId && s.status !== 'closed')
-                    : target.sessionId && sessions[target.sessionId]
-                      ? [sessions[target.sessionId]]
-                      : [];
-                const resolvedSessions: Session[] =
-                  targetSessions.length > 0
-                    ? targetSessions
-                    : target.goalId != null
-                      ? Object.values(sessions).filter((s) => s.goalId === target.goalId)
-                      : [];
-                const sortedSessions = [...resolvedSessions].sort((a, b) => {
-                  const score = (s: Session) =>
-                    s.status === 'running' ? 3 : s.id in unseen ? 2 : s.status === 'error' ? 1 : 0;
-                  return score(b) - score(a) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
-                });
-                const displayedSessions = sortedSessions.slice(0, 6);
-                const sessCount = displayedSessions.length;
-                const sessOrbitR = arcR + 7.5;
-                const sessDotR = sessCount === 1 ? 4.2 : 3.4;
-
-                // Orbit angles: 1 session -> 0 rad (floating right on the side); multiple -> distributed around sides
-                const sessionAngles =
-                  sessCount === 1
-                    ? [0]
-                    : sessCount === 2
-                      ? [0, Math.PI]
-                      : sessCount === 3
-                        ? [-0.55, 0.55, Math.PI]
-                        : sessCount === 4
-                          ? [-0.55, 0.55, Math.PI - 0.55, Math.PI + 0.55]
-                          : sessCount === 5
-                            ? [-0.7, 0, 0.7, Math.PI - 0.6, Math.PI + 0.6]
-                            : [-0.75, 0, 0.75, Math.PI - 0.75, Math.PI, Math.PI + 0.75];
-
-                return (
-                  <g
-                    key={target.id}
-                    style={{
-                      transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`,
-                      transition: 'transform 0.55s cubic-bezier(0.22, 1, 0.36, 1)',
-                    }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setBucketOpen(false);
-                      setCardDismissed(false);
-                      setPinnedId(target.id);
-                      setShowEvidence(false);
-                      setHotChipIndex(-1);
-                    }}
-                    className="cursor-pointer group"
-                  >
-                    <g transform={`scale(${blipScale.toFixed(3)})`}>
-                    <title>{`${target.title}${projectText ? ` (${projectText})` : ''}`}</title>
-                    {/* A chat in this goal finished and you haven't opened it yet: green ripple + count */}
-                    {hasUnseen && (
-                      <>
-                        <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping" />
-                        <circle r={coreR + 5} fill="none" stroke="#34D399" strokeWidth="1.6" className="animate-done-ping animate-done-ping-late" />
-                        <circle r={coreR + 4} fill="rgba(52, 211, 153, 0.08)" stroke="#34D399" className="animate-done-breathe" />
-                        <g transform={`translate(${coreR + 2}, ${-coreR - 2})`}>
-                          <g className="animate-done-badge">
-                            <circle r="7" fill="#34D399" />
-                            <text textAnchor="middle" dy="3" fontSize="9" fontWeight="700" fill="#04070D">
-                              {target.goalId != null ? (goalUnseen[target.goalId] ?? 1) : 1}
-                            </text>
-                          </g>
-                        </g>
-                      </>
-                    )}
-
-                    {/* Active running agent session: electric sky-blue sonar ping ripples + breathing aura ring + tech orbit + active badge */}
-                    {isActivelyRunning && (
-                      <>
-                        <circle
-                          r={coreR + 5}
-                          fill="none"
-                          stroke="#38BDF8"
-                          strokeWidth="1.8"
-                          className="animate-run-ping"
-                        />
-                        <circle
-                          r={coreR + 5}
-                          fill="none"
-                          stroke="#38BDF8"
-                          strokeWidth="1.8"
-                          className="animate-run-ping animate-run-ping-late"
-                        />
-                        <circle
-                          r={coreR + 4}
-                          fill="rgba(56, 189, 248, 0.14)"
-                          stroke="#38BDF8"
-                          strokeWidth="1.8"
-                          className="animate-run-breathe"
-                        />
-                        <circle
-                          r={coreR + 7.5}
-                          fill="none"
-                          stroke="#38BDF8"
-                          strokeWidth="1.2"
-                          strokeDasharray="4 4"
-                          strokeOpacity="0.8"
-                          className="animate-run-orbit"
-                        />
-                        <g transform={`translate(${hasUnseen ? -coreR - 2 : coreR + 2}, ${-coreR - 2})`}>
-                          <g className="animate-run-badge">
-                            <circle r="7" fill="#38BDF8" />
-                            {liveSessionsCount > 1 ? (
-                              <text textAnchor="middle" dy="3" fontSize="8.5" fontWeight="800" fill="#04070D">
-                                {liveSessionsCount}
-                              </text>
-                            ) : (
-                              <polygon points="-2,-3 3,0 -2,3" fill="#04070D" />
-                            )}
-                          </g>
-                        </g>
-                      </>
-                    )}
-
-                    {/* Slow ripple on blips that need you or are working fallback when not actively running */}
-                    {(isUrgent || (isWorking && !isActivelyRunning)) && (
-                      <circle
-                        r={coreR + 6}
-                        fill="none"
-                        stroke={palette.hex}
-                        strokeWidth="1.2"
-                        className="animate-blip-ripple"
-                      />
-                    )}
-
-                    {/* Soft Aura Halo */}
-                    <circle
-                      r={isLocked ? coreR + 14 : isActivelyRunning ? coreR + 12 : coreR + 7}
-                      fill={isActivelyRunning ? 'rgba(56, 189, 248, 0.65)' : palette.glow}
-                      opacity={isLocked ? 0.62 : isActivelyRunning ? 0.75 : isUrgent ? 0.35 : 0.2}
-                      className={isActivelyRunning ? 'animate-run-halo' : undefined}
-                    />
-
-                    {/* 5-Segment Action Health Arc around the Blip */}
-                    {target.meter.map((seg, i) => {
-                      const a0 = -90 + i * 72 + 7;
-                      const segStroke =
-                        seg === 'f'
-                          ? '#34D399'
-                          : seg === 'r'
-                            ? '#FBBF24'
-                            : seg === 'x'
-                              ? '#FD6E6E'
-                              : 'rgba(203, 213, 225, 0.2)';
-                      return (
-                        <path
-                          key={i}
-                          d={describeArc(arcR, a0, a0 + 56)}
-                          fill="none"
-                          stroke={segStroke}
-                          strokeWidth={isUrgent ? 2.8 : 2}
-                          strokeLinecap="round"
-                        />
-                      );
-                    })}
-
-                    {/* Core Node Circle */}
-                    <circle
-                      r={coreR}
-                      fill={isActivelyRunning ? '#38BDF8' : palette.hex}
-                      stroke="#05080F"
-                      strokeWidth="1.8"
-                      className={isActivelyRunning ? 'animate-run-core' : undefined}
-                    />
-
-                    {/* Queue Rank Number on Inner Ring */}
-                    {queueRank !== null && (
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="#05080F"
-                        className="font-mono text-[10px] font-extrabold pointer-events-none"
-                      >
-                        {queueRank}
-                      </text>
-                    )}
-
-                    {/* Session Satellites: 1 session -> floating right on the side; multiple -> orbiting around */}
-                    {sessCount > 0 && (
-                      <g className="session-satellites">
-                        {/* Subtle orbital guide ring */}
-                        <circle
-                          r={sessOrbitR}
-                          fill="none"
-                          stroke={isActivelyRunning ? 'rgba(56, 189, 248, 0.28)' : 'rgba(255, 255, 255, 0.12)'}
-                          strokeDasharray="2 3"
-                          strokeWidth="0.8"
-                          className="pointer-events-none"
-                        />
-                        {displayedSessions.map((s, idx) => {
-                          const ang = sessionAngles[idx] ?? (idx * 2 * Math.PI) / sessCount;
-                          const sx = sessOrbitR * Math.cos(ang);
-                          const sy = sessOrbitR * Math.sin(ang);
-                          const isSessRunning = s.status === 'running';
-                          const isSessUnseen = s.id in unseen;
-                          const isSessError = s.status === 'error';
-                          const sessColor = isSessRunning
-                            ? '#38BDF8'
-                            : isSessUnseen
-                              ? '#34D399'
-                              : isSessError
-                                ? '#FB7185'
-                                : s.engine === 'claude'
-                                  ? '#F59E0B'
-                                  : s.engine === 'agy'
-                                    ? '#60A5FA'
-                                    : '#94A3B8';
-
-                          return (
-                            <g
-                              key={s.id}
-                              transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                markSeen(s.id);
-                                onOpenSession(s.id);
-                              }}
-                              className="cursor-pointer group/sess transition-transform hover:scale-125"
-                            >
-                              <title>{`${s.title || 'Session'} [${s.status.toUpperCase()}] · Click to open chat`}</title>
-                              {/* Transparent hit area for easy clicking */}
-                              <circle r={sessDotR + 4} fill="transparent" />
-
-                              {/* Running sonar ping ripple */}
-                              {isSessRunning && (
-                                <circle
-                                  r={sessDotR + 2.8}
-                                  fill="none"
-                                  stroke="#38BDF8"
-                                  strokeWidth="1.2"
-                                  className="animate-run-ping"
-                                />
-                              )}
-
-                              {/* Unseen / finished pulse */}
-                              {isSessUnseen && !isSessRunning && (
-                                <circle
-                                  r={sessDotR + 2.2}
-                                  fill="none"
-                                  stroke="#34D399"
-                                  strokeWidth="1.2"
-                                  className="animate-done-ping"
-                                />
-                              )}
-
-                              {/* Satellite circle */}
-                              <circle
-                                r={sessDotR}
-                                fill={sessColor}
-                                stroke="#04070D"
-                                strokeWidth="1.2"
-                                className={
-                                  isSessRunning
-                                    ? 'animate-run-core'
-                                    : isSessUnseen
-                                      ? 'animate-done-breathe'
-                                      : undefined
-                                }
-                              />
-
-                              {/* Engine / status indicator dot in center for idle sessions */}
-                              {!isSessRunning && !isSessUnseen && !isSessError && (
-                                <circle r={sessDotR * 0.35} fill="#04070D" opacity="0.65" />
-                              )}
-                            </g>
-                          );
-                        })}
-                      </g>
-                    )}
-
-                    {/* Sheer Translucent Floating Label Pill (Associated Project) */}
-                    <g
-                      transform={`translate(0, ${y >= 0 ? arcR + 14 : -(arcR + 13)})`}
-                      className={`transition-opacity ${
-                        isLocked || isUrgent || view.z > 1.5
-                          ? 'opacity-100'
-                          : visibleTargets.length > 14
-                            ? 'opacity-45 group-hover:opacity-100'
-                            : 'opacity-80 group-hover:opacity-100'
-                      }`}
-                    >
-                      <rect
-                        x={-pillW / 2}
-                        y="-10"
-                        width={pillW}
-                        height="20"
-                        rx="10"
-                        fill="rgba(8, 13, 22, 0.68)"
-                        stroke={isLocked ? palette.hex : isActivelyRunning ? '#38BDF8' : 'rgba(255, 255, 255, 0.18)'}
-                        strokeWidth={isLocked ? '1.3' : isActivelyRunning ? '1.1' : '0.8'}
-                      />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill={isLocked ? '#FFFFFF' : isActivelyRunning ? '#BAE6FD' : '#E2E8F0'}
-                        className="text-[9.5px] font-mono font-medium tracking-wide pointer-events-none"
-                      >
-                        {label}
-                      </text>
-                    </g>
-                    </g>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-          )}
-
-          {/* Zoom is handled via mouse wheel and keyboard (+ / - / 0) */}
-          {!inPlace && view.z > 1.01 && (
-            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 pointer-events-none font-mono text-[10px] text-white/45 tracking-wide">
-              drag to pan · 0 resets
+              />
             </div>
           )}
+
         </div>
 
         {/* =============================================================== */}

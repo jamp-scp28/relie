@@ -23,6 +23,20 @@ pub struct Settings {
     pub permission_mode: String,
     /// Speech-to-text language: "auto", "es", "en", ...
     pub voice_lang: String,
+    /// Speech-to-text provider: "auto" (AGY online with local Whisper fallback), "agy", "whisper", or "browser".
+    pub stt_provider: String,
+    /// AGY model ID for STT ("" = "gemini-3.8-flash-low"). Supports Flash / Hydrogen models.
+    pub stt_model: String,
+    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server SAPI WAV), or "off".
+    pub tts_provider: String,
+    /// TTS speech rate multiplier (0.5 to 2.0).
+    pub tts_rate: f32,
+    /// Talking agent background narrator & interactive voice assistant.
+    pub talking_enabled: bool,
+    /// Talking agent brain engine: "agy" or "claude".
+    pub talking_engine: String,
+    /// Talking agent model ("" = cheap default: "gemini-3.8-flash-low" for agy, "haiku" for claude).
+    pub talking_model: String,
 }
 
 impl Default for Settings {
@@ -41,6 +55,13 @@ impl Default for Settings {
             agent_timeout_min: 10,
             permission_mode: "acceptEdits".into(),
             voice_lang: "auto".into(),
+            stt_provider: "auto".into(),
+            stt_model: String::new(),
+            tts_provider: "browser".into(),
+            tts_rate: 1.05,
+            talking_enabled: false,
+            talking_engine: "agy".into(),
+            talking_model: String::new(),
         }
     }
 }
@@ -58,6 +79,19 @@ impl Settings {
             _ => "",
         };
         if m.is_empty() || m.eq_ignore_ascii_case("default") { None } else { Some(m) }
+    }
+
+    pub fn effective_stt_model(&self) -> &str {
+        let m = self.stt_model.trim();
+        if m.is_empty() || m.eq_ignore_ascii_case("default") { "gemini-3.8-flash-low" } else { m }
+    }
+
+    pub fn effective_talking_model(&self) -> &str {
+        let m = self.talking_model.trim();
+        if !m.is_empty() && !m.eq_ignore_ascii_case("default") {
+            return m;
+        }
+        if self.talking_engine == "claude" { "haiku" } else { "gemini-3.8-flash-low" }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -85,6 +119,24 @@ impl Settings {
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());
         }
+        if !matches!(self.stt_provider.as_str(), "auto" | "agy" | "whisper" | "browser") {
+            return Err("STT provider must be auto, agy, whisper or browser".into());
+        }
+        if !valid_model(&self.stt_model) {
+            return Err("Invalid STT model name".into());
+        }
+        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "off") {
+            return Err("TTS provider must be browser, windows or off".into());
+        }
+        if !self.tts_rate.is_finite() || !(0.5..=2.0).contains(&self.tts_rate) {
+            return Err("TTS rate must be 0.5 to 2.0".into());
+        }
+        if !matches!(self.talking_engine.as_str(), "agy" | "claude") {
+            return Err("Talking engine must be agy or claude".into());
+        }
+        if !valid_model(&self.talking_model) {
+            return Err("Invalid talking model name".into());
+        }
         Ok(())
     }
 
@@ -99,15 +151,12 @@ impl Settings {
             obj.insert(k.clone(), val.clone());
         }
         let mut s: Settings = serde_json::from_value(v).map_err(|e| format!("Bad value: {e}"))?;
-        if s.claude_model.trim().eq_ignore_ascii_case("default") {
-            s.claude_model.clear();
-        } else {
-            s.claude_model = s.claude_model.trim().to_string();
-        }
-        if s.agy_model.trim().eq_ignore_ascii_case("default") {
-            s.agy_model.clear();
-        } else {
-            s.agy_model = s.agy_model.trim().to_string();
+        for field in [&mut s.claude_model, &mut s.agy_model, &mut s.stt_model, &mut s.talking_model] {
+            if field.trim().eq_ignore_ascii_case("default") {
+                field.clear();
+            } else {
+                *field = field.trim().to_string();
+            }
         }
         s.validate()?;
         Ok(s)
@@ -148,5 +197,24 @@ mod tests {
         // an old file with fewer fields still loads, with defaults for the rest
         let old: Settings = serde_json::from_value(json!({ "workMin": 30 })).unwrap();
         assert_eq!((old.work_min, old.new_per_day, old.permission_mode.as_str(), old.claude_model.as_str()), (30, 5, "acceptEdits", ""));
+        assert_eq!((old.stt_provider.as_str(), old.tts_provider.as_str(), old.talking_enabled, old.talking_engine.as_str()), ("auto", "browser", false, "agy"));
+        assert_eq!(old.effective_stt_model(), "gemini-3.8-flash-low");
+        assert_eq!(old.effective_talking_model(), "gemini-3.8-flash-low");
+
+        let tv = d.merged(&json!({
+            "sttProvider": "agy",
+            "sttModel": "gemini-4-hydrogen-low",
+            "ttsProvider": "windows",
+            "ttsRate": 1.25,
+            "talkingEnabled": true,
+            "talkingEngine": "claude",
+            "talkingModel": ""
+        })).unwrap();
+        assert_eq!(tv.effective_stt_model(), "gemini-4-hydrogen-low");
+        assert_eq!(tv.effective_talking_model(), "haiku");
+        assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
+        assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());
+        assert!(d.merged(&json!({ "ttsRate": 3.0 })).is_err());
+        assert!(d.merged(&json!({ "talkingEngine": "gpt" })).is_err());
     }
 }

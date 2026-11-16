@@ -375,7 +375,13 @@ async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
     if m["voice"].is_object() || m["audio"].is_object() {
         let id = m["voice"]["file_id"].as_str().or(m["audio"]["file_id"].as_str()).unwrap_or_default();
         let text = match bot.download(id).await {
-            Ok(bytes) => transcribe_voice(bytes).await,
+            Ok(bytes) => match decode_voice_samples(bytes).await {
+                Ok(samples) => crate::app::voice::transcribe_samples(&s, samples, None, None)
+                    .await
+                    .map(|v| v["text"].as_str().unwrap_or_default().to_string())
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         match text {

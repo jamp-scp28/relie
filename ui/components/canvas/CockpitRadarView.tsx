@@ -52,6 +52,7 @@ import FileViewer, { canView } from '../viewer/FileViewer';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
 import { useModels } from '../../lib/models';
+import { askNotifyPermission } from '@/lib/notify';
 import { useUnseen, markSeen } from '@/lib/unseen';
 import { extractReplyOptions, replyNeedsInput, type ReplyOption } from '@/lib/goalReply';
 import { GoalSessions, unseenByGoal } from './GoalSessions';
@@ -523,6 +524,9 @@ export default function CockpitRadarView({
   // Quick Add Priority form state inside Left Matrix Panel
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskDue, setNewTaskDue] = useState('');
+  const [newTaskTime, setNewTaskTime] = useState('');
+  // Sector the new priority lands in on the radar; '' = follow the current sector filter.
+  const [newTaskProject, setNewTaskProject] = useState('');
   const [newTaskPriority, setNewTaskPriority] = useState<1 | 2 | 3>(2);
   const [taskCustomEngine, setTaskCustomEngine] = useState<Engine>(engine);
 
@@ -1838,18 +1842,23 @@ export default function CockpitRadarView({
       e.preventDefault();
       const clean = newTaskTitle.trim();
       if (!clean) return;
+      if (newTaskTime) askNotifyPermission();
+      const day = newTaskDue || (newTaskTime ? today() : '');
+      const project = newTaskProject || sectorFilter || undefined;
       await apiCall('POST', '/api/tasks', {
         title: clean,
-        due: newTaskDue || null,
+        due: day || null,
+        dueTime: newTaskTime || null,
         priority: newTaskPriority,
-        project: sectorFilter || undefined,
+        project,
       });
       setNewTaskTitle('');
       setNewTaskDue('');
+      setNewTaskTime('');
       fetchRadarData();
-      showToast(`Added priority: ${clean.slice(0, 36)}`);
+      showToast(`Added priority${project ? ` to ${project}` : ''}: ${clean.slice(0, 36)}`);
     },
-    [newTaskTitle, newTaskDue, newTaskPriority, sectorFilter, fetchRadarData, showToast]
+    [newTaskTitle, newTaskDue, newTaskTime, newTaskProject, newTaskPriority, sectorFilter, fetchRadarData, showToast]
   );
 
   // Toggle the Mission & Goals Matrix overlay
@@ -2724,7 +2733,7 @@ export default function CockpitRadarView({
             {/* Quick Inline Add Priority Footer */}
             <form
               onSubmit={handleQuickAddPriority}
-              className="pt-2 border-t border-white/10 flex items-center gap-1.5"
+              className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5"
             >
               <input
                 value={newTaskTitle}
@@ -2744,6 +2753,18 @@ export default function CockpitRadarView({
                   className="absolute inset-0 opacity-0 cursor-pointer"
                 />
               </label>
+              <label
+                className="p-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-white/65 hover:text-white cursor-pointer relative"
+                title={newTaskTime ? `Remind at ${newTaskTime}` : 'Reminder time'}
+              >
+                <Clock className={`w-3.5 h-3.5 ${newTaskTime ? 'text-amber-300' : ''}`} />
+                <input
+                  type="time"
+                  value={newTaskTime}
+                  onChange={(e) => setNewTaskTime(e.target.value)}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                />
+              </label>
               <button
                 type="button"
                 onClick={() => setNewTaskPriority(((newTaskPriority % 3) + 1) as 1 | 2 | 3)}
@@ -2760,6 +2781,32 @@ export default function CockpitRadarView({
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
+              <div className="basis-full flex items-center gap-1.5 text-[10px] font-mono text-white/55">
+                <span className="uppercase tracking-wider">Sector</span>
+                <select
+                  value={newTaskProject}
+                  onChange={(e) => setNewTaskProject(e.target.value)}
+                  title="Project / sector this priority shows under on the radar"
+                  className="flex-1 min-w-0 bg-black/25 border border-white/12 rounded-lg px-1.5 py-1 text-[10px] text-white focus:outline-none focus:border-white/30 cursor-pointer"
+                >
+                  <option value="" className="bg-neutral-900">
+                    {sectorFilter ? `${sectorFilter} (current filter)` : 'None'}
+                  </option>
+                  {activeSectors
+                    .filter((s) => s !== sectorFilter)
+                    .map((s) => (
+                      <option key={s} value={s} className="bg-neutral-900">
+                        {s}
+                      </option>
+                    ))}
+                </select>
+                {(newTaskDue || newTaskTime) && (
+                  <span className="text-amber-300 whitespace-nowrap">
+                    {newTaskDue ? newTaskDue.slice(5) : 'today'}
+                    {newTaskTime && ` ${newTaskTime}`}
+                  </span>
+                )}
+              </div>
             </form>
           </aside>
           </div>

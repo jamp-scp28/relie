@@ -72,6 +72,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     app::jobs::start_jobs(state.clone());
     app::limits::start_limits(state.clone());
     app::models::watch(state.clone());
+    app::talking::start(state.clone());
     api::telegram::start(state.clone());
 
     let plugins: Vec<String> = infra::plugins::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();

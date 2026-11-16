@@ -8,7 +8,7 @@ import { useModels } from '../../lib/models';
 import { parseReminder } from '@/lib/remind';
 import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
-import { startRecording, transcribe } from '@/lib/voice';
+import { startBrowserRecognition, startRecording, stopSpeaking, transcribe, type SttProvider } from '@/lib/voice';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import { chatEnter } from '@/lib/chatKeys';
 
@@ -30,6 +30,8 @@ interface OmnibarProps {
   onSubmitted?: () => void;
   /** Called when the user presses Escape with no open suggestion list. */
   onClose?: () => void;
+  voiceLang?: string;
+  sttProvider?: SttProvider;
 }
 
 let pendingOmnibarText: string | null = null;
@@ -57,6 +59,8 @@ export default function Omnibar({
   autoFocus,
   onSubmitted,
   onClose,
+  voiceLang = 'auto',
+  sttProvider = 'auto',
 }: OmnibarProps) {
   const [query, setQuery] = useState(() => {
     if (pendingOmnibarText) {
@@ -150,18 +154,36 @@ export default function Omnibar({
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
-  // Push-to-talk: hold Right Ctrl (anywhere on the page) or the mic button. The mic is open only while held;
-  // on release the server transcribes it (Whisper, offline) and the text lands in the task bar to review + Enter.
+  // Push-to-talk mic button (global Right Ctrl is handled by VoiceDock so it works even when Omnibar is closed).
   const [voice, setVoice] = useState<Voice>('idle');
   const stopRef = useRef<(() => Promise<Float32Array>) | null>(null);
+  const stopBrowserRef = useRef<(() => void) | null>(null);
   const startedAt = useRef(0);
   const voiceStart = async () => {
-    if (stopRef.current) return;
+    if (stopRef.current || stopBrowserRef.current) return;
     setError(null);
+    stopSpeaking();
     startedAt.current = Date.now();
+    setVoice('recording');
+    if (sttProvider === 'browser') {
+      stopBrowserRef.current = startBrowserRecognition(
+        voiceLang,
+        (text) => {
+          stopBrowserRef.current = null;
+          setVoice('idle');
+          if (text) addToOmnibar(text);
+          else setNote('No speech heard');
+        },
+        (err) => {
+          stopBrowserRef.current = null;
+          setVoice('idle');
+          setError(err);
+        }
+      );
+      return;
+    }
     const pending = startRecording();
     stopRef.current = () => pending.then((stop) => stop()); // a quick release still closes the mic
-    setVoice('recording');
     pending.catch((e: Error) => {
       stopRef.current = null;
       setVoice('idle');
@@ -169,15 +191,26 @@ export default function Omnibar({
     });
   };
   const voiceEnd = async (cancel = false) => {
+    if (stopBrowserRef.current) {
+      const stopB = stopBrowserRef.current;
+      stopBrowserRef.current = null;
+      setVoice('idle');
+      stopB();
+      return;
+    }
     const stop = stopRef.current;
     if (!stop) return;
     stopRef.current = null;
     const audio = await stop().catch(() => null);
-    // a tap shorter than 300 ms is Ctrl, not speech
+    // a tap shorter than 300 ms is accidental, not speech
     if (cancel || !audio || Date.now() - startedAt.current < 300) return setVoice('idle');
+    if (audio.length < 4000) {
+      setNote('No speech heard');
+      return setVoice('idle');
+    }
     setVoice('transcribing');
     try {
-      const text = (await transcribe(audio)).trim();
+      const text = (await transcribe(audio, voiceLang, sttProvider)).trim();
       if (text) addToOmnibar(text);
       else setNote('No speech heard');
     } catch (e) {
@@ -186,26 +219,6 @@ export default function Omnibar({
       setVoice('idle');
     }
   };
-  const voiceRef = useRef({ voiceStart, voiceEnd });
-  useEffect(() => {
-    voiceRef.current = { voiceStart, voiceEnd };
-  });
-  useEffect(() => {
-    const down = (e: KeyboardEvent) => {
-      if (e.code === 'ControlRight' && !e.repeat) voiceRef.current.voiceStart();
-      else if (e.code !== 'ControlRight' && stopRef.current) voiceRef.current.voiceEnd(true); // Ctrl+key shortcut
-    };
-    const up = (e: KeyboardEvent) => e.code === 'ControlRight' && voiceRef.current.voiceEnd();
-    const blur = () => voiceRef.current.voiceEnd(true);
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
-    window.addEventListener('blur', blur);
-    return () => {
-      window.removeEventListener('keydown', down);
-      window.removeEventListener('keyup', up);
-      window.removeEventListener('blur', blur);
-    };
-  }, []);
   useEffect(() => {
     if (!note) return;
     const t = setTimeout(() => setNote(null), 3000);

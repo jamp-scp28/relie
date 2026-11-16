@@ -19,6 +19,7 @@ pub mod plugins;
 pub mod settings;
 pub mod sessions;
 pub mod study;
+pub mod talking;
 pub mod tasks;
 pub mod voice;
 

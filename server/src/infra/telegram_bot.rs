@@ -136,8 +136,8 @@ pub fn paired_chat(ws: &Path) -> Option<i64> {
     std::fs::read_to_string(secrets(ws).join("telegram.chat")).ok()?.trim().parse().ok()
 }
 
-/// Voice note (Opus) → 16 kHz samples with ffmpeg → Whisper.
-pub async fn transcribe_voice(bytes: Vec<u8>) -> Result<String, String> {
+/// Voice note (Opus) → 16 kHz f32 samples with ffmpeg.
+pub async fn decode_voice_samples(bytes: Vec<u8>) -> Result<Vec<f32>, String> {
     let tmp = std::env::temp_dir().join(format!("relie-voice-{}.oga", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     let out = tokio::process::Command::new("ffmpeg")
@@ -152,8 +152,7 @@ pub async fn transcribe_voice(bytes: Vec<u8>) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let audio: Vec<f32> = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    tokio::task::spawn_blocking(move || crate::infra::whisper::transcribe(audio, None)).await.map_err(|e| e.to_string())?
+    Ok(out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
 #[cfg(test)]

@@ -36,10 +36,12 @@ import DetailDrawer from '../drawer/DetailDrawer';
 import SessionPanel from '../drawer/panels/SessionPanel';
 import { type Approval } from '../drawer/AgentQuestion';
 import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
+import VoiceDock, { type VoiceConfig } from '../bars/VoiceDock';
 import { type Clock } from '../bars/ClockBar';
 import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
+import { speakText } from '@/lib/voice';
 import { markFinished, markSeen, pruneUnseen } from '@/lib/unseen';
 import { plain } from '@/lib/markdown';
 import { replyNeedsInput } from '@/lib/goalReply';
@@ -169,6 +171,20 @@ export default function CanvasDashboard() {
   const [engine, setEngine] = useState<Engine>('claude');
   const [claudeModel, setClaudeModel] = useState<string>('');
   const [agyModel, setAgyModel] = useState<string>('');
+  const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>({
+    voiceLang: 'auto',
+    sttProvider: 'auto',
+    ttsProvider: 'browser',
+    ttsRate: 1.05,
+    talkingEnabled: false,
+    talkingEngine: 'agy',
+    talkingModel: '',
+  });
+  const voiceConfigRef = useRef(voiceConfig);
+  useEffect(() => {
+    voiceConfigRef.current = voiceConfig;
+  }, [voiceConfig]);
+  const [voiceVersion, setVoiceVersion] = useState(0);
 
   // Open sessions (the Office), keyed by id; closed ones drop out and live in History.
   const [sessions, setSessions] = useState<Record<string, Session>>({});
@@ -265,6 +281,15 @@ export default function CanvasDashboard() {
         }
         setClaudeModel(v.settings.claudeModel ?? '');
         setAgyModel(v.settings.agyModel ?? '');
+        setVoiceConfig({
+          voiceLang: v.settings.voiceLang ?? 'auto',
+          sttProvider: v.settings.sttProvider ?? 'auto',
+          ttsProvider: v.settings.ttsProvider ?? 'browser',
+          ttsRate: typeof v.settings.ttsRate === 'number' ? v.settings.ttsRate : 1.05,
+          talkingEnabled: !!v.settings.talkingEnabled,
+          talkingEngine: v.settings.talkingEngine === 'claude' ? 'claude' : 'agy',
+          talkingModel: v.settings.talkingModel ?? '',
+        });
       }
     } catch {
       // ignore
@@ -386,6 +411,14 @@ export default function CanvasDashboard() {
         setApprovals(list);
       } else if (msg.type === 'log') {
         setLogs((prev) => ({ ...prev, [msg.session]: [...(prev[msg.session] ?? []).slice(-49), msg.text] }));
+      } else if (msg.type === 'speak') {
+        setVoiceVersion((v) => v + 1);
+        const vc = voiceConfigRef.current;
+        if (vc.talkingEnabled && vc.ttsProvider !== 'off' && typeof msg.text === 'string') {
+          void speakText(msg.text, { provider: vc.ttsProvider, rate: vc.ttsRate, lang: vc.voiceLang });
+        }
+      } else if (msg.type === 'talking') {
+        setVoiceVersion((v) => v + 1);
       }
     };
     return () => es.close();
@@ -813,6 +846,8 @@ export default function CanvasDashboard() {
               onEngineChange={changeEngine}
               model={engine === 'claude' ? claudeModel : agyModel}
               onModelChange={changeModel}
+              voiceLang={voiceConfig.voiceLang}
+              sttProvider={voiceConfig.sttProvider}
             />
           </div>
         </div>
@@ -1411,6 +1446,13 @@ export default function CanvasDashboard() {
       <NotesButton
         drawerOpen={!!selectedNode || isSessionDrawer}
         hideFloatingButton={isFullCockpit}
+      />
+
+      {/* Global Push-to-Talk (Right Ctrl) & Talking Agent HUD */}
+      <VoiceDock
+        config={voiceConfig}
+        statusVersion={voiceVersion}
+        notesFloatingVisible={!isFullCockpit}
       />
 
       {/* Centered Brain Console Modal (Hotkey: Ctrl+B or B) */}

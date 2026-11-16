@@ -5,6 +5,7 @@ import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
 import Integrations from '../../settings/Integrations';
 import { useModels, refreshAgyModels } from '../../../lib/models';
+import { speakText, type SttProvider, type TtsProvider } from '../../../lib/voice';
 
 export type Settings = {
   workMin: number;
@@ -20,6 +21,13 @@ export type Settings = {
   agentTimeoutMin: number;
   permissionMode: 'acceptEdits' | 'auto' | 'bypassPermissions';
   voiceLang: string;
+  sttProvider: SttProvider;
+  sttModel: string;
+  ttsProvider: TtsProvider;
+  ttsRate: number;
+  talkingEnabled: boolean;
+  talkingEngine: 'agy' | 'claude';
+  talkingModel: string;
 };
 
 type SettingsInfo = { settings: Settings; firstRun: boolean; workspace: string; nextWorkspace: string | null };
@@ -188,10 +196,140 @@ export default function SettingsPanel({ version }: { version: unknown }) {
             </div>
           </div>
         ))}
-        <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-          Voice language (auto = detect; or es, en, …)
-          <input value={draft.voiceLang} onChange={(e) => setDraft({ ...draft, voiceLang: e.target.value.trim().toLowerCase() })} className="w-16 bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink text-right" />
-        </label>
+        <div className="space-y-1.5 pt-1">
+          <p className="text-[11px] font-semibold text-ink">Voice &amp; Talking Agent</p>
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              STT provider
+              <select
+                value={draft.sttProvider || 'auto'}
+                onChange={(e) => setDraft({ ...draft, sttProvider: e.target.value as SttProvider })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+              >
+                <option value="auto">Auto (AGY → Whisper)</option>
+                <option value="agy">AGY Online</option>
+                <option value="whisper">Local Whisper</option>
+                <option value="browser">Browser Speech</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              Voice language
+              <input
+                value={draft.voiceLang}
+                onChange={(e) => setDraft({ ...draft, voiceLang: e.target.value.trim().toLowerCase() })}
+                placeholder="auto / es / en"
+                className="w-16 bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink text-right"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+              STT model (AGY)
+              <select
+                value={draft.sttModel ?? ''}
+                onChange={(e) => setDraft({ ...draft, sttModel: e.target.value })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+              >
+                <option value="">Default (gemini-3.8-flash-low)</option>
+                {AGY_MODELS.filter((m) => m.id).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+                {draft.sttModel && !AGY_MODELS.some((m) => m.id === draft.sttModel) && (
+                  <option value={draft.sttModel}>{draft.sttModel}</option>
+                )}
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              TTS output
+              <select
+                value={draft.ttsProvider || 'browser'}
+                onChange={(e) => setDraft({ ...draft, ttsProvider: e.target.value as TtsProvider })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+              >
+                <option value="browser">Browser / WebView Voices</option>
+                <option value="windows">Windows SAPI (Server)</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              <span>Rate</span>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={String(draft.ttsRate ?? 1.05)}
+                  onChange={(e) => setDraft({ ...draft, ttsRate: Number(e.target.value) })}
+                  className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+                >
+                  <option value="0.85">0.85×</option>
+                  <option value="1">1.0×</option>
+                  <option value="1.05">1.05×</option>
+                  <option value="1.2">1.2×</option>
+                  <option value="1.4">1.4×</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void speakText('Relie voice output is ready.', {
+                      provider: draft.ttsProvider || 'browser',
+                      rate: draft.ttsRate ?? 1.05,
+                      lang: draft.voiceLang,
+                    })
+                  }
+                  className="rounded border border-line px-1.5 py-0.5 text-[10px] text-ink hover:bg-paper cursor-pointer"
+                >
+                  Test
+                </button>
+              </div>
+            </div>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+              <div>
+                <p className="font-medium text-ink">Talking Agent (auto-narrate events)</p>
+                <p className="text-[10px] text-muted font-normal">
+                  Summarizes finished agents, approvals &amp; reminders aloud using a cheap model.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={!!draft.talkingEnabled}
+                onChange={(e) => setDraft({ ...draft, talkingEnabled: e.target.checked })}
+                className="w-4 h-4 accent-azure cursor-pointer"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              Talking engine
+              <select
+                value={draft.talkingEngine || 'agy'}
+                onChange={(e) => setDraft({ ...draft, talkingEngine: e.target.value as 'agy' | 'claude', talkingModel: '' })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+              >
+                <option value="agy">agy (Flash / Hydrogen)</option>
+                <option value="claude">claude (Haiku)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+              Talking model
+              <select
+                value={draft.talkingModel ?? ''}
+                onChange={(e) => setDraft({ ...draft, talkingModel: e.target.value })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[170px]"
+              >
+                <option value="">
+                  {draft.talkingEngine === 'claude' ? 'Default (haiku)' : 'Default (gemini-3.8-flash-low)'}
+                </option>
+                {(draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS)
+                  .filter((m) => m.id)
+                  .map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                {draft.talkingModel &&
+                  !(draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === draft.talkingModel) && (
+                    <option value={draft.talkingModel}>{draft.talkingModel}</option>
+                  )}
+              </select>
+            </label>
+          </div>
+        </div>
         <div className="flex items-center gap-2">
           <button onClick={save} disabled={!changed} className="text-xs font-semibold rounded-xl px-3 py-1.5 bg-sun hover:bg-sun/85 disabled:opacity-40 text-ink">
             Save preferences

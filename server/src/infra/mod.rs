@@ -14,4 +14,5 @@ pub mod pandoc;
 pub mod secrets;
 pub mod settings;
 pub mod telegram_bot;
+pub mod voice;
 pub mod whisper;

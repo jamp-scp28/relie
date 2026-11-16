@@ -1,11 +1,12 @@
-//! Integrations: Google Drive uploads, document conversion, speech-to-text.
+//! Integrations: Google Drive uploads, document conversion, speech-to-text, TTS, talking agent.
 use super::Answer;
-use crate::app::{files, voice, AppState};
+use crate::app::{files, talking, voice, AppState};
 use crate::infra::google_drive;
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    response::Html,
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -71,10 +72,38 @@ pub async fn convert(State(s): State<AppState>, Json(r): Json<ConvertReq>) -> An
 pub struct VoiceQ {
     /// "es", "en", ... default: detect
     lang: Option<String>,
+    /// "auto", "agy", "whisper", "browser"
+    provider: Option<String>,
 }
 
 /// POST /transcribe?lang=es with the recording as raw 16 kHz mono 16-bit little-endian PCM.
 /// (16-bit, not float: 5 minutes is 9.6 MB, under the UI proxy's 10 MB body limit.)
 pub async fn transcribe(State(s): State<AppState>, Query(q): Query<VoiceQ>, body: Bytes) -> Answer {
-    voice::transcribe(&s, &body, q.lang).await.map(Json)
+    voice::transcribe(&s, &body, q.lang, q.provider).await.map(Json)
+}
+
+pub async fn voice_status(State(s): State<AppState>) -> Answer {
+    Ok(Json(talking::status(&s)))
+}
+
+#[derive(Deserialize)]
+pub struct VoiceAskReq {
+    text: String,
+}
+
+pub async fn voice_ask(State(s): State<AppState>, Json(r): Json<VoiceAskReq>) -> Answer {
+    talking::ask(&s, &r.text).await.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct VoiceSpeakReq {
+    text: String,
+    rate: Option<f32>,
+}
+
+pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>) -> Response {
+    match voice::speak_wav(&s, &r.text, r.rate).await {
+        Ok(wav) => (StatusCode::OK, [(header::CONTENT_TYPE, "audio/wav")], wav).into_response(),
+        Err(e) => e.into_response(),
+    }
 }

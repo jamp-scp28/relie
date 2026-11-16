@@ -2028,8 +2028,10 @@ export default function CockpitRadarView({
             r={st.r}
             fill={st.color}
             fillOpacity={st.opacity}
-            className={st.twinkle ? 'animate-star-twinkle' : undefined}
-            style={st.twinkle ? { animationDelay: `${st.delay}s` } : undefined}
+            // Not under the 3D map: it hides this sky, but an infinite CSS animation still makes the compositor
+            // produce a frame on every display refresh.
+            className={st.twinkle && !universe ? 'animate-star-twinkle' : undefined}
+            style={st.twinkle && !universe ? { animationDelay: `${st.delay}s` } : undefined}
           />
         ))}
 
@@ -2695,7 +2697,8 @@ export default function CockpitRadarView({
                 unsortedCount={bucketTargets.length}
                 anyRunning={hasAnyRunningSession}
                 parked={inPlace || leftPanelOpen}
-                covered={mapCovered || inPlace}
+                // The goals panel (leftPanelOpen) dims the whole map too: freeze it rather than redraw under it.
+                covered={mapCovered || inPlace || leftPanelOpen}
                 onSelect={(id) => {
                   setBucketOpen(false);
                   setCardDismissed(false);
@@ -2719,7 +2722,7 @@ export default function CockpitRadarView({
               }}
               onPointerDown={(e) => e.stopPropagation()}
               title={universe ? 'Switch to the flat 2D radar' : 'Switch to the 3D operations table'}
-              className="absolute bottom-4 left-4 z-30 flex items-center gap-1.5 rounded-full border border-white/12 bg-black/45 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-white/70 backdrop-blur-sm transition hover:border-white/30 hover:text-white cursor-pointer"
+              className="absolute bottom-4 left-4 z-30 flex items-center gap-1.5 rounded-full border border-white/12 bg-black/85 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-white/70 transition hover:border-white/30 hover:text-white cursor-pointer"
             >
               {universe ? '2D radar' : '3D ops'}
             </button>

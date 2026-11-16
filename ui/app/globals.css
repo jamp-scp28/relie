@@ -696,11 +696,12 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   background-size: 100% 100%;
 }
 
-/* Sheer SpaceX-style smoked glass for modals and primary panels */
+/* Cockpit surfaces float over the 3D ops map. No backdrop-filter on any of them: every frame the map draws,
+   the compositor had to copy, downsample and re-blur the WebGL canvas under each panel, which is what kept the
+   Intel iGPU busy. Near-opaque dark fills with crisp 1px borders read the same and cost nothing. */
+/* Smoked panels: pill bars, tooltips, toasts */
 .cockpit-glass {
-  background: linear-gradient(155deg, rgba(16, 23, 34, 0.38) 0%, rgba(8, 12, 20, 0.48) 100%);
-  backdrop-filter: blur(20px) saturate(145%);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  background: linear-gradient(155deg, rgba(14, 21, 33, 0.90) 0%, rgba(8, 12, 20, 0.92) 100%);
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.14) inset,
@@ -709,20 +710,18 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 
 /* Dialog glass: ~80% opaque so lists and forms stay legible over the busy sky */
 .cockpit-glass-solid {
-  background: linear-gradient(155deg, rgba(14, 20, 31, 0.80) 0%, rgba(7, 11, 18, 0.86) 100%);
-  backdrop-filter: blur(24px) saturate(140%);
-  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  background: linear-gradient(155deg, rgba(14, 20, 31, 0.94) 0%, rgba(7, 11, 18, 0.96) 100%);
   border: 1px solid rgba(255, 255, 255, 0.13);
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.12) inset,
     0 28px 72px -16px rgba(0, 0, 0, 0.8);
 }
 
-/* Ultra-sheer inner cards and tiles (lets the cosmos & warm glow pass right through) */
+/* Inner cards and tiles: a faint light sheen over a dark base */
 .cockpit-glass-card {
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.055) 0%, rgba(12, 19, 30, 0.28) 100%);
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.015) 100%),
+    rgba(10, 16, 28, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.09);
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.08) inset,
@@ -732,10 +731,10 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 
 /* Corner telemetry cards: thinner than glass cards, with HUD corner brackets */
 .cockpit-hud-card {
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.035) 0%, rgba(8, 12, 20, 0.22) 100%);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(203, 213, 225, 0.08);
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0) 100%),
+    rgba(10, 16, 28, 0.90);
+  border: 1px solid rgba(203, 213, 225, 0.12);
   border-radius: 4px;
 }
 .cockpit-hud-card::before,
@@ -771,15 +770,11 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
 
 /* Cockpit "view switch": dimmed, blurred backdrop + centred card zooming in */
 .cockpit-focus-backdrop {
-  background: radial-gradient(ellipse 70% 70% at 50% 50%, rgba(2, 5, 10, 0.68) 0%, rgba(2, 5, 10, 0.84) 100%);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: radial-gradient(ellipse 70% 70% at 50% 50%, rgba(2, 5, 10, 0.80) 0%, rgba(2, 5, 10, 0.90) 100%);
 }
 /* Even backdrop behind the cockpit modals (Unsorted, goal): the rings stay put, softly blurred behind */
 .cockpit-panel-backdrop {
-  background: rgba(2, 5, 10, 0.55);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(2, 5, 10, 0.72);
 }
 @keyframes cockpitFocusIn {
   from { opacity: 0; transform: translateY(10px) scale(0.94); }

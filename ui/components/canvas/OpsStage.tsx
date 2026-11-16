@@ -254,16 +254,26 @@ function Nebula() {
 // redrawing the whole scene at the display's refresh rate (144 Hz on the user's laptop) forever:
 //   first 2.5 s after mount                                                      -> every display frame
 //   camera glide into/out of a sector (OrbitControls drives it, not this)        -> every display frame
-//   idle or interacting, window focused (drags/zooms draw via OrbitControls)    -> 30 fps ambient
+//   interacting, window focused (drags/zooms draw via OrbitControls)            -> 30 fps ambient
 //   a card or panel is open over the map (parked)                                -> 20 fps
-//   window not focused (another app in front)                                    -> 12 fps, frozen after 60 s
+//   no input for 10 s (focused)                                                  -> 4 fps (slow pulse)
+//   no input for 60 s (focused)                                                  -> stopped
+//   window not focused (another app in front)                                    -> 4 fps, frozen after 20 s
 //   a chat, the console or a goal card covers the whole map (covered)           -> stopped
 //   page hidden (minimized, tray, another tab)                                   -> stopped
 // Anything that changes the scene through React props (hover, data refresh) still invalidates on its own,
 // and OrbitControls invalidates on every camera change, so a lower ambient rate never drops a reaction.
+// Between ambient frames the loop sleeps on a timer, not on requestAnimationFrame: a rAF loop that only
+// draws every Nth callback still wakes the page and WebView2's compositor on every display refresh (the
+// probe showed page fps ~93 with the map drawing 12). Only requested frames (camera, hover, data) and the
+// hot start run on rAF.
 
 const HOT_MS = 2500;
-const BLUR_FREEZE_MS = 60_000;
+const BLUR_FREEZE_MS = 20_000;
+// No pointer, wheel or key input for this long: drop the ambient animation to a slow pulse, then stop it.
+const IDLE_SLOW_MS = 10_000;
+const IDLE_STOP_MS = 60_000;
+const SLOW_FPS = 4;
 // Shortest gap between two drawn frames: every other frame on a 144 Hz display (72 fps), every frame at 60 Hz.
 const MIN_FRAME_MS = 12.5;
 
@@ -309,7 +319,9 @@ function FrameGovernor({
 
   useEffect(() => {
     let raf = 0;
+    let sleep = 0;
     let last = 0;
+    let lastInput = performance.now();
     let blurredAt = document.hasFocus() ? 0 : performance.now();
     // Every redraw request in the scene (OrbitControls on each camera change, R3F on each prop change, the
     // nebula bake) goes through the store's invalidate. Swap it for one that only marks the scene dirty; the
@@ -325,13 +337,21 @@ function FrameGovernor({
       // stutter. The last frame stays on screen; uncovering kicks the loop again (props effect above).
       if (coveredRef.current) return 0;
       if (now < hotUntil.current) return Infinity;
-      if (blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : 12;
+      if (blurredAt) return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
+      const idle = now - lastInput;
+      if (idle > IDLE_STOP_MS) return 0;
+      if (idle > IDLE_SLOW_MS) return SLOW_FPS;
       return parkedRef.current ? 20 : 30;
     };
     const tick = (now: number) => {
       raf = 0;
       const rate = fps(now);
-      fpsStats.mode = rate === 0 ? (coveredRef.current ? 'stopped (covered)' : 'stopped') : rate === Infinity ? 'hot' : `${rate} fps${blurredAt ? ' (blurred)' : parkedRef.current ? ' (parked)' : ''}`;
+      fpsStats.mode =
+        rate === 0
+          ? coveredRef.current ? 'stopped (covered)' : 'stopped'
+          : rate === Infinity
+          ? 'hot'
+          : `${rate} fps${blurredAt ? ' (blurred)' : rate === SLOW_FPS ? ' (idle)' : parkedRef.current ? ' (parked)' : ''}`;
       if (pending > 0) fpsStats.mode += ' · moving';
       const since = now - last;
       if (since >= MIN_FRAME_MS) {
@@ -347,10 +367,23 @@ function FrameGovernor({
           base();
         }
       }
-      if (rate === 0 && pending === 0) return; // stopped until a request or an event below restarts the loop
-      raf = requestAnimationFrame(tick);
+      if (pending > 0 || rate === Infinity) {
+        raf = requestAnimationFrame(tick); // something to draw now: next display frame
+        return;
+      }
+      if (rate === 0) return; // stopped until a request or an event below restarts the loop
+      // Ambient: sleep until the next frame is due (a few ms early, the rAF lands it on a vsync).
+      const due = Math.max(last + 1000 / rate, last + MIN_FRAME_MS) - 4;
+      sleep = window.setTimeout(() => {
+        sleep = 0;
+        raf = requestAnimationFrame(tick);
+      }, Math.max(0, due - performance.now()));
     };
     const start = () => {
+      if (sleep) {
+        window.clearTimeout(sleep);
+        sleep = 0;
+      }
       if (!raf) raf = requestAnimationFrame(tick);
     };
     kick.current = start;
@@ -367,6 +400,7 @@ function FrameGovernor({
     // other driver: the camera glide after a focus change and the moment after a data refresh (props above).
     const wakeFrom = (src: string) => {
       countWake(src);
+      if (src !== 'props' && src !== 'visible') lastInput = performance.now();
       start();
     };
     let lastX = NaN;
@@ -407,6 +441,7 @@ function FrameGovernor({
     start();
     return () => {
       if (raf) cancelAnimationFrame(raf);
+      if (sleep) window.clearTimeout(sleep);
       kick.current = () => {};
       set({ invalidate: base });
       el?.removeEventListener('pointermove', onPointerMove);
@@ -430,6 +465,7 @@ function FrameGovernor({
 // WebView has no devtools, so this is how to see who keeps the map drawing.
 
 function FpsProbe() {
+  const gl = useThree((s) => s.gl);
   const controls = useThree((s) => s.controls) as unknown as THREE.EventDispatcher<{ change: object }> | null;
 
   useFrame(() => {
@@ -455,6 +491,17 @@ function FpsProbe() {
     // JavaScript/React is the cost; no long tasks but low page fps = painting/compositing (GPU) is the cost.
     let pageRaf = 0;
     let pageFrames = 0;
+    // Which GPU WebGL actually got (the installed WebView has no edge://gpu): "SwiftShader" or "Microsoft Basic
+    // Render" here means software rendering, and every frame costs CPU instead of GPU.
+    let gpu = 'unknown';
+    try {
+      const ctx = gl.getContext();
+      const ext = ctx.getExtension('WEBGL_debug_renderer_info');
+      gpu = String(ext ? ctx.getParameter(ext.UNMASKED_RENDERER_WEBGL) : ctx.getParameter(ctx.RENDERER));
+    } catch {
+      /* keep unknown */
+    }
+    const dpr = `${gl.getPixelRatio()}x of ${window.devicePixelRatio}`;
     let longN = 0;
     let longMs = 0;
     let longObs: PerformanceObserver | null = null;
@@ -510,11 +557,13 @@ function FpsProbe() {
 ` +
             `wakes/s     ${wakes}
 ` +
-            `page fps    ${(pageFrames * k).toFixed(0)}  · long tasks ${
+            `page fps    ${(pageFrames * k).toFixed(0)} (this probe keeps rAF running) · long tasks ${
               longObs ? `${(longN * k).toFixed(0)}/s, ${(longMs * k).toFixed(0)} ms/s` : 'n/a'
             }
 ` +
-            `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState}`;
+            `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState} · dpr ${dpr}
+` +
+            `gpu ${gpu}`;
         fpsStats.frames = fpsStats.governor = fpsStats.controls = fpsStats.requests = 0;
         fpsStats.wakes = {};
         pageFrames = longN = longMs = 0;
@@ -554,7 +603,7 @@ function FpsProbe() {
       window.removeEventListener('keydown', onKey);
       hide();
     };
-  }, []);
+  }, [gl]);
 
   return null;
 }
@@ -1491,11 +1540,14 @@ export default function OpsStage({
     >
       <Canvas
         frameloop="demand"
-        // 1.5x tops: 2x quadrupled the pixels for no visible gain behind Bloom. No MSAA on the default
+        // 1x: at 125-150% Windows scaling the old 1.5x cap still filled up to 2.25x the pixels on every frame,
+        // through Bloom's blur passes too, which the Intel iGPU pays in memory bandwidth. No MSAA on the default
         // framebuffer either: the EffectComposer renders the scene off-screen, so it never applied.
-        dpr={[1, 1.5]}
+        dpr={1}
         camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
-        gl={{ antialias: false, powerPreference: 'high-performance' }}
+        // low-power: the map is light geometry; on a laptop this keeps it on the integrated GPU and lets the
+        // driver clock it down. No stencil buffer: nothing in the scene or the composer uses one.
+        gl={{ antialias: false, powerPreference: 'low-power', stencil: false }}
         onCreated={({ gl }) => {
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.setClearColor('#02040A');
@@ -1612,7 +1664,7 @@ export default function OpsStage({
 
       {/* Floating Focus HUD when a sector is selected */}
       {focusSector && (
-        <div className="pointer-events-auto absolute top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 rounded-full border border-sky-400/40 bg-black/85 px-4 py-1.5 shadow-[0_0_20px_rgba(56,189,248,0.3)] backdrop-blur-md">
+        <div className="pointer-events-auto absolute top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 rounded-full border border-sky-400/40 bg-black/85 px-4 py-1.5 shadow-[0_0_20px_rgba(56,189,248,0.3)]">
           <span className="font-mono text-[11px] uppercase tracking-wider text-sky-300">
             Sector: <span className="text-white font-bold">{focusSector}</span>
           </span>
@@ -1767,7 +1819,7 @@ export default function OpsStage({
                 ) : status === 'now' ? (
                   <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-orange-400" />
                 ) : status === 'run' ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse motion-reduce:animate-none" />
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.9)]" />
                 ) : (
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/40" />
                 )}

@@ -4,7 +4,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Bot, CornerDownLeft, Loader2, Mic, Folder, X, FileText, AtSign, Slash, Sparkles, Zap, Cpu, Check } from 'lucide-react';
 
 import type { Engine } from '../canvas/CanvasDashboard';
-import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
+import { useModels } from '../../lib/models';
 import { parseReminder } from '@/lib/remind';
 import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
@@ -325,6 +325,7 @@ export default function Omnibar({
     return () => window.removeEventListener('mousedown', onDown);
   }, []);
 
+  const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const modelList = engine === 'claude' ? CLAUDE_MODELS : AGY_MODELS;
   const activeModelLabel = modelList.find((m) => m.id === model)?.label ?? model;
 

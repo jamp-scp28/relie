@@ -20,6 +20,7 @@ import {
 
 import { HUBS } from './nodes/CoreNode';
 import CockpitRadarView from './CockpitRadarView';
+import { reloadModels } from '../../lib/models';
 import {
   CategoryBadge,
   PROJECT_CATEGORIES,
@@ -358,11 +359,13 @@ export default function CanvasDashboard() {
         msg.type === 'links' ||
         msg.type === 'shortcuts' ||
         msg.type === 'settings' ||
+        msg.type === 'models' ||
         msg.type === 'plugins' ||
         msg.type === 'mcps' ||
         msg.type === 'projects'
       ) {
         if (msg.type === 'settings') loadSettings();
+        if (msg.type === 'models') reloadModels();
         refreshHubs();
       } else if (msg.type === 'tasks' || msg.type === 'proposals' || msg.type === 'goals') {
         setTasksVersion((v) => v + 1);

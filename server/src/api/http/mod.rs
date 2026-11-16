@@ -180,6 +180,8 @@ fn api() -> Router<AppState> {
         // settings and setup
         .route("/settings", get(settings::get).patch(settings::update))
         .route("/settings/workspace", post(settings::choose_workspace))
+        .route("/models", get(settings::models))
+        .route("/models/refresh", post(settings::refresh_models))
         .route("/settings/checks", get(settings::checks))
         .route("/settings/checks/claude", post(settings::test_claude))
         .route("/settings/telegram", get(settings::telegram).delete(settings::telegram_forget))

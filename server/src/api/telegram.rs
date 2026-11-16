@@ -7,7 +7,6 @@
 //!   that same agent. Work clock (/in /out /pause /clock) and study cards (/study) have buttons.
 use crate::app::{clock, sessions, settings, study, AppState, Error};
 use crate::domain::paths::safe_name;
-use crate::domain::settings::{AGY_MODELS, CLAUDE_MODELS};
 use crate::infra::{db, telegram_bot::*};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
@@ -86,28 +85,10 @@ async fn study_reply(s: &AppState, bot: &Bot, chat: i64, action: &str, body: Val
     let _ = bot.call("sendMessage", json!({ "chat_id": chat, "text": text, "reply_markup": markup })).await;
 }
 
-/// Resolves shorthand model aliases (e.g. "argon" -> "gemini-4-argon-high", "default" -> "") for `engine`.
-fn resolve_model(engine: &str, raw: &str) -> String {
-    let m = raw.trim();
-    match (engine, m.to_ascii_lowercase().as_str()) {
-        (_, "" | "default" | "auto" | "none" | "reset") => String::new(),
-        ("agy", "argon" | "argon-high" | "gemini-4" | "gemini-4-argon") => "gemini-4-argon-high".into(),
-        ("agy", "argon-med" | "argon-medium") => "gemini-4-argon-medium".into(),
-        ("agy", "argon-low") => "gemini-4-argon-low".into(),
-        ("agy", "flash" | "flash-high" | "3.8" | "gemini-3.8") => "gemini-3.8-flash-high".into(),
-        ("agy", "flash-med" | "flash-medium") => "gemini-3.8-flash-medium".into(),
-        ("agy", "flash-low") => "gemini-3.8-flash-low".into(),
-        ("agy", "opus" | "opus-high" | "opus-5.5") => "claude-opus-5-5-high".into(),
-        ("agy", "opus-med" | "opus-medium") => "claude-opus-5-5-medium".into(),
-        ("agy", "opus-low") => "claude-opus-5-5-low".into(),
-        ("agy", "sonnet" | "sonnet-high" | "sonnet-5.5") => "claude-sonnet-5-5-high".into(),
-        ("agy", "sonnet-med" | "sonnet-medium") => "claude-sonnet-5-5-medium".into(),
-        ("agy", "sonnet-low") => "claude-sonnet-5-5-low".into(),
-        ("claude", "opus" | "opus-5.5") => "opus".into(),
-        ("claude", "sonnet" | "sonnet-5.5") => "sonnet".into(),
-        ("claude", "haiku") => "haiku".into(),
-        _ => m.to_string(),
-    }
+/// Resolves what the user typed ("hydrogen", "argon-low", a full id, "default" -> "") against the model list
+/// for `engine` (app::models); an unknown name is passed through as typed, so any id the CLI knows still works.
+fn resolve_model(s: &AppState, engine: &str, raw: &str) -> String {
+    crate::domain::models::resolve(&crate::app::models::for_engine(s, engine), raw).unwrap_or_else(|| raw.trim().to_string())
 }
 
 /// Applies an engine and/or model change to `workspace/settings.json` (syncing Desktop via SSE) and resets
@@ -120,7 +101,7 @@ fn apply_agent_setting(s: &AppState, new_engine: Option<&str>, new_model: Option
         patch.insert("engine".into(), json!(eng));
     }
     if let Some(raw_m) = new_model {
-        let resolved = resolve_model(target_engine, raw_m);
+        let resolved = resolve_model(s, target_engine, raw_m);
         let key = if target_engine == "agy" { "agyModel" } else { "claudeModel" };
         patch.insert(key.into(), json!(resolved));
     }
@@ -136,12 +117,9 @@ fn apply_agent_setting(s: &AppState, new_engine: Option<&str>, new_model: Option
 fn agent_config_view(s: &AppState, note: Option<&str>) -> (String, Value) {
     let st = s.settings.read().unwrap().clone();
     let cur_model = st.model_for(&st.engine).unwrap_or("");
-    let presets = if st.engine == "claude" { CLAUDE_MODELS } else { AGY_MODELS };
-    let model_label = presets
-        .iter()
-        .find(|(id, _)| *id == cur_model)
-        .map(|(_, l)| *l)
-        .unwrap_or(if cur_model.is_empty() { "Default (CLI)" } else { cur_model });
+    let mut presets = vec![crate::domain::models::Model { id: String::new(), label: "Default (CLI)".into() }];
+    presets.extend(crate::app::models::for_engine(s, &st.engine));
+    let model_label = presets.iter().find(|m| m.id == cur_model).map_or(cur_model, |m| m.label.as_str());
 
     let header = note.map(|n| format!("✅ {n}\n\n")).unwrap_or_default();
     let text = format!(
@@ -159,10 +137,10 @@ fn agent_config_view(s: &AppState, note: Option<&str>) -> (String, Value) {
     for chunk in presets.chunks(2) {
         let row: Vec<Value> = chunk
             .iter()
-            .map(|(id, label)| {
-                let mark = if *id == cur_model { "✓ " } else { "" };
-                let cb_id = if id.is_empty() { "default" } else { id };
-                b(format!("{mark}{label}"), format!("agent:model:{cb_id}"))
+            .map(|m| {
+                let mark = if m.id == cur_model { "✓ " } else { "" };
+                let cb_id = if m.id.is_empty() { "default" } else { m.id.as_str() };
+                b(format!("{mark}{}", m.label), format!("agent:model:{cb_id}"))
             })
             .collect();
         rows.push(row);
@@ -339,6 +317,13 @@ async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
         let arg = caption["/model".len()..].trim();
         if arg.is_empty() {
             send_agent_config(&s, bot, chat, None, None).await;
+        } else if arg.eq_ignore_ascii_case("refresh") {
+            // Re-reads `agy models` now (it also refreshes on its own at startup and every 6 h).
+            let note = match crate::app::models::refresh_agy(&s).await {
+                Ok(_) => "Refreshed the agy model list from `agy models`.".to_string(),
+                Err(e) => format!("Couldn't refresh the agy model list: {e}"),
+            };
+            send_agent_config(&s, bot, chat, Some(&note), None).await;
         } else {
             // Also allow "/model claude opus" or "/model agy argon"
             let (eng, mdl) = match arg.split_once(' ') {
@@ -481,7 +466,7 @@ pub fn start(s: AppState) {
         // the "/" menu in Telegram
         let _ = bot
             .call("setMyCommands", json!({ "commands": [
-                { "command": "model", "description": "Switch engine (claude/agy) & model (synced with Desktop)" },
+                { "command": "model", "description": "Switch engine & model (/model refresh re-reads agy's list)" },
                 { "command": "engine", "description": "Switch engine: /engine [claude|agy]" },
                 { "command": "new", "description": "Start a new conversation" },
                 { "command": "stop", "description": "Stop the agent that's working" },

@@ -25,30 +25,6 @@ pub struct Settings {
     pub voice_lang: String,
 }
 
-/// Curated (id, label) options for Claude Code (--model). "" means use the CLI's own default.
-pub const CLAUDE_MODELS: &[(&str, &str)] = &[
-    ("", "Default (CLI)"),
-    ("opus", "Opus 5.5"),
-    ("sonnet", "Sonnet 5.5"),
-    ("haiku", "Haiku"),
-];
-
-/// Curated (id, label) options for Antigravity CLI (`agy models`). "" means use the CLI's own default.
-pub const AGY_MODELS: &[(&str, &str)] = &[
-    ("", "Default (CLI)"),
-    ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-    ("gemini-4-argon-medium", "Gemini 4 Argon (Med)"),
-    ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-    ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-    ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Med)"),
-    ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
-    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Med)"),
-    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
-    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Med)"),
-    ("gpt-oss-120b-medium", "GPT-OSS 120B (Med)"),
-];
-
 impl Default for Settings {
     fn default() -> Self {
         Settings {

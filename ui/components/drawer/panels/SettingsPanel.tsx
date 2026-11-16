@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
 import Integrations from '../../settings/Integrations';
+import { useModels, refreshAgyModels } from '../../../lib/models';
 
 export type Settings = {
   workMin: number;
@@ -21,28 +22,6 @@ export type Settings = {
   voiceLang: string;
 };
 
-export const CLAUDE_MODELS: { id: string; label: string }[] = [
-  { id: '', label: 'Default (CLI)' },
-  { id: 'opus', label: 'Opus 5.5' },
-  { id: 'sonnet', label: 'Sonnet 5.5' },
-  { id: 'haiku', label: 'Haiku' },
-];
-
-export const AGY_MODELS: { id: string; label: string }[] = [
-  { id: '', label: 'Default (CLI)' },
-  { id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' },
-  { id: 'gemini-4-argon-medium', label: 'Gemini 4 Argon (Med)' },
-  { id: 'gemini-4-argon-low', label: 'Gemini 4 Argon (Low)' },
-  { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
-  { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Med)' },
-  { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' },
-  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
-  { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Med)' },
-  { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
-  { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Med)' },
-  { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Med)' },
-];
-
 type SettingsInfo = { settings: Settings; firstRun: boolean; workspace: string; nextWorkspace: string | null };
 
 const NUMBERS: { key: keyof Settings; label: string; group: string }[] = [
@@ -59,6 +38,8 @@ const NUMBERS: { key: keyof Settings; label: string; group: string }[] = [
 const h = 'text-[11px] uppercase tracking-wider font-bold text-apricot';
 
 export default function SettingsPanel({ version }: { version: unknown }) {
+  const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
+  const [modelsNote, setModelsNote] = useState<string | null>(null);
   const info = useApi<SettingsInfo | null>('/api/settings', version, null);
   // unsaved changes, on top of the saved settings
   const [edits, setEdits] = useState<Partial<Settings>>({});
@@ -167,7 +148,20 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                         <option value={draft.agyModel}>{draft.agyModel}</option>
                       )}
                     </select>
+                    <button
+                      type="button"
+                      title="Re-read the list from `agy models`"
+                      onClick={async () => {
+                        setModelsNote('Refreshing…');
+                        const err = await refreshAgyModels();
+                        setModelsNote(err ? `Couldn't refresh: ${err}` : 'List updated from agy');
+                      }}
+                      className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[10px] text-muted hover:text-ink"
+                    >
+                      ↻
+                    </button>
                   </label>
+                  {modelsNote && <p className="col-span-2 -mt-1 text-[10px] text-muted">{modelsNote}</p>}
                   <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
                     <div>
                       <p className="font-medium text-ink">Permission mode (Claude)</p>

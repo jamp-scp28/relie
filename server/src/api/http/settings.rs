@@ -9,6 +9,16 @@ pub async fn get(State(s): State<AppState>) -> Answer {
     Ok(Json(settings::get(&s)))
 }
 
+/// GET /models: {claude: [{id, label}], agy: [...], agyRefreshedAt} (the menus; "Default (CLI)" isn't included).
+pub async fn models(State(s): State<AppState>) -> Answer {
+    Ok(Json(crate::app::models::get(&s)))
+}
+
+/// POST /models/refresh: re-reads `agy models` now.
+pub async fn refresh_models(State(s): State<AppState>) -> Answer {
+    crate::app::models::refresh_agy(&s).await.map(Json)
+}
+
 /// PATCH /settings {workMin: 25, ...}; `{}` finishes the setup wizard.
 pub async fn update(State(s): State<AppState>, Json(patch): Json<Value>) -> Answer {
     settings::update(&s, &patch).map(Json)

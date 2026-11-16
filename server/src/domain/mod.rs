@@ -5,6 +5,7 @@ pub mod clock;
 pub mod limits;
 pub mod markdown;
 pub mod mcp;
+pub mod models;
 pub mod plugins;
 pub mod paths;
 pub mod settings;

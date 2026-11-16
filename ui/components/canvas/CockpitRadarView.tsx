@@ -51,7 +51,7 @@ import { renderMarkdown, plain, localFile } from '@/lib/markdown';
 import FileViewer, { canView } from '../viewer/FileViewer';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
-import { CLAUDE_MODELS, AGY_MODELS } from '../drawer/panels/SettingsPanel';
+import { useModels } from '../../lib/models';
 import { useUnseen, markSeen } from '@/lib/unseen';
 import { GoalSessions, unseenByGoal } from './GoalSessions';
 import dynamic from 'next/dynamic';
@@ -374,6 +374,7 @@ export default function CockpitRadarView({
   onOpenBrainModal,
   onToggleNotesModal,
 }: Props) {
+  const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const [goals, setGoals] = useState<Goal[]>([]);
   const unseen = useUnseen();
   // Per goal: chats that finished since you last opened them (the goal glows until you look).

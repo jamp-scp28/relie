@@ -53,3 +53,12 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// The model menus (workspace/models.json); missing or unreadable = the built-in seed.
+pub fn load_models(ws: &Path) -> crate::domain::models::ModelList {
+    std::fs::read(ws.join("models.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_models(ws: &Path, m: &crate::domain::models::ModelList) -> std::io::Result<()> {
+    std::fs::write(ws.join("models.json"), serde_json::to_vec_pretty(m)?)
+}

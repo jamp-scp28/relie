@@ -1253,14 +1253,18 @@ export default function OpsStage({
       onClick={(e) => e.stopPropagation()}
     >
       <Canvas
-        dpr={[1, 2]}
+        frameloop="demand"
+        // 1.5x tops: 2x quadrupled the pixels for no visible gain behind Bloom. No MSAA on the default
+        // framebuffer either: the EffectComposer renders the scene off-screen, so it never applied.
+        dpr={[1, 1.5]}
         camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
-        gl={{ antialias: true, powerPreference: 'high-performance' }}
+        gl={{ antialias: false, powerPreference: 'high-performance' }}
         onCreated={({ gl }) => {
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.setClearColor('#02040A');
         }}
       >
+        <FrameGovernor parked={!!parked} wakeKey={focusSector} root={rootRef} />
         <LabelCtx.Provider value={labelCtx}>
           <Suspense fallback={null}>
             {/* Cosmic sky fog & starlight ambiance */}

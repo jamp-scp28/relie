@@ -1118,7 +1118,17 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),
                 Err(e) => ("error", e.as_str(), "error"),
             };
-            let saved = db::add_turn(&c, &id, role, text, &now).and_then(|_| db::set_status(&c, &id, status, &now));
+            let was_closed = c
+                .query_row("SELECT status FROM sessions WHERE id = ?1", [&id], |r| r.get::<_, String>(0))
+                .map(|st| st == "closed")
+                .unwrap_or(false);
+            let saved = db::add_turn(&c, &id, role, text, &now).and_then(|_| {
+                if was_closed {
+                    Ok(())
+                } else {
+                    db::set_status(&c, &id, status, &now)
+                }
+            });
             if let Err(e) = saved {
                 eprintln!("[relie] failed to save turn for {id}: {e}");
             }

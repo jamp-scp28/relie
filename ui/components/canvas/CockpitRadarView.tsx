@@ -1153,11 +1153,12 @@ export default function CockpitRadarView({
     }
 
     // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project).
+    // Sessions tied to a goal (open or closed) belong to that goal's lifecycle, never Unsorted.
     // Freshly finished chats stay on the NOW ring with an unseen indicator until opened;
     // once viewed with no pending steps, they retire gracefully into Unsorted.
     for (const s of Object.values(sessions)) {
       if (s.status !== 'idle') continue;
-      if (openGoalOf(s.goalId) != null) continue;
+      if (s.goalId != null) continue;
       const targetId = `idle-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);

@@ -79,15 +79,20 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     let reason = str_of("reason").unwrap_or("");
     match str_of("status") {
         Some(st @ ("done" | "dropped")) => {
-            let sids: Vec<String> = {
-                let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'").map_err(e500)?;
-                let rows = st.query_map([id], |r| r.get(0)).map_err(e500)?;
+            let sids: Vec<(String, String)> = {
+                let mut st = c.prepare("SELECT id, status FROM sessions WHERE goal_id = ?1 AND status != 'closed'").map_err(e500)?;
+                let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e500)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
             };
             db::close_goal(&c, id, st, &now).map_err(e500)?;
             drop(c);
-            for sid in &sids {
-                crate::app::sessions::signal_stop(s, sid, crate::app::StopReason::UserStop);
+            for (sid, prev_status) in &sids {
+                if prev_status == "running" {
+                    crate::app::sessions::signal_stop(s, sid, crate::app::StopReason::UserStop);
+                }
+                if let Some(list) = s.queues.lock().unwrap().get_mut(sid.as_str()) {
+                    list.clear();
+                }
                 crate::app::sessions::emit_session(s, sid);
             }
             changed(s);

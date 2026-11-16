@@ -270,11 +270,11 @@ function Nebula() {
 // slept, so waking up continues every motion smoothly instead of snapping it forward.
 
 const HOT_MS = 1500;
-const BLUR_FREEZE_MS = 5_000;
-// No pointer, wheel or key input for this long: drop the ambient animation to a slow pulse, then stop it.
-const IDLE_SLOW_MS = 5_000;
-const IDLE_STOP_MS = 15_000;
-const SLOW_FPS = 4;
+const BLUR_FREEZE_MS = 30_000;
+// No pointer, wheel or key input for 1 minute: smoothly fade motion & lights down over FADE_OUT_MS, then stop.
+// Stopping only pauses rAF (the WebGL context and scene stay resident, so waking back up is instant).
+const IDLE_STOP_MS = 60_000;
+const FADE_OUT_MS = 3_000;
 // Pointer-down, wheel or key input within this long: ambient animation runs at 60 fps.
 const ACTIVE_MS = 2500;
 const ACTIVE_FPS = 60;
@@ -286,7 +286,8 @@ const MAX_ANIM_GAP_S = 0.3;
 // Animation clock shared by everything that moves in the scene. Unlike R3F's clock it doesn't run while the
 // map sleeps, so waking up never makes the radar sweeps or the camera snap. Advanced once per drawn frame by
 // FrameGovernor (useFrame priority -1, before every other frame callback).
-const anim = { t: 0, dt: 0 };
+// `power` (0..1) eases motion and brightness down during standby fade-out and back up on wake.
+const anim = { t: 0, dt: 0, power: 1 };
 // Shortest gap between two drawn frames: cap at ~60 fps even on 144 Hz displays.
 const MIN_FRAME_MS = 16;
 
@@ -320,9 +321,20 @@ function FrameGovernor({
   coveredRef.current = covered;
   const kick = useRef<() => void>(() => {});
 
+  const targetPower = useRef(1);
+
   useFrame((_, raw) => {
-    anim.dt = raw > MAX_ANIM_GAP_S ? 1 / 60 : raw;
+    const rawDt = raw > MAX_ANIM_GAP_S ? 1 / 60 : raw;
+    const rate = targetPower.current > anim.power ? 4.0 : 1.5;
+    anim.power += (targetPower.current - anim.power) * Math.min(1, rawDt * rate);
+    if (Math.abs(targetPower.current - anim.power) < 0.005) anim.power = targetPower.current;
+    anim.dt = rawDt * anim.power;
     anim.t += anim.dt;
+    const el = root.current;
+    if (el) {
+      const dim = (0.68 + 0.32 * anim.power).toFixed(3);
+      if (el.style.opacity !== dim) el.style.opacity = dim;
+    }
   }, -1);
 
   // A focus change or a parked flip: restart the loop at the ambient rate, never hot. The camera glide into or
@@ -350,21 +362,35 @@ function FrameGovernor({
     let pending = 0;
 
     const fps = (now: number): number => {
-      if (document.visibilityState === 'hidden') return 0;
-      // A chat, the console or a goal card covers the map behind a full-screen blur: every map frame made the
-      // GPU redo that blur (and the panel's glass) across the whole screen, which is what made scrolling a chat
-      // stutter. The last frame stays on screen; uncovering kicks the loop again (props effect above).
-      if (coveredRef.current) return 0;
-      if (now < hotUntil.current) return Infinity;
-      const idle = now - lastInput;
-      if (idle < ACTIVE_MS) return parkedRef.current ? 15 : ACTIVE_FPS;
-      const moveIdle = now - lastMove;
-      if (blurredAt && lastInput < blurredAt && lastMove < blurredAt) {
-        return now - blurredAt > BLUR_FREEZE_MS ? 0 : SLOW_FPS;
+      if (document.visibilityState === 'hidden' || coveredRef.current) {
+        targetPower.current = 0;
+        return 0;
       }
+      if (now < hotUntil.current) {
+        targetPower.current = 1;
+        return Infinity;
+      }
+      const idle = now - lastInput;
+      if (idle < ACTIVE_MS) {
+        targetPower.current = 1;
+        return parkedRef.current ? 20 : ACTIVE_FPS;
+      }
+      const moveIdle = now - lastMove;
       const effectiveIdle = Math.min(idle, moveIdle);
-      if (effectiveIdle > IDLE_STOP_MS) return 0;
-      if (effectiveIdle > IDLE_SLOW_MS) return SLOW_FPS;
+      const blurElapsed = blurredAt && lastInput < blurredAt && lastMove < blurredAt ? now - blurredAt : 0;
+      const timeUntilStop = Math.min(
+        IDLE_STOP_MS - effectiveIdle,
+        blurElapsed > 0 ? BLUR_FREEZE_MS - blurElapsed : Infinity
+      );
+      if (timeUntilStop <= 0) {
+        targetPower.current = 0;
+        return 0;
+      }
+      if (timeUntilStop < FADE_OUT_MS) {
+        targetPower.current = Math.max(0, timeUntilStop / FADE_OUT_MS);
+        return parkedRef.current ? 20 : 30;
+      }
+      targetPower.current = 1;
       return parkedRef.current ? 15 : 30;
     };
     const tick = (now: number) => {
@@ -372,10 +398,12 @@ function FrameGovernor({
       const rate = fps(now);
       fpsStats.mode =
         rate === 0
-          ? coveredRef.current ? 'stopped (covered)' : 'stopped'
+          ? coveredRef.current ? 'stopped (covered)' : 'standby'
           : rate === Infinity
           ? 'hot'
-          : `${rate} fps${blurredAt ? ' (blurred)' : rate === SLOW_FPS ? ' (idle)' : rate === ACTIVE_FPS ? ' (active)' : parkedRef.current ? ' (parked)' : ''}`;
+          : targetPower.current < 1
+          ? `${rate} fps (dimming)`
+          : `${rate} fps${blurredAt ? ' (blurred)' : rate === ACTIVE_FPS ? ' (active)' : parkedRef.current ? ' (parked)' : ''}`;
       if (pending > 0) fpsStats.mode += ' · moving';
       const since = now - last;
       if (since >= MIN_FRAME_MS) {
@@ -791,7 +819,7 @@ function OpenGroundField({
     mat.current.uniforms.uTime.value += dt;
     mat.current.uniforms.uRadius.value = radius;
     const u = mat.current.uniforms.uActive;
-    u.value += ((active ? 1 : 0) - u.value) * Math.min(1, dt * 2);
+    u.value += ((active ? 1 : 0) * anim.power - u.value) * Math.min(1, dt * 2);
   });
 
   return (

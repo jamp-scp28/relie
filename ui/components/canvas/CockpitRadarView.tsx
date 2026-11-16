@@ -1323,14 +1323,22 @@ export default function CockpitRadarView({
     unseen,
   ]);
 
-  // Filter targets by sector & orbit filter
+  // Filter targets by sector & orbit filter. "Other" is the ops table's catch-all zone for items whose
+  // project isn't an active sector (General, archived, none): unless a real project is named Other, it
+  // matches exactly those items.
   const visibleTargets = useMemo(() => {
+    const known = new Set(activeSectors.map((s) => s.toLowerCase()));
+    const f = sectorFilter?.toLowerCase() ?? null;
+    const catchAll = f === 'other' && !known.has('other');
     return allTargets.filter((t) => {
-      if (sectorFilter && t.project.toLowerCase() !== sectorFilter.toLowerCase()) return false;
+      if (f) {
+        const p = (t.project ?? '').toLowerCase();
+        if (catchAll ? known.has(p) : p !== f) return false;
+      }
       if (orbitFilter !== 'all' && t.ring !== orbitFilter) return false;
       return true;
     });
-  }, [allTargets, sectorFilter, orbitFilter]);
+  }, [allTargets, activeSectors, sectorFilter, orbitFilter]);
 
   const needsYouQueue = useMemo(() => {
     return visibleTargets
@@ -1505,10 +1513,31 @@ export default function CockpitRadarView({
     });
   }, [ringTargets, activeSectors, ringQueue]);
 
+  // The ops table always gets every sector's goals (only the orbit filter applies): it does the sector focus
+  // itself (camera glide + fading the other zones). Feeding it the sector-filtered list made the other zones
+  // empty out on focus, reflowed the grid under the camera, and left the synthetic "Other" zone with nothing.
+  const opsRingTargets = useMemo(
+    () =>
+      allTargets.filter(
+        (t) =>
+          (orbitFilter === 'all' || t.ring === orbitFilter) &&
+          (t.goalId != null ||
+            t.ring === 'run' ||
+            t.ring === 'now' ||
+            (t.sessionId != null && t.sessionId in unseen))
+      ),
+    [allTargets, orbitFilter, unseen]
+  );
+
   // The same layout as 3D planets: same angles / orbits, with each goal's sessions as moons.
   const cosmicBodies = useMemo<CosmicBody[]>(() => {
     if (!universe) return [];
-    return positionedTargets.map(({ target, angle, radius, queueRank }) => {
+    const placed = new Map(positionedTargets.map((p) => [p.target.id, p]));
+    return opsRingTargets.map((target) => {
+      const pos = placed.get(target.id);
+      const angle = pos?.angle ?? 0;
+      const radius = pos?.radius ?? RING_RADIUS[target.ring];
+      const queueRank = pos?.queueRank ?? null;
       const own: Session[] =
         target.goalId != null
           ? Object.values(sessions).filter((s) => s.goalId === target.goalId && s.status !== 'closed')
@@ -1561,7 +1590,7 @@ export default function CockpitRadarView({
         moons,
       };
     });
-  }, [universe, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
+  }, [universe, opsRingTargets, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
 
   // ---- Radar camera (zoom + pan) ----------------------------------------------------------
   const clampView = useCallback((v: { cx: number; cy: number; z: number }) => {

@@ -65,6 +65,11 @@ function ago(ms: number, now: number): string {
 }
 
 const noRaycast = () => null;
+/** A click that ended a camera drag (rotate/pan) is not a click: it must not toggle focus. */
+const wasDrag = (e: ThreeEvent<MouseEvent>) => e.delta > 6;
+/** Fixed draw order for the stacked ground layers: transparent objects are depth-sorted per frame,
+ *  and these coplanar decals swapped order as the camera moved (the flicker). renderOrder pins them. */
+const LAYER = { ground: -10, disk: -6, halo: -5, rings: -4, sweep: -3, beacon: -2 } as const;
 const bright = (c: string, k: number) => new THREE.Color(c).multiplyScalar(k);
 
 // ---- Zones layout (Scalable Open Tactical Expanse) ----------------------------------------------------------
@@ -357,8 +362,10 @@ function OpenGroundField({
     <mesh
       rotation-x={-Math.PI / 2}
       position={[0, 0, 0]}
+      renderOrder={LAYER.ground}
       onClick={(e) => {
         e.stopPropagation();
+        if (wasDrag(e)) return;
         onResetFocus?.();
       }}
     >
@@ -401,7 +408,7 @@ function Halo({ color, size, strength = 1, pulse = 0 }: { color: string; size: n
     if (mat.current && pulse > 0) mat.current.opacity = strength * (0.75 + 0.25 * Math.sin(clock.elapsedTime * pulse));
   });
   return (
-    <mesh rotation-x={-Math.PI / 2} position-y={0.004} raycast={noRaycast}>
+    <mesh rotation-x={-Math.PI / 2} position-y={0.004} raycast={noRaycast} renderOrder={LAYER.halo}>
       <planeGeometry args={[size, size]} />
       <meshBasicMaterial
         ref={mat}
@@ -421,7 +428,7 @@ function Halo({ color, size, strength = 1, pulse = 0 }: { color: string; size: n
 
 function Bar({ x, z, w, d, color, opacity }: { x: number; z: number; w: number; d: number; color: THREE.Color; opacity: number }) {
   return (
-    <mesh position={[x, 0.006, z]} rotation-x={-Math.PI / 2} raycast={noRaycast}>
+    <mesh position={[x, 0.006, z]} rotation-x={-Math.PI / 2} raycast={noRaycast} renderOrder={LAYER.rings}>
       <planeGeometry args={[w, d]} />
       <meshBasicMaterial color={color} transparent opacity={opacity} toneMapped={false} depthWrite={false} />
     </mesh>
@@ -442,12 +449,12 @@ function Sweep({ r, color, speed }: { r: number; color: string; speed: number })
     <group rotation-x={-Math.PI / 2}>
       <group ref={ref}>
         {[0.2, 0.14, 0.09, 0.05, 0.025].map((o, i) => (
-          <mesh key={i} raycast={noRaycast}>
+          <mesh key={i} raycast={noRaycast} renderOrder={LAYER.sweep}>
             <ringGeometry args={[0.04, r, 24, 1, i * 0.12, 0.12]} />
             <meshBasicMaterial color={c} transparent opacity={o} depthWrite={false} toneMapped={false} side={THREE.DoubleSide} blending={THREE.AdditiveBlending} />
           </mesh>
         ))}
-        <mesh position={[r / 2, 0, 0]} raycast={noRaycast}>
+        <mesh position={[r / 2, 0, 0]} raycast={noRaycast} renderOrder={LAYER.sweep}>
           <planeGeometry args={[r, 0.008]} />
           <meshBasicMaterial color={c} transparent opacity={0.6} toneMapped={false} depthWrite={false} side={THREE.DoubleSide} />
         </mesh>
@@ -482,8 +489,10 @@ function ZoneFloor({
       <mesh
         position={[0, 0.003, 0]}
         rotation-x={-Math.PI / 2}
+        renderOrder={LAYER.disk}
         onClick={(e) => {
           e.stopPropagation();
+          if (wasDrag(e)) return;
           onSelect();
         }}
         onPointerOver={(e) => {
@@ -517,7 +526,7 @@ function ZoneFloor({
       {/* Concentric Scope rings + crosshairs */}
       <group position={[0, 0.005, 0]}>
         {(['now', 'run', 'idle'] as CosmicRing[]).map((ring) => (
-          <mesh key={ring} rotation-x={-Math.PI / 2} raycast={noRaycast}>
+          <mesh key={ring} rotation-x={-Math.PI / 2} raycast={noRaycast} renderOrder={LAYER.rings}>
             <ringGeometry args={[SCOPE_R[ring] - 0.005, SCOPE_R[ring] + 0.005, 96]} />
             <meshBasicMaterial
               color={ringC}
@@ -536,9 +545,9 @@ function ZoneFloor({
 
       {/* Focused outer orbital beacon ring */}
       {focused && (
-        <mesh position={[0, 0.006, 0]} rotation-x={-Math.PI / 2} raycast={noRaycast}>
+        <mesh position={[0, 0.006, 0]} rotation-x={-Math.PI / 2} raycast={noRaycast} renderOrder={LAYER.beacon}>
           <ringGeometry args={[SCOPE_R.idle + 0.18, SCOPE_R.idle + 0.20, 96]} />
-          <meshBasicMaterial color={bright('#38BDF8', 1.8)} transparent opacity={0.8} toneMapped={false} side={THREE.DoubleSide} />
+          <meshBasicMaterial color={bright('#38BDF8', 1.8)} transparent opacity={0.8} toneMapped={false} depthWrite={false} side={THREE.DoubleSide} />
         </mesh>
       )}
 
@@ -602,14 +611,19 @@ const beamFragment = /* glsl */ `
   }
 `;
 
-function LightColumn({ color, height = 1.9, base = 0.08 }: { color: string; height?: number; base?: number }) {
+/** Every working goal gets the same beam: same size, and its animation runs on the shared scene clock
+ *  (not a per-mount timer), so all beams pulse in sync whatever the sector or when they appeared. */
+const BEAM_BASE = 0.075;
+const BEAM_HEIGHT = 1.9;
+function LightColumn({ color, height = BEAM_HEIGHT, base = BEAM_BASE }: { color: string; height?: number; base?: number }) {
   const outer = useMemo(() => ({ uTime: { value: 0 }, uColor: { value: new THREE.Color(color) }, uPower: { value: 0.5 } }), [color]);
-  const core = useMemo(() => ({ uTime: { value: 0.7 }, uColor: { value: new THREE.Color('#E0F2FE') }, uPower: { value: 0.85 } }), []);
+  const core = useMemo(() => ({ uTime: { value: 0 }, uColor: { value: new THREE.Color('#E0F2FE') }, uPower: { value: 0.85 } }), []);
   const outerMat = useRef<THREE.ShaderMaterial>(null);
   const coreMat = useRef<THREE.ShaderMaterial>(null);
-  useFrame((_, dt) => {
-    if (outerMat.current) outerMat.current.uniforms.uTime.value += dt;
-    if (coreMat.current) coreMat.current.uniforms.uTime.value += dt * 1.3;
+  useFrame(({ clock }) => {
+    const t = clock.elapsedTime;
+    if (outerMat.current) outerMat.current.uniforms.uTime.value = t;
+    if (coreMat.current) coreMat.current.uniforms.uTime.value = 0.7 + t * 1.3;
   });
   const common = {
     vertexShader: beamVertex,
@@ -632,15 +646,15 @@ function LightColumn({ color, height = 1.9, base = 0.08 }: { color: string; heig
       <group ref={emitter} position-y={height + 0.05}>
         <mesh rotation-x={-Math.PI / 2} raycast={noRaycast}>
           <ringGeometry args={[base * 0.9, base * 1.25, 6]} />
-          <meshBasicMaterial color={ec} toneMapped={false} side={THREE.DoubleSide} transparent opacity={0.9} />
+          <meshBasicMaterial color={ec} toneMapped={false} side={THREE.DoubleSide} transparent opacity={0.9} fog={false} />
         </mesh>
         <mesh rotation-x={-Math.PI / 2} raycast={noRaycast}>
           <ringGeometry args={[base * 1.6, base * 1.7, 6, 1, 0, Math.PI * 1.3]} />
-          <meshBasicMaterial color={ec} toneMapped={false} side={THREE.DoubleSide} transparent opacity={0.5} />
+          <meshBasicMaterial color={ec} toneMapped={false} side={THREE.DoubleSide} transparent opacity={0.5} fog={false} />
         </mesh>
         <mesh raycast={noRaycast}>
           <sphereGeometry args={[base * 0.35, 12, 12]} />
-          <meshBasicMaterial color={bright('#E0F2FE', 2.4)} toneMapped={false} />
+          <meshBasicMaterial color={bright('#E0F2FE', 2.4)} toneMapped={false} fog={false} />
         </mesh>
       </group>
       <mesh position-y={height / 2} raycast={noRaycast}>
@@ -735,6 +749,7 @@ function moonUnder(e: ThreeEvent<PointerEvent | MouseEvent>): CosmicMoon | null 
 
 function GoalMarker({
   body,
+  zoneName,
   position,
   onSelect,
   onOpenSession,
@@ -744,6 +759,8 @@ function GoalMarker({
   inFocus,
 }: {
   body: CosmicBody;
+  /** The zone this goal is drawn in: "Other" when its project isn't a sector. */
+  zoneName: string;
   position: [number, number, number];
   onSelect: (id: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -771,15 +788,15 @@ function GoalMarker({
           pulse={status === 'now' ? 2.2 : 0}
         />
       )}
-      {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.6} base={s * 1.5} />}
-      {!dim && body.running && <LightColumn color={RUN_BLUE} base={s * 1.5} />}
+      {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.6} base={BEAM_BASE} />}
+      {!dim && body.running && <LightColumn color={RUN_BLUE} />}
       {!dim && status === 'now' && <Target color={NEED_AMBER} base={s} />}
       {!dim && status === 'now' && <Ripple color={NEED_AMBER} period={2.6} max={3.4} base={s * 1.6} delay={body.running ? 1.1 : 0} />}
       {!dim && status === 'done' && <Ripple color={DONE_GREEN} period={2.6} max={2.4} base={s * 1.5} />}
 
       <mesh scale={hot ? 1.35 : 1} raycast={noRaycast}>
         <sphereGeometry args={[s, 24, 24]} />
-        <meshBasicMaterial color={glow} toneMapped={false} transparent opacity={fade} />
+        <meshBasicMaterial color={glow} toneMapped={false} transparent={dim} opacity={fade} />
       </mesh>
       <mesh rotation-x={-Math.PI / 2} scale={hot ? 1.35 : 1} raycast={noRaycast}>
         <ringGeometry args={[s * 1.7, s * 1.9, 48]} />
@@ -810,8 +827,9 @@ function GoalMarker({
         onClick={(e: ThreeEvent<MouseEvent>) => {
           if (!interactive) return;
           e.stopPropagation();
+          if (wasDrag(e)) return;
           if (!inFocus) {
-            onFocusSector?.(body.sector);
+            onFocusSector?.(zoneName);
             return;
           }
           const m = onOpenSession ? moonUnder(e) : null;
@@ -916,35 +934,35 @@ function SmoothCameraController({
   const hasArrivedInSector = useRef(false);
   const userZoomOutTicks = useRef(0);
 
+  // Depend on the focused zone's coordinates (numbers), not the zones array: that array is rebuilt on
+  // every data refresh, which restarted the glide and yanked the camera back while the user moved it.
+  const fz = focusSector ? zones.find((item) => item.name.toLowerCase() === focusSector.toLowerCase()) : undefined;
+  const fx = fz?.cx ?? null;
+  const fzz = fz?.cz ?? null;
   useEffect(() => {
     userZoomOutTicks.current = 0;
     hasArrivedInSector.current = false;
     animating.current = true;
 
-    if (!focusSector) {
+    if (fx != null && fzz != null) {
+      targetLookAt.current.set(fx, 0, fzz);
+      targetCamPos.current.set(fx, 2.3, fzz + 2.5);
+    } else {
       targetLookAt.current.copy(overviewTarget);
       targetCamPos.current.copy(overviewPos);
-    } else {
-      const z = zones.find((item) => item.name.toLowerCase() === focusSector.toLowerCase());
-      if (z) {
-        targetLookAt.current.set(z.cx, 0, z.cz);
-        targetCamPos.current.set(z.cx, 2.3, z.cz + 2.5);
-      } else {
-        targetLookAt.current.copy(overviewTarget);
-        targetCamPos.current.copy(overviewPos);
-      }
     }
-  }, [focusSector, zones, overviewTarget, overviewPos]);
+  }, [fx, fzz, overviewTarget, overviewPos]);
 
   // Listen to mouse wheel zoom on the canvas to detect deliberate zoom out
   useEffect(() => {
     const el = gl.domElement;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      // The user took over the zoom: stop the glide instead of fighting it (jitter).
+      animating.current = false;
       if (focusSector && e.deltaY > 0) {
         userZoomOutTicks.current += 1;
-        const currentDist = camera.position.distanceTo(controls?.target ?? targetLookAt.current);
-        if (hasArrivedInSector.current || currentDist > 4.1 || userZoomOutTicks.current >= 3) {
+        if (hasArrivedInSector.current || userZoomOutTicks.current >= 3) {
           userZoomOutTicks.current = 0;
           hasArrivedInSector.current = false;
           onResetFocus?.();
@@ -955,7 +973,7 @@ function SmoothCameraController({
     };
     el.addEventListener('wheel', onWheel, { passive: true });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [gl, focusSector, onResetFocus, camera, controls]);
+  }, [gl, focusSector, onResetFocus]);
 
   useFrame((_, dt) => {
     if (!controls) return;
@@ -1063,8 +1081,20 @@ export default function OpsStage({
   const interactive = !parked;
   const intakeZ = d / 2 + 1.2;
 
+  // Keep wheel events inside the table: the 2D radar behind listens for the wheel natively and dropped the
+  // sector focus on the first scroll-out tick, cutting the camera glide short (a visible jump).
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const stop = (e: WheelEvent) => e.stopPropagation();
+    el.addEventListener('wheel', stop, { passive: true });
+    return () => el.removeEventListener('wheel', stop);
+  }, []);
+
   return (
     <div
+      ref={rootRef}
       className={`absolute inset-0 overflow-hidden isolate z-0 ${parked ? 'pointer-events-none' : ''}`}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
@@ -1124,6 +1154,7 @@ export default function OpsStage({
                 <GoalMarker
                   key={b.id}
                   body={b}
+                  zoneName={z.name}
                   position={places.get(b.id) ?? [z.cx, 0.02, z.cz]}
                   onSelect={onSelect}
                   onOpenSession={onOpenSession}

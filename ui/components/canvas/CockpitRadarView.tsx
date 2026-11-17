@@ -23,8 +23,10 @@ import {
   Layers,
   Inbox,
   Lightbulb,
+  Loader2,
   Maximize2,
   MessageSquarePlus,
+  Mic,
   Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -48,6 +50,7 @@ import GoalDialog, { type GoalDialogState, type GoalDialogResult } from './GoalD
 import CockpitHud from './CockpitHud';
 import { dueLabel, sortTasks, today, parseStepCategory, type Task } from '@/lib/priorities';
 import { renderMarkdown, plain, localFile } from '@/lib/markdown';
+import { useDictation } from '@/lib/useDictation';
 import FileViewer, { canView } from '../viewer/FileViewer';
 import { oneOf, usePersistedState } from '@/lib/persisted';
 import { chatEnter } from '@/lib/chatKeys';
@@ -554,6 +557,7 @@ export default function CockpitRadarView({
   const [taskCustomEngine, setTaskCustomEngine] = useState<Engine>(engine);
 
   const steerInputRef = useRef<HTMLInputElement | null>(null);
+  const newGoalChatRef = useRef<HTMLTextAreaElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -565,6 +569,28 @@ export default function CockpitRadarView({
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setStatusToast(null), 2800);
   }, []);
+
+  const goalChatDictation = useDictation({
+    onResult: (text) => {
+      setNewGoalChatText((cur) => {
+        const base = cur ?? '';
+        return base.trimEnd() ? `${base.trimEnd()} ${text}` : text;
+      });
+      newGoalChatRef.current?.focus();
+    },
+    onError: (err) => {
+      if (err) showToast(err);
+    },
+    onNote: (note) => {
+      if (note) showToast(note);
+    },
+  });
+
+  useEffect(() => {
+    if (newGoalChatText === null && goalChatDictation.voice === 'recording') {
+      void goalChatDictation.stop(true);
+    }
+  }, [newGoalChatText, goalChatDictation.voice, goalChatDictation.stop]);
 
   const fetchSeqRef = useRef({ goals: 0, proposals: 0, tasks: 0 });
 
@@ -3588,6 +3614,7 @@ export default function CockpitRadarView({
                               className="pt-1.5 space-y-1.5"
                             >
                               <textarea
+                                ref={newGoalChatRef}
                                 autoFocus
                                 rows={2}
                                 value={newGoalChatText}
@@ -3600,9 +3627,23 @@ export default function CockpitRadarView({
                                   )
                                 }
                                 onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing) return;
+                                  if (goalChatDictation.hotkeyDown(e)) return;
+                                  if (e.key === 'Escape' && goalChatDictation.voice === 'recording') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void goalChatDictation.stop(true);
+                                    return;
+                                  }
                                   if (chatEnter(e) === 'send') e.currentTarget.form?.requestSubmit();
                                 }}
-                                placeholder="Instructions for new goal chat (leave empty to auto-advance toward Done when)…"
+                                placeholder={
+                                  goalChatDictation.voice === 'recording'
+                                    ? 'Listening… release Ctrl+D, or tap it again, to stop'
+                                    : goalChatDictation.voice === 'transcribing'
+                                    ? 'Transcribing…'
+                                    : 'Instructions for new goal chat (leave empty to auto-advance toward Done when)…'
+                                }
                                 className="w-full bg-black/35 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-sky-400 resize-none"
                               />
                               <div className="flex items-center justify-end gap-1.5">
@@ -3631,6 +3672,24 @@ export default function CockpitRadarView({
                                     ))}
                                   </optgroup>
                                 </select>
+                                <button
+                                  type="button"
+                                  onClick={goalChatDictation.toggle}
+                                  disabled={goalChatDictation.voice === 'transcribing'}
+                                  title="Dictate into prompt (Ctrl+D)"
+                                  aria-pressed={goalChatDictation.voice === 'recording'}
+                                  className={`w-6 h-6 rounded-lg transition flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50 ${
+                                    goalChatDictation.voice === 'recording'
+                                      ? 'bg-red-600 text-white animate-pulse'
+                                      : 'text-white/60 hover:text-white hover:bg-white/10'
+                                  }`}
+                                >
+                                  {goalChatDictation.voice === 'transcribing' ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Mic className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setNewGoalChatText(null)}

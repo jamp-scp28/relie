@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADA
 
 const MODEL_FILE: &str = "kokoro-v1.0.onnx";
 const VOICES_FILE: &str = "voices-v1.0.bin";
-const ORT_DLL_FILE: &str = "onnxruntime.dll";
+pub(crate) const ORT_DLL_FILE: &str = "onnxruntime.dll";
 
 const MODEL_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx";
 const VOICES_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin";
@@ -160,14 +160,18 @@ fn calc_percent(done: u64, total: Option<u64>, base: u8, span: u8) -> u8 {
     }
 }
 
-async fn download_to_file(
+/// Streams `url` into `dest` (via `dest.tmp`, resuming a partial `.tmp` with an HTTP Range request),
+/// reporting progress through `report`. Skips the download when `dest` already exists.
+pub(crate) async fn download_to_file(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     stage: &str,
     base_pct: u8,
     span_pct: u8,
+    report: fn(Option<DownloadProgress>),
 ) -> Result<(), String> {
+    let set_progress = report;
     if dest.is_file() && std::fs::metadata(dest).map(|m| m.len() > 1024).unwrap_or(false) {
         set_progress(Some(DownloadProgress {
             stage: stage.into(),
@@ -177,18 +181,25 @@ async fn download_to_file(
         }));
         return Ok(());
     }
-    let mut res = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Download failed ({url}): {e}"))?;
+    let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+    let partial = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if partial > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={partial}-"));
+    }
+    let mut res = req.send().await.map_err(|e| format!("Download failed ({url}): {e}"))?;
     if !res.status().is_success() {
         return Err(format!("Download HTTP {} for {url}", res.status()));
     }
-    let total = res.content_length();
-    let tmp = dest.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("Write {}: {e}", tmp.display()))?;
-    let mut done: u64 = 0;
+    let resumed = partial > 0 && res.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let mut done: u64 = if resumed { partial } else { 0 };
+    let total = res.content_length().map(|n| n + done);
+    let mut file = if resumed {
+        std::fs::OpenOptions::new().append(true).open(&tmp)
+    } else {
+        std::fs::File::create(&tmp)
+    }
+    .map_err(|e| format!("Write {}: {e}", tmp.display()))?;
     set_progress(Some(DownloadProgress {
         stage: stage.into(),
         bytes_done: 0,
@@ -211,7 +222,13 @@ async fn download_to_file(
     Ok(())
 }
 
-async fn download_ort_directml(client: &reqwest::Client, dir: &Path) -> Result<(), String> {
+/// Fetches `onnxruntime.dll` (DirectML build) into `dir` unless it is already there.
+pub(crate) async fn download_ort_directml(
+    client: &reqwest::Client,
+    dir: &Path,
+    report: fn(Option<DownloadProgress>),
+) -> Result<(), String> {
+    let set_progress = report;
     let dll_dest = dir.join(ORT_DLL_FILE);
     if dll_dest.is_file() {
         set_progress(Some(DownloadProgress {
@@ -283,9 +300,9 @@ pub async fn install(ws: &Path) -> Result<Value, String> {
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| e.to_string())?;
-        download_ort_directml(&client, &dir).await?;
-        download_to_file(&client, VOICES_URL, &dir.join(VOICES_FILE), "Downloading Kokoro voices…", 10, 10).await?;
-        download_to_file(&client, MODEL_URL, &dir.join(MODEL_FILE), "Downloading Kokoro-82M model…", 20, 75).await?;
+        download_ort_directml(&client, &dir, set_progress).await?;
+        download_to_file(&client, VOICES_URL, &dir.join(VOICES_FILE), "Downloading Kokoro voices…", 10, 10, set_progress).await?;
+        download_to_file(&client, MODEL_URL, &dir.join(MODEL_FILE), "Downloading Kokoro-82M model…", 20, 75, set_progress).await?;
         set_progress(Some(DownloadProgress {
             stage: "Loading Kokoro-82M onto GPU…".into(),
             bytes_done: 0,
@@ -413,13 +430,13 @@ fn build_session(
     Ok((session, "CPU", "CPU".into()))
 }
 
-fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, String> {
+pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, String> {
     let env_lock = ORT_ENV.get_or_init(|| Mutex::new(None));
     let mut env_guard = env_lock.lock().unwrap();
     if env_guard.is_none() {
         let env = ort::init_from(dll_path)
             .map_err(|e| format!("Load onnxruntime.dll failed: {e}"))?
-            .with_name("relie-kokoro")
+            .with_name("relie-ort")
             .build()
             .map_err(|e| format!("Init ONNX Runtime failed: {e}"))?;
         *env_guard = Some(env);

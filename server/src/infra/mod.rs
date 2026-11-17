@@ -11,6 +11,7 @@ pub mod google_drive;
 pub mod kokoro;
 pub mod mcp;
 pub mod os;
+pub mod parakeet;
 pub mod plugins;
 pub mod pandoc;
 pub mod secrets;

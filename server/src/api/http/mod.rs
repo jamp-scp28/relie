@@ -187,6 +187,8 @@ fn api() -> Router<AppState> {
         .route("/voice/speak", post(integrations::voice_speak))
         .route("/voice/kokoro/status", get(integrations::voice_kokoro_status))
         .route("/voice/kokoro/install", post(integrations::voice_kokoro_install))
+        .route("/voice/parakeet/status", get(integrations::voice_parakeet_status))
+        .route("/voice/parakeet/install", post(integrations::voice_parakeet_install))
         .route("/voice/warm", post(integrations::voice_warm))
         .route("/voice/duck", post(integrations::voice_duck))
         // settings and setup

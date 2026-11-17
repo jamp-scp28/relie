@@ -1,7 +1,7 @@
-//! Speech-to-text (direct Groq/Gemini/OpenAI APIs + AGY CLI; nothing runs locally) & TTS helper.
+//! Speech-to-text (local Parakeet on the GPU, direct Groq/Gemini/OpenAI APIs, AGY CLI) & TTS helper.
 use super::{e502, Error, Result};
 use crate::domain::settings::Settings;
-use crate::infra::{kokoro as infra_kokoro, voice as infra_voice};
+use crate::infra::{kokoro as infra_kokoro, parakeet as infra_parakeet, voice as infra_voice, whisper};
 use serde_json::{json, Value};
 
 fn reply_json(
@@ -50,9 +50,47 @@ async fn run_online(
                 .ok_or_else(|| "OpenAI API key not configured. Add it in Settings → Voice API Keys or set OPENAI_API_KEY.".to_string())?;
             infra_voice::transcribe_whisper_api(infra_voice::OPENAI_STT_URL, "OpenAI", audio, &key, &model, lang).await?
         }
+        "parakeet" => {
+            let started = std::time::Instant::now();
+            let mut audio = audio;
+            let text = if audio.len() < 4000 || !whisper::normalize(&mut audio) {
+                String::new() // too short or silent
+            } else {
+                whisper::strip_noise_tags(&infra_parakeet::transcribe(&s.ws, audio).await?)
+            };
+            infra_voice::CliReply {
+                text,
+                cost_usd: Some(0.0),
+                duration_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            }
+        }
         _ => infra_voice::transcribe_agy(audio, &model, lang).await?,
     };
     Ok((reply, model))
+}
+
+/// STT providers to try, in order: the chosen one first; "auto" = local Parakeet (when downloaded) → Groq →
+/// Gemini → OpenAI → AGY. A failing local model falls back to the first configured API so dictation never dies.
+fn stt_chain(s: &super::AppState, provider: &str) -> Vec<&'static str> {
+    let apis = ["groq", "gemini", "openai"]
+        .into_iter()
+        .filter(|p| infra_voice::resolve_api_key(&s.ws, p).is_some());
+    match provider {
+        "parakeet" => std::iter::once("parakeet").chain(apis.take(1)).collect(),
+        "groq" => vec!["groq"],
+        "gemini" => vec!["gemini"],
+        "openai" => vec!["openai"],
+        "agy" => vec!["agy"],
+        _ => {
+            let local = infra_parakeet::is_installed(&s.ws).then_some("parakeet");
+            let mut chain: Vec<&'static str> = local.into_iter().chain(apis).collect();
+            if chain.len() < 2 {
+                chain.push("agy");
+            }
+            chain
+        }
+    }
 }
 
 /// Raw 16 kHz mono 16-bit little-endian PCM (up to 5 minutes) → {text, audioSecs, tookSecs, provider, model}.
@@ -68,7 +106,7 @@ pub async fn transcribe(s: &super::AppState, pcm: &[u8], lang: Option<String>, p
 /// 16 kHz mono f32 samples → {text, audioSecs, tookSecs, provider, model, fallback?, usage?}.
 pub async fn transcribe_samples(
     s: &super::AppState,
-    audio: Vec<f32>,
+    mut audio: Vec<f32>,
     lang: Option<String>,
     provider: Option<String>,
 ) -> Result<Value> {
@@ -81,22 +119,29 @@ pub async fn transcribe_samples(
     let provider = provider.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| st.stt_provider.clone());
     let started = std::time::Instant::now();
 
-    match provider.as_str() {
-        "browser" => Err(Error::Bad("Browser speech mode runs in the UI, not /api/transcribe".into())),
-        p @ ("groq" | "gemini" | "openai" | "agy") => {
-            let (reply, model) = run_online(s, &st, p, audio, lang.as_deref()).await.map_err(e502)?;
-            Ok(reply_json(reply, secs, started, p, &model))
-        }
-        // "auto" (default, and legacy "whisper"): the first configured direct API (Groq → Gemini → OpenAI), else AGY.
-        _ => {
-            let chosen = ["groq", "gemini", "openai"]
-                .into_iter()
-                .find(|p| infra_voice::resolve_api_key(&s.ws, p).is_some())
-                .unwrap_or("agy");
-            let (reply, model) = run_online(s, &st, chosen, audio, lang.as_deref()).await.map_err(e502)?;
-            Ok(reply_json(reply, secs, started, chosen, &model))
+    if provider == "browser" {
+        return Err(Error::Bad("Browser speech mode runs in the UI, not /api/transcribe".into()));
+    }
+    let chain = stt_chain(s, &provider);
+    let mut failures: Vec<String> = Vec::new();
+    for (i, p) in chain.iter().enumerate() {
+        // Each attempt gets its own copy except the last, which takes the buffer.
+        let clip = if i + 1 == chain.len() { std::mem::take(&mut audio) } else { audio.clone() };
+        match run_online(s, &st, p, clip, lang.as_deref()).await {
+            Ok((reply, model)) => {
+                let mut v = reply_json(reply, secs, started, p, &model);
+                if !failures.is_empty() {
+                    v["fallback"] = json!(failures.join("; "));
+                }
+                return Ok(v);
+            }
+            Err(e) => {
+                eprintln!("[relie] STT {p} failed: {e}");
+                failures.push(format!("{p}: {e}"));
+            }
         }
     }
+    Err(e502(failures.join("; ")))
 }
 
 /// Lists available server-side TTS voices for the given provider ("kokoro", "gemini", "openai", "windows").
@@ -223,4 +268,20 @@ pub fn kokoro_status(s: &super::AppState) -> Value {
 
 pub async fn kokoro_install(s: &super::AppState) -> Result<Value> {
     infra_kokoro::install(&s.ws).await.map_err(e502)
+}
+
+/// Loads Parakeet onto the GPU at startup when it will be used (downloaded and STT is "parakeet" or "auto").
+pub fn warm_local_stt(s: &super::AppState) {
+    let provider = s.settings.read().unwrap().stt_provider.clone();
+    if matches!(provider.as_str(), "parakeet" | "auto") {
+        infra_parakeet::warm(&s.ws);
+    }
+}
+
+pub fn parakeet_status(s: &super::AppState) -> Value {
+    infra_parakeet::status(&s.ws)
+}
+
+pub async fn parakeet_install(s: &super::AppState) -> Result<Value> {
+    infra_parakeet::install(&s.ws).await.map_err(e502)
 }

@@ -97,6 +97,7 @@ impl Settings {
         let m = self.stt_model.trim();
         let custom = if m.is_empty() || m.eq_ignore_ascii_case("default") { None } else { Some(m) };
         match provider {
+            "parakeet" => "parakeet-tdt-0.6b-v3",
             "groq" => custom.filter(|v| v.starts_with("whisper-") || v.starts_with("distil-whisper")).unwrap_or("whisper-large-v3-turbo"),
             "openai" => custom.filter(|v| *v == "whisper-1" || v.starts_with("gpt-4o-")).unwrap_or("gpt-4o-mini-transcribe"),
             "gemini" => custom
@@ -175,8 +176,8 @@ impl Settings {
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());
         }
-        if !matches!(self.stt_provider.as_str(), "auto" | "groq" | "gemini" | "openai" | "agy" | "browser") {
-            return Err("STT provider must be auto, groq, gemini, openai, agy or browser".into());
+        if !matches!(self.stt_provider.as_str(), "auto" | "parakeet" | "groq" | "gemini" | "openai" | "agy" | "browser") {
+            return Err("STT provider must be auto, parakeet, groq, gemini, openai, agy or browser".into());
         }
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());

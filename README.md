@@ -41,7 +41,7 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 
 ### 4. Telegram Remote Control
 - Pair your own private Telegram bot (created via `@BotFather`) to your local Relie instance with a one-time 6-digit pairing code.
-- Send text prompts, documents, photos, or voice notes (transcribed with your configured online STT: Groq, Gemini, OpenAI or the AGY CLI) from your phone.
+- Send text prompts, documents, photos, or voice notes (transcribed with your configured STT: local Parakeet, Groq, Gemini, OpenAI or the AGY CLI) from your phone.
 - Reply to any bot message to continue that specific agent session, or use `/engine`, `/model`, `/new`, `/status`, `/tasks`, `/study`, and `/clock` on the go.
 
 ### 5. Plugins Hub (`skills/` + `tools/`)
@@ -66,6 +66,10 @@ You can enable/disable plugins, configure plugin credentials, or install new plu
   - `voices-v1.0.bin` (from the same release)
   - `onnxruntime.dll` (from `Microsoft.ML.OnnxRuntime.DirectML` `1.20.1` NuGet package, `runtimes/win-x64/native/onnxruntime.dll`)
   - Kokoro selects the dedicated hardware GPU via DXGI and runs on ONNX Runtime (`CUDA` / `DirectML`) without falling back to CPU.
+- **Local Parakeet TDT 0.6B v3 GPU STT (On-Demand):** pick **STT provider → Parakeet TDT 0.6B (Local GPU)** and click **Download** in **Settings → Voice & Talking Agent** (~2.5 GB into `<workspace>/models/parakeet/`, resumable; it shares Kokoro's `onnxruntime.dll`). Files come from [`istupakov/parakeet-tdt-0.6b-v3-onnx`](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx): `encoder-model.onnx`, `encoder-model.onnx.data`, `decoder_joint-model.onnx`, `vocab.txt`.
+  - 25 European languages (English, Spanish…) are auto-detected, with punctuation. About 0.1–0.25 s per clip on an RTX 4050 and ~2.7 GB of VRAM. The encoder runs on DirectML and the small decoder runs on the CPU (`server/src/infra/parakeet.rs`).
+  - The encoder always gets a fixed 20 s window, because DirectML is only fast for the first input shape a session sees. Longer recordings are split at quiet points.
+  - **Auto** STT tries Parakeet first when it is downloaded, then Groq → Gemini → OpenAI → AGY. With **Parakeet** selected, a local failure falls back to the first configured API key, and the reply includes a `fallback` reason.
 - **One Tool List (`server/src/app/relie_tools.rs`):** every Relie tool is defined once. Agent sessions get the built-ins (sessions, focus, clock, audio ducking) over the `relie-backend` MCP and run plugin scripts through their shell, within their own links. The Talking Agent also gets the session, goal and approval actions plus one `plugin_<name>` tool per plugin tool (music, Jira, documents…), read fresh from the plugin folders, so a new plugin needs no code change. On `claude`/`agy` it reaches them over MCP (`/api/mcp/relie?audience=talk`); on the Gemini, Groq, OpenAI and Anthropic APIs, Relie runs native function calling itself (`server/src/infra/voice_llm.rs`, up to 4 tool rounds per turn).
 
 ---

@@ -25,6 +25,7 @@ type VoiceKeyProvider = 'groq' | 'gemini' | 'openai' | 'anthropic';
 type VoiceKeysStatus = Record<VoiceKeyProvider, { configured: boolean; source: 'saved' | 'env' | null }>;
 
 const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string }[]>> = {
+  parakeet: [{ id: 'parakeet-tdt-0.6b-v3', label: 'parakeet-tdt-0.6b-v3 (25 languages, auto-detect)' }],
   groq: [
     { id: 'whisper-large-v3-turbo', label: 'whisper-large-v3-turbo (fastest)' },
     { id: 'whisper-large-v3', label: 'whisper-large-v3 (most accurate)' },
@@ -239,7 +240,8 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 onChange={(e) => setDraft({ ...draft, sttProvider: e.target.value as SttProvider, sttModel: '' })}
                 className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[165px]"
               >
-                <option value="auto">Auto (Direct API → AGY)</option>
+                <option value="auto">Auto (Local → Direct API → AGY)</option>
+                <option value="parakeet">Parakeet TDT 0.6B (Local GPU)</option>
                 <option value="groq">Groq Whisper API (Fastest)</option>
                 <option value="gemini">Gemini API (Direct WAV)</option>
                 <option value="openai">OpenAI Whisper API</option>
@@ -258,7 +260,9 @@ export default function SettingsPanel({ version }: { version: unknown }) {
             {(() => {
               const sttChoices = DIRECT_STT_MODELS[draft.sttProvider] ?? AGY_MODELS.filter((m) => m.id);
               const defaultSttLabel =
-                draft.sttProvider === 'groq'
+                draft.sttProvider === 'parakeet'
+                  ? 'Default (parakeet-tdt-0.6b-v3)'
+                  : draft.sttProvider === 'groq'
                   ? 'Default (whisper-large-v3-turbo)'
                   : draft.sttProvider === 'gemini'
                     ? 'Default (gemini-3.8-flash)'
@@ -286,6 +290,13 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 </label>
               );
             })()}
+            {(draft.sttProvider === 'parakeet' || draft.sttProvider === 'auto' || !draft.sttProvider) && (
+              <LocalModelCard
+                endpoint="parakeet"
+                title="Parakeet TDT 0.6B v3 (Local GPU speech-to-text)"
+                notDownloaded="Not downloaded (~2.5 GB in workspace/models/parakeet, ~2.7 GB VRAM)"
+              />
+            )}
             <VoiceKeysCard version={version} />
             {(() => {
               const primaryProvider: TtsProvider = draft.ttsProvider || 'windows';
@@ -314,7 +325,11 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                       ))}
                     </select>
                   </label>
-                  <KokoroSetupCard />
+                  <LocalModelCard
+                    endpoint="kokoro"
+                    title="Kokoro-82M (Local GPU, on-demand)"
+                    notDownloaded="Not downloaded (~350 MB in workspace/models/kokoro)"
+                  />
                   <div className="col-span-2 flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
                     <span>Rate</span>
                     <div className="flex items-center gap-1.5">
@@ -413,19 +428,19 @@ export default function SettingsPanel({ version }: { version: unknown }) {
   );
 }
 
-type KokoroProgress = {
+type LocalModelProgress = {
   stage: string;
   bytesDone: number;
   bytesTotal?: number | null;
   percent: number;
 };
 
-type KokoroStatus = {
+type LocalModelStatus = {
   installed: boolean;
   loaded: boolean;
   executionProvider?: string | null;
   downloading: boolean;
-  progress?: KokoroProgress | null;
+  progress?: LocalModelProgress | null;
   gpuName?: string | null;
   gpuVramMb?: number | null;
   error?: string | null;
@@ -435,19 +450,28 @@ function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function KokoroSetupCard() {
-  const [st, setSt] = useState<KokoroStatus | null>(null);
+/** Download/status card for an on-demand local model served at /api/voice/<endpoint>/{status,install}. */
+function LocalModelCard({
+  endpoint,
+  title,
+  notDownloaded,
+}: {
+  endpoint: 'kokoro' | 'parakeet';
+  title: string;
+  notDownloaded: string;
+}) {
+  const [st, setSt] = useState<LocalModelStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const refresh = React.useCallback(async () => {
     try {
-      const res = await fetch('/api/voice/kokoro/status');
-      if (res.ok) setSt((await res.json()) as KokoroStatus);
+      const res = await fetch(`/api/voice/${endpoint}/status`);
+      if (res.ok) setSt((await res.json()) as LocalModelStatus);
     } catch {
       // ignore
     }
-  }, []);
+  }, [endpoint]);
 
   React.useEffect(() => {
     void refresh();
@@ -465,11 +489,11 @@ function KokoroSetupCard() {
     setBusy(true);
     setErr(null);
     try {
-      const res = await fetch('/api/voice/kokoro/install', { method: 'POST' });
+      const res = await fetch(`/api/voice/${endpoint}/install`, { method: 'POST' });
       if (!res.ok) {
         setErr((await res.text()) || `HTTP ${res.status}`);
       } else {
-        setSt((await res.json()) as KokoroStatus);
+        setSt((await res.json()) as LocalModelStatus);
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -486,14 +510,14 @@ function KokoroSetupCard() {
     <div className="col-span-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[11px] text-muted space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <div>
-          <p className="font-medium text-ink">Kokoro-82M (Local GPU, on-demand)</p>
+          <p className="font-medium text-ink">{title}</p>
           <p className="text-[10px] text-muted">
             {st?.gpuName ? `GPU: ${st.gpuName} (${st.gpuVramMb ?? 0} MB)` : 'Checking GPU adapter…'}
             {st?.installed
               ? st.loaded
                 ? ` · Ready (${st.executionProvider ?? 'GPU'})`
-                : ' · Downloaded (loads on first speech)'
-              : ' · Not downloaded (~350 MB in workspace/models/kokoro)'}
+                : ' · Downloaded (loads on first use)'
+              : ` · ${notDownloaded}`}
           </p>
         </div>
         {!st?.installed && (
@@ -503,14 +527,14 @@ function KokoroSetupCard() {
             onClick={() => void install()}
             className="rounded border border-line bg-paper px-2 py-1 text-[10px] font-medium text-ink hover:border-azure cursor-pointer disabled:opacity-40"
           >
-            {isDownloading ? 'Downloading…' : 'Download Kokoro'}
+            {isDownloading ? 'Downloading…' : 'Download'}
           </button>
         )}
       </div>
       {isDownloading && (
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[10px] text-muted">
-            <span>{prog?.stage ?? 'Starting Kokoro download…'}</span>
+            <span>{prog?.stage ?? 'Starting download…'}</span>
             <span className="font-mono">
               {prog?.bytesTotal
                 ? `${formatMb(prog.bytesDone)} / ${formatMb(prog.bytesTotal)} · ${prog.percent}%`

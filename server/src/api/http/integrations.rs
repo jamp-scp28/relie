@@ -184,6 +184,14 @@ pub async fn voice_kokoro_install(State(s): State<AppState>) -> Answer {
     voice::kokoro_install(&s).await.map(Json)
 }
 
+pub async fn voice_parakeet_status(State(s): State<AppState>) -> Answer {
+    Ok(Json(voice::parakeet_status(&s)))
+}
+
+pub async fn voice_parakeet_install(State(s): State<AppState>) -> Answer {
+    voice::parakeet_install(&s).await.map(Json)
+}
+
 /// POST /voice/warm when push-to-talk starts: the talking engine boots while the user is still speaking.
 pub async fn voice_warm(State(s): State<AppState>) -> Answer {
     talking::warm(&s);

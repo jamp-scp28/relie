@@ -13,7 +13,7 @@ import {
   type TalkingEngine,
   type TtsProvider,
 } from '@/lib/voice';
-import { addToOmnibar } from './Omnibar';
+import { addToOmnibar, focusOmnibar } from './Omnibar';
 import RobotFace, { type FaceMode } from './RobotFace';
 import { PTT_LABEL, isPttKey, pttKeyDown, pttKeyUp } from '../../lib/pttHotkey';
 
@@ -223,7 +223,8 @@ export default function VoiceDock({
     capRef.current = { beginCapture, endCapture };
   });
 
-  // Global push-to-talk (hold Ctrl+S, or legacy Right Ctrl, anywhere in Relie). Capture phase so
+  // Global push-to-talk (hold Ctrl+S, or legacy Right Ctrl, anywhere in Relie): talks to the agent
+  // directly, never touches the Omnibar. Capture phase so
   // inner handlers (radar S = snooze, inputs) never see the combo first.
   useEffect(() => {
     const capturing = () => !!(stopRecRef.current || stopBrowserRef.current);
@@ -232,7 +233,7 @@ export default function VoiceDock({
       if (t) {
         e.preventDefault();
         e.stopPropagation();
-        if (t === 'start' && !capturing()) capRef.current.beginCapture('omnibar');
+        if (t === 'start' && !capturing()) capRef.current.beginCapture('talk');
       } else if (!isPttKey(e.code) && capturing()) {
         void capRef.current.endCapture(true);
       }
@@ -279,8 +280,8 @@ export default function VoiceDock({
               <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse" />
               <span>
                 {recordingMode === 'talk'
-                  ? 'Listening for Relie… release to ask'
-                  : `Listening… release ${PTT_LABEL} to dictate`}
+                  ? `Listening for Relie… release ${PTT_LABEL} to ask`
+                  : 'Listening… release to dictate into the Omnibar'}
               </span>
             </>
           ) : busyLabel ? (
@@ -317,43 +318,59 @@ export default function VoiceDock({
             <span>Stop</span>
           </button>
         )}
-        <RobotFace
-          mode={faceMode}
-          size={52}
-          role="button"
-          tabIndex={0}
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            pressAtRef.current = Date.now();
-            beginCapture('talk');
-          }}
-          onPointerUp={() => {
-            // Quick tap opens the console; a real hold sends what you said.
-            if (Date.now() - pressAtRef.current < 250) {
-              void endCapture(true);
-              setOpen((v) => !v);
-            } else void endCapture();
-          }}
-          onPointerCancel={() => void endCapture(true)}
-          title={`Hold to talk to Relie (or hold ${PTT_LABEL} to dictate) · tap for the console`}
-          className="cursor-pointer select-none drop-shadow-lg"
-        />
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          title="Talking Agent console & live cost"
-          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-full border shadow-lg text-xs font-semibold transition cursor-pointer backdrop-blur-md ${
-            config.talkingEnabled
-              ? 'bg-azure-soft border-azure-line text-azure'
-              : 'bg-card/90 hover:bg-card border-line text-ink'
-          }`}
-        >
-          {config.talkingEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5 text-muted" />}
-          <span>Voice</span>
-          {status && status.calls > 0 && (
-            <span className="text-[10px] font-mono opacity-80">${status.estimatedCostUsd.toFixed(4)}</span>
+        <div className="relative group">
+          {/* Hover card: voice status, live cost and the console button live here; only the face sits in the dock. */}
+          {!open && !recordingMode && (
+            <div className="absolute bottom-full right-0 pb-2 hidden group-hover:block group-focus-within:block">
+              <div className="w-60 rounded-xl bg-card/95 border border-line shadow-xl backdrop-blur-md p-2.5 space-y-2 text-[11px] text-ink">
+                <button
+                  type="button"
+                  onClick={() => setOpen(true)}
+                  title="Talking Agent console & live cost"
+                  className={`w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                    config.talkingEnabled
+                      ? 'bg-azure-soft border-azure-line text-azure'
+                      : 'bg-paper hover:bg-card border-line text-ink'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {config.talkingEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5 text-muted" />}
+                    Voice console
+                  </span>
+                  <span className="text-[10px] font-mono opacity-80">
+                    {status?.calls ?? 0} calls · ${(status?.estimatedCostUsd ?? 0).toFixed(4)}
+                  </span>
+                </button>
+                <ul className="space-y-0.5 text-muted leading-snug">
+                  <li><span className="text-ink font-medium">Tap</span> the face to open the Omnibar</li>
+                  <li><span className="text-ink font-medium">Hold</span> the face to dictate into it</li>
+                  <li><span className="text-ink font-medium">Hold {PTT_LABEL}</span> to talk to Relie</li>
+                </ul>
+              </div>
+            </div>
           )}
-        </button>
+          <RobotFace
+            mode={faceMode}
+            size={52}
+            role="button"
+            tabIndex={0}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              pressAtRef.current = Date.now();
+              beginCapture('omnibar');
+            }}
+            onPointerUp={() => {
+              // Quick tap opens the Omnibar; a real hold dictates into it.
+              if (Date.now() - pressAtRef.current < 250) {
+                void endCapture(true);
+                focusOmnibar();
+              } else void endCapture();
+            }}
+            onPointerCancel={() => void endCapture(true)}
+            aria-label="Relie voice: tap to open the Omnibar, hold to dictate"
+            className="cursor-pointer select-none drop-shadow-lg"
+          />
+        </div>
       </div>
 
       {/* Talking Agent Popover */}

@@ -1,4 +1,4 @@
-// Push-to-talk hotkey: hold Ctrl+S (anywhere in Relie) to talk, release S or Ctrl to stop.
+// Push-to-talk hotkey: hold Ctrl+S (anywhere in Relie) to talk to the agent (no Omnibar), release S or Ctrl to stop.
 // Right Ctrl alone still works as the legacy hold key so muscle memory doesn't break.
 // To change the combo, change PTT_CODE / PTT_LABEL only (e.g. 'KeyA' / 'Ctrl+A').
 // Usage in a window keydown/keyup pair:

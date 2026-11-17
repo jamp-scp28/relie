@@ -137,6 +137,7 @@ pub async fn list_voices(provider: Option<String>) -> Result<Value> {
 }
 
 /// Synthesizes text to audio bytes (`audio/wav` for Gemini or Windows OneCore/SAPI, `audio/mpeg` for OpenAI).
+/// The third value is set when the Gemini voice failed and the Windows voice spoke instead: it says why.
 pub async fn speak_audio(
     s: &super::AppState,
     text: &str,
@@ -144,7 +145,7 @@ pub async fn speak_audio(
     voice: Option<String>,
     provider: Option<String>,
     lang: Option<String>,
-) -> Result<(Vec<u8>, &'static str)> {
+) -> Result<(Vec<u8>, &'static str, Option<String>)> {
     let st = s.settings.read().unwrap().clone();
     let rate = rate.unwrap_or(st.tts_rate);
     let provider = provider.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| st.tts_provider.clone());
@@ -158,10 +159,17 @@ pub async fn speak_audio(
         let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini").ok_or_else(|| {
             Error::Bad("Gemini API key not configured. Add it in Settings → Direct API Keys.".into())
         })?;
-        let wav = infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate)
-            .await
-            .map_err(e502)?;
-        return Ok((wav, "audio/wav"));
+        // Out of quota or down: answer with the local voice in this same request, so the UI doesn't spend
+        // a second round trip in silence.
+        return match infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate).await {
+            Ok(wav) => Ok((wav, "audio/wav", None)),
+            Err(why) => {
+                let wav = infra_voice::synthesize_windows_tts(text, rate, None, Some(&lang))
+                    .await
+                    .map_err(Error::Internal)?;
+                Ok((wav, "audio/wav", Some(why)))
+            }
+        };
     }
     if provider == "openai" {
         let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai").ok_or_else(|| {
@@ -170,11 +178,11 @@ pub async fn speak_audio(
         let mp3 = infra_voice::synthesize_openai_tts(text, &key, voice.as_deref(), rate)
             .await
             .map_err(e502)?;
-        return Ok((mp3, "audio/mpeg"));
+        return Ok((mp3, "audio/mpeg", None));
     }
 
     let wav = infra_voice::synthesize_windows_tts(text, rate, voice.as_deref(), Some(&lang))
         .await
         .map_err(Error::Internal)?;
-    Ok((wav, "audio/wav"))
+    Ok((wav, "audio/wav", None))
 }

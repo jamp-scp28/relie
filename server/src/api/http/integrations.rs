@@ -155,7 +155,26 @@ pub struct VoiceSpeakReq {
 
 pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>) -> Response {
     match voice::speak_audio(&s, &r.text, r.rate, r.voice, r.provider, r.lang).await {
-        Ok((bytes, mime)) => (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Ok((bytes, mime, fallback)) => {
+            let mut res = (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+            // Why the Windows voice answered instead of the chosen one (header values are ASCII only).
+            let why: String = fallback
+                .iter()
+                .flat_map(|w| w.chars())
+                .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+                .take(240)
+                .collect();
+            if let Some(v) = header::HeaderValue::from_str(why.trim()).ok().filter(|v| !v.is_empty()) {
+                res.headers_mut().insert("x-relie-tts-fallback", v);
+            }
+            res
+        }
         Err(e) => e.into_response(),
     }
+}
+
+/// POST /voice/warm when push-to-talk starts: the talking engine boots while the user is still speaking.
+pub async fn voice_warm(State(s): State<AppState>) -> Answer {
+    talking::warm(&s);
+    Ok(Json(json!({ "ok": true })))
 }

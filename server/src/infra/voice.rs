@@ -675,6 +675,26 @@ pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&st
     })
 }
 
+/// `agy` has no `--mcp-config` flag and ignores `.mcp.json` in `current_dir`, so `relie-backend` is
+/// registered in agy's MCP registry with the live port. Once per port per process: spawning `agy mcp add`
+/// on every voice turn added dead air before speech.
+async fn ensure_agy_mcp(port: u16) {
+    static AGY_MCP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    if AGY_MCP_PORT.load(Ordering::Relaxed) == port {
+        return;
+    }
+    let added = Command::new(cli::agy_bin())
+        .args(["mcp", "add", "--type", "http", "relie-backend", &format!("http://127.0.0.1:{port}/mcp/relie")])
+        .envs(cli::NO_SELF_UPDATE)
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    if added.is_ok_and(|o| o.status.success()) {
+        AGY_MCP_PORT.store(port, Ordering::Relaxed);
+    }
+}
+
 /// Runs a lightweight single-turn text completion on `agy` or `claude` in an empty temp dir with built-in tools
 /// disabled (for claude) and `relie-backend` MCP wired in so the talking agent can control Relie.
 pub async fn talk_cli(
@@ -721,22 +741,7 @@ pub async fn talk_cli(
             c
         }
         "agy" => {
-            // `agy -p` has no `--mcp-config` flag and ignores `.mcp.json` in `current_dir`,
-            // so register/update `relie-backend` in agy's MCP registry with the live port.
-            let _ = Command::new(cli::agy_bin())
-                .args([
-                    "mcp",
-                    "add",
-                    "--type",
-                    "http",
-                    "relie-backend",
-                    &format!("http://127.0.0.1:{port}/mcp/relie"),
-                ])
-                .envs(cli::NO_SELF_UPDATE)
-                .creation_flags(crate::infra::os::NO_WINDOW)
-                .stdin(Stdio::null())
-                .output()
-                .await;
+            ensure_agy_mcp(port).await;
             let mut c = Command::new(cli::agy_bin());
             c.args([
                 "--model",
@@ -920,6 +925,225 @@ where
         cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
         duration_ms: parsed["duration_ms"].as_u64().unwrap_or(0),
     })
+}
+
+/// The warm agy process is replaced after this many turns: its conversation (one state snapshot and one
+/// reply per turn) only grows. Turn latency itself stayed flat over 7 turns (measured 2026-11).
+const AGY_TALK_MAX_TURNS: u32 = 12;
+/// The warm agy process is stopped after this long without a voice turn.
+const AGY_TALK_IDLE: Duration = Duration::from_secs(600);
+
+static AGY_TALKER: OnceLock<tokio::sync::Mutex<Option<AgyTalker>>> = OnceLock::new();
+
+/// A warm `agy` print-mode process for the talking agent: one stream-json line in per turn, text deltas out.
+/// Starting agy takes 2-3 s before the model is even called (measured 2026-11), so the process is kept
+/// between turns instead of being spawned for each one.
+struct AgyTalker {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    model: String,
+    system_prompt: String,
+    turns: u32,
+    last_used: Instant,
+    _tmp: TempDirGuard,
+}
+
+impl AgyTalker {
+    async fn spawn(model: &str, system_prompt: &str, port: u16) -> Result<Self, String> {
+        use tokio::io::AsyncBufReadExt;
+        ensure_agy_mcp(port).await;
+        let tmp = TempDirGuard::new("relie-talk")?;
+        let mut child = Command::new(cli::agy_bin())
+            .args([
+                "--model",
+                model,
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ])
+            .current_dir(tmp.path())
+            .envs(cli::NO_SELF_UPDATE)
+            .creation_flags(crate::infra::os::NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("agy talking agent failed to start: {e}"))?;
+        let stdin = child.stdin.take().ok_or("agy talking agent missing stdin")?;
+        let stdout = child.stdout.take().ok_or("agy talking agent missing stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            lines: tokio::io::BufReader::new(stdout).lines(),
+            model: model.to_string(),
+            system_prompt: system_prompt.to_string(),
+            turns: 0,
+            last_used: Instant::now(),
+            _tmp: tmp,
+        })
+    }
+
+    fn usable(&mut self, model: &str, system_prompt: &str) -> bool {
+        self.model == model
+            && self.system_prompt == system_prompt
+            && self.turns < AGY_TALK_MAX_TURNS
+            && self.last_used.elapsed() < AGY_TALK_IDLE
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn turn<F: FnMut(&str)>(&mut self, user_prompt: &str, on_delta: &mut F) -> Result<CliReply, String> {
+        use tokio::io::AsyncWriteExt;
+        let started = Instant::now();
+        // agy has no system-prompt flag: the instructions open the conversation and stay in its context.
+        let content = if self.turns == 0 {
+            format!("{}\n\n{user_prompt}", self.system_prompt)
+        } else {
+            user_prompt.to_string()
+        };
+        let mut line = json!({ "event": "user", "message": { "role": "user", "content": content } }).to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("agy talking agent write failed: {e}"))?;
+        self.stdin.flush().await.map_err(|e| format!("agy talking agent write failed: {e}"))?;
+        self.turns += 1;
+
+        let mut reply = CliReply::default();
+        loop {
+            let raw = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|e| format!("agy talking agent read failed: {e}"))?
+                .ok_or("agy talking agent exited mid-turn")?;
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+            match v["event"].as_str() {
+                Some("step_update") => {
+                    let step = &v["step_update"];
+                    if step["step_type"].as_str() != Some("agent_response") {
+                        continue;
+                    }
+                    if let Some(delta) = step["text_delta"].as_str().filter(|d| !d.is_empty()) {
+                        reply.text.push_str(delta);
+                        on_delta(delta);
+                    }
+                    // Usage arrives on the step's last update. Here `input_tokens` leaves out the cached
+                    // ones, while `CliReply` counts them in.
+                    let u = &step["usage"];
+                    let cached = u["cache_read_tokens"].as_u64().unwrap_or(0);
+                    reply.input_tokens += u["input_tokens"].as_u64().unwrap_or(0) + cached;
+                    reply.output_tokens += u["output_tokens"].as_u64().unwrap_or(0);
+                    reply.cache_read_tokens += cached;
+                }
+                Some("result") => {
+                    let res = &v["result"];
+                    if res["status"].as_str() != Some("SUCCESS") {
+                        let detail: String = res["error"].as_str().unwrap_or("unknown error").chars().take(240).collect();
+                        return Err(format!("agy talking error: {detail}"));
+                    }
+                    if reply.text.trim().is_empty() {
+                        reply.text = res["response"].as_str().unwrap_or_default().to_string();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        reply.text = reply.text.trim().to_string();
+        reply.duration_ms = started.elapsed().as_millis() as u64;
+        self.last_used = Instant::now();
+        Ok(reply)
+    }
+}
+
+/// Stops the warm agy process once it has sat unused for `AGY_TALK_IDLE`.
+fn reap_agy_talker_later() {
+    tokio::spawn(async {
+        tokio::time::sleep(AGY_TALK_IDLE + Duration::from_secs(1)).await;
+        let Some(lock) = AGY_TALKER.get() else { return };
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.as_ref().is_some_and(|t| t.last_used.elapsed() >= AGY_TALK_IDLE) {
+                *guard = None;
+            }
+        }
+    });
+}
+
+/// Starts the warm agy process ahead of the next voice turn (the UI calls this when push-to-talk begins,
+/// so agy boots while the user is still speaking). Does nothing when one is ready or a turn is running.
+pub async fn warm_agy_talker(model: String, system_prompt: String, port: u16) {
+    let lock = AGY_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
+    let Ok(mut guard) = lock.try_lock() else { return };
+    if guard.as_mut().is_some_and(|t| t.usable(&model, &system_prompt)) {
+        return;
+    }
+    *guard = None;
+    match AgyTalker::spawn(&model, &system_prompt, port).await {
+        Ok(t) => {
+            *guard = Some(t);
+            reap_agy_talker_later();
+        }
+        Err(e) => eprintln!("[voice] {e}"),
+    }
+}
+
+/// Streaming agy talking turn on the warm process, invoking `on_delta` per text chunk. A warm process that
+/// died while idle is replaced and the turn retried once, as long as nothing was spoken yet.
+pub async fn talk_agy_stream<F>(
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    port: u16,
+    mut on_delta: F,
+) -> Result<CliReply, String>
+where
+    F: FnMut(&str),
+{
+    let lock = AGY_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = lock.lock().await;
+    let mut last_err = String::new();
+    for _ in 0..2 {
+        let reused = guard.as_mut().is_some_and(|t| t.usable(model, system_prompt));
+        if !reused {
+            *guard = None;
+            *guard = Some(AgyTalker::spawn(model, system_prompt, port).await?);
+        }
+        let talker = guard.as_mut().expect("talker was just ensured");
+        let mut emitted = false;
+        let mut forward = |d: &str| {
+            emitted = true;
+            on_delta(d);
+        };
+        let res = tokio::time::timeout(Duration::from_secs(25), talker.turn(user_prompt, &mut forward))
+            .await
+            .unwrap_or_else(|_| Err("agy talking agent timed out".to_string()));
+        match res {
+            Ok(reply) => {
+                let spent = talker.turns >= AGY_TALK_MAX_TURNS;
+                if spent {
+                    *guard = None;
+                }
+                drop(guard);
+                if spent {
+                    tokio::spawn(warm_agy_talker(model.to_string(), system_prompt.to_string(), port));
+                } else {
+                    reap_agy_talker_later();
+                }
+                return Ok(reply);
+            }
+            Err(e) => {
+                *guard = None;
+                if !reused || emitted {
+                    return Err(e);
+                }
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1277,6 +1501,10 @@ pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str
     });
     let mut errors = Vec::new();
     for (i, m) in GEMINI_TTS_MODELS.iter().enumerate() {
+        if let Some(wait) = gemini_tts_wait(m) {
+            errors.push(format!("{m}: out of quota for {}", human_wait(wait)));
+            continue;
+        }
         let last = i + 1 == GEMINI_TTS_MODELS.len();
         let timeout = Duration::from_secs(if last { 20 } else { 10 });
         let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent");
@@ -1289,9 +1517,17 @@ pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str
         };
         let status = res.status();
         let raw = res.text().await.map_err(|e| format!("Gemini TTS read failed: {}", e.without_url()))?;
+        if status.as_u16() == 429 {
+            let (wait, reason) = gemini_quota_info(&raw);
+            errors.push(format!("{m}: {reason} Retry in {}", human_wait(wait)));
+            let mut blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+            blocked.retain(|(name, _, _)| name != m);
+            blocked.push((*m, Instant::now() + wait, reason));
+            continue;
+        }
         if !status.is_success() {
             let err = extract_http_error("Gemini TTS", status, &raw);
-            if !matches!(status.as_u16(), 404 | 429 | 500 | 502 | 503 | 504) {
+            if !matches!(status.as_u16(), 404 | 500 | 502 | 503 | 504) {
                 return Err(err);
             }
             errors.push(format!("{m}: {err}"));
@@ -1308,7 +1544,64 @@ pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str
             .map_err(|e| format!("Gemini TTS audio decode: {e}"))?;
         return Ok(gemini_audio_to_wav(mime, bytes));
     }
+    if let Some((wait, reason)) = gemini_tts_blocked() {
+        return Err(format!("Gemini voice is out of quota for {}: {reason}", human_wait(wait)));
+    }
     Err(format!("All Gemini TTS models failed. {}", errors.join(" | ")))
+}
+
+/// Gemini TTS models that answered 429, and when each may be tried again. The free tier allows 10 speech
+/// requests per day per model (measured 2026-11); once they are spent every further request is a wasted
+/// round trip before the fallback voice can start.
+static GEMINI_TTS_BLOCKED: std::sync::Mutex<Vec<(&'static str, Instant, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn gemini_tts_wait(model: &str) -> Option<Duration> {
+    let now = Instant::now();
+    let mut blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+    blocked.retain(|(_, until, _)| *until > now);
+    blocked.iter().find(|(name, _, _)| *name == model).map(|(_, until, _)| *until - now)
+}
+
+/// Some((time until the first model is back, which quota ran out)) while every Gemini TTS model is out of quota.
+pub fn gemini_tts_blocked() -> Option<(Duration, String)> {
+    let now = Instant::now();
+    let blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+    let live = || blocked.iter().filter(|(_, until, _)| *until > now);
+    if !GEMINI_TTS_MODELS.iter().all(|m| live().any(|(name, _, _)| name == m)) {
+        return None;
+    }
+    live().min_by_key(|(_, until, _)| *until).map(|(_, until, reason)| (*until - now, reason.clone()))
+}
+
+/// (how long Google asks to wait, which quota ran out) from a Gemini 429 body. One minute when it says
+/// nothing, which is how long a per-minute limit takes to clear.
+fn gemini_quota_info(body: &str) -> (Duration, String) {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let details = v["error"]["details"].as_array().cloned().unwrap_or_default();
+    let wait = details
+        .iter()
+        .find_map(|d| d["retryDelay"].as_str())
+        .and_then(|s| s.trim_end_matches('s').parse::<f64>().ok())
+        .map(|secs| Duration::from_secs_f64(secs.clamp(1.0, 86_400.0)))
+        .unwrap_or(Duration::from_secs(60));
+    let reason = details
+        .iter()
+        .find_map(|d| d["violations"][0]["description"].as_str())
+        .or_else(|| v["error"]["message"].as_str().and_then(|m| m.lines().next()))
+        .unwrap_or("Rate limit reached.")
+        .chars()
+        .take(160)
+        .collect();
+    (wait, reason)
+}
+
+fn human_wait(d: Duration) -> String {
+    let secs = d.as_secs();
+    match secs {
+        3600.. => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}s", secs.max(1)),
+    }
 }
 
 #[cfg(test)]
@@ -1323,6 +1616,21 @@ mod tests {
         assert_eq!(wav.len(), 44 + 480);
         let passthrough = gemini_audio_to_wav("audio/wav", b"RIFFxxxx".to_vec());
         assert_eq!(passthrough, b"RIFFxxxx");
+    }
+
+    #[test]
+    fn gemini_429_gives_wait_and_reason() {
+        // Shape of the real answer once the free tier's daily speech requests are spent.
+        let body = r#"{"error":{"code":429,"message":"You exceeded your current quota.\n* Quota exceeded","status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"description":"Generate content requests per day limit exceeded on Free Tier.","quotaValue":"10"}]},
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"13232s"}]}}"#;
+        let (wait, reason) = gemini_quota_info(body);
+        assert_eq!(wait, Duration::from_secs(13232));
+        assert_eq!(reason, "Generate content requests per day limit exceeded on Free Tier.");
+        assert_eq!(human_wait(wait), "3h 40m");
+        assert_eq!((human_wait(Duration::from_secs(95)), human_wait(Duration::from_millis(200))), ("1m".to_string(), "1s".to_string()));
+        let (wait, reason) = gemini_quota_info("not json");
+        assert_eq!((wait, reason.as_str()), (Duration::from_secs(60), "Rate limit reached."));
     }
 
     #[test]

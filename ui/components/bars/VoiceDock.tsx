@@ -9,7 +9,9 @@ import {
   startThinkingCue,
   stopSpeaking,
   subscribeSpeaking,
+  subscribeTtsError,
   transcribeDetailed,
+  warmTalking,
   type SttProvider,
   type TalkingEngine,
   type TtsProvider,
@@ -57,6 +59,9 @@ export type VoiceConfig = {
 
 type CaptureMode = 'omnibar' | 'talk';
 
+/** Where the wait went in the last spoken turn, in seconds: transcription, first reply text, first audio. */
+type TurnTiming = { stt?: number; text?: number; audio?: number; total?: number };
+
 export default function VoiceDock({
   config,
   statusVersion,
@@ -74,6 +79,7 @@ export default function VoiceDock({
   const [askInput, setAskInput] = useState('');
   const [status, setStatus] = useState<VoiceStatus | null>(null);
   const [lastStt, setLastStt] = useState<{ provider?: string; model?: string; tookSecs?: number } | null>(null);
+  const [lastTurn, setLastTurn] = useState<TurnTiming | null>(null);
 
   const stopRecRef = useRef<(() => Promise<Float32Array>) | null>(null);
   const stopBrowserRef = useRef<(() => void) | null>(null);
@@ -95,14 +101,21 @@ export default function VoiceDock({
   }, [refreshStatus, statusVersion, config.talkingEnabled, config.talkingEngine, config.talkingModel]);
 
   useEffect(() => subscribeSpeaking(setSpeaking), []);
+  useEffect(() => subscribeTtsError(setError), []);
 
   const askTalkingAgent = useCallback(
-    async (text: string) => {
+    async (text: string, spoken?: { releasedAt: number; sttSecs: number }) => {
       const q = text.trim();
       if (!q) return;
       setError(null);
       setBusyLabel('Thinking…');
       const stopCue = config.ttsProvider !== 'off' ? startThinkingCue() : () => {};
+      const askedAt = performance.now();
+      const timing: TurnTiming = { stt: spoken?.sttSecs };
+      const report = () => {
+        setLastTurn({ ...timing });
+        console.info('[voice] turn', timing);
+      };
       try {
         const res = await fetch('/api/voice/ask/stream', {
           method: 'POST',
@@ -126,6 +139,9 @@ export default function VoiceDock({
           }
           if (ev === 'sentence') {
             const sentence = typeof payload.text === 'string' ? payload.text.trim() : '';
+            const textAt = performance.now();
+            const first = timing.text === undefined;
+            if (first) timing.text = (textAt - askedAt) / 1000;
             if (sentence && config.ttsProvider !== 'off') {
               stopCue();
               setBusyLabel(null);
@@ -134,8 +150,16 @@ export default function VoiceDock({
                 rate: config.ttsRate,
                 lang: config.voiceLang,
                 voice: config.ttsVoice,
+                onStart: first
+                  ? () => {
+                      const now = performance.now();
+                      timing.audio = (now - textAt) / 1000;
+                      timing.total = (now - (spoken?.releasedAt ?? askedAt)) / 1000;
+                      report();
+                    }
+                  : undefined,
               });
-            }
+            } else if (first) report();
           } else if (ev === 'done') {
             refreshStatus();
             const ca = payload.clientAction as { type?: string; project?: string } | null | undefined;
@@ -175,14 +199,16 @@ export default function VoiceDock({
   );
 
   const deliverTranscript = useCallback(
-    (text: string, mode: CaptureMode) => {
+    (text: string, mode: CaptureMode, releasedAt?: number) => {
       const clean = text.trim();
       if (!clean) {
         setError('No speech heard');
         return;
       }
       if (mode === 'talk') {
-        void askTalkingAgent(clean);
+        const spoken =
+          releasedAt === undefined ? undefined : { releasedAt, sttSecs: (performance.now() - releasedAt) / 1000 };
+        void askTalkingAgent(clean, spoken);
       } else {
         addToOmnibar(clean);
       }
@@ -198,6 +224,7 @@ export default function VoiceDock({
       modeRef.current = mode;
       startedAtRef.current = Date.now();
       setRecordingMode(mode);
+      if (mode === 'talk') warmTalking();
 
       if (config.sttProvider === 'browser') {
         stopBrowserRef.current = startBrowserRecognition(
@@ -241,6 +268,7 @@ export default function VoiceDock({
       stopRecRef.current = null;
       const mode = modeRef.current;
       setRecordingMode(null);
+      const releasedAt = performance.now();
 
       const audio = await stop().catch(() => null);
       if (cancel || !audio || Date.now() - startedAtRef.current < 300) return;
@@ -255,7 +283,7 @@ export default function VoiceDock({
         if (res.provider || typeof res.tookSecs === 'number') {
           setLastStt({ provider: res.provider, model: res.model, tookSecs: res.tookSecs });
         }
-        deliverTranscript(res.text, mode);
+        deliverTranscript(res.text, mode, releasedAt);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -463,6 +491,22 @@ export default function VoiceDock({
               {status?.calls ?? 0} calls · ${(status?.estimatedCostUsd ?? 0).toFixed(4)}
             </span>
           </div>
+          {lastTurn && (
+            <div
+              className="text-[10px] font-mono text-muted px-2"
+              title="Last spoken turn: time to transcribe, then to the first reply text, then to the first audio"
+            >
+              Last turn:{' '}
+              {[
+                lastTurn.stt !== undefined && `heard ${lastTurn.stt.toFixed(1)}s`,
+                lastTurn.text !== undefined && `reply ${lastTurn.text.toFixed(1)}s`,
+                lastTurn.audio !== undefined && `voice ${lastTurn.audio.toFixed(1)}s`,
+                lastTurn.total !== undefined && `total ${lastTurn.total.toFixed(1)}s`,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+          )}
 
           <form
             onSubmit={(e) => {

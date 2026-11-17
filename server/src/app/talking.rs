@@ -354,6 +354,9 @@ pub enum StreamEvent {
 const SYS_ASK_STREAM: &str = "You are Relie's talking assistant. Speak concisely in 1-3 short natural sentences (no markdown, \
 no bullet lists, no code blocks) in the same language the user used. You can inspect Relie's current state (including open goals, \
 open sessions, pending approvals, and clock) and optionally trigger ONE safe action.\n\
+When your CLI exposes the `relie-backend` MCP server, you DO have Relie MCP access: its tools are list_sessions, \
+focus_session, send_to_session, clock_action and duck_audio. Answer from the state below when it suffices (it is faster) \
+and call those tools only when the user asks to see more or to act on a session.\n\
 Output ONLY the spoken reply first as plain text.\n\
 If and only if the user clearly asks you to perform an action, append a final line starting with `ACTION:` followed by valid JSON:\n\
 ACTION: {\"type\":\"create_session\",\"prompt\":\"...\",\"project\":null}\n\
@@ -365,16 +368,19 @@ ACTION: {\"type\":\"answer_approval\",\"id\":\"ap-...\",\"allow\":true,\"message
 ACTION: {\"type\":\"clock\",\"action\":\"in|out|pause|back\",\"note\":\"\"}";
 
 /// Splits streamed LLM text into speakable sentences while holding back any trailing `ACTION:` line.
+/// With `whole_reply` the reply is emitted once, when it is complete: a voice that is limited per request
+/// (Gemini TTS) then gets one request per turn instead of one per sentence.
 struct SentenceEmitter {
     buf: String,
     in_action: bool,
     first_emitted: bool,
+    whole_reply: bool,
     tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
 }
 
 impl SentenceEmitter {
-    fn new(tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>) -> Self {
-        Self { buf: String::new(), in_action: false, first_emitted: false, tx }
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>, whole_reply: bool) -> Self {
+        Self { buf: String::new(), in_action: false, first_emitted: false, whole_reply, tx }
     }
 
     fn push(&mut self, delta: &str) {
@@ -390,6 +396,9 @@ impl SentenceEmitter {
             }
             self.buf.clear();
             self.in_action = true;
+            return;
+        }
+        if self.whole_reply {
             return;
         }
         // Flush complete sentences (ending in `.`, `?`, `!`, or `\n` followed by whitespace),
@@ -449,18 +458,27 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         let _ = tx.send(StreamEvent::Error("Say or type something first".into()));
         return;
     }
-    let (engine, model) = {
+    let (engine, model, tts_provider) = {
         let st = s.settings.read().unwrap();
-        (st.talking_engine.clone(), st.effective_talking_model().to_string())
+        (st.talking_engine.clone(), st.effective_talking_model().to_string(), st.tts_provider.clone())
     };
     let snapshot = compact_snapshot(s);
     let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
 
-    let mut emitter = SentenceEmitter::new(tx.clone());
+    // Gemini's voice is limited per request (10 a day per model on the free tier), so it gets the reply in
+    // one piece. While it is out of quota the local voice answers, and that one can start on the first sentence.
+    let whole_reply = tts_provider == "gemini" && infra_voice::gemini_tts_blocked().is_none();
+    let started = std::time::Instant::now();
+    let mut first_text_ms: Option<u64> = None;
+    let mut emitter = SentenceEmitter::new(tx.clone(), whole_reply);
+    let mut on_delta = |d: &str| {
+        first_text_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+        emitter.push(d);
+    };
     let cli_res = match engine.as_str() {
         "gemini" => match infra_voice::resolve_api_key(&s.ws, "gemini") {
             Some((key, _)) => {
-                infra_voice::talk_gemini_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, |d| emitter.push(d)).await
+                infra_voice::talk_gemini_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, &mut on_delta).await
             }
             None => Err("Gemini API key not configured for Talking Agent".to_string()),
         },
@@ -473,27 +491,27 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
                     &model,
                     SYS_ASK_STREAM,
                     &user_prompt,
-                    |d| emitter.push(d),
+                    &mut on_delta,
                 )
                 .await
             }
             None => Err("Groq API key not configured for Talking Agent".to_string()),
         },
         "claude" => {
-            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, |d| emitter.push(d)).await
+            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await
         }
-        _ => {
-            let res = infra_voice::talk_cli(&engine, &model, SYS_ASK_STREAM, &user_prompt, s.port).await;
-            if let Ok(ref r) = res {
-                emitter.push(&r.text);
-            }
-            res
-        }
+        "agy" => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await,
+        other => Err(format!("Unsupported talking engine: {other}")),
     };
+    let llm_ms = started.elapsed().as_millis() as u64;
 
     let cli_res = match cli_res {
         Ok(r) => {
             emitter.finish();
+            eprintln!(
+                "[voice] ask {engine}/{model}: first text {} ms, reply complete {llm_ms} ms",
+                first_text_ms.map_or("-".to_string(), |ms| ms.to_string())
+            );
             r
         }
         Err(e) => {
@@ -534,9 +552,22 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         "model": model,
         "costUsd": cost_usd,
         "durationMs": cli_res.duration_ms,
+        "firstTextMs": first_text_ms,
+        "llmMs": llm_ms,
         "inputTokens": cli_res.input_tokens,
         "outputTokens": cli_res.output_tokens,
     })));
+}
+
+/// Gets the talking engine ready before the user finishes speaking. Only agy has something to warm up.
+pub fn warm(s: &AppState) {
+    let (engine, model) = {
+        let st = s.settings.read().unwrap();
+        (st.talking_engine.clone(), st.effective_talking_model().to_string())
+    };
+    if engine == "agy" {
+        tokio::spawn(infra_voice::warm_agy_talker(model, SYS_ASK_STREAM.to_string(), s.port));
+    }
 }
 
 const SYS_EVENT: &str = "You are Relie's background voice narrator. Turn one workspace event into 1-2 short, natural \
@@ -700,6 +731,26 @@ mod tests {
         assert_eq!(a["reply"], "Done.");
         let b = parse_json_object("Here:\n{\"reply\":\"Stopping\",\"action\":{\"type\":\"stop_session\",\"id\":\"sess-1\"}}").unwrap();
         assert_eq!(b["action"]["type"], "stop_session");
+    }
+
+    fn emitted(whole_reply: bool, deltas: &[&str]) -> Vec<String> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut em = SentenceEmitter::new(tx, whole_reply);
+        deltas.iter().for_each(|d| em.push(d));
+        em.finish();
+        let mut out = Vec::new();
+        while let Ok(StreamEvent::Sentence(s)) = rx.try_recv() {
+            out.push(s);
+        }
+        out
+    }
+
+    #[test]
+    fn reply_is_spoken_by_sentence_or_in_one_piece() {
+        let deltas = ["Two sessions are run", "ning. One is waiting ", "for you.\nACTION: {\"type\":\"clock\"", ",\"action\":\"in\"}"];
+        assert_eq!(emitted(false, &deltas), ["Two sessions are running.", "One is waiting for you."]);
+        assert_eq!(emitted(true, &deltas), ["Two sessions are running. One is waiting for you."]);
+        assert_eq!(emitted(true, &["All quiet.", " Nothing is running."]), ["All quiet. Nothing is running."]);
     }
 
     #[test]

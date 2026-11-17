@@ -37,6 +37,15 @@ pub fn links_json_for(c: &Connection, paths: &[String]) -> rusqlite::Result<Stri
     Ok(Value::Object(map).to_string())
 }
 
+/// {name: path} for all registered links, for the RELIE_LINKS env var.
+pub fn all_links_json(c: &Connection) -> rusqlite::Result<String> {
+    let mut map = serde_json::Map::new();
+    for l in list_links(c)? {
+        map.insert(l["name"].as_str().unwrap_or_default().to_string(), l["path"].clone());
+    }
+    Ok(Value::Object(map).to_string())
+}
+
 /// (name, path) for the given names that are registered links; unknown names are skipped.
 pub fn links_named(c: &Connection, names: &[String]) -> rusqlite::Result<Vec<(String, String)>> {
     let mut st = c.prepare("SELECT name, path FROM links WHERE name = ?1 COLLATE NOCASE")?;

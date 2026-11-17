@@ -1064,8 +1064,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let tag = model.as_deref().map(|m| format!("{engine}/{m}")).unwrap_or_else(|| engine.clone());
     println!("[relie] {id} (ACP {tag}) ← {} chars", prompt.len());
 
-    // the git tool only works in the folders this agent was given: hand it exactly those.
-    let links_env = db::links_json_for(&s.db.lock().unwrap(), &dirs).map_err(e500)?;
+    // expose all registered links to plugin tools via RELIE_LINKS.
+    let links_env = db::all_links_json(&s.db.lock().unwrap()).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
         // An idle limit, not a turn limit: long turns run as long as the agent keeps working over ACP.

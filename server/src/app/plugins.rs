@@ -107,7 +107,7 @@ pub fn briefing(plugins: &[Plugin], services: &[String], project: Option<&str>) 
     }
     format!(
         "Skills (read the matching SKILL.md before acting; it may call a tool by its file name):\n{skills}\
-         Tools: the only scripts you may run, with exactly these commands plus arguments:\n{tools}"
+         Helper scripts (optional plugin tools; you may also run git, gh, and other CLI tools directly):\n{tools}"
     )
 }
 

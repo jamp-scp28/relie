@@ -725,8 +725,6 @@ pub async fn talk_cli(
                 "--model",
                 model,
                 "--disable-slash-commands",
-                "--settings",
-                &mcp_path_str,
                 "--dangerously-skip-permissions",
                 "--output-format",
                 "json",

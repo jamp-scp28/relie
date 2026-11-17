@@ -10,6 +10,53 @@ pub fn allowed_tools(plugins: &[Plugin], services: &[String]) -> Vec<String> {
     plugins.iter().filter(|p| open_for(p, services)).flat_map(|p| p.tools.iter().map(|t| t.command.clone())).collect()
 }
 
+/// Plugin tools on the Relie MCP: every tool of an active plugin that needs no @mention, as an MCP tool named
+/// `plugin_<stem>` whose description is the script's own usage header. Callers (the Talking Agent, ACP agents)
+/// discover them through tools/list, so a new plugin needs no MCP or prompt change.
+fn mcp_plugin_tools(ws: &Path) -> Vec<(String, crate::domain::plugins::Tool, String)> {
+    crate::infra::plugins::scan(ws)
+        .into_iter()
+        .filter(|p| open_for(p, &[]))
+        .flat_map(|p| p.tools.into_iter().map(move |t| (crate::domain::plugins::mcp_name(&t), t, p.name.clone())))
+        .collect()
+}
+
+/// tools/list entries for `mcp_plugin_tools`.
+pub fn mcp_tools(ws: &Path) -> Vec<Value> {
+    use crate::domain::plugins::{tool_file, tool_usage};
+    mcp_plugin_tools(ws)
+        .into_iter()
+        .map(|(name, t, plugin)| {
+            let usage = tool_file(&t.command).and_then(|f| std::fs::read_to_string(f).ok()).map(|x| tool_usage(&x)).unwrap_or_default();
+            let usage = if usage.is_empty() { t.description.clone() } else { usage };
+            json!({
+                "name": name,
+                "description": format!("Relie plugin tool `{}` (plugin: {plugin}). Runs from the workspace root and returns its exit code, stdout and stderr.\n{usage}", t.name),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "args": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Command-line arguments after the script name, one per item, exactly as its usage shows (e.g. [\"status\"] or [\"issue\", \"-Key\", \"ABC-1\"])."
+                        }
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// Runs a `plugin_*` MCP tool. None when no open plugin tool has that name.
+pub async fn run_mcp_tool(ws: &Path, name: &str, args: &Value) -> Option<std::result::Result<Value, String>> {
+    let (_, tool, _) = mcp_plugin_tools(ws).into_iter().find(|(n, _, _)| n == name)?;
+    let args: Vec<String> = match args["args"].as_array() {
+        Some(a) => a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect(),
+        None => Vec::new(),
+    };
+    Some(crate::infra::plugins::run_tool(&tool.command, &args, ws, std::time::Duration::from_secs(120)).await)
+}
+
 /// Built-in plugins live outside the workspace: agents may read them (skills), not edit them.
 pub fn read_dirs(plugins: &[Plugin]) -> Vec<String> {
     let mut dirs: Vec<String> = plugins.iter().filter(|p| !p.private).filter_map(|p| p.dir.parent().map(slash)).collect();
@@ -211,6 +258,20 @@ mod tests {
         let b = briefing(&plugins, &[], None);
         assert!(b.contains("`powershell -NoProfile -File C:/p/git.ps1`") && b.contains("campus.ps1: only when the user mentions @campus"));
         assert_eq!(read_dirs(&plugins), vec!["C:/r/plugins"]);
+    }
+
+    #[tokio::test]
+    async fn plugin_tools_are_listed_and_run_over_mcp() {
+        // the repo's built-in plugins; an empty workspace adds no private ones
+        let ws = std::env::temp_dir().join("relie-mcp-plugin-test");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tools = mcp_tools(&ws);
+        let music = tools.iter().find(|t| t["name"] == "plugin_music").expect("plugin_music listed");
+        assert!(music["description"].as_str().unwrap().contains("Usage: music.ps1"));
+        assert!(run_mcp_tool(&ws, "plugin_nope", &json!({})).await.is_none());
+        // status only reads (Apple Music may be missing: then ok=false, but the tool still ran and answered JSON)
+        let out = run_mcp_tool(&ws, "plugin_music", &json!({ "args": ["status"] })).await.unwrap().unwrap();
+        assert!(out["exitCode"].is_number() && out["stdout"].as_str().unwrap().starts_with('{'), "{out}");
     }
 
     #[test]

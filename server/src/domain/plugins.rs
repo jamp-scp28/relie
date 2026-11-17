@@ -164,6 +164,40 @@ pub fn tool_description(text: &str) -> String {
         .to_string()
 }
 
+/// A tool's usage: its leading comment block (`#` lines in PowerShell, the module docstring in Python), which is
+/// where Relie tools document their commands and arguments. Capped so a long header can't flood a tool list.
+pub fn tool_usage(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let usage = if let Some(rest) = text.strip_prefix("\"\"\"") {
+        rest.split("\"\"\"").next().unwrap_or("").trim().to_string()
+    } else {
+        let lines: Vec<&str> = text
+            .lines()
+            .take_while(|l| l.trim_start().starts_with('#'))
+            .map(|l| l.trim_start().trim_start_matches('#').trim_end())
+            .map(|l| l.strip_prefix(' ').unwrap_or(l))
+            .collect();
+        lines.join("\n").trim().to_string()
+    };
+    match usage.char_indices().nth(2000) {
+        Some((i, _)) => format!("{}…", &usage[..i]),
+        None => usage,
+    }
+}
+
+/// The script a tool's command runs (its last word: plugin paths have no spaces, see `command_for`).
+pub fn tool_file(command: &str) -> Option<&str> {
+    command.split_whitespace().last()
+}
+
+/// The name a plugin tool has on the Relie MCP: `plugin_<file stem>` (music.ps1 → plugin_music), limited to the
+/// characters MCP tool names allow.
+pub fn mcp_name(tool: &Tool) -> String {
+    let stem = Path::new(&tool.name).file_stem().and_then(|s| s.to_str()).unwrap_or(&tool.name);
+    let clean: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    format!("plugin_{clean}")
+}
+
 /// Whether a session that was granted `services` (@mentions) may use this plugin's tools.
 /// Built-in tools are approved and globally open for all sessions; private plugins in workspace/plugins
 /// can still be gated by a mention if they specify one.
@@ -189,6 +223,11 @@ mod tests {
         assert_eq!(tool_description("\"\"\"Removes PDF passwords.\n\nUsage\"\"\"\nimport os"), "Removes PDF passwords.");
         assert_eq!(command_for(Path::new(r"C:\r\plugins\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/plugins/git/tools/git.ps1");
         assert!(command_for(Path::new("notes.md")).is_none());
+
+        assert_eq!(tool_usage("# Control music.\n# Usage: music.ps1 <play|pause>\nparam()"), "Control music.\nUsage: music.ps1 <play|pause>");
+        assert_eq!(tool_usage("\"\"\"Extracts text.\n\nUsage: x\n\"\"\"\nimport os"), "Extracts text.\n\nUsage: x");
+        let t = Tool { name: "pdf.extract.py".into(), description: String::new(), command: "python C:/p/pdf.extract.py".into() };
+        assert_eq!((mcp_name(&t).as_str(), tool_file(&t.command)), ("plugin_pdf_extract", Some("C:/p/pdf.extract.py")));
 
         let mut p = Plugin { name: "campus".into(), dir: "x".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![], ..Default::default() };
         assert!(!open_for(&p, &[]) && open_for(&p, &["campus".into()]));

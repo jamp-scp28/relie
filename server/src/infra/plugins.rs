@@ -379,6 +379,38 @@ pub fn delete_plugin_config(ws: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs a plugin tool's command (from a scanned `Tool`, never from caller text) with these arguments, from the
+/// workspace root like agents do, without a console window. Killed after `timeout`. Output is capped.
+pub async fn run_tool(command: &str, args: &[String], cwd: &Path, timeout: std::time::Duration) -> Result<serde_json::Value, String> {
+    let mut words = command.split_whitespace();
+    let bin = words.next().ok_or("empty tool command")?;
+    let run = tokio::process::Command::new(bin)
+        .args(words)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| format!("tool timed out after {} s", timeout.as_secs()))?
+        .map_err(|e| format!("can't start {bin}: {e}"))?;
+    let cap = |b: &[u8], n: usize| {
+        let s = String::from_utf8_lossy(b).trim().to_string();
+        match s.char_indices().nth(n) {
+            Some((i, _)) => format!("{}…(truncated)", &s[..i]),
+            None => s,
+        }
+    };
+    Ok(serde_json::json!({
+        "ok": out.status.success(),
+        "exitCode": out.status.code(),
+        "stdout": cap(&out.stdout, 8000),
+        "stderr": cap(&out.stderr, 4000),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

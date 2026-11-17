@@ -1,5 +1,7 @@
 //! Relie Backend MCP endpoint: exposes Relie's session, work-clock, and audio-ducking
 //! capabilities to ACP agents over minimal streamable HTTP (JSON-RPC 2.0 over POST).
+//! It also exposes every open plugin tool (music, jira-api...) as `plugin_<name>`, read fresh from the plugin
+//! folders on each tools/list, so a new plugin shows up without changes here.
 use crate::app::{clock, emit, sessions, AppState};
 use axum::{
     extract::State,
@@ -18,7 +20,14 @@ pub async fn mcp(State(s): State<AppState>, Json(req): Json<Value>) -> Response 
             "serverInfo": { "name": "relie-backend", "version": env!("CARGO_PKG_VERSION") },
         }),
         Some("ping") => json!({}),
-        Some("tools/list") => json!({ "tools": tools_schema() }),
+        Some("tools/list") => {
+            let mut tools = match tools_schema() {
+                Value::Array(t) => t,
+                _ => Vec::new(),
+            };
+            tools.extend(crate::app::plugins::mcp_tools(&s.ws));
+            json!({ "tools": tools })
+        }
         Some("tools/call") => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = &req["params"]["arguments"];
@@ -147,7 +156,10 @@ async fn call_tool(s: &AppState, name: &str, args: &Value) -> Value {
                 .await
                 .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(0.25) }))
         }
-        _ => Err(format!("Unknown tool: {name}")),
+        _ => match crate::app::plugins::run_mcp_tool(&s.ws, name, args).await {
+            Some(res) => res,
+            None => Err(format!("Unknown tool: {name}")),
+        },
     };
 
     match res {

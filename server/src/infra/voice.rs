@@ -721,6 +721,22 @@ pub async fn talk_cli(
             c
         }
         "agy" => {
+            // `agy -p` has no `--mcp-config` flag and ignores `.mcp.json` in `current_dir`,
+            // so register/update `relie-backend` in agy's MCP registry with the live port.
+            let _ = Command::new(cli::agy_bin())
+                .args([
+                    "mcp",
+                    "add",
+                    "--type",
+                    "http",
+                    "relie-backend",
+                    &format!("http://127.0.0.1:{port}/mcp/relie"),
+                ])
+                .envs(cli::NO_SELF_UPDATE)
+                .creation_flags(crate::infra::os::NO_WINDOW)
+                .stdin(Stdio::null())
+                .output()
+                .await;
             let mut c = Command::new(cli::agy_bin());
             c.args([
                 "--model",

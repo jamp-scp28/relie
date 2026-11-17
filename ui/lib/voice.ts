@@ -150,6 +150,7 @@ type ServerAudio = { blob: Blob; fallback?: string; usedProvider?: string };
 
 const ttsQueue: SpeakItem[] = [];
 let ttsRunning = false;
+let isPlayingAudio = false;
 let currentAudio: HTMLAudioElement | null = null;
 const speakingListeners = new Set<(speaking: boolean) => void>();
 
@@ -164,6 +165,8 @@ function duckAudio(active: boolean) {
 }
 
 function notifySpeaking(active: boolean) {
+  if (isPlayingAudio === active) return;
+  isPlayingAudio = active;
   duckAudio(active);
   speakingListeners.forEach((fn) => fn(active));
 }
@@ -191,7 +194,7 @@ export function subscribeTtsError(fn: (message: string) => void): () => void {
 
 export function subscribeSpeaking(fn: (speaking: boolean) => void): () => void {
   speakingListeners.add(fn);
-  fn(ttsRunning);
+  fn(isPlayingAudio);
   return () => speakingListeners.delete(fn);
 }
 
@@ -237,23 +240,35 @@ async function fetchServerTts(
   voice?: string,
   lang?: string
 ): Promise<ServerAudio> {
-  const res = await fetch('/api/voice/speak', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text,
-      rate,
-      provider: provider === 'auto' ? undefined : provider,
-      voice: voice && voice !== 'auto' ? voice : undefined,
-      lang: lang && lang !== 'auto' ? lang : undefined,
-    }),
-  });
-  if (!res.ok) throw new Error((await res.text()) || `TTS HTTP ${res.status}`);
-  return {
-    blob: await res.blob(),
-    fallback: res.headers.get('x-relie-tts-fallback') ?? undefined,
-    usedProvider: res.headers.get('x-relie-tts-provider') ?? undefined,
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const res = await fetch('/api/voice/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        text,
+        rate,
+        provider: provider === 'auto' ? undefined : provider,
+        voice: voice && voice !== 'auto' ? voice : undefined,
+        lang: lang && lang !== 'auto' ? lang : undefined,
+      }),
+    });
+    if (!res.ok) throw new Error((await res.text()) || `TTS HTTP ${res.status}`);
+    return {
+      blob: await res.blob(),
+      fallback: res.headers.get('x-relie-tts-fallback') ?? undefined,
+      usedProvider: res.headers.get('x-relie-tts-provider') ?? undefined,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('TTS request timed out after 30s');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function prefetch(item: SpeakItem): Promise<ServerAudio> | undefined {
@@ -270,7 +285,10 @@ async function playBlob(blob: Blob, playbackRate = 1, onStart?: () => void): Pro
   await new Promise<void>((resolve, reject) => {
     const audio = new Audio(url);
     audio.playbackRate = Math.max(0.5, Math.min(2, playbackRate)); // pitch is preserved
-    if (onStart) audio.onplaying = () => onStart();
+    audio.onplaying = () => {
+      notifySpeaking(true);
+      onStart?.();
+    };
     currentAudio = audio;
     const done = (err?: unknown) => {
       if (currentAudio === audio) currentAudio = null;
@@ -287,7 +305,6 @@ async function playBlob(blob: Blob, playbackRate = 1, onStart?: () => void): Pro
 async function drainTts() {
   if (ttsRunning) return;
   ttsRunning = true;
-  notifySpeaking(true);
   try {
     while (ttsQueue.length > 0) {
       const item = ttsQueue.shift()!;

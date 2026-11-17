@@ -1079,9 +1079,17 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         turn_mcp.acp.push(json!({
             "type": "http",
             "name": "relie-backend",
-            "url": format!("http://127.0.0.1:{}/mcp/relie", s.port),
-            "headers": []
+            "url": format!("http://127.0.0.1:{}/api/mcp/relie", s.port),
+            "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &*s.token }]
         }));
+        turn_mcp.native.insert(
+            "relie-backend".into(),
+            json!({
+                "type": "http",
+                "url": format!("http://127.0.0.1:{}/api/mcp/relie", s.port),
+                "headers": { crate::api::http::TOKEN_HEADER: &*s.token }
+            }),
+        );
         for (name, why) in &turn_mcp.skipped {
             let fix = if why.to_ascii_lowercase().contains("auth") {
                 format!(" Sign in once: run `claude` in a terminal, type /mcp, pick {name} and authenticate; the next turn picks it up.")

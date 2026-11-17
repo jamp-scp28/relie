@@ -808,13 +808,15 @@ pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&st
 /// `agy` has no `--mcp-config` flag and ignores `.mcp.json` in `current_dir`, so `relie-backend` is
 /// registered in agy's MCP registry with the live port. Once per port per process: spawning `agy mcp add`
 /// on every voice turn added dead air before speech.
-async fn ensure_agy_mcp(port: u16) {
+async fn ensure_agy_mcp(port: u16, token: &str) {
     static AGY_MCP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     if AGY_MCP_PORT.load(Ordering::Relaxed) == port {
         return;
     }
+    let header = format!("{}: {token}", crate::api::http::TOKEN_HEADER);
+    let url = format!("http://127.0.0.1:{port}/api/mcp/relie");
     let added = Command::new(cli::agy_bin())
-        .args(["mcp", "add", "--type", "http", "relie-backend", &format!("http://127.0.0.1:{port}/mcp/relie")])
+        .args(["mcp", "add", "--type", "http", "--header", &header, "relie-backend", &url])
         .envs(cli::NO_SELF_UPDATE)
         .creation_flags(crate::infra::os::NO_WINDOW)
         .stdin(Stdio::null())
@@ -825,6 +827,20 @@ async fn ensure_agy_mcp(port: u16) {
     }
 }
 
+fn claude_relie_mcp_config(port: u16, token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "relie-backend": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{port}/api/mcp/relie"),
+                "headers": {
+                    crate::api::http::TOKEN_HEADER: token
+                }
+            }
+        }
+    })
+}
+
 /// Runs a lightweight single-turn text completion on `agy` or `claude` in an empty temp dir with built-in tools
 /// disabled (for claude) and `relie-backend` MCP wired in so the talking agent can control Relie.
 pub async fn talk_cli(
@@ -833,17 +849,11 @@ pub async fn talk_cli(
     system_prompt: &str,
     user_prompt: &str,
     port: u16,
+    token: &str,
 ) -> Result<CliReply, String> {
     let tmp = TempDirGuard::new("relie-talk")?;
     let mcp_path = tmp.path().join("relie-mcp.json");
-    let mcp_cfg = serde_json::json!({
-        "mcpServers": {
-            "relie-backend": {
-                "type": "http",
-                "url": format!("http://127.0.0.1:{port}/mcp/relie")
-            }
-        }
-    });
+    let mcp_cfg = claude_relie_mcp_config(port, token);
     std::fs::write(&mcp_path, mcp_cfg.to_string())
         .map_err(|e| format!("Failed to write talking MCP config: {e}"))?;
     let mcp_path_str = mcp_path.to_string_lossy().into_owned();
@@ -871,7 +881,7 @@ pub async fn talk_cli(
             c
         }
         "agy" => {
-            ensure_agy_mcp(port).await;
+            ensure_agy_mcp(port, token).await;
             let mut c = Command::new(cli::agy_bin());
             c.args([
                 "--model",
@@ -938,6 +948,7 @@ pub async fn talk_claude_stream<F>(
     system_prompt: &str,
     user_prompt: &str,
     port: u16,
+    token: &str,
     mut on_delta: F,
 ) -> Result<CliReply, String>
 where
@@ -947,14 +958,7 @@ where
 
     let tmp = TempDirGuard::new("relie-talk")?;
     let mcp_path = tmp.path().join("relie-mcp.json");
-    let mcp_cfg = serde_json::json!({
-        "mcpServers": {
-            "relie-backend": {
-                "type": "http",
-                "url": format!("http://127.0.0.1:{port}/mcp/relie")
-            }
-        }
-    });
+    let mcp_cfg = claude_relie_mcp_config(port, token);
     std::fs::write(&mcp_path, mcp_cfg.to_string())
         .map_err(|e| format!("Failed to write talking MCP config: {e}"))?;
     let mcp_path_str = mcp_path.to_string_lossy().into_owned();
@@ -1080,9 +1084,9 @@ struct AgyTalker {
 }
 
 impl AgyTalker {
-    async fn spawn(model: &str, system_prompt: &str, port: u16) -> Result<Self, String> {
+    async fn spawn(model: &str, system_prompt: &str, port: u16, token: &str) -> Result<Self, String> {
         use tokio::io::AsyncBufReadExt;
-        ensure_agy_mcp(port).await;
+        ensure_agy_mcp(port, token).await;
         let tmp = TempDirGuard::new("relie-talk")?;
         let mut child = Command::new(cli::agy_bin())
             .args([
@@ -1204,14 +1208,14 @@ fn reap_agy_talker_later() {
 
 /// Starts the warm agy process ahead of the next voice turn (the UI calls this when push-to-talk begins,
 /// so agy boots while the user is still speaking). Does nothing when one is ready or a turn is running.
-pub async fn warm_agy_talker(model: String, system_prompt: String, port: u16) {
+pub async fn warm_agy_talker(model: String, system_prompt: String, port: u16, token: String) {
     let lock = AGY_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
     let Ok(mut guard) = lock.try_lock() else { return };
     if guard.as_mut().is_some_and(|t| t.usable(&model, &system_prompt)) {
         return;
     }
     *guard = None;
-    match AgyTalker::spawn(&model, &system_prompt, port).await {
+    match AgyTalker::spawn(&model, &system_prompt, port, &token).await {
         Ok(t) => {
             *guard = Some(t);
             reap_agy_talker_later();
@@ -1227,6 +1231,7 @@ pub async fn talk_agy_stream<F>(
     system_prompt: &str,
     user_prompt: &str,
     port: u16,
+    token: &str,
     mut on_delta: F,
 ) -> Result<CliReply, String>
 where
@@ -1239,7 +1244,7 @@ where
         let reused = guard.as_mut().is_some_and(|t| t.usable(model, system_prompt));
         if !reused {
             *guard = None;
-            *guard = Some(AgyTalker::spawn(model, system_prompt, port).await?);
+            *guard = Some(AgyTalker::spawn(model, system_prompt, port, token).await?);
         }
         let talker = guard.as_mut().expect("talker was just ensured");
         let mut emitted = false;
@@ -1258,7 +1263,7 @@ where
                 }
                 drop(guard);
                 if spent {
-                    tokio::spawn(warm_agy_talker(model.to_string(), system_prompt.to_string(), port));
+                    tokio::spawn(warm_agy_talker(model.to_string(), system_prompt.to_string(), port, token.to_string()));
                 } else {
                     reap_agy_talker_later();
                 }

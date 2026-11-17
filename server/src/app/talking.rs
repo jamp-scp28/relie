@@ -295,7 +295,7 @@ async fn run_talking_turn(
                 .ok_or_else(|| "Anthropic API key not configured for Talking Agent".to_string())?;
             infra_voice::talk_anthropic(&key, model, system_prompt, user_prompt).await
         }
-        _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port).await,
+        _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port, &s.token).await,
     }
 }
 
@@ -538,9 +538,9 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
             None => Err("Anthropic API key not configured for Talking Agent".to_string()),
         },
         "claude" => {
-            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await
+            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await
         }
-        "agy" => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await,
+        "agy" => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await,
         other => Err(format!("Unsupported talking engine: {other}")),
     };
     let llm_ms = started.elapsed().as_millis() as u64;
@@ -606,7 +606,7 @@ pub fn warm(s: &AppState) {
         resolve_talking_engine_and_model(s, &st)
     };
     if engine == "agy" {
-        tokio::spawn(infra_voice::warm_agy_talker(model, SYS_ASK_STREAM.to_string(), s.port));
+        tokio::spawn(infra_voice::warm_agy_talker(model, SYS_ASK_STREAM.to_string(), s.port, s.token.to_string()));
     }
 }
 

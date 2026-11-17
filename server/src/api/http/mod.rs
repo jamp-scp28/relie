@@ -3,6 +3,7 @@
 mod agents;
 mod approvals;
 mod guard;
+pub use guard::TOKEN_HEADER;
 mod integrations;
 mod jobs;
 mod library;

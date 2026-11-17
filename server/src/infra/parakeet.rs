@@ -3,7 +3,7 @@
 //! Weights (`istupakov/parakeet-tdt-0.6b-v3-onnx`, ~2.5 GB) live under `workspace/models/parakeet/` and are
 //! downloaded on demand. Pipeline: NeMo 128-bin log-mel features (computed here) → FastConformer encoder →
 //! greedy TDT decoding with the decoder/joint network.
-use super::kokoro::{self, DownloadProgress, GpuAdapter};
+use super::kokoro::{self, DownloadProgress, GpuAdapter, ModelVariant};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
@@ -13,6 +13,8 @@ const HF_BASE: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onn
 const ENCODER_FILE: &str = "encoder-model.onnx";
 const ENCODER_DATA_FILE: &str = "encoder-model.onnx.data";
 const DECODER_FILE: &str = "decoder_joint-model.onnx";
+const ENCODER_INT8_FILE: &str = "encoder-model.int8.onnx";
+const DECODER_INT8_FILE: &str = "decoder_joint-model.int8.onnx";
 const VOCAB_FILE: &str = "vocab.txt";
 
 const SAMPLE_RATE: usize = 16_000;
@@ -69,26 +71,73 @@ struct Engine {
     fft: Fft,
     ep_name: &'static str,
     device: String,
+    variant: ModelVariant,
+}
+
+pub fn is_variant_installed(ws: &Path, variant: ModelVariant) -> bool {
+    let dir = model_dir(ws);
+    let files_ok = match variant {
+        ModelVariant::Fp32 => [ENCODER_FILE, ENCODER_DATA_FILE, DECODER_FILE, VOCAB_FILE]
+            .iter()
+            .all(|f| dir.join(f).is_file()),
+        ModelVariant::Int8 => [ENCODER_INT8_FILE, DECODER_INT8_FILE, VOCAB_FILE]
+            .iter()
+            .all(|f| dir.join(f).is_file()),
+    };
+    files_ok && runtime_dll(ws).is_file()
 }
 
 pub fn is_installed(ws: &Path) -> bool {
-    let dir = model_dir(ws);
-    [ENCODER_FILE, ENCODER_DATA_FILE, DECODER_FILE, VOCAB_FILE].iter().all(|f| dir.join(f).is_file())
-        && runtime_dll(ws).is_file()
+    is_variant_installed(ws, ModelVariant::Fp32) || is_variant_installed(ws, ModelVariant::Int8)
 }
 
-pub fn status(ws: &Path) -> Value {
+pub fn resolve_variant(ws: &Path, preferred: Option<&str>) -> ModelVariant {
+    if let Some(v) = ModelVariant::from_str_opt(preferred) {
+        return v;
+    }
+    let fp32 = is_variant_installed(ws, ModelVariant::Fp32);
+    let int8 = is_variant_installed(ws, ModelVariant::Int8);
+    match (fp32, int8) {
+        (true, false) => ModelVariant::Fp32,
+        (false, true) => ModelVariant::Int8,
+        _ => kokoro::recommended_variant(),
+    }
+}
+
+pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
     let dir = model_dir(ws);
     let gpu = kokoro::find_dedicated_gpu();
-    let (loaded, ep) = match engine_lock().try_lock() {
-        Ok(g) => (g.is_some(), g.as_ref().map(|e| e.ep_name)),
-        Err(_) => (true, None),
+    let fp32_ok = is_variant_installed(ws, ModelVariant::Fp32);
+    let int8_ok = is_variant_installed(ws, ModelVariant::Int8);
+    let active_variant = resolve_variant(ws, preferred);
+    let (loaded, ep, loaded_variant) = match engine_lock().try_lock() {
+        Ok(g) => (
+            g.is_some(),
+            g.as_ref().map(|e| e.ep_name),
+            g.as_ref().map(|e| e.variant.as_str()),
+        ),
+        Err(_) => (true, None, None),
+    };
+    let encoder_ok = match active_variant {
+        ModelVariant::Fp32 => dir.join(ENCODER_FILE).is_file() && dir.join(ENCODER_DATA_FILE).is_file(),
+        ModelVariant::Int8 => dir.join(ENCODER_INT8_FILE).is_file(),
+    };
+    let decoder_ok = match active_variant {
+        ModelVariant::Fp32 => dir.join(DECODER_FILE).is_file(),
+        ModelVariant::Int8 => dir.join(DECODER_INT8_FILE).is_file(),
     };
     json!({
         "model": MODEL_ID,
-        "installed": is_installed(ws),
+        "installed": is_variant_installed(ws, active_variant),
         "loaded": loaded,
         "executionProvider": ep,
+        "activeVariant": active_variant.as_str(),
+        "loadedVariant": loaded_variant,
+        "recommendedVariant": kokoro::recommended_variant().as_str(),
+        "variants": {
+            "fp32": { "installed": fp32_ok },
+            "int8": { "installed": int8_ok },
+        },
         "downloading": DOWNLOADING.load(Ordering::Relaxed),
         "progress": PROGRESS.get_or_init(|| Mutex::new(None)).lock().unwrap().clone(),
         "gpuName": gpu.as_ref().map(|g| g.name.as_str()),
@@ -96,8 +145,8 @@ pub fn status(ws: &Path) -> Value {
         "gpuVramMb": gpu.as_ref().map(|g| g.vram_mb),
         "modelDir": dir.to_string_lossy(),
         "files": {
-            "encoder": dir.join(ENCODER_FILE).is_file() && dir.join(ENCODER_DATA_FILE).is_file(),
-            "decoder": dir.join(DECODER_FILE).is_file(),
+            "encoder": encoder_ok,
+            "decoder": decoder_ok,
             "vocab": dir.join(VOCAB_FILE).is_file(),
             "runtime": runtime_dll(ws).is_file(),
         },
@@ -105,42 +154,54 @@ pub fn status(ws: &Path) -> Value {
     })
 }
 
-/// Downloads the runtime (if Kokoro hasn't yet) and the Parakeet weights, then loads them onto the GPU.
+/// Downloads the runtime (if Kokoro hasn't yet) and the Parakeet weights (`fp32` or `int8`), then loads them.
 /// Partial downloads resume where they stopped.
-pub async fn install(ws: &Path) -> Result<Value, String> {
+pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String> {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Err("Parakeet download already in progress".into());
     }
+    let variant = ModelVariant::from_str_opt(preferred).unwrap_or_else(kokoro::recommended_variant);
     set_last_error(None);
     let dir = model_dir(ws);
     let ort_dir = kokoro::model_dir(ws);
     let res = async {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
         std::fs::create_dir_all(&ort_dir).map_err(|e| format!("Create {}: {e}", ort_dir.display()))?;
-        // 2.4 GB weights: no overall timeout, only connect/read stalls.
+        // No overall timeout, only connect/read stalls.
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
         kokoro::download_ort_directml(&client, &ort_dir, set_progress).await?;
-        for (file, stage, base, span) in [
-            (VOCAB_FILE, "Downloading Parakeet vocabulary…", 10u8, 1u8),
-            (DECODER_FILE, "Downloading Parakeet decoder…", 11, 3),
-            (ENCODER_FILE, "Downloading Parakeet encoder graph…", 14, 2),
-            (ENCODER_DATA_FILE, "Downloading Parakeet encoder weights (2.4 GB)…", 16, 79),
-        ] {
+        let files: Vec<(&str, &str, u8, u8)> = match variant {
+            ModelVariant::Int8 => vec![
+                (VOCAB_FILE, "Downloading Parakeet vocabulary…", 10, 1),
+                (DECODER_INT8_FILE, "Downloading Parakeet INT8 decoder (17 MB)…", 11, 5),
+                (ENCODER_INT8_FILE, "Downloading Parakeet INT8 encoder (622 MB)…", 16, 79),
+            ],
+            ModelVariant::Fp32 => vec![
+                (VOCAB_FILE, "Downloading Parakeet vocabulary…", 10, 1),
+                (DECODER_FILE, "Downloading Parakeet decoder…", 11, 3),
+                (ENCODER_FILE, "Downloading Parakeet encoder graph…", 14, 2),
+                (ENCODER_DATA_FILE, "Downloading Parakeet encoder weights (2.4 GB)…", 16, 79),
+            ],
+        };
+        for (file, stage, base, span) in files {
             let url = format!("{HF_BASE}/{file}");
             kokoro::download_to_file(&client, &url, &dir.join(file), stage, base, span, set_progress).await?;
         }
         set_progress(Some(DownloadProgress {
-            stage: "Loading Parakeet onto GPU…".into(),
+            stage: match variant {
+                ModelVariant::Int8 => "Loading Parakeet INT8 onto CPU…".into(),
+                ModelVariant::Fp32 => "Loading Parakeet onto GPU…".into(),
+            },
             bytes_done: 0,
             bytes_total: None,
             percent: 96,
         }));
         let ws_owned = ws.to_path_buf();
-        tokio::task::spawn_blocking(move || ensure_engine_loaded(&ws_owned))
+        tokio::task::spawn_blocking(move || ensure_engine_loaded(&ws_owned, variant))
             .await
             .map_err(|e| format!("Parakeet load task join: {e}"))??;
         Ok::<(), String>(())
@@ -152,17 +213,18 @@ pub async fn install(ws: &Path) -> Result<Value, String> {
         set_last_error(Some(e.clone()));
         return Err(e);
     }
-    Ok(status(ws))
+    Ok(status(ws, Some(variant.as_str())))
 }
 
 /// Loads the model in the background (if downloaded) so the first dictation doesn't pay the ~5 s load.
-pub fn warm(ws: &Path) {
-    if !is_installed(ws) {
+pub fn warm(ws: &Path, preferred: Option<&str>) {
+    let variant = resolve_variant(ws, preferred);
+    if !is_variant_installed(ws, variant) {
         return;
     }
     let ws = ws.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = ensure_engine_loaded(&ws) {
+        if let Err(e) = ensure_engine_loaded(&ws, variant) {
             set_last_error(Some(e));
         }
     });
@@ -217,23 +279,37 @@ fn load_vocab(path: &Path) -> Result<(Vec<String>, usize), String> {
     Ok((vocab, blank))
 }
 
-fn ensure_engine_loaded(ws: &Path) -> Result<(), String> {
-    if engine_lock().lock().unwrap().is_some() {
-        return Ok(());
+fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
+    {
+        let guard = engine_lock().lock().unwrap();
+        if guard.as_ref().is_some_and(|e| e.variant == variant) {
+            return Ok(());
+        }
     }
-    if !is_installed(ws) {
-        return Err("Parakeet is not downloaded yet. Click Download in Settings → Voice.".into());
+    if !is_variant_installed(ws, variant) {
+        return Err(format!(
+            "Parakeet ({}) is not downloaded yet. Click Download in Settings → Voice.",
+            variant.as_str()
+        ));
     }
     let env = kokoro::ensure_ort_env(&runtime_dll(ws))?;
     let mut guard = engine_lock().lock().unwrap();
-    if guard.is_some() {
+    if guard.as_ref().is_some_and(|e| e.variant == variant) {
         return Ok(());
     }
+    // Drop any previously loaded variant before allocating the new session.
+    *guard = None;
+
     let dir = model_dir(ws);
-    let gpu = kokoro::find_dedicated_gpu();
-    let (encoder, ep_name, device) = session_on(&env, &dir.join(ENCODER_FILE), gpu.as_ref())?;
+    // INT8 quantized models use CPU-optimized ops and run on CPU; FP32 uses DirectML when a dedicated GPU exists.
+    let gpu = if variant == ModelVariant::Int8 { None } else { kokoro::find_dedicated_gpu() };
+    let (enc_file, dec_file) = match variant {
+        ModelVariant::Fp32 => (ENCODER_FILE, DECODER_FILE),
+        ModelVariant::Int8 => (ENCODER_INT8_FILE, DECODER_INT8_FILE),
+    };
+    let (encoder, ep_name, device) = session_on(&env, &dir.join(enc_file), gpu.as_ref())?;
     // The decoder/joint runs once per emitted token or frame on tiny tensors: CPU avoids a GPU round trip each step.
-    let (decoder, _, _) = session_on(&env, &dir.join(DECODER_FILE), None)?;
+    let (decoder, _, _) = session_on(&env, &dir.join(dec_file), None)?;
     let (vocab, blank) = load_vocab(&dir.join(VOCAB_FILE))?;
     let mut engine = Engine {
         encoder,
@@ -245,15 +321,20 @@ fn ensure_engine_loaded(ws: &Path) -> Result<(), String> {
         fft: Fft::new(N_FFT),
         ep_name,
         device,
+        variant,
     };
-    // Compile the fixed-window GPU kernels now (~0.6 s) instead of on the first dictation.
+    // Compile the fixed-window kernels now instead of on the first dictation.
     let silence = vec![0f32; SAMPLE_RATE];
     if let Err(err) = encode(&mut engine, &silence).and_then(|(enc, dim, len)| decode(&mut engine, &enc, dim, len)) {
         eprintln!("[relie] Parakeet warm-up failed: {err}");
     }
     *guard = Some(engine);
     set_last_error(None);
-    eprintln!("[relie] Parakeet loaded ({ep_name} on {})", guard.as_ref().map(|e| e.device.as_str()).unwrap_or(""));
+    eprintln!(
+        "[relie] Parakeet ({}) loaded ({ep_name} on {})",
+        variant.as_str(),
+        guard.as_ref().map(|e| e.device.as_str()).unwrap_or("")
+    );
     Ok(())
 }
 
@@ -518,10 +599,11 @@ fn chunk_bounds(samples: &[f32]) -> Vec<(usize, usize)> {
 }
 
 /// Transcribes 16 kHz mono samples (already normalized) on the local model. Language is auto-detected.
-pub async fn transcribe(ws: &Path, samples: Vec<f32>) -> Result<String, String> {
+pub async fn transcribe(ws: &Path, samples: Vec<f32>, preferred_variant: Option<&str>) -> Result<String, String> {
+    let variant = resolve_variant(ws, preferred_variant);
     let ws = ws.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<String, String> {
-        ensure_engine_loaded(&ws)?;
+        ensure_engine_loaded(&ws, variant)?;
         let mut guard = engine_lock().lock().unwrap();
         let e = guard.as_mut().ok_or("Parakeet engine not loaded")?;
         let mut parts = Vec::new();
@@ -612,10 +694,10 @@ mod tests {
             let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             for run in 0..2 {
                 let t0 = std::time::Instant::now();
-                let text = transcribe(ws, samples.clone()).await.expect("transcribe");
+                let text = transcribe(ws, samples.clone(), None).await.expect("transcribe");
                 eprintln!("{name} run{run} {:.1}s audio → {:?} in {:?}", samples.len() as f32 / 16000.0, text, t0.elapsed());
             }
         }
-        eprintln!("status: {}", status(ws));
+        eprintln!("status: {}", status(ws, None));
     }
 }

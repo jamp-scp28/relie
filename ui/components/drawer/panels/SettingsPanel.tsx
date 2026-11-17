@@ -55,7 +55,9 @@ export type Settings = {
   voiceLang: string;
   sttProvider: SttProvider;
   sttModel: string;
+  sttVariant?: 'auto' | 'fp32' | 'int8';
   ttsProvider: TtsProvider;
+  ttsVariant?: 'auto' | 'fp32' | 'int8';
   ttsProviders?: ServerTts[];
   ttsVoice: string;
   ttsRate: number;
@@ -293,8 +295,13 @@ export default function SettingsPanel({ version }: { version: unknown }) {
             {(draft.sttProvider === 'parakeet' || draft.sttProvider === 'auto' || !draft.sttProvider) && (
               <LocalModelCard
                 endpoint="parakeet"
-                title="Parakeet TDT 0.6B v3 (Local GPU speech-to-text)"
-                notDownloaded="Not downloaded (~2.5 GB in workspace/models/parakeet, ~2.7 GB VRAM)"
+                title="Parakeet TDT 0.6B v3 (Local speech-to-text)"
+                variant={(draft.sttVariant as 'auto' | 'fp32' | 'int8') || 'auto'}
+                onVariantChange={(v) => setDraft({ ...draft, sttVariant: v })}
+                sizeHints={{
+                  fp32: '~2.5 GB in workspace/models/parakeet, ~2.7 GB VRAM',
+                  int8: '~640 MB in workspace/models/parakeet, CPU / low-RAM',
+                }}
               />
             )}
             <VoiceKeysCard version={version} />
@@ -327,8 +334,13 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                   </label>
                   <LocalModelCard
                     endpoint="kokoro"
-                    title="Kokoro-82M (Local GPU, on-demand)"
-                    notDownloaded="Not downloaded (~350 MB in workspace/models/kokoro)"
+                    title="Kokoro-82M (Local text-to-speech, on-demand)"
+                    variant={(draft.ttsVariant as 'auto' | 'fp32' | 'int8') || 'auto'}
+                    onVariantChange={(v) => setDraft({ ...draft, ttsVariant: v })}
+                    sizeHints={{
+                      fp32: '~340 MB in workspace/models/kokoro, GPU/CPU',
+                      int8: '~115 MB in workspace/models/kokoro, CPU / low-RAM',
+                    }}
                   />
                   <div className="col-span-2 flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
                     <span>Rate</span>
@@ -435,10 +447,19 @@ type LocalModelProgress = {
   percent: number;
 };
 
+type LocalModelVariant = 'auto' | 'fp32' | 'int8';
+
 type LocalModelStatus = {
   installed: boolean;
   loaded: boolean;
   executionProvider?: string | null;
+  activeVariant?: 'fp32' | 'int8';
+  loadedVariant?: 'fp32' | 'int8' | null;
+  recommendedVariant?: 'fp32' | 'int8';
+  variants?: {
+    fp32?: { installed: boolean };
+    int8?: { installed: boolean };
+  };
   downloading: boolean;
   progress?: LocalModelProgress | null;
   gpuName?: string | null;
@@ -454,11 +475,15 @@ function formatMb(bytes: number): string {
 function LocalModelCard({
   endpoint,
   title,
-  notDownloaded,
+  variant,
+  onVariantChange,
+  sizeHints,
 }: {
   endpoint: 'kokoro' | 'parakeet';
   title: string;
-  notDownloaded: string;
+  variant: LocalModelVariant;
+  onVariantChange: (v: LocalModelVariant) => void;
+  sizeHints: { fp32: string; int8: string };
 }) {
   const [st, setSt] = useState<LocalModelStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -485,11 +510,18 @@ function LocalModelCard({
     return () => window.clearInterval(id);
   }, [busy, st?.downloading, refresh]);
 
+  const effectiveVariant: 'fp32' | 'int8' =
+    variant === 'int8' || variant === 'fp32'
+      ? variant
+      : (st?.activeVariant ?? st?.recommendedVariant ?? 'int8');
+  const variantInstalled = st?.variants ? !!st.variants[effectiveVariant]?.installed : !!st?.installed;
+  const variantLoaded = !!st?.loaded && (!st.loadedVariant || st.loadedVariant === effectiveVariant);
+
   const install = async () => {
     setBusy(true);
     setErr(null);
     try {
-      const res = await fetch(`/api/voice/${endpoint}/install`, { method: 'POST' });
+      const res = await fetch(`/api/voice/${endpoint}/install?variant=${effectiveVariant}`, { method: 'POST' });
       if (!res.ok) {
         setErr((await res.text()) || `HTTP ${res.status}`);
       } else {
@@ -509,27 +541,45 @@ function LocalModelCard({
   return (
     <div className="col-span-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[11px] text-muted space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <p className="font-medium text-ink">{title}</p>
           <p className="text-[10px] text-muted">
-            {st?.gpuName ? `GPU: ${st.gpuName} (${st.gpuVramMb ?? 0} MB)` : 'Checking GPU adapter…'}
-            {st?.installed
-              ? st.loaded
-                ? ` · Ready (${st.executionProvider ?? 'GPU'})`
-                : ' · Downloaded (loads on first use)'
-              : ` · ${notDownloaded}`}
+            {st
+              ? st.gpuName
+                ? `GPU: ${st.gpuName} (${st.gpuVramMb ?? 0} MB)`
+                : 'No dedicated GPU (CPU · INT8 recommended)'
+              : 'Checking hardware…'}
+            {variantInstalled
+              ? variantLoaded
+                ? ` · Ready (${effectiveVariant.toUpperCase()} · ${st?.executionProvider ?? 'CPU'})`
+                : ` · ${effectiveVariant.toUpperCase()} downloaded (loads on first use)`
+              : ` · ${effectiveVariant.toUpperCase()} not downloaded (${sizeHints[effectiveVariant]})`}
           </p>
         </div>
-        {!st?.installed && (
-          <button
-            type="button"
-            disabled={isDownloading}
-            onClick={() => void install()}
-            className="rounded border border-line bg-paper px-2 py-1 text-[10px] font-medium text-ink hover:border-azure cursor-pointer disabled:opacity-40"
+        <div className="flex items-center gap-1.5 shrink-0">
+          <select
+            value={variant}
+            onChange={(e) => onVariantChange(e.target.value as LocalModelVariant)}
+            title="Model precision (INT8 is smaller and runs on CPU without a dedicated GPU)"
+            className="bg-paper border border-line rounded px-1.5 py-1 text-[10px] text-ink"
           >
-            {isDownloading ? 'Downloading…' : 'Download'}
-          </button>
-        )}
+            <option value="auto">
+              Auto ({(st?.recommendedVariant ?? 'int8').toUpperCase()})
+            </option>
+            <option value="int8">INT8 (CPU / low-resource)</option>
+            <option value="fp32">FP32 (Full / GPU)</option>
+          </select>
+          {!variantInstalled && (
+            <button
+              type="button"
+              disabled={isDownloading}
+              onClick={() => void install()}
+              className="rounded border border-line bg-paper px-2 py-1 text-[10px] font-medium text-ink hover:border-azure cursor-pointer disabled:opacity-40"
+            >
+              {isDownloading ? 'Downloading…' : `Download ${effectiveVariant.toUpperCase()}`}
+            </button>
+          )}
+        </div>
       </div>
       {isDownloading && (
         <div className="space-y-1">

@@ -19,6 +19,7 @@ static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 pub const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 pub const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 pub const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
+pub const GCLOUD_TTS_URL: &str = "https://texttospeech.googleapis.com/v1/text:synthesize";
 pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -126,7 +127,7 @@ fn stt_prompt(target_ref: &str, lang: Option<&str>) -> String {
 }
 
 fn key_file(ws: &Path, provider: &str) -> Result<PathBuf, String> {
-    if !matches!(provider, "gemini" | "groq" | "openai" | "anthropic") {
+    if !matches!(provider, "gemini" | "groq" | "openai" | "anthropic" | "gcloud") {
         return Err(format!("Unsupported voice API key provider: {provider}"));
     }
     Ok(ws.join("secrets").join(format!("{provider}.key.dpapi")))
@@ -138,6 +139,7 @@ fn env_vars_for(provider: &str) -> &'static [&'static str] {
         "groq" => &["GROQ_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
         "anthropic" => &["ANTHROPIC_API_KEY"],
+        "gcloud" => &["GOOGLE_CLOUD_API_KEY", "GOOGLE_TTS_API_KEY"],
         _ => &[],
     }
 }
@@ -191,7 +193,7 @@ pub fn delete_api_key(ws: &Path, provider: &str) -> Result<(), String> {
 
 pub fn voice_keys_status(ws: &Path) -> Value {
     let mut out = serde_json::Map::new();
-    for p in ["groq", "gemini", "openai", "anthropic"] {
+    for p in ["groq", "gemini", "openai", "anthropic", "gcloud"] {
         let info = match resolve_api_key(ws, p) {
             Some((_, src)) => json!({ "configured": true, "source": src }),
             None => json!({ "configured": false, "source": Value::Null }),
@@ -1340,6 +1342,89 @@ pub async fn synthesize_openai_tts(text: &str, api_key: &str, voice: Option<&str
         .map_err(|e| format!("OpenAI TTS read failed: {}", e.without_url()))
 }
 
+/// Google Cloud Text-to-Speech voices (id, label, gender) shown in Settings. The id carries its language
+/// ("es-US-Neural2-A" -> "es-US"); any other valid Cloud voice name typed in still works.
+pub const GCLOUD_TTS_VOICES: &[(&str, &str, &str)] = &[
+    ("en-US-Chirp3-HD-Aoede", "English (US) · Aoede · Chirp 3 HD", "Female"),
+    ("en-US-Chirp3-HD-Charon", "English (US) · Charon · Chirp 3 HD", "Male"),
+    ("en-US-Neural2-F", "English (US) · Neural2 F", "Female"),
+    ("en-US-Neural2-D", "English (US) · Neural2 D", "Male"),
+    ("en-GB-Neural2-A", "English (UK) · Neural2 A", "Female"),
+    ("es-US-Chirp3-HD-Aoede", "Español (US) · Aoede · Chirp 3 HD", "Female"),
+    ("es-US-Chirp3-HD-Charon", "Español (US) · Charon · Chirp 3 HD", "Male"),
+    ("es-US-Neural2-A", "Español (US) · Neural2 A", "Female"),
+    ("es-US-Neural2-B", "Español (US) · Neural2 B", "Male"),
+    ("es-ES-Neural2-A", "Español (España) · Neural2 A", "Female"),
+];
+
+/// "es-US-Neural2-A" -> Some("es-US"); None when the name doesn't start with a locale.
+fn gcloud_voice_locale(name: &str) -> Option<String> {
+    let mut parts = name.split('-');
+    let (lang, region) = (parts.next()?, parts.next()?);
+    let ok = (2..=3).contains(&lang.len())
+        && lang.chars().all(|c| c.is_ascii_lowercase())
+        && (2..=3).contains(&region.len())
+        && region.chars().all(|c| c.is_ascii_alphanumeric());
+    ok.then(|| format!("{lang}-{region}"))
+}
+
+/// Picks (languageCode, voice name) for Cloud TTS: the chosen voice when it names a locale, else a
+/// Neural2 default for the spoken language (`lang` "es…" -> Spanish, anything else -> English).
+fn gcloud_pick_voice(voice: Option<&str>, lang: Option<&str>) -> (String, String) {
+    if let Some(v) = voice.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(loc) = gcloud_voice_locale(v) {
+            return (loc, v.to_string());
+        }
+    }
+    if lang.is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("es")) {
+        ("es-US".into(), "es-US-Neural2-A".into())
+    } else {
+        ("en-US".into(), "en-US-Neural2-F".into())
+    }
+}
+
+/// Speech (MP3) via Google Cloud Text-to-Speech `text:synthesize`, authenticated with a Google Cloud API key
+/// (the project must have the Cloud Text-to-Speech API enabled). Unlike Gemini TTS it supports speaking rate
+/// and has a large free monthly quota, which makes it a good cloud voice for testing.
+pub async fn synthesize_gcloud_tts(
+    text: &str,
+    api_key: &str,
+    voice: Option<&str>,
+    rate: f32,
+    lang: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to speak".into());
+    }
+    let (language_code, name) = gcloud_pick_voice(voice, lang);
+    let body = json!({
+        "input": { "text": trimmed },
+        "voice": { "languageCode": language_code, "name": name },
+        "audioConfig": { "audioEncoding": "MP3", "speakingRate": rate.clamp(0.5, 2.0) },
+    });
+    let res = http()
+        .post(GCLOUD_TTS_URL)
+        .header("x-goog-api-key", api_key)
+        .timeout(Duration::from_secs(25))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Google Cloud TTS request failed: {}", describe_reqwest(e)))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("Google Cloud TTS read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        let mut err = extract_http_error("Google Cloud TTS", status, &raw);
+        if status == reqwest::StatusCode::FORBIDDEN && raw.contains("SERVICE_DISABLED") {
+            err.push_str(" (enable the Cloud Text-to-Speech API for this key's Google Cloud project)");
+        }
+        return Err(err);
+    }
+    let v: Value = serde_json::from_str(&raw).map_err(|_| "Google Cloud TTS returned non-JSON".to_string())?;
+    let b64 = v["audioContent"].as_str().ok_or_else(|| "Google Cloud TTS returned no audio".to_string())?;
+    B64.decode(b64).map_err(|e| format!("Google Cloud TTS audio decode: {e}"))
+}
+
 /// Gemini prebuilt TTS voices (id, style, gender) shown in Settings.
 pub const GEMINI_TTS_VOICES: &[(&str, &str, &str)] = &[
     ("Puck", "Upbeat", "Male"),
@@ -1529,6 +1614,15 @@ fn human_wait(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gcloud_voice_picks_locale_and_language_default() {
+        assert_eq!(gcloud_pick_voice(Some("es-US-Neural2-B"), Some("en")), ("es-US".into(), "es-US-Neural2-B".into()));
+        assert_eq!(gcloud_pick_voice(Some("en-GB-Chirp3-HD-Aoede"), None).0, "en-GB");
+        assert_eq!(gcloud_pick_voice(None, Some("es")), ("es-US".into(), "es-US-Neural2-A".into()));
+        assert_eq!(gcloud_pick_voice(Some("Puck"), Some("auto")), ("en-US".into(), "en-US-Neural2-F".into()));
+        assert!(GCLOUD_TTS_VOICES.iter().all(|(id, _, _)| gcloud_voice_locale(id).is_some()));
+    }
 
     #[test]
     fn gemini_pcm_gets_wav_header() {

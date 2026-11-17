@@ -176,20 +176,25 @@ pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>
     }
 }
 
+#[derive(Deserialize)]
+pub struct LocalModelInstallQ {
+    variant: Option<String>,
+}
+
 pub async fn voice_kokoro_status(State(s): State<AppState>) -> Answer {
     Ok(Json(voice::kokoro_status(&s)))
 }
 
-pub async fn voice_kokoro_install(State(s): State<AppState>) -> Answer {
-    voice::kokoro_install(&s).await.map(Json)
+pub async fn voice_kokoro_install(State(s): State<AppState>, Query(q): Query<LocalModelInstallQ>) -> Answer {
+    voice::kokoro_install(&s, q.variant).await.map(Json)
 }
 
 pub async fn voice_parakeet_status(State(s): State<AppState>) -> Answer {
     Ok(Json(voice::parakeet_status(&s)))
 }
 
-pub async fn voice_parakeet_install(State(s): State<AppState>) -> Answer {
-    voice::parakeet_install(&s).await.map(Json)
+pub async fn voice_parakeet_install(State(s): State<AppState>, Query(q): Query<LocalModelInstallQ>) -> Answer {
+    voice::parakeet_install(&s, q.variant).await.map(Json)
 }
 
 /// POST /voice/warm when push-to-talk starts: the talking engine boots while the user is still speaking.

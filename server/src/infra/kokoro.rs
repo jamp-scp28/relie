@@ -1,7 +1,7 @@
 //! Pure-Rust Kokoro-82M TTS on the dedicated GPU via ONNX Runtime (`ort` load-dynamic).
 //! Model weights, voice embeddings, and `onnxruntime.dll` live under `workspace/models/kokoro/`
 //! (downloaded on demand so `relie.exe` stays lightweight).
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -10,12 +10,52 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
 const MODEL_FILE: &str = "kokoro-v1.0.onnx";
+const MODEL_INT8_FILE: &str = "kokoro-v1.0.int8.onnx";
 const VOICES_FILE: &str = "voices-v1.0.bin";
 pub(crate) const ORT_DLL_FILE: &str = "onnxruntime.dll";
 
 const MODEL_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx";
+const MODEL_INT8_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx";
 const VOICES_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin";
 const ORT_DML_NUGET_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelVariant {
+    Fp32,
+    Int8,
+}
+
+impl ModelVariant {
+    pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
+        match s.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(v) if v.eq_ignore_ascii_case("int8") => Some(Self::Int8),
+            Some(v) if v.eq_ignore_ascii_case("fp32") => Some(Self::Fp32),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Int8 => "int8",
+        }
+    }
+
+    fn kokoro_file(self) -> &'static str {
+        match self {
+            Self::Fp32 => MODEL_FILE,
+            Self::Int8 => MODEL_INT8_FILE,
+        }
+    }
+
+    fn kokoro_url(self) -> &'static str {
+        match self {
+            Self::Fp32 => MODEL_URL,
+            Self::Int8 => MODEL_INT8_URL,
+        }
+    }
+}
 
 const SAMPLE_RATE: u32 = 24_000;
 const STYLE_DIM: usize = 256;
@@ -50,7 +90,8 @@ pub struct GpuAdapter {
     pub vram_mb: u64,
 }
 
-/// Finds the dedicated hardware GPU adapter via DXGI (prefers NVIDIA/AMD with highest VRAM).
+/// Finds a dedicated hardware GPU adapter via DXGI (requires >= 1024 MB dedicated VRAM so integrated
+/// graphics on non-GPU laptops don't get picked for DirectML and OOM/crash).
 pub fn find_dedicated_gpu() -> Option<GpuAdapter> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
     let mut best: Option<(i32, GpuAdapter)> = None;
@@ -58,10 +99,10 @@ pub fn find_dedicated_gpu() -> Option<GpuAdapter> {
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-            if !is_sw {
+            let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+            if !is_sw && vram_mb >= 1024 {
                 let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
                 let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
-                let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
                 let upper = name.to_ascii_uppercase();
                 let vendor_bonus = if upper.contains("NVIDIA") || upper.contains("AMD") || upper.contains("RADEON") {
                     1_000_000i32
@@ -119,22 +160,57 @@ struct KokoroEngine {
     voices: HashMap<String, Vec<f32>>,
     gpu_name: String,
     ep_name: &'static str,
+    variant: ModelVariant,
+}
+
+pub fn is_variant_installed(ws: &Path, variant: ModelVariant) -> bool {
+    let dir = model_dir(ws);
+    dir.join(variant.kokoro_file()).is_file()
+        && dir.join(VOICES_FILE).is_file()
+        && dir.join(ORT_DLL_FILE).is_file()
 }
 
 pub fn is_installed(ws: &Path) -> bool {
-    let dir = model_dir(ws);
-    dir.join(MODEL_FILE).is_file() && dir.join(VOICES_FILE).is_file() && dir.join(ORT_DLL_FILE).is_file()
+    is_variant_installed(ws, ModelVariant::Fp32) || is_variant_installed(ws, ModelVariant::Int8)
 }
 
-pub fn status(ws: &Path) -> Value {
+pub fn recommended_variant() -> ModelVariant {
+    if find_dedicated_gpu().is_some() {
+        ModelVariant::Fp32
+    } else {
+        ModelVariant::Int8
+    }
+}
+
+pub fn resolve_variant(ws: &Path, preferred: Option<&str>) -> ModelVariant {
+    if let Some(v) = ModelVariant::from_str_opt(preferred) {
+        return v;
+    }
+    let fp32 = is_variant_installed(ws, ModelVariant::Fp32);
+    let int8 = is_variant_installed(ws, ModelVariant::Int8);
+    match (fp32, int8) {
+        (true, false) => ModelVariant::Fp32,
+        (false, true) => ModelVariant::Int8,
+        _ => recommended_variant(),
+    }
+}
+
+pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
     let dir = model_dir(ws);
-    let model_ok = dir.join(MODEL_FILE).is_file();
+    let fp32_ok = is_variant_installed(ws, ModelVariant::Fp32);
+    let int8_ok = is_variant_installed(ws, ModelVariant::Int8);
+    let active_variant = resolve_variant(ws, preferred);
+    let model_ok = dir.join(active_variant.kokoro_file()).is_file();
     let voices_ok = dir.join(VOICES_FILE).is_file();
     let ort_ok = dir.join(ORT_DLL_FILE).is_file();
     let gpu = find_dedicated_gpu();
-    let (loaded, ep) = match engine_lock().try_lock() {
-        Ok(guard) => (guard.is_some(), guard.as_ref().map(|e| e.ep_name)),
-        Err(_) => (true, None),
+    let (loaded, ep, loaded_variant) = match engine_lock().try_lock() {
+        Ok(guard) => (
+            guard.is_some(),
+            guard.as_ref().map(|e| e.ep_name),
+            guard.as_ref().map(|e| e.variant.as_str()),
+        ),
+        Err(_) => (true, None, None),
     };
     let err = last_error_lock().lock().unwrap().clone();
     let progress = progress_lock().lock().unwrap().clone();
@@ -142,6 +218,13 @@ pub fn status(ws: &Path) -> Value {
         "installed": model_ok && voices_ok && ort_ok,
         "loaded": loaded,
         "executionProvider": ep,
+        "activeVariant": active_variant.as_str(),
+        "loadedVariant": loaded_variant,
+        "recommendedVariant": recommended_variant().as_str(),
+        "variants": {
+            "fp32": { "installed": fp32_ok },
+            "int8": { "installed": int8_ok },
+        },
         "downloading": DOWNLOADING.load(Ordering::Relaxed),
         "progress": progress,
         "gpuName": gpu.as_ref().map(|g| g.name.as_str()),
@@ -287,11 +370,12 @@ pub(crate) async fn download_ort_directml(
     Ok(())
 }
 
-/// Downloads Kokoro-82M ONNX model, voices, and DirectML ONNX Runtime into `workspace/models/kokoro/`.
-pub async fn install(ws: &Path) -> Result<Value, String> {
+/// Downloads Kokoro-82M ONNX model (`fp32` or `int8`), voices, and ONNX Runtime into `workspace/models/kokoro/`.
+pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String> {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Err("Kokoro download already in progress".into());
     }
+    let variant = ModelVariant::from_str_opt(preferred).unwrap_or_else(recommended_variant);
     set_last_error(None);
     let dir = model_dir(ws);
     let res = async {
@@ -302,15 +386,22 @@ pub async fn install(ws: &Path) -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
         download_ort_directml(&client, &dir, set_progress).await?;
         download_to_file(&client, VOICES_URL, &dir.join(VOICES_FILE), "Downloading Kokoro voices…", 10, 10, set_progress).await?;
-        download_to_file(&client, MODEL_URL, &dir.join(MODEL_FILE), "Downloading Kokoro-82M model…", 20, 75, set_progress).await?;
+        let model_stage = match variant {
+            ModelVariant::Int8 => "Downloading Kokoro-82M INT8 model (88 MB)…",
+            ModelVariant::Fp32 => "Downloading Kokoro-82M FP32 model (311 MB)…",
+        };
+        download_to_file(&client, variant.kokoro_url(), &dir.join(variant.kokoro_file()), model_stage, 20, 75, set_progress).await?;
         set_progress(Some(DownloadProgress {
-            stage: "Loading Kokoro-82M onto GPU…".into(),
+            stage: match variant {
+                ModelVariant::Int8 => "Loading Kokoro-82M INT8 onto CPU…".into(),
+                ModelVariant::Fp32 => "Loading Kokoro-82M onto GPU…".into(),
+            },
             bytes_done: 0,
             bytes_total: None,
             percent: 96,
         }));
         let ws_owned = ws.to_path_buf();
-        tokio::task::spawn_blocking(move || ensure_engine_loaded(&ws_owned))
+        tokio::task::spawn_blocking(move || ensure_engine_loaded(&ws_owned, variant))
             .await
             .map_err(|e| format!("Kokoro load task join: {e}"))??;
         Ok::<(), String>(())
@@ -322,7 +413,7 @@ pub async fn install(ws: &Path) -> Result<Value, String> {
         set_last_error(Some(e.clone()));
         return Err(e);
     }
-    Ok(status(ws))
+    Ok(status(ws, Some(variant.as_str())))
 }
 
 /// Parses a `.npy` buffer of float32 values into a flat `Vec<f32>`.
@@ -378,10 +469,13 @@ fn load_voices_npz(path: &Path) -> Result<HashMap<String, Vec<f32>>, String> {
 fn build_session(
     env: &ort::environment::Environment,
     dir: &Path,
+    variant: ModelVariant,
     gpu: Option<&GpuAdapter>,
     force_cpu: bool,
 ) -> Result<(ort::session::Session, &'static str, String), String> {
-    let model_path = dir.join(MODEL_FILE);
+    let model_path = dir.join(variant.kokoro_file());
+    // INT8 quantized models use CPU-optimized ops (DynamicQuantizeLinear/ConvInteger) and run best on CPU.
+    let force_cpu = force_cpu || variant == ModelVariant::Int8;
     let cuda_dll = dir.join("onnxruntime_providers_cuda.dll").is_file();
 
     if !force_cpu && cuda_dll {
@@ -444,12 +538,18 @@ pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Enviro
     Ok(env_guard.as_ref().unwrap().clone())
 }
 
-fn ensure_engine_loaded(ws: &Path) -> Result<(), String> {
-    if engine_lock().lock().unwrap().is_some() {
-        return Ok(());
+fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
+    {
+        let guard = engine_lock().lock().unwrap();
+        if guard.as_ref().is_some_and(|e| e.variant == variant) {
+            return Ok(());
+        }
     }
-    if !is_installed(ws) {
-        return Err("Kokoro-82M is not downloaded yet. Click Download in Settings → Voice.".into());
+    if !is_variant_installed(ws, variant) {
+        return Err(format!(
+            "Kokoro-82M ({}) is not downloaded yet. Click Download in Settings → Voice.",
+            variant.as_str()
+        ));
     }
     let dir = model_dir(ws);
     let dll_path = dir.join(ORT_DLL_FILE);
@@ -458,14 +558,16 @@ fn ensure_engine_loaded(ws: &Path) -> Result<(), String> {
     let env = ensure_ort_env(&dll_path)?;
 
     let mut guard = engine_lock().lock().unwrap();
-    if guard.is_some() {
+    if guard.as_ref().is_some_and(|e| e.variant == variant) {
         return Ok(());
     }
+    // Drop any previously loaded variant before allocating the new session.
+    *guard = None;
 
     let gpu = find_dedicated_gpu();
-    let (session, ep_name, gpu_name) = match build_session(&env, &dir, gpu.as_ref(), false) {
+    let (session, ep_name, gpu_name) = match build_session(&env, &dir, variant, gpu.as_ref(), false) {
         Ok(res) => res,
-        Err(_) => build_session(&env, &dir, gpu.as_ref(), true)?,
+        Err(_) => build_session(&env, &dir, variant, gpu.as_ref(), true)?,
     };
     let voices = load_voices_npz(&dir.join(VOICES_FILE))?;
 
@@ -474,6 +576,7 @@ fn ensure_engine_loaded(ws: &Path) -> Result<(), String> {
         voices,
         gpu_name,
         ep_name,
+        variant,
     });
     set_last_error(None);
     Ok(())
@@ -756,25 +859,27 @@ fn run_kokoro_chunk(
     Ok(audio_slice.to_vec())
 }
 
-/// Synthesizes `text` to 24 kHz mono WAV using Kokoro-82M (GPU with automatic CPU fallback).
+/// Synthesizes `text` to 24 kHz mono WAV using Kokoro-82M (GPU with automatic CPU fallback, or INT8 on CPU).
 pub async fn synthesize_kokoro_tts(
     ws: &Path,
     text: &str,
     voice: Option<&str>,
     rate: f32,
     lang: Option<&str>,
+    preferred_variant: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Nothing to speak".into());
     }
+    let variant = resolve_variant(ws, preferred_variant);
     let ws = ws.to_path_buf();
     let text = trimmed.to_string();
     let voice = voice.map(str::to_string);
     let lang = lang.map(str::to_string);
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        ensure_engine_loaded(&ws)?;
+        ensure_engine_loaded(&ws, variant)?;
 
         let chosen_voice = voice
             .as_deref()
@@ -822,7 +927,7 @@ pub async fn synthesize_kokoro_tts(
                     // fall back transparently to CPU ONNX Runtime so local Kokoro keeps working.
                     let dir = model_dir(&ws);
                     let env = ensure_ort_env(&dir.join(ORT_DLL_FILE))?;
-                    let (cpu_session, ep_name, gpu_name) = build_session(&env, &dir, None, true)
+                    let (cpu_session, ep_name, gpu_name) = build_session(&env, &dir, engine.variant, None, true)
                         .map_err(|cpu_err| format!("Kokoro GPU ({gpu_err}) and CPU fallback ({cpu_err}) failed"))?;
                     engine.session = cpu_session;
                     engine.ep_name = ep_name;
@@ -882,6 +987,14 @@ mod tests {
         assert_eq!(parse_npy_f32(&buf).unwrap(), vec![1.5, -2.25]);
     }
 
+    #[test]
+    fn model_variant_parsing() {
+        assert_eq!(ModelVariant::from_str_opt(Some("int8")), Some(ModelVariant::Int8));
+        assert_eq!(ModelVariant::from_str_opt(Some("FP32")), Some(ModelVariant::Fp32));
+        assert_eq!(ModelVariant::from_str_opt(Some("auto")), None);
+        assert_eq!(ModelVariant::from_str_opt(None), None);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_synthesizes_wav_from_workspace_models() {
@@ -891,8 +1004,8 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         let (r1, r2) = tokio::join!(
-            synthesize_kokoro_tts(ws, "Hello, testing Kokoro text to speech.", None, 1.0, Some("en")),
-            synthesize_kokoro_tts(ws, "Parallel sentence should not deadlock.", None, 1.0, Some("en")),
+            synthesize_kokoro_tts(ws, "Hello, testing Kokoro text to speech.", None, 1.0, Some("en"), None),
+            synthesize_kokoro_tts(ws, "Parallel sentence should not deadlock.", None, 1.0, Some("en"), None),
         );
         let wav = r1.expect("Kokoro synthesis 1 should succeed");
         let wav_par = r2.expect("Kokoro parallel synthesis 2 should succeed");
@@ -902,12 +1015,12 @@ mod tests {
         assert!(wav.len() > 10_000, "Expected non-trivial WAV, got {} bytes", wav.len());
 
         let t1 = std::time::Instant::now();
-        let wav2 = synthesize_kokoro_tts(ws, "Second sentence should reuse CPU session.", None, 1.0, Some("en"))
+        let wav2 = synthesize_kokoro_tts(ws, "Second sentence should reuse CPU session.", None, 1.0, Some("en"), None)
             .await
             .expect("Second Kokoro synthesis should succeed");
         let elapsed2 = t1.elapsed();
         assert!(wav2.starts_with(b"RIFF"));
-        let st = status(ws);
+        let st = status(ws, None);
         eprintln!(
             "Kokoro live test: first={:?} ({} bytes), second={:?} ({} bytes), ep={}",
             elapsed1,

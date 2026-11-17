@@ -56,7 +56,7 @@ async fn run_online(
             let text = if audio.len() < 4000 || !whisper::normalize(&mut audio) {
                 String::new() // too short or silent
             } else {
-                whisper::strip_noise_tags(&infra_parakeet::transcribe(&s.ws, audio).await?)
+                whisper::strip_noise_tags(&infra_parakeet::transcribe(&s.ws, audio, Some(&st.stt_variant)).await?)
             };
             infra_voice::CliReply {
                 text,
@@ -144,7 +144,7 @@ pub async fn transcribe_samples(
     Err(e502(failures.join("; ")))
 }
 
-/// Lists available server-side TTS voices for the given provider ("kokoro", "gemini", "openai", "windows").
+/// Lists available server-side TTS voices for the given provider ("kokoro", "gemini", "gcloud", "openai", "windows").
 pub async fn list_voices(provider: Option<String>) -> Result<Value> {
     match provider.as_deref().unwrap_or("windows") {
         "kokoro" => {
@@ -164,6 +164,16 @@ pub async fn list_voices(provider: Option<String>) -> Result<Value> {
                 })
                 .collect::<Vec<_>>();
             Ok(json!({ "provider": "gemini", "voices": voices }))
+        }
+        "gcloud" => {
+            let voices = infra_voice::GCLOUD_TTS_VOICES
+                .iter()
+                .map(|(id, name, gender)| {
+                    let lang = id.split('-').next().unwrap_or("multi");
+                    json!({ "id": id, "name": name, "lang": lang, "gender": gender, "engine": "gcloud" })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "provider": "gcloud", "voices": voices }))
         }
         "openai" => {
             let voices = [
@@ -202,7 +212,8 @@ async fn try_provider(
     let v = if allow_voice_hint { voice } else { None };
     match p {
         "kokoro" => {
-            let wav = infra_kokoro::synthesize_kokoro_tts(&s.ws, text, v, rate, Some(lang)).await?;
+            let variant = s.settings.read().unwrap().tts_variant.clone();
+            let wav = infra_kokoro::synthesize_kokoro_tts(&s.ws, text, v, rate, Some(lang), Some(&variant)).await?;
             Ok((wav, "audio/wav"))
         }
         "gemini" => {
@@ -210,6 +221,14 @@ async fn try_provider(
                 .ok_or_else(|| "Gemini API key not configured".to_string())?;
             let wav = infra_voice::synthesize_gemini_tts(text, &key, v, rate).await?;
             Ok((wav, "audio/wav"))
+        }
+        "gcloud" => {
+            // A Gemini key is a Google Cloud API key too: it works here once its project enables Cloud TTS.
+            let (key, _) = infra_voice::resolve_api_key(&s.ws, "gcloud")
+                .or_else(|| infra_voice::resolve_api_key(&s.ws, "gemini"))
+                .ok_or_else(|| "Google Cloud API key not configured (Settings → Direct API Keys → Google Cloud)".to_string())?;
+            let mp3 = infra_voice::synthesize_gcloud_tts(text, &key, v, rate, Some(lang)).await?;
+            Ok((mp3, "audio/mpeg"))
         }
         "openai" => {
             let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai")
@@ -263,25 +282,32 @@ pub async fn speak_audio(
 }
 
 pub fn kokoro_status(s: &super::AppState) -> Value {
-    infra_kokoro::status(&s.ws)
+    let variant = s.settings.read().unwrap().tts_variant.clone();
+    infra_kokoro::status(&s.ws, Some(&variant))
 }
 
-pub async fn kokoro_install(s: &super::AppState) -> Result<Value> {
-    infra_kokoro::install(&s.ws).await.map_err(e502)
+pub async fn kokoro_install(s: &super::AppState, variant: Option<String>) -> Result<Value> {
+    let v = variant.unwrap_or_else(|| s.settings.read().unwrap().tts_variant.clone());
+    infra_kokoro::install(&s.ws, Some(&v)).await.map_err(e502)
 }
 
-/// Loads Parakeet onto the GPU at startup when it will be used (downloaded and STT is "parakeet" or "auto").
+/// Loads Parakeet at startup when it will be used (downloaded and STT is "parakeet" or "auto").
 pub fn warm_local_stt(s: &super::AppState) {
-    let provider = s.settings.read().unwrap().stt_provider.clone();
+    let (provider, variant) = {
+        let st = s.settings.read().unwrap();
+        (st.stt_provider.clone(), st.stt_variant.clone())
+    };
     if matches!(provider.as_str(), "parakeet" | "auto") {
-        infra_parakeet::warm(&s.ws);
+        infra_parakeet::warm(&s.ws, Some(&variant));
     }
 }
 
 pub fn parakeet_status(s: &super::AppState) -> Value {
-    infra_parakeet::status(&s.ws)
+    let variant = s.settings.read().unwrap().stt_variant.clone();
+    infra_parakeet::status(&s.ws, Some(&variant))
 }
 
-pub async fn parakeet_install(s: &super::AppState) -> Result<Value> {
-    infra_parakeet::install(&s.ws).await.map_err(e502)
+pub async fn parakeet_install(s: &super::AppState, variant: Option<String>) -> Result<Value> {
+    let v = variant.unwrap_or_else(|| s.settings.read().unwrap().stt_variant.clone());
+    infra_parakeet::install(&s.ws, Some(&v)).await.map_err(e502)
 }

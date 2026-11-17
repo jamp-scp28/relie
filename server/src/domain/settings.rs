@@ -29,8 +29,12 @@ pub struct Settings {
     /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-3.8-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
-    /// Text-to-speech primary output (or "off"): "kokoro", "gemini", "openai", "windows", or "off".
+    /// Local STT (Parakeet) precision variant: "auto", "fp32", or "int8" (CPU / low-resource).
+    pub stt_variant: String,
+    /// Text-to-speech primary output (or "off"): "kokoro", "gemini", "gcloud", "openai", "windows", or "off".
     pub tts_provider: String,
+    /// Local TTS (Kokoro) precision variant: "auto", "fp32", or "int8" (CPU / low-resource).
+    pub tts_variant: String,
     /// Ordered fallback array of server TTS providers (e.g. ["kokoro", "gemini", "windows"]).
     pub tts_providers: Vec<String>,
     /// Preferred TTS voice name/ID ("" = auto/default for the chosen provider & language).
@@ -63,7 +67,9 @@ impl Default for Settings {
             voice_lang: "auto".into(),
             stt_provider: "auto".into(),
             stt_model: String::new(),
+            stt_variant: "auto".into(),
             tts_provider: "windows".into(),
+            tts_variant: "auto".into(),
             tts_providers: vec!["windows".into()],
             tts_voice: String::new(),
             tts_rate: 1.05,
@@ -144,7 +150,7 @@ impl Settings {
             return Vec::new();
         }
         let norm = if self.tts_provider == "browser" { "windows" } else { self.tts_provider.as_str() };
-        if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") {
+        if matches!(norm, "kokoro" | "gemini" | "gcloud" | "openai" | "windows") {
             vec![norm.to_string()]
         } else {
             vec!["windows".to_string()]
@@ -182,13 +188,19 @@ impl Settings {
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
         }
-        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "openai" | "kokoro" | "off") {
-            return Err("TTS provider must be kokoro, gemini, openai, windows, or off".into());
+        if !matches!(self.stt_variant.as_str(), "" | "auto" | "fp32" | "int8") {
+            return Err("STT variant must be auto, fp32 or int8".into());
+        }
+        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "gcloud" | "openai" | "kokoro" | "off") {
+            return Err("TTS provider must be kokoro, gemini, gcloud, openai, windows, or off".into());
+        }
+        if !matches!(self.tts_variant.as_str(), "" | "auto" | "fp32" | "int8") {
+            return Err("TTS variant must be auto, fp32 or int8".into());
         }
         if self.tts_providers.len() > 8
-            || self.tts_providers.iter().any(|p| !matches!(p.as_str(), "kokoro" | "gemini" | "openai" | "windows"))
+            || self.tts_providers.iter().any(|p| !matches!(p.as_str(), "kokoro" | "gemini" | "gcloud" | "openai" | "windows"))
         {
-            return Err("TTS providers must only contain kokoro, gemini, openai, or windows".into());
+            return Err("TTS providers must only contain kokoro, gemini, gcloud, openai, or windows".into());
         }
         if self.tts_voice.len() > 160 || self.tts_voice.chars().any(char::is_control) {
             return Err("Invalid TTS voice name".into());
@@ -311,6 +323,8 @@ mod tests {
 
         assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "openai", "ttsVoice": "nova" })).is_ok());
+        let cloud = d.merged(&json!({ "ttsProvider": "gcloud", "ttsVoice": "es-US-Neural2-A" })).unwrap();
+        assert_eq!(cloud.effective_tts_chain(), vec!["gcloud"]);
         let chain = d.merged(&json!({ "ttsProviders": ["kokoro", "gemini", "windows"] })).unwrap();
         assert_eq!(chain.tts_provider, "kokoro");
         assert_eq!(chain.effective_tts_chain(), vec!["kokoro"]);
@@ -321,5 +335,10 @@ mod tests {
         assert!(d.merged(&json!({ "talkingEngine": "gpt" })).is_err());
         let anth = d.merged(&json!({ "talkingEngine": "anthropic", "talkingModel": "" })).unwrap();
         assert_eq!(anth.effective_talking_model(), "claude-haiku-4-5-20251001");
+        let variants = d.merged(&json!({ "sttVariant": "int8", "ttsVariant": "fp32" })).unwrap();
+        assert_eq!(variants.stt_variant, "int8");
+        assert_eq!(variants.tts_variant, "fp32");
+        assert!(d.merged(&json!({ "sttVariant": "q4" })).is_err());
+        assert!(d.merged(&json!({ "ttsVariant": "q4" })).is_err());
     }
 }

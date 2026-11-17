@@ -399,9 +399,8 @@ async function drainTts() {
             // Gemini has no server-side speed control; apply the user's rate at playback.
             await playBlob(await audio, item.provider === 'gemini' ? item.rate : 1);
           } catch (err) {
-            if (item.provider === 'windows') throw err;
-            // Neural voice unavailable (no key, offline): say it with the WebView voice instead of nothing.
-            await playBrowserSpeech(item.text, item.rate, detectedLang);
+            // Do not mix Windows/WebView voices with neural voices (gemini/openai) on transient errors.
+            throw err;
           }
         } else {
           try {

@@ -15,7 +15,7 @@ import {
   type VoiceOption,
 } from '../../../lib/voice';
 
-type VoiceKeyProvider = 'groq' | 'gemini' | 'openai';
+type VoiceKeyProvider = 'groq' | 'gemini' | 'openai' | 'anthropic';
 type VoiceKeysStatus = Record<VoiceKeyProvider, { configured: boolean; source: 'saved' | 'env' | null }>;
 
 const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string }[]>> = {
@@ -608,7 +608,7 @@ function VoiceKeysCard({ version }: { version: unknown }) {
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-ink">Direct API Keys (Fast online STT / Talking)</span>
         <div className="flex items-center gap-1.5 text-[10px]">
-          {(['groq', 'gemini', 'openai'] as VoiceKeyProvider[]).map((p) => {
+          {(['groq', 'gemini', 'openai', 'anthropic'] as VoiceKeyProvider[]).map((p) => {
             const st = keys?.[p];
             return (
               <span
@@ -646,13 +646,20 @@ function VoiceKeysCard({ version }: { version: unknown }) {
           <option value="groq">Groq</option>
           <option value="gemini">Gemini</option>
           <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic (Claude)</option>
         </select>
         <input
           type="password"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
           placeholder={
-            provider === 'groq' ? 'gsk_… (GROQ_API_KEY)' : provider === 'gemini' ? 'AIza… (GEMINI_API_KEY)' : 'sk-… (OPENAI_API_KEY)'
+            provider === 'groq'
+              ? 'gsk_… (GROQ_API_KEY)'
+              : provider === 'gemini'
+                ? 'AIza… (GEMINI_API_KEY)'
+                : provider === 'anthropic'
+                  ? 'sk-ant-… (ANTHROPIC_API_KEY)'
+                  : 'sk-… (OPENAI_API_KEY)'
           }
           autoComplete="off"
           className="flex-1 min-w-0 bg-paper border border-line rounded px-2 py-1 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure"

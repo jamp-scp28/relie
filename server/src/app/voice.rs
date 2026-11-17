@@ -158,14 +158,9 @@ pub async fn speak_audio(
         let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini").ok_or_else(|| {
             Error::Bad("Gemini API key not configured. Add it in Settings → Direct API Keys.".into())
         })?;
-        match infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate).await {
-            Ok(wav) => return Ok((wav, "audio/wav")),
-            // Natural voice unavailable right now: speak with the local Windows voice rather than stay silent.
-            Err(e) => eprintln!("[voice] Gemini TTS failed, using Windows voice: {e}"),
-        }
-        let wav = infra_voice::synthesize_windows_tts(text, rate, None, Some(&lang))
+        let wav = infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate)
             .await
-            .map_err(Error::Internal)?;
+            .map_err(e502)?;
         return Ok((wav, "audio/wav"));
     }
     if provider == "openai" {

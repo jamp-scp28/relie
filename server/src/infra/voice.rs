@@ -124,7 +124,7 @@ fn stt_prompt(target_ref: &str, lang: Option<&str>) -> String {
 }
 
 fn key_file(ws: &Path, provider: &str) -> Result<PathBuf, String> {
-    if !matches!(provider, "gemini" | "groq" | "openai") {
+    if !matches!(provider, "gemini" | "groq" | "openai" | "anthropic") {
         return Err(format!("Unsupported voice API key provider: {provider}"));
     }
     Ok(ws.join("secrets").join(format!("{provider}.key.dpapi")))
@@ -135,6 +135,7 @@ fn env_vars_for(provider: &str) -> &'static [&'static str] {
         "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "groq" => &["GROQ_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
         _ => &[],
     }
 }
@@ -188,7 +189,7 @@ pub fn delete_api_key(ws: &Path, provider: &str) -> Result<(), String> {
 
 pub fn voice_keys_status(ws: &Path) -> Value {
     let mut out = serde_json::Map::new();
-    for p in ["groq", "gemini", "openai"] {
+    for p in ["groq", "gemini", "openai", "anthropic"] {
         let info = match resolve_api_key(ws, p) {
             Some((_, src)) => json!({ "configured": true, "source": src }),
             None => json!({ "configured": false, "source": Value::Null }),

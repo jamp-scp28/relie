@@ -602,9 +602,15 @@ pub fn start(s: AppState) {
                         let proj = sess["project"].as_str().unwrap_or("General");
                         let title = sess["title"].as_str().unwrap_or("agent");
                         let last: String = sess["last"].as_str().unwrap_or("").replace('\n', " ").chars().take(240).collect();
-                        let summary = format!(
-                            "Event: session {status} in project {proj}. Task: \"{title}\". Last output: \"{last}\""
-                        );
+                        let summary = if status == "idle" {
+                            format!(
+                                "Event: task finished in project {proj}. Task: \"{title}\". Last output: \"{last}\""
+                            )
+                        } else {
+                            format!(
+                                "Event: task hit an error in project {proj}. Task: \"{title}\". Last output: \"{last}\""
+                            )
+                        };
                         let fallback = if status == "idle" {
                             format!("{proj} finished {title}.")
                         } else {

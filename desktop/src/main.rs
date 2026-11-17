@@ -6,7 +6,7 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
-    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt;
 
@@ -34,8 +34,35 @@ fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// While the window is minimized or in the tray, tell WebView2 nobody is looking: the page goes `hidden` (the 3D
+/// map stops, then lets go of its WebGL context) and the low memory target makes WebView2 trim caches and
+/// working sets in its renderer and GPU processes. Back to normal before the window shows again.
+fn set_idle(w: &WebviewWindow, idle: bool) {
+    #[cfg(windows)]
+    let _ = w.with_webview(move |wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+        let controller = wv.controller();
+        if !idle {
+            let _ = controller.SetIsVisible(true);
+        }
+        if let Ok(core) = controller.CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()) {
+            let level = if idle { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+            let _ = core.SetMemoryUsageTargetLevel(level);
+        }
+        if idle {
+            let _ = controller.SetIsVisible(false);
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = (w, idle);
+}
+
 fn show(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        set_idle(&w, false);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -125,11 +152,26 @@ fn main() {
         })
         // closing the window keeps Relie (agents, reminders, Telegram) running in the tray; Quit is in the tray menu
         .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "main" {
+            if w.label() != "main" {
+                return;
+            }
+            match e {
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = w.hide();
+                    if let Some(wv) = w.app_handle().get_webview_window("main") {
+                        set_idle(&wv, true);
+                    }
                 }
+                // Minimized, or restored from the taskbar (which doesn't go through show()).
+                WindowEvent::Resized(_) => {
+                    if let Some(wv) = w.app_handle().get_webview_window("main") {
+                        let minimized = wv.is_minimized().unwrap_or(false);
+                        let visible = wv.is_visible().unwrap_or(true);
+                        set_idle(&wv, minimized || !visible);
+                    }
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

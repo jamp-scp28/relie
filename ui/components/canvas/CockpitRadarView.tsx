@@ -61,6 +61,29 @@ import type { CosmicBody } from './CosmicStage';
 
 // three.js only runs in the browser; load the 3D operations table on demand.
 const OpsStage = dynamic(() => import('./OpsStage'), { ssr: false });
+
+// The 3D map holds a WebGL context (framebuffers, geometry, textures, compiled shaders: 100-200 MB across
+// WebView2's GPU and renderer processes) even while it draws nothing. When nobody can see it for a while
+// (window minimized or in the tray, or a chat/console/goal card covering the whole map), unmount it so R3F
+// disposes the scene and drops the context; it comes back on its own when the map is seen again.
+const RELEASE_HIDDEN_MS = 20_000;
+const RELEASE_COVERED_MS = 90_000;
+function useStageReleased(covered: boolean): boolean {
+  const [hidden, setHidden] = useState(false);
+  const [released, setReleased] = useState(false);
+  useEffect(() => {
+    const on = () => setHidden(document.visibilityState === 'hidden');
+    document.addEventListener('visibilitychange', on);
+    return () => document.removeEventListener('visibilitychange', on);
+  }, []);
+  useEffect(() => {
+    const away = hidden || covered;
+    // Seen again: bring the map back on the next tick; still away: let it go after the grace period.
+    const t = window.setTimeout(() => setReleased(away), !away ? 0 : hidden ? RELEASE_HIDDEN_MS : RELEASE_COVERED_MS);
+    return () => window.clearTimeout(t);
+  }, [hidden, covered]);
+  return released;
+}
 import OpsRadar2D from './OpsRadar2D';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
@@ -2043,6 +2066,7 @@ export default function CockpitRadarView({
   // A goal (or the Unsorted bucket) is open: its details show as a centered modal over a blurred
   // backdrop. The rings stay exactly where they are.
   const inPlace = !!currentTarget || bucketOpen;
+  const stageReleased = useStageReleased(mapCovered || inPlace || leftPanelOpen);
   useEffect(() => {
     inPlaceRef.current = inPlace;
   }, [inPlace]);
@@ -2835,7 +2859,7 @@ export default function CockpitRadarView({
             if (inPlace || e.target === e.currentTarget) goOverview();
           }}
         >
-          {universe && (
+          {universe && !stageReleased && (
             <div className="absolute inset-0 z-0 isolate">
               <OpsStage
                 bodies={cosmicBodies}

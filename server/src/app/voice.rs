@@ -1,7 +1,7 @@
 //! Speech-to-text (direct Groq/Gemini/OpenAI APIs + AGY CLI; nothing runs locally) & TTS helper.
 use super::{e502, Error, Result};
 use crate::domain::settings::Settings;
-use crate::infra::voice as infra_voice;
+use crate::infra::{kokoro as infra_kokoro, voice as infra_voice};
 use serde_json::{json, Value};
 
 fn reply_json(
@@ -99,9 +99,18 @@ pub async fn transcribe_samples(
     }
 }
 
-/// Lists available server-side TTS voices for the given provider ("windows" or "openai").
+/// Lists available server-side TTS voices for the given provider ("kokoro", "gemini", "openai", "windows").
 pub async fn list_voices(provider: Option<String>) -> Result<Value> {
     match provider.as_deref().unwrap_or("windows") {
+        "kokoro" => {
+            let voices = infra_kokoro::KOKORO_VOICES
+                .iter()
+                .map(|(id, name, lang, gender)| {
+                    json!({ "id": id, "name": name, "lang": lang, "gender": gender, "engine": "kokoro" })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "provider": "kokoro", "voices": voices }))
+        }
         "gemini" => {
             let voices = infra_voice::GEMINI_TTS_VOICES
                 .iter()
@@ -136,8 +145,42 @@ pub async fn list_voices(provider: Option<String>) -> Result<Value> {
     }
 }
 
-/// Synthesizes text to audio bytes (`audio/wav` for Gemini or Windows OneCore/SAPI, `audio/mpeg` for OpenAI).
-/// The third value is set when the Gemini voice failed and the Windows voice spoke instead: it says why.
+async fn try_provider(
+    s: &super::AppState,
+    p: &str,
+    text: &str,
+    rate: f32,
+    voice: Option<&str>,
+    lang: &str,
+    allow_voice_hint: bool,
+) -> std::result::Result<(Vec<u8>, &'static str), String> {
+    let v = if allow_voice_hint { voice } else { None };
+    match p {
+        "kokoro" => {
+            let wav = infra_kokoro::synthesize_kokoro_tts(&s.ws, text, v, rate, Some(lang)).await?;
+            Ok((wav, "audio/wav"))
+        }
+        "gemini" => {
+            let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini")
+                .ok_or_else(|| "Gemini API key not configured".to_string())?;
+            let wav = infra_voice::synthesize_gemini_tts(text, &key, v, rate).await?;
+            Ok((wav, "audio/wav"))
+        }
+        "openai" => {
+            let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai")
+                .ok_or_else(|| "OpenAI API key not configured".to_string())?;
+            let mp3 = infra_voice::synthesize_openai_tts(text, &key, v, rate).await?;
+            Ok((mp3, "audio/mpeg"))
+        }
+        _ => {
+            let wav = infra_voice::synthesize_windows_tts(text, rate, v, Some(lang)).await?;
+            Ok((wav, "audio/wav"))
+        }
+    }
+}
+
+/// Synthesizes text to audio bytes via the configured ordered TTS fallback chain
+/// (e.g. ["kokoro", "gemini", "windows"]). Returns `(bytes, mime, fallback_reason, used_provider)`.
 pub async fn speak_audio(
     s: &super::AppState,
     text: &str,
@@ -145,44 +188,46 @@ pub async fn speak_audio(
     voice: Option<String>,
     provider: Option<String>,
     lang: Option<String>,
-) -> Result<(Vec<u8>, &'static str, Option<String>)> {
+) -> Result<(Vec<u8>, &'static str, Option<String>, String)> {
     let st = s.settings.read().unwrap().clone();
     let rate = rate.unwrap_or(st.tts_rate);
-    let provider = provider.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| st.tts_provider.clone());
     let voice = voice.filter(|v| !v.trim().is_empty()).or_else(|| {
         let v = st.tts_voice.trim();
         if v.is_empty() { None } else { Some(v.to_string()) }
     });
     let lang = lang.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| st.voice_lang.clone());
 
-    if provider == "gemini" {
-        let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini").ok_or_else(|| {
-            Error::Bad("Gemini API key not configured. Add it in Settings → Direct API Keys.".into())
-        })?;
-        // Out of quota or down: answer with the local voice in this same request, so the UI doesn't spend
-        // a second round trip in silence.
-        return match infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate).await {
-            Ok(wav) => Ok((wav, "audio/wav", None)),
-            Err(why) => {
-                let wav = infra_voice::synthesize_windows_tts(text, rate, None, Some(&lang))
-                    .await
-                    .map_err(Error::Internal)?;
-                Ok((wav, "audio/wav", Some(why)))
-            }
-        };
-    }
-    if provider == "openai" {
-        let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai").ok_or_else(|| {
-            Error::Bad("OpenAI API key not configured. Add it in Settings → Direct API Keys.".into())
-        })?;
-        let mp3 = infra_voice::synthesize_openai_tts(text, &key, voice.as_deref(), rate)
-            .await
-            .map_err(e502)?;
-        return Ok((mp3, "audio/mpeg", None));
+    let chain: Vec<String> = match provider.filter(|p| !p.trim().is_empty()) {
+        Some(p) if p != "auto" => vec![if p == "browser" { "windows".to_string() } else { p }],
+        _ => st.effective_tts_chain(),
+    };
+    if chain.is_empty() {
+        return Err(Error::Bad("TTS is turned off in Settings".into()));
     }
 
-    let wav = infra_voice::synthesize_windows_tts(text, rate, voice.as_deref(), Some(&lang))
-        .await
-        .map_err(Error::Internal)?;
-    Ok((wav, "audio/wav", None))
+    let mut errors = Vec::new();
+    for (idx, p) in chain.iter().enumerate() {
+        match try_provider(s, p, text, rate, voice.as_deref(), &lang, idx == 0).await {
+            Ok((bytes, mime)) => {
+                let fallback = if errors.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} (using {p})", errors.join(" | ")))
+                };
+                return Ok((bytes, mime, fallback, p.clone()));
+            }
+            Err(why) => {
+                errors.push(format!("{p}: {why}"));
+            }
+        }
+    }
+    Err(e502(format!("All TTS providers failed: {}", errors.join(" | "))))
+}
+
+pub fn kokoro_status(s: &super::AppState) -> Value {
+    infra_kokoro::status(&s.ws)
+}
+
+pub async fn kokoro_install(s: &super::AppState) -> Result<Value> {
+    infra_kokoro::install(&s.ws).await.map_err(e502)
 }

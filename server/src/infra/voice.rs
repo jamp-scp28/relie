@@ -1446,7 +1446,7 @@ pub const GEMINI_TTS_VOICES: &[(&str, &str, &str)] = &[
 const GEMINI_TTS_MODELS: &[&str] = &["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"];
 
 /// Wraps raw 16-bit little-endian mono PCM in a WAV header.
-fn wav_from_pcm16(pcm: &[u8], rate: u32) -> Vec<u8> {
+pub(crate) fn wav_from_pcm16(pcm: &[u8], rate: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());

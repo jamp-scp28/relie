@@ -29,8 +29,10 @@ pub struct Settings {
     /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-3.8-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
-    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server WinRT/SAPI WAV), "gemini" (natural neural WAV), "openai", or "off".
+    /// Text-to-speech primary output (or "off"): "kokoro", "gemini", "openai", "windows", or "off".
     pub tts_provider: String,
+    /// Ordered fallback array of server TTS providers (e.g. ["kokoro", "gemini", "windows"]).
+    pub tts_providers: Vec<String>,
     /// Preferred TTS voice name/ID ("" = auto/default for the chosen provider & language).
     pub tts_voice: String,
     /// TTS speech rate multiplier (0.5 to 2.0).
@@ -61,7 +63,8 @@ impl Default for Settings {
             voice_lang: "auto".into(),
             stt_provider: "auto".into(),
             stt_model: String::new(),
-            tts_provider: "browser".into(),
+            tts_provider: "windows".into(),
+            tts_providers: vec!["windows".into()],
             tts_voice: String::new(),
             tts_rate: 1.05,
             talking_enabled: false,
@@ -132,6 +135,29 @@ impl Settings {
         }
     }
 
+    /// Ordered list of server-side TTS providers to try (empty when TTS is "off").
+    pub fn effective_tts_chain(&self) -> Vec<String> {
+        if self.tts_provider == "off" {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for p in &self.tts_providers {
+            let norm = if p == "browser" { "windows" } else { p.as_str() };
+            if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") && !out.iter().any(|x| x == norm) {
+                out.push(norm.to_string());
+            }
+        }
+        if out.is_empty() {
+            let norm = if self.tts_provider == "browser" { "windows" } else { self.tts_provider.as_str() };
+            if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") {
+                out.push(norm.to_string());
+            } else {
+                out.push("windows".to_string());
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let range = |name: &str, v: i64, lo: i64, hi: i64| if (lo..=hi).contains(&v) { Ok(()) } else { Err(format!("{name} must be {lo} to {hi}")) };
         range("Work minutes", self.work_min, 5, 240)?;
@@ -163,8 +189,13 @@ impl Settings {
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
         }
-        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "openai" | "off") {
-            return Err("TTS provider must be browser, windows, gemini, openai or off".into());
+        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "openai" | "kokoro" | "off") {
+            return Err("TTS provider must be kokoro, gemini, openai, windows, or off".into());
+        }
+        if self.tts_providers.len() > 8
+            || self.tts_providers.iter().any(|p| !matches!(p.as_str(), "kokoro" | "gemini" | "openai" | "windows"))
+        {
+            return Err("TTS providers must only contain kokoro, gemini, openai, or windows".into());
         }
         if self.tts_voice.len() > 160 || self.tts_voice.chars().any(char::is_control) {
             return Err("Invalid TTS voice name".into());
@@ -192,6 +223,21 @@ impl Settings {
             obj.insert(k.clone(), val.clone());
         }
         let mut s: Settings = serde_json::from_value(v).map_err(|e| format!("Bad value: {e}"))?;
+        if s.stt_provider == "browser" {
+            s.stt_provider = "auto".into();
+        }
+        if s.tts_provider == "browser" {
+            s.tts_provider = "windows".into();
+        }
+        let patched_chain = p.contains_key("ttsProviders");
+        let patched_single = p.contains_key("ttsProvider");
+        if patched_chain && !patched_single && s.tts_provider != "off" {
+            if let Some(first) = s.tts_providers.first() {
+                s.tts_provider = first.clone();
+            }
+        } else if patched_single && !patched_chain && s.tts_provider != "off" {
+            s.tts_providers = vec![s.tts_provider.clone()];
+        }
         for field in [&mut s.claude_model, &mut s.agy_model, &mut s.stt_model, &mut s.tts_voice, &mut s.talking_model] {
             if field.trim().eq_ignore_ascii_case("default") {
                 field.clear();
@@ -238,7 +284,7 @@ mod tests {
         // an old file with fewer fields still loads, with defaults for the rest
         let old: Settings = serde_json::from_value(json!({ "workMin": 30 })).unwrap();
         assert_eq!((old.work_min, old.new_per_day, old.permission_mode.as_str(), old.claude_model.as_str()), (30, 5, "acceptEdits", ""));
-        assert_eq!((old.stt_provider.as_str(), old.tts_provider.as_str(), old.talking_enabled, old.talking_engine.as_str()), ("auto", "browser", false, "agy"));
+        assert_eq!((old.stt_provider.as_str(), old.tts_provider.as_str(), old.talking_enabled, old.talking_engine.as_str()), ("auto", "windows", false, "agy"));
         assert_eq!(old.effective_stt_model(), "gemini-3.8-flash-low");
         assert_eq!(old.effective_talking_model(), "gemini-3.8-flash-low");
 
@@ -272,6 +318,10 @@ mod tests {
 
         assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "openai", "ttsVoice": "nova" })).is_ok());
+        let chain = d.merged(&json!({ "ttsProviders": ["kokoro", "gemini", "windows"] })).unwrap();
+        assert_eq!(chain.tts_provider, "kokoro");
+        assert_eq!(chain.effective_tts_chain(), vec!["kokoro", "gemini", "windows"]);
+        assert!(d.merged(&json!({ "ttsProviders": ["invalid"] })).is_err());
         assert!(d.merged(&json!({ "ttsVoice": "bad\nvoice" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsRate": 3.0 })).is_err());

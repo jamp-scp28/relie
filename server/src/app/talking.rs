@@ -83,6 +83,7 @@ pub fn status(s: &AppState) -> Value {
         "sttProvider": st.stt_provider,
         "sttModel": st.effective_stt_model(),
         "ttsProvider": st.tts_provider,
+        "ttsProviders": st.effective_tts_chain(),
         "ttsVoice": st.tts_voice,
         "calls": g.calls,
         "inputTokens": g.input_tokens,
@@ -458,16 +459,17 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         let _ = tx.send(StreamEvent::Error("Say or type something first".into()));
         return;
     }
-    let (engine, model, tts_provider) = {
+    let (engine, model, primary_tts) = {
         let st = s.settings.read().unwrap();
-        (st.talking_engine.clone(), st.effective_talking_model().to_string(), st.tts_provider.clone())
+        let first_tts = st.effective_tts_chain().into_iter().next().unwrap_or_else(|| "off".into());
+        (st.talking_engine.clone(), st.effective_talking_model().to_string(), first_tts)
     };
     let snapshot = compact_snapshot(s);
     let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
 
     // Gemini's voice is limited per request (10 a day per model on the free tier), so it gets the reply in
-    // one piece. While it is out of quota the local voice answers, and that one can start on the first sentence.
-    let whole_reply = tts_provider == "gemini" && infra_voice::gemini_tts_blocked().is_none();
+    // one piece. While it is out of quota (or when Kokoro/Windows is first) it can start on the first sentence.
+    let whole_reply = primary_tts == "gemini" && infra_voice::gemini_tts_blocked().is_none();
     let started = std::time::Instant::now();
     let mut first_text_ms: Option<u64> = None;
     let mut emitter = SentenceEmitter::new(tx.clone(), whole_reply);

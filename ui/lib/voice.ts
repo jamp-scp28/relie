@@ -1,11 +1,10 @@
 // Push-to-talk recording, provider-agnostic STT, and queued TTS playback.
 // The microphone is opened by startRecording() and released immediately by the stop() it returns.
 
-export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy' | 'browser';
+export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy';
 export type TalkingEngine = 'agy' | 'claude' | 'gemini' | 'groq';
-export type TtsProvider = 'browser' | 'windows' | 'gemini' | 'openai' | 'off';
-type ServerTts = 'windows' | 'gemini' | 'openai';
-const isServerTts = (p: TtsProvider): p is ServerTts => p === 'windows' || p === 'gemini' || p === 'openai';
+export type ServerTts = 'kokoro' | 'gemini' | 'openai' | 'windows';
+export type TtsProvider = ServerTts | 'off';
 
 export type VoiceOption = {
   id: string;
@@ -130,70 +129,12 @@ export async function transcribe(samples: Float32Array, lang = 'auto', provider?
   return res.text;
 }
 
-/** Browser Web Speech API dictation (when sttProvider === 'browser'). */
-export function startBrowserRecognition(
-  lang = 'auto',
-  onResult: (text: string) => void,
-  onError: (err: string) => void
-): () => void {
-  const w = window as unknown as {
-    SpeechRecognition?: new () => {
-      lang: string;
-      interimResults: boolean;
-      maxAlternatives: number;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: ((e: { error: string }) => void) | null;
-      start: () => void;
-      stop: () => void;
-    };
-    webkitSpeechRecognition?: new () => {
-      lang: string;
-      interimResults: boolean;
-      maxAlternatives: number;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: ((e: { error: string }) => void) | null;
-      start: () => void;
-      stop: () => void;
-    };
-  };
-  const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-  if (!Ctor) {
-    onError('Browser SpeechRecognition is not available in this WebView; use AGY or Auto.');
-    return () => {};
-  }
-  const rec = new Ctor();
-  if (lang && lang !== 'auto') rec.lang = lang;
-  rec.interimResults = false;
-  rec.maxAlternatives = 1;
-  let settled = false;
-  rec.onresult = (e) => {
-    settled = true;
-    const text = e.results?.[0]?.[0]?.transcript?.trim() ?? '';
-    onResult(text);
-  };
-  rec.onerror = (e) => {
-    if (!settled) {
-      settled = true;
-      onError(`Browser speech error: ${e.error}`);
-    }
-  };
-  try {
-    rec.start();
-  } catch (e) {
-    onError(e instanceof Error ? e.message : String(e));
-  }
-  return () => {
-    try {
-      rec.stop();
-    } catch {}
-  };
-}
-
-// --- TTS Queue & Playback ---
+// --- TTS Queue & Playback (all synthesis runs on the Rust server) ---
 
 type SpeakItem = {
   text: string;
-  provider: TtsProvider;
+  /** Explicit provider override, or 'auto' to run the server's ordered fallback chain. */
+  provider: ServerTts | 'auto' | 'off';
   rate: number;
   lang?: string;
   voice?: string;
@@ -204,8 +145,8 @@ type SpeakItem = {
   audio?: Promise<ServerAudio>;
 };
 
-/** `fallback` is set when the server spoke with the Windows voice because the chosen one failed: it says why. */
-type ServerAudio = { blob: Blob; fallback?: string };
+/** `fallback` is set when an earlier provider in the chain failed and a later one answered. */
+type ServerAudio = { blob: Blob; fallback?: string; usedProvider?: string };
 
 const ttsQueue: SpeakItem[] = [];
 let ttsRunning = false;
@@ -239,7 +180,7 @@ let lastFallbackNoticeAt = 0;
 function noteFallback(why: string) {
   if (Date.now() - lastFallbackNoticeAt < 600_000) return;
   lastFallbackNoticeAt = Date.now();
-  notifyTtsError(`${why}. Using the Windows voice.`);
+  notifyTtsError(why);
 }
 
 /** Fires when a voice fails (e.g. Gemini quota/timeout) so the UI can say why instead of going silent. */
@@ -276,32 +217,8 @@ export function detectSpeechLang(text: string): 'es' | 'en' | null {
   return null;
 }
 
-/** Waits briefly for WebView2/Chrome speechSynthesis.getVoices() to populate. */
-export async function getBrowserVoices(): Promise<SpeechSynthesisVoice[]> {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
-  const synth = window.speechSynthesis;
-  const existing = synth.getVoices();
-  if (existing.length > 0) return existing;
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      synth.removeEventListener('voiceschanged', finish);
-      resolve(synth.getVoices());
-    };
-    synth.addEventListener('voiceschanged', finish);
-    setTimeout(finish, 300);
-  });
-}
-
 export function stopSpeaking() {
   while (ttsQueue.length) ttsQueue.shift()?.resolve();
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
-  }
   if (currentAudio) {
     try {
       currentAudio.pause();
@@ -315,7 +232,7 @@ export function stopSpeaking() {
 
 async function fetchServerTts(
   text: string,
-  provider: ServerTts,
+  provider: ServerTts | 'auto',
   rate: number,
   voice?: string,
   lang?: string
@@ -326,33 +243,26 @@ async function fetchServerTts(
     body: JSON.stringify({
       text,
       rate,
-      provider,
+      provider: provider === 'auto' ? undefined : provider,
       voice: voice && voice !== 'auto' ? voice : undefined,
       lang: lang && lang !== 'auto' ? lang : undefined,
     }),
   });
   if (!res.ok) throw new Error((await res.text()) || `TTS HTTP ${res.status}`);
-  return { blob: await res.blob(), fallback: res.headers.get('x-relie-tts-fallback') ?? undefined };
+  return {
+    blob: await res.blob(),
+    fallback: res.headers.get('x-relie-tts-fallback') ?? undefined,
+    usedProvider: res.headers.get('x-relie-tts-provider') ?? undefined,
+  };
 }
 
 function prefetch(item: SpeakItem): Promise<ServerAudio> | undefined {
-  if (!isServerTts(item.provider)) return undefined;
+  if (item.provider === 'off') return undefined;
   if (!item.audio) {
     item.audio = fetchServerTts(item.text, item.provider, item.rate, item.voice, detectSpeechLang(item.text) ?? item.lang);
     item.audio.catch(() => {}); // handled when played
   }
   return item.audio;
-}
-
-async function playServerTts(
-  text: string,
-  provider: ServerTts,
-  rate: number,
-  voice?: string,
-  lang?: string,
-  onStart?: () => void
-): Promise<void> {
-  await playBlob((await fetchServerTts(text, provider, rate, voice, lang)).blob, 1, onStart);
 }
 
 async function playBlob(blob: Blob, playbackRate = 1, onStart?: () => void): Promise<void> {
@@ -374,45 +284,6 @@ async function playBlob(blob: Blob, playbackRate = 1, onStart?: () => void): Pro
   });
 }
 
-async function playBrowserSpeech(
-  text: string,
-  rate: number,
-  lang?: string,
-  voiceName?: string,
-  onStart?: () => void
-): Promise<void> {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    throw new Error('speechSynthesis unavailable');
-  }
-  const synth = window.speechSynthesis;
-  const voices = await getBrowserVoices();
-  await new Promise<void>((resolve, reject) => {
-    const u = new SpeechSynthesisUtterance(text);
-    u.rate = Math.max(0.5, Math.min(2.0, rate));
-    const wantedVoice = voiceName?.trim();
-    if (wantedVoice && wantedVoice !== 'auto') {
-      const exact =
-        voices.find((v) => v.name === wantedVoice || v.voiceURI === wantedVoice) ??
-        voices.find((v) => v.name.toLowerCase().includes(wantedVoice.toLowerCase()));
-      if (exact) {
-        u.voice = exact;
-        u.lang = exact.lang;
-      }
-    } else {
-      const targetLang = detectSpeechLang(text) ?? (lang && lang !== 'auto' ? lang : undefined);
-      if (targetLang) {
-        u.lang = targetLang;
-        const match = voices.find((v) => v.lang.toLowerCase().startsWith(targetLang.toLowerCase()));
-        if (match) u.voice = match;
-      }
-    }
-    if (onStart) u.onstart = () => onStart();
-    u.onend = () => resolve();
-    u.onerror = (e) => reject(new Error(e.error || 'speechSynthesis error'));
-    synth.speak(u);
-  });
-}
-
 async function drainTts() {
   if (ttsRunning) return;
   ttsRunning = true;
@@ -420,38 +291,19 @@ async function drainTts() {
   try {
     while (ttsQueue.length > 0) {
       const item = ttsQueue.shift()!;
-      const detectedLang = detectSpeechLang(item.text) ?? item.lang;
       try {
         if (item.provider === 'off') {
           item.resolve();
           continue;
         }
-        if (isServerTts(item.provider)) {
-          const audio = prefetch(item)!;
-          if (ttsQueue[0]) prefetch(ttsQueue[0]);
-          if (ttsQueue[1]) prefetch(ttsQueue[1]);
-          try {
-            const { blob, fallback } = await audio;
-            if (fallback) noteFallback(fallback);
-            // Gemini has no server-side speed control; apply the user's rate at playback. The Windows
-            // voice that stands in for it was already synthesized at that rate.
-            await playBlob(blob, item.provider === 'gemini' && !fallback ? item.rate : 1, item.onStart);
-          } catch (err) {
-            // Re-running the neural chain can take another 20-40s of silence: speak with the local
-            // Windows voice right away instead, and tell the user why the voice changed.
-            const msg = err instanceof Error ? err.message : String(err);
-            console.warn('[voice] server TTS failed, falling back to Windows voice:', err);
-            notifyTtsError(`${item.provider} voice failed (${msg.slice(0, 160)}), using Windows voice`);
-            await playServerTts(item.text, 'windows', item.rate, undefined, detectedLang, item.onStart);
-          }
-        } else {
-          try {
-            await playBrowserSpeech(item.text, item.rate, detectedLang, item.voice, item.onStart);
-          } catch {
-            // Fallback to server Windows TTS when WebView speechSynthesis fails or has no voice.
-            await playServerTts(item.text, 'windows', item.rate, undefined, detectedLang, item.onStart);
-          }
-        }
+        const audio = prefetch(item)!;
+        if (ttsQueue[0]) prefetch(ttsQueue[0]);
+        if (ttsQueue[1]) prefetch(ttsQueue[1]);
+        const { blob, fallback, usedProvider } = await audio;
+        if (fallback) noteFallback(fallback);
+        // Gemini has no server-side speed control; apply the user's rate at playback.
+        const playbackRate = usedProvider === 'gemini' ? item.rate : 1;
+        await playBlob(blob, playbackRate, item.onStart);
       } catch (err) {
         // Never break the queue on a single utterance failure.
         console.error('[voice] TTS utterance failed:', err);
@@ -468,14 +320,13 @@ async function drainTts() {
 
 export function speakText(
   text: string,
-  opts?: { provider?: TtsProvider; rate?: number; lang?: string; voice?: string; onStart?: () => void }
+  opts?: { provider?: TtsProvider | 'auto'; rate?: number; lang?: string; voice?: string; onStart?: () => void }
 ): Promise<void> {
   const clean = text.trim();
-  const provider = opts?.provider ?? 'browser';
+  const provider = opts?.provider ?? 'auto';
   if (!clean || provider === 'off') return Promise.resolve();
   // OpenAI takes ~1s per short sentence to synthesize: split so the first sentence starts playing while
-  // the rest are still being generated. Gemini is not split: it is limited per request (10 a day per
-  // model on the free tier), so one utterance must cost one request.
+  // the rest are still being generated.
   const chunks = provider === 'openai' ? splitSentences(clean) : [clean];
   return new Promise((resolve) => {
     chunks.forEach((chunk, i) => {

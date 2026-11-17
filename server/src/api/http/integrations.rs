@@ -155,9 +155,12 @@ pub struct VoiceSpeakReq {
 
 pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>) -> Response {
     match voice::speak_audio(&s, &r.text, r.rate, r.voice, r.provider, r.lang).await {
-        Ok((bytes, mime, fallback)) => {
+        Ok((bytes, mime, fallback, used_provider)) => {
             let mut res = (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
-            // Why the Windows voice answered instead of the chosen one (header values are ASCII only).
+            if let Ok(v) = header::HeaderValue::from_str(&used_provider) {
+                res.headers_mut().insert("x-relie-tts-provider", v);
+            }
+            // Why a fallback voice answered instead of the primary one (header values are ASCII only).
             let why: String = fallback
                 .iter()
                 .flat_map(|w| w.chars())
@@ -171,6 +174,14 @@ pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>
         }
         Err(e) => e.into_response(),
     }
+}
+
+pub async fn voice_kokoro_status(State(s): State<AppState>) -> Answer {
+    Ok(Json(voice::kokoro_status(&s)))
+}
+
+pub async fn voice_kokoro_install(State(s): State<AppState>) -> Answer {
+    voice::kokoro_install(&s).await.map(Json)
 }
 
 /// POST /voice/warm when push-to-talk starts: the talking engine boots while the user is still speaking.

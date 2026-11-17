@@ -58,6 +58,15 @@ Capabilities in Relie aren't hardcoded into the server—they live as modular **
 
 You can enable/disable plugins, configure plugin credentials, or install new plugins from a local folder or Git repository URL directly from the **Plugins** hub in the UI.
 
+### 6. Talking Agent & Voice (Server-Side STT/TTS + Kokoro-82M GPU)
+- **Server-Side Audio Pipeline:** Speech-to-Text (STT) and Text-to-Speech (TTS) execute in the Rust server (`server/`) rather than the WebView to keep desktop RAM usage low.
+- **Ordered TTS Fallback Chain:** Configure an ordered list of TTS providers in **Settings → Voice & Talking Agent** (for example `["kokoro", "gemini", "windows"]`). If a provider fails or hits a rate limit (e.g. HTTP 429), Relie automatically falls back to the next provider in the chain.
+- **Local Kokoro-82M GPU TTS (On-Demand):** To keep `relie.exe` lightweight, Kokoro-82M is not bundled in the installer. Click **Download Kokoro** in **Settings → Voice & Talking Agent** (or place the files manually) in `<workspace>/models/kokoro/` (default `Documents\Relie\models\kokoro\`):
+  - `kokoro-v1.0.onnx` (from [`thewh1teagle/kokoro-onnx` `model-files-v1.0`](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0))
+  - `voices-v1.0.bin` (from the same release)
+  - `onnxruntime.dll` (from `Microsoft.ML.OnnxRuntime.DirectML` `1.20.1` NuGet package, `runtimes/win-x64/native/onnxruntime.dll`)
+  - Kokoro selects the dedicated hardware GPU via DXGI and runs on ONNX Runtime (`CUDA` / `DirectML`) without falling back to CPU.
+
 ---
 
 ## Installation & Quick Start

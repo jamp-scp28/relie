@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Send, Sparkles, Square, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import {
   speakText,
-  startBrowserRecognition,
   startRecording,
   startThinkingCue,
   stopSpeaking,
@@ -12,6 +11,7 @@ import {
   subscribeTtsError,
   transcribeDetailed,
   warmTalking,
+  type ServerTts,
   type SttProvider,
   type TalkingEngine,
   type TtsProvider,
@@ -50,6 +50,7 @@ export type VoiceConfig = {
   voiceLang: string;
   sttProvider: SttProvider;
   ttsProvider: TtsProvider;
+  ttsProviders?: ServerTts[];
   ttsVoice: string;
   ttsRate: number;
   talkingEnabled: boolean;
@@ -82,7 +83,6 @@ export default function VoiceDock({
   const [lastTurn, setLastTurn] = useState<TurnTiming | null>(null);
 
   const stopRecRef = useRef<(() => Promise<Float32Array>) | null>(null);
-  const stopBrowserRef = useRef<(() => void) | null>(null);
   const startedAtRef = useRef(0);
   const modeRef = useRef<CaptureMode>('omnibar');
   const pressAtRef = useRef(0);
@@ -146,7 +146,7 @@ export default function VoiceDock({
               stopCue();
               setBusyLabel(null);
               void speakText(sentence, {
-                provider: config.ttsProvider,
+                provider: 'auto',
                 rate: config.ttsRate,
                 lang: config.voiceLang,
                 voice: config.ttsVoice,
@@ -218,30 +218,13 @@ export default function VoiceDock({
 
   const beginCapture = useCallback(
     (mode: CaptureMode) => {
-      if (stopRecRef.current || stopBrowserRef.current) return;
+      if (stopRecRef.current) return;
       setError(null);
       stopSpeaking();
       modeRef.current = mode;
       startedAtRef.current = Date.now();
       setRecordingMode(mode);
       if (mode === 'talk') warmTalking();
-
-      if (config.sttProvider === 'browser') {
-        stopBrowserRef.current = startBrowserRecognition(
-          config.voiceLang,
-          (text) => {
-            stopBrowserRef.current = null;
-            setRecordingMode(null);
-            deliverTranscript(text, mode);
-          },
-          (err) => {
-            stopBrowserRef.current = null;
-            setRecordingMode(null);
-            setError(err);
-          }
-        );
-        return;
-      }
 
       const pending = startRecording();
       stopRecRef.current = () => pending.then((stop) => stop());
@@ -251,18 +234,11 @@ export default function VoiceDock({
         setError(`Microphone: ${e.message}`);
       });
     },
-    [config.sttProvider, config.voiceLang, deliverTranscript]
+    []
   );
 
   const endCapture = useCallback(
     async (cancel = false) => {
-      if (stopBrowserRef.current) {
-        const stopB = stopBrowserRef.current;
-        stopBrowserRef.current = null;
-        setRecordingMode(null);
-        stopB();
-        return;
-      }
       const stop = stopRecRef.current;
       if (!stop) return;
       stopRecRef.current = null;
@@ -302,7 +278,7 @@ export default function VoiceDock({
   // directly, never touches the Omnibar. Capture phase so
   // inner handlers (radar S = snooze, inputs) never see the combo first.
   useEffect(() => {
-    const capturing = () => !!(stopRecRef.current || stopBrowserRef.current);
+    const capturing = () => !!stopRecRef.current;
     const down = (e: KeyboardEvent) => {
       const t = pttKeyDown(e);
       if (t) {
@@ -486,7 +462,9 @@ export default function VoiceDock({
               STT: {lastStt?.provider ?? config.sttProvider}
               {typeof lastStt?.tookSecs === 'number' ? ` (${lastStt.tookSecs.toFixed(1)}s)` : ''}
             </span>
-            <span>TTS: {config.ttsProvider}</span>
+            <span>
+              TTS: {config.ttsProvider === 'off' ? 'off' : (config.ttsProviders?.length ? config.ttsProviders.join(' → ') : config.ttsProvider)}
+            </span>
             <span>
               {status?.calls ?? 0} calls · ${(status?.estimatedCostUsd ?? 0).toFixed(4)}
             </span>
@@ -559,7 +537,7 @@ export default function VoiceDock({
                     type="button"
                     onClick={() =>
                       void speakText(h.text, {
-                        provider: config.ttsProvider,
+                        provider: 'auto',
                         rate: config.ttsRate,
                         lang: config.voiceLang,
                         voice: config.ttsVoice,

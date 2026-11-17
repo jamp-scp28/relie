@@ -12,8 +12,14 @@ pub fn load(ws: &Path) -> (Settings, bool) {
     match std::fs::read(file(ws)) {
         Ok(bytes) => {
             let mut s: Settings = serde_json::from_slice(&bytes).unwrap_or_default();
-            if s.stt_provider == "whisper" {
-                s.stt_provider = "auto".into(); // local Whisper was removed
+            if s.stt_provider == "whisper" || s.stt_provider == "browser" {
+                s.stt_provider = "auto".into(); // local Whisper & WebView STT were removed
+            }
+            if s.tts_provider == "browser" {
+                s.tts_provider = "windows".into(); // WebView TTS offloaded to Rust server
+            }
+            if s.tts_providers.is_empty() && s.tts_provider != "off" {
+                s.tts_providers = vec![s.tts_provider.clone()];
             }
             (s, true)
         }

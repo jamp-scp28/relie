@@ -8,6 +8,7 @@ pub mod db;
 pub mod dpapi;
 pub mod gitstatus;
 pub mod google_drive;
+pub mod kokoro;
 pub mod mcp;
 pub mod os;
 pub mod plugins;

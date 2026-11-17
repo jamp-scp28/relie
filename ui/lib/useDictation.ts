@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  startBrowserRecognition,
   startRecording,
   stopSpeaking,
   transcribe,
@@ -42,7 +41,6 @@ export function useDictation({
   const [resolvedLang, setResolvedLang] = useState<string>(voiceLang ?? 'auto');
 
   const stopRef = useRef<(() => Promise<Float32Array>) | null>(null);
-  const stopBrowserRef = useRef<(() => void) | null>(null);
   const startedAt = useRef(0);
 
   const cbRef = useRef({ onResult, onError, onNote });
@@ -78,36 +76,17 @@ export function useDictation({
   // Clean up active recording on unmount.
   useEffect(() => {
     return () => {
-      stopBrowserRef.current?.();
-      stopBrowserRef.current = null;
       void stopRef.current?.().catch(() => {});
       stopRef.current = null;
     };
   }, []);
 
   const start = useCallback(async () => {
-    if (stopRef.current || stopBrowserRef.current) return;
+    if (stopRef.current) return;
     cbRef.current.onError?.('');
     stopSpeaking();
     startedAt.current = Date.now();
     setVoice('recording');
-    if (resolvedProvider === 'browser') {
-      stopBrowserRef.current = startBrowserRecognition(
-        resolvedLang,
-        (text) => {
-          stopBrowserRef.current = null;
-          setVoice('idle');
-          if (text) cbRef.current.onResult(text);
-          else cbRef.current.onNote?.('No speech heard');
-        },
-        (err) => {
-          stopBrowserRef.current = null;
-          setVoice('idle');
-          cbRef.current.onError?.(err);
-        }
-      );
-      return;
-    }
     const pending = startRecording();
     stopRef.current = () => pending.then((stop) => stop());
     pending.catch((e: Error) => {
@@ -115,17 +94,10 @@ export function useDictation({
       setVoice('idle');
       cbRef.current.onError?.(`Microphone: ${e.message}`);
     });
-  }, [resolvedLang, resolvedProvider]);
+  }, []);
 
   const stop = useCallback(
     async (cancel = false) => {
-      if (stopBrowserRef.current) {
-        const stopB = stopBrowserRef.current;
-        stopBrowserRef.current = null;
-        setVoice('idle');
-        stopB();
-        return;
-      }
       const s = stopRef.current;
       if (!s) return;
       stopRef.current = null;
@@ -154,7 +126,7 @@ export function useDictation({
   );
 
   const toggle = useCallback(() => {
-    if (stopRef.current || stopBrowserRef.current) {
+    if (stopRef.current) {
       void stop();
     } else if (voice === 'idle') {
       void start();

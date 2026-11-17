@@ -211,6 +211,41 @@ fn extract_gemini_text(v: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// reqwest's Display stops at "error sending request"; walk the source chain so the real cause
+/// (timeout, DNS, TLS, connection reset) reaches the user.
+fn describe_reqwest(e: reqwest::Error) -> String {
+    let timed_out = e.is_timeout();
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        let part = s.to_string();
+        if !msg.contains(&part) {
+            msg.push_str(": ");
+            msg.push_str(&part);
+        }
+        src = s.source();
+    }
+    if timed_out && !msg.contains("timed out") {
+        msg.push_str(" (timed out)");
+    }
+    msg
+}
+
+/// POST JSON to Gemini, retrying once when the connection failed or a pooled connection was
+/// dropped by the server. Timeouts are not retried (the request may still be running upstream).
+async fn gemini_post(url: &str, api_key: &str, body: &Value, what: &str) -> Result<reqwest::Response, String> {
+    let send = || http().post(url).header("x-goog-api-key", api_key).json(body).send();
+    match send().await {
+        Ok(res) => Ok(res),
+        Err(e) if !e.is_timeout() && (e.is_connect() || e.is_request()) => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            send().await.map_err(|e2| format!("Gemini {what} request failed (after retry): {}", describe_reqwest(e2)))
+        }
+        Err(e) => Err(format!("Gemini {what} request failed: {}", describe_reqwest(e))),
+    }
+}
+
 fn extract_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
     let msg = serde_json::from_str::<Value>(body)
         .ok()
@@ -247,13 +282,7 @@ pub async fn transcribe_gemini(
         "generationConfig": gen_cfg,
     });
 
-    let res = http()
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Gemini STT request failed: {}", e.without_url()))?;
+    let res = gemini_post(&url, api_key, &body, "STT").await?;
     let status = res.status();
     let raw = res.text().await.map_err(|e| format!("Gemini STT read failed: {}", e.without_url()))?;
     if !status.is_success() {
@@ -350,13 +379,7 @@ pub async fn talk_gemini(api_key: &str, model: &str, system_prompt: &str, user_p
         "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
         "generationConfig": gen_cfg,
     });
-    let res = http()
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Gemini talking request failed: {}", e.without_url()))?;
+    let res = gemini_post(&url, api_key, &body, "talking").await?;
     let status = res.status();
     let raw = res.text().await.map_err(|e| format!("Gemini talking read failed: {}", e.without_url()))?;
     if !status.is_success() {

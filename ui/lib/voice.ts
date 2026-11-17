@@ -38,9 +38,13 @@ export type TranscribeResult = {
 
 /** Float samples [-1, 1] → 16-bit little-endian PCM (what /api/transcribe takes). */
 export function toPcm16(samples: Float32Array): ArrayBuffer {
-  const out = new DataView(new ArrayBuffer(samples.length * 2));
-  samples.forEach((s, i) => out.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, s)) * 32767), true));
-  return out.buffer;
+  const buf = new ArrayBuffer(samples.length * 2);
+  const out = new DataView(buf);
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    out.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, s)) * 32767), true);
+  }
+  return buf;
 }
 
 /** Linearly resamples mono audio from `fromRate` Hz to 16,000 Hz. */
@@ -86,7 +90,7 @@ export async function startRecording(): Promise<() => Promise<Float32Array>> {
     tap.disconnect();
     source.disconnect();
     stream.getTracks().forEach((t) => t.stop());
-    await ctx.close().catch(() => {});
+    void ctx.close().catch(() => {});
     const raw = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
     let at = 0;
     for (const c of chunks) {
@@ -390,6 +394,7 @@ async function drainTts() {
         if (isServerTts(item.provider)) {
           const audio = prefetch(item)!;
           if (ttsQueue[0]) prefetch(ttsQueue[0]);
+          if (ttsQueue[1]) prefetch(ttsQueue[1]);
           try {
             // Gemini has no server-side speed control; apply the user's rate at playback.
             await playBlob(await audio, item.provider === 'gemini' ? item.rate : 1);
@@ -429,16 +434,19 @@ export function speakText(
   // playing while the rest are still being generated.
   const chunks = provider === 'gemini' || provider === 'openai' ? splitSentences(clean) : [clean];
   return new Promise((resolve) => {
-    chunks.forEach((chunk, i) =>
-      ttsQueue.push({
+    chunks.forEach((chunk, i) => {
+      const item: SpeakItem = {
         text: chunk,
         provider,
         rate: opts?.rate ?? 1.05,
         lang: opts?.lang,
         voice: opts?.voice,
         resolve: i === chunks.length - 1 ? resolve : () => {},
-      })
-    );
+      };
+      ttsQueue.push(item);
+      // Prefetch immediately when the queue is short so streamed SSE sentences synthesize in parallel with playback.
+      if (ttsQueue.length <= 3) prefetch(item);
+    });
     void drainTts();
   });
 }

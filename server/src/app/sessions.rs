@@ -1075,7 +1075,13 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             tools,
             read: read_dirs,
         };
-        let turn_mcp = crate::app::mcp::get_acp_servers(&s, &services);
+        let mut turn_mcp = crate::app::mcp::get_acp_servers(&s, &services);
+        turn_mcp.acp.push(json!({
+            "type": "http",
+            "name": "relie-backend",
+            "url": format!("http://127.0.0.1:{}/mcp/relie", s.port),
+            "headers": []
+        }));
         for (name, why) in &turn_mcp.skipped {
             let fix = if why.to_ascii_lowercase().contains("auth") {
                 format!(" Sign in once: run `claude` in a terminal, type /mcp, pick {name} and authenticate; the next turn picks it up.")

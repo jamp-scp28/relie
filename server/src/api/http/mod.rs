@@ -7,6 +7,7 @@ mod integrations;
 mod jobs;
 mod library;
 mod mcp;
+mod relie_mcp;
 mod plugins;
 mod planning;
 mod settings;
@@ -94,6 +95,7 @@ fn api() -> Router<AppState> {
         .route("/sessions/{id}/permissions", get(agents::get_permissions).post(agents::update_permissions))
         .route("/skills", get(agents::skills))
         .route("/services", get(agents::services))
+        .route("/mcp/relie", post(relie_mcp::mcp))
         .route("/mcp/{session}", post(approvals::mcp))
         .route("/proposals", get(agents::proposals))
         .route("/proposals/{id}", delete(agents::dismiss_proposal))

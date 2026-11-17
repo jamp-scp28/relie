@@ -368,12 +368,13 @@ ACTION: {\"type\":\"clock\",\"action\":\"in|out|pause|back\",\"note\":\"\"}";
 struct SentenceEmitter {
     buf: String,
     in_action: bool,
+    first_emitted: bool,
     tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
 }
 
 impl SentenceEmitter {
     fn new(tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>) -> Self {
-        Self { buf: String::new(), in_action: false, tx }
+        Self { buf: String::new(), in_action: false, first_emitted: false, tx }
     }
 
     fn push(&mut self, delta: &str) {
@@ -384,17 +385,21 @@ impl SentenceEmitter {
         if let Some(idx) = self.buf.find("ACTION:") {
             let before = self.buf[..idx].trim().to_string();
             if !before.is_empty() {
+                self.first_emitted = true;
                 let _ = self.tx.send(StreamEvent::Sentence(before));
             }
             self.buf.clear();
             self.in_action = true;
             return;
         }
-        // Flush complete sentences (ending in `.`, `?`, `!`, or `\n` followed by whitespace or end).
+        // Flush complete sentences (ending in `.`, `?`, `!`, or `\n` followed by whitespace),
+        // and for the very first chunk allow a clause boundary (`,`, `;`, `:`) once >= 24 bytes
+        // so TTS starts playing sooner.
         while let Some(pos) = self.find_sentence_end() {
             let sentence = self.buf[..=pos].trim().to_string();
             self.buf.drain(..=pos);
             if !sentence.is_empty() {
+                self.first_emitted = true;
                 let _ = self.tx.send(StreamEvent::Sentence(sentence));
             }
         }
@@ -403,8 +408,10 @@ impl SentenceEmitter {
     fn find_sentence_end(&self) -> Option<usize> {
         let bytes = self.buf.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            if matches!(b, b'.' | b'?' | b'!' | b'\n') {
-                // Wait for a following space/newline so we don't split on e.g. "0.3.26"
+            let is_sentence_end = matches!(b, b'.' | b'?' | b'!' | b'\n');
+            let is_first_clause_end = !self.first_emitted && i >= 24 && matches!(b, b',' | b';' | b':');
+            if is_sentence_end || is_first_clause_end {
+                // Wait for a following space/newline so we don't split on e.g. "0.3.26" or "1,000"
                 if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
                     return Some(i);
                 }

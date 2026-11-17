@@ -18,6 +18,7 @@ import {
   Maximize2,
   Minimize2,
   ListOrdered,
+  Mic,
   AtSign,
   FileText,
   Slash,
@@ -28,6 +29,7 @@ import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, pasteImages, withPiece } from '../shared';
 import { chatEnter } from '@/lib/chatKeys';
+import { isDictateHotkey, useDictation } from '@/lib/useDictation';
 import { replyNeedsInput } from '@/lib/goalReply';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
@@ -338,6 +340,14 @@ export default function SessionPanel({
   const [selectedService, setSelectedService] = useState('');
   const [permSuccessMsg, setPermSuccessMsg] = useState<string | null>(null);
   const [dismissedStuck, setDismissedStuck] = useState<string | null>(null);
+
+  const dictation = useDictation({
+    onResult: (text) => {
+      setOrder((cur) => (cur.trimEnd() ? `${cur.trimEnd()} ${text}` : text));
+      orderRef.current?.focus();
+    },
+    onError: (err) => setError(err || null),
+  });
 
   // Close permissions on Escape key
   useEffect(() => {
@@ -1155,6 +1165,16 @@ export default function SessionPanel({
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
+                if (isDictateHotkey(e)) {
+                  e.preventDefault();
+                  dictation.toggle();
+                  return;
+                }
+                if (e.key === 'Escape' && dictation.voice === 'recording') {
+                  e.preventDefault();
+                  void dictation.stop(true);
+                  return;
+                }
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   chatEnter(e); // Ctrl+Enter: new line
                   return;
@@ -1198,6 +1218,24 @@ export default function SessionPanel({
               }
               className="flex-1 min-w-0 bg-transparent px-3 py-2 text-xs text-ink placeholder-faint leading-5 resize-none focus:outline-none"
             />
+            <button
+              type="button"
+              onClick={dictation.toggle}
+              disabled={dictation.voice === 'transcribing'}
+              title="Dictate into reply (Ctrl+D)"
+              aria-pressed={dictation.voice === 'recording'}
+              className={`m-1.5 mr-0 w-6 h-6 rounded-lg transition flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50 ${
+                dictation.voice === 'recording'
+                  ? 'bg-red-600 text-white animate-pulse'
+                  : 'text-muted hover:text-ink hover:bg-paper'
+              }`}
+            >
+              {dictation.voice === 'transcribing' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Mic className="w-3.5 h-3.5" />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => {

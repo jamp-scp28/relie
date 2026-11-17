@@ -6,6 +6,7 @@ import {
   speakText,
   startBrowserRecognition,
   startRecording,
+  startThinkingCue,
   stopSpeaking,
   subscribeSpeaking,
   transcribeDetailed,
@@ -101,6 +102,7 @@ export default function VoiceDock({
       if (!q) return;
       setError(null);
       setBusyLabel('Thinking…');
+      const stopCue = config.ttsProvider !== 'off' ? startThinkingCue() : () => {};
       try {
         const res = await fetch('/api/voice/ask/stream', {
           method: 'POST',
@@ -125,6 +127,7 @@ export default function VoiceDock({
           if (ev === 'sentence') {
             const sentence = typeof payload.text === 'string' ? payload.text.trim() : '';
             if (sentence && config.ttsProvider !== 'off') {
+              stopCue();
               setBusyLabel(null);
               void speakText(sentence, {
                 provider: config.ttsProvider,
@@ -164,6 +167,7 @@ export default function VoiceDock({
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
+        stopCue();
         setBusyLabel(null);
       }
     },

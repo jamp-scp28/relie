@@ -395,12 +395,15 @@ async function drainTts() {
           const audio = prefetch(item)!;
           if (ttsQueue[0]) prefetch(ttsQueue[0]);
           if (ttsQueue[1]) prefetch(ttsQueue[1]);
+          const playbackRate = item.provider === 'gemini' ? item.rate : 1;
           try {
             // Gemini has no server-side speed control; apply the user's rate at playback.
-            await playBlob(await audio, item.provider === 'gemini' ? item.rate : 1);
+            await playBlob(await audio, playbackRate);
           } catch (err) {
-            // Do not mix Windows/WebView voices with neural voices (gemini/openai) on transient errors.
-            throw err;
+            console.warn('[voice] server TTS failed, retrying once:', err);
+            item.audio = undefined;
+            const retryAudio = prefetch(item)!;
+            await playBlob(await retryAudio, playbackRate);
           }
         } else {
           try {
@@ -410,8 +413,9 @@ async function drainTts() {
             await playServerTts(item.text, 'windows', item.rate, undefined, detectedLang);
           }
         }
-      } catch {
+      } catch (err) {
         // Never break the queue on a single utterance failure.
+        console.error('[voice] TTS utterance failed:', err);
       } finally {
         item.resolve();
       }
@@ -464,4 +468,51 @@ export function splitSentences(text: string): string[] {
   }
   if (cur.trim()) out.push(cur.trim());
   return out.length ? out : [text];
+}
+
+/**
+ * Plays a subtle, low-volume Web Audio pulse immediately and every ~1.8s while waiting
+ * for the talking agent's first spoken sentence. Returns a `stop` function.
+ */
+export function startThinkingCue(): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const AudioCtx =
+    window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return () => {};
+
+  let stopped = false;
+  let ctx: AudioContext | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const pulse = (freq: number) => {
+    if (stopped) return;
+    try {
+      ctx ??= new AudioCtx();
+      if (ctx.state === 'suspended') void ctx.resume();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.035, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.19);
+    } catch {
+      // Ignore Web Audio errors (e.g. autoplay policy).
+    }
+  };
+
+  pulse(523.25);
+  timer = setInterval(() => pulse(440), 1800);
+
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer !== null) clearInterval(timer);
+    if (ctx) void ctx.close().catch(() => {});
+  };
 }

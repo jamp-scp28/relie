@@ -8,7 +8,8 @@ import { useModels } from '../../lib/models';
 import { parseReminder } from '@/lib/remind';
 import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
-import { startBrowserRecognition, startRecording, stopSpeaking, transcribe, type SttProvider } from '@/lib/voice';
+import type { SttProvider } from '@/lib/voice';
+import { isDictateHotkey, useDictation } from '@/lib/useDictation';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import { chatEnter } from '@/lib/chatKeys';
 
@@ -154,71 +155,18 @@ export default function Omnibar({
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
-  // Push-to-talk mic button (global Right Ctrl is handled by VoiceDock so it works even when Omnibar is closed).
-  const [voice, setVoice] = useState<Voice>('idle');
-  const stopRef = useRef<(() => Promise<Float32Array>) | null>(null);
-  const stopBrowserRef = useRef<(() => void) | null>(null);
-  const startedAt = useRef(0);
-  const voiceStart = async () => {
-    if (stopRef.current || stopBrowserRef.current) return;
-    setError(null);
-    stopSpeaking();
-    startedAt.current = Date.now();
-    setVoice('recording');
-    if (sttProvider === 'browser') {
-      stopBrowserRef.current = startBrowserRecognition(
-        voiceLang,
-        (text) => {
-          stopBrowserRef.current = null;
-          setVoice('idle');
-          if (text) addToOmnibar(text);
-          else setNote('No speech heard');
-        },
-        (err) => {
-          stopBrowserRef.current = null;
-          setVoice('idle');
-          setError(err);
-        }
-      );
-      return;
-    }
-    const pending = startRecording();
-    stopRef.current = () => pending.then((stop) => stop()); // a quick release still closes the mic
-    pending.catch((e: Error) => {
-      stopRef.current = null;
-      setVoice('idle');
-      setError(`Microphone: ${e.message}`);
-    });
-  };
-  const voiceEnd = async (cancel = false) => {
-    if (stopBrowserRef.current) {
-      const stopB = stopBrowserRef.current;
-      stopBrowserRef.current = null;
-      setVoice('idle');
-      stopB();
-      return;
-    }
-    const stop = stopRef.current;
-    if (!stop) return;
-    stopRef.current = null;
-    const audio = await stop().catch(() => null);
-    // a tap shorter than 300 ms is accidental, not speech
-    if (cancel || !audio || Date.now() - startedAt.current < 300) return setVoice('idle');
-    if (audio.length < 4000) {
-      setNote('No speech heard');
-      return setVoice('idle');
-    }
-    setVoice('transcribing');
-    try {
-      const text = (await transcribe(audio, voiceLang, sttProvider)).trim();
-      if (text) addToOmnibar(text);
-      else setNote('No speech heard');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setVoice('idle');
-    }
-  };
+  const {
+    voice,
+    start: voiceStart,
+    stop: voiceEnd,
+    toggle: toggleDictation,
+  } = useDictation({
+    sttProvider,
+    voiceLang,
+    onResult: addToOmnibar,
+    onError: (err) => setError(err || null),
+    onNote: setNote,
+  });
   useEffect(() => {
     if (!note) return;
     const t = setTimeout(() => setNote(null), 3000);
@@ -282,6 +230,16 @@ export default function Omnibar({
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    if (isDictateHotkey(e)) {
+      e.preventDefault();
+      toggleDictation();
+      return;
+    }
+    if (e.key === 'Escape' && voice === 'recording') {
+      e.preventDefault();
+      void voiceEnd(true);
+      return;
+    }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       chatEnter(e); // Ctrl+Enter: new line
       return;
@@ -461,7 +419,7 @@ export default function Omnibar({
                 onPointerUp={() => voiceEnd()}
                 onPointerCancel={() => voiceEnd(true)}
                 disabled={voice === 'transcribing'}
-                title="Hold to speak (or hold Right Ctrl). The mic is only on while held."
+                title="Hold to speak, or press Ctrl+D in the input to dictate."
                 aria-label="Hold to speak"
                 aria-pressed={voice === 'recording'}
                 className={`w-8 h-8 rounded-full flex items-center justify-center transition ${

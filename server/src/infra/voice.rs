@@ -674,10 +674,29 @@ pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&st
     })
 }
 
-/// Runs a lightweight single-turn text completion on `agy` or `claude` in an empty temp dir with tools disabled
-/// (for claude) so latency and token cost stay minimal.
-pub async fn talk_cli(engine: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+/// Runs a lightweight single-turn text completion on `agy` or `claude` in an empty temp dir with built-in tools
+/// disabled (for claude) and `relie-backend` MCP wired in so the talking agent can control Relie.
+pub async fn talk_cli(
+    engine: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    port: u16,
+) -> Result<CliReply, String> {
     let tmp = TempDirGuard::new("relie-talk")?;
+    let mcp_path = tmp.path().join("relie-mcp.json");
+    let mcp_cfg = serde_json::json!({
+        "mcpServers": {
+            "relie-backend": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{port}/mcp/relie")
+            }
+        }
+    });
+    std::fs::write(&mcp_path, mcp_cfg.to_string())
+        .map_err(|e| format!("Failed to write talking MCP config: {e}"))?;
+    let mcp_path_str = mcp_path.to_string_lossy().into_owned();
+
     let mut cmd = match engine {
         "claude" => {
             let mut c = Command::new(cli::claude_bin());
@@ -690,6 +709,9 @@ pub async fn talk_cli(engine: &str, model: &str, system_prompt: &str, user_promp
                 "",
                 "--disable-slash-commands",
                 "--strict-mcp-config",
+                "--mcp-config",
+                &mcp_path_str,
+                "--dangerously-skip-permissions",
                 "--system-prompt",
                 system_prompt,
                 "--output-format",
@@ -703,6 +725,9 @@ pub async fn talk_cli(engine: &str, model: &str, system_prompt: &str, user_promp
                 "--model",
                 model,
                 "--disable-slash-commands",
+                "--settings",
+                &mcp_path_str,
+                "--dangerously-skip-permissions",
                 "--output-format",
                 "json",
                 &format!("-p={system_prompt}\n\n{user_prompt}"),
@@ -754,6 +779,132 @@ pub async fn talk_cli(engine: &str, model: &str, system_prompt: &str, user_promp
             duration_ms: (parsed["duration_seconds"].as_f64().unwrap_or(0.0) * 1000.0).round() as u64,
         })
     }
+}
+
+/// Streams a single-turn text completion from `claude` CLI using `stream-json`
+/// and invokes `on_delta` for each text token as it arrives.
+pub async fn talk_claude_stream<F>(
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    port: u16,
+    mut on_delta: F,
+) -> Result<CliReply, String>
+where
+    F: FnMut(&str),
+{
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let tmp = TempDirGuard::new("relie-talk")?;
+    let mcp_path = tmp.path().join("relie-mcp.json");
+    let mcp_cfg = serde_json::json!({
+        "mcpServers": {
+            "relie-backend": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{port}/mcp/relie")
+            }
+        }
+    });
+    std::fs::write(&mcp_path, mcp_cfg.to_string())
+        .map_err(|e| format!("Failed to write talking MCP config: {e}"))?;
+    let mcp_path_str = mcp_path.to_string_lossy().into_owned();
+
+    let mut cmd = Command::new(cli::claude_bin());
+    cmd.args([
+        "-p",
+        user_prompt,
+        "--model",
+        model,
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--mcp-config",
+        &mcp_path_str,
+        "--dangerously-skip-permissions",
+        "--system-prompt",
+        system_prompt,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ])
+    .current_dir(tmp.path())
+    .envs(cli::NO_SELF_UPDATE)
+    .creation_flags(crate::infra::os::NO_WINDOW)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| format!("claude talking agent failed: {e}"))?;
+    let stdout = child.stdout.take().ok_or("claude stdout missing")?;
+    let stderr = child.stderr.take();
+
+    let stream_fut = async {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut result_val: Option<serde_json::Value> = None;
+        let mut accumulated = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            match v["type"].as_str() {
+                Some("stream_event") => {
+                    let ev = &v["event"];
+                    if ev["type"].as_str() == Some("content_block_delta")
+                        && ev["delta"]["type"].as_str() == Some("text_delta")
+                    {
+                        if let Some(delta) = ev["delta"]["text"].as_str() {
+                            if !delta.is_empty() {
+                                accumulated.push_str(delta);
+                                on_delta(delta);
+                            }
+                        }
+                    }
+                }
+                Some("result") => {
+                    result_val = Some(v);
+                }
+                _ => {}
+            }
+        }
+        (result_val, accumulated)
+    };
+
+    let (result_val, accumulated) = tokio::time::timeout(Duration::from_secs(25), stream_fut)
+        .await
+        .map_err(|_| "claude talking agent timed out".to_string())?;
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("claude talking agent wait failed: {e}"))?;
+
+    if !status.success() {
+        let mut err_buf = String::new();
+        if let Some(mut se) = stderr {
+            use tokio::io::AsyncReadExt;
+            let _ = se.read_to_string(&mut err_buf).await;
+        }
+        let detail = err_buf.trim().chars().take(240).collect::<String>();
+        return Err(format!("claude talking error: {detail}"));
+    }
+
+    let parsed = result_val.ok_or_else(|| "claude talking returned no result event".to_string())?;
+    let u = &parsed["usage"];
+    let text = parsed["result"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| accumulated.trim().to_string());
+
+    Ok(CliReply {
+        text,
+        cost_usd: parsed["total_cost_usd"].as_f64(),
+        input_tokens: u["input_tokens"].as_u64().unwrap_or(0) + u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        duration_ms: parsed["duration_ms"].as_u64().unwrap_or(0),
+    })
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -824,7 +975,131 @@ pub async fn list_windows_voices() -> Vec<WindowsVoice> {
         .collect()
 }
 
-/// Synthesizes speech into a WAV byte buffer using Windows WinRT OneCore voices (falling back to SAPI5).
+static WIN_TTS_WORKER: std::sync::OnceLock<tokio::sync::Mutex<Option<WinTtsWorker>>> =
+    std::sync::OnceLock::new();
+
+struct WinTtsWorker {
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+}
+
+impl WinTtsWorker {
+    fn spawn() -> Result<Self, String> {
+        let ps = "$ErrorActionPreference = 'Stop'; \
+            $useWinRt = $false; \
+            $winrtSynth = $null; \
+            $allVoices = $null; \
+            $asTask = $null; \
+            $sapiSynth = $null; \
+            try { \
+                Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+                [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
+                $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
+                function AwaitOp($op, $t) { $asTask.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }; \
+                $winrtSynth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; \
+                $allVoices = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices; \
+                $useWinRt = $true \
+            } catch {}; \
+            while ($null -ne ($line = [Console]::In.ReadLine())) { \
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }; \
+                try { \
+                    $req = $line | ConvertFrom-Json; \
+                    $wanted = [string]$req.voice; \
+                    $lang = [string]$req.lang; \
+                    $done = $false; \
+                    if ($useWinRt) { \
+                        try { \
+                            $pick = $null; \
+                            if ($wanted) { $pick = $allVoices | Where-Object { $_.DisplayName -eq $wanted -or $_.Id -eq $wanted -or $_.DisplayName -like \"*$wanted*\" } | Select-Object -First 1 }; \
+                            if (-not $pick -and $lang -and $lang -ne 'auto') { $pick = $allVoices | Where-Object { $_.Language -like \"$lang*\" } | Select-Object -First 1 }; \
+                            if ($pick) { $winrtSynth.Voice = $pick }; \
+                            $winrtSynth.Options.SpeakingRate = [double]$req.winrtRate; \
+                            $stream = AwaitOp ($winrtSynth.SynthesizeTextToStreamAsync([string]$req.text)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]); \
+                            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0)); \
+                            $len = [uint32]$stream.Size; \
+                            $null = AwaitOp ($reader.LoadAsync($len)) ([uint32]); \
+                            $bytes = New-Object byte[] $len; \
+                            $reader.ReadBytes($bytes); \
+                            [System.IO.File]::WriteAllBytes([string]$req.out, $bytes); \
+                            $reader.Dispose(); $stream.Dispose(); \
+                            $done = $true \
+                        } catch { $done = $false } \
+                    }; \
+                    if (-not $done) { \
+                        if ($null -eq $sapiSynth) { \
+                            Add-Type -AssemblyName System.Speech; \
+                            $sapiSynth = New-Object System.Speech.Synthesis.SpeechSynthesizer \
+                        }; \
+                        if ($wanted) { try { $sapiSynth.SelectVoice($wanted) } catch {} }; \
+                        $sapiSynth.Rate = [int]$req.sapiRate; \
+                        $sapiSynth.SetOutputToWaveFile([string]$req.out); \
+                        $sapiSynth.Speak([string]$req.text); \
+                        $sapiSynth.SetOutputToNull() \
+                    }; \
+                    [Console]::Out.WriteLine('OK'); \
+                    [Console]::Out.Flush() \
+                } catch { \
+                    $msg = $_.Exception.Message -replace '[\\r\\n]+', ' '; \
+                    [Console]::Out.WriteLine(\"ERR:$msg\"); \
+                    [Console]::Out.Flush() \
+                } \
+            }";
+
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags(crate::infra::os::NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Windows TTS worker failed to spawn: {e}"))?;
+
+        let stdin = child.stdin.take().ok_or("Windows TTS worker missing stdin")?;
+        let stdout = child.stdout.take().ok_or("Windows TTS worker missing stdout")?;
+        Ok(Self {
+            _child: child,
+            stdin,
+            stdout: tokio::io::BufReader::new(stdout),
+        })
+    }
+
+    async fn synthesize(&mut self, payload: &str) -> Result<(), String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        self.stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| format!("Windows TTS write failed: {e}"))?;
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("Windows TTS write newline failed: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Windows TTS flush failed: {e}"))?;
+
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(20), self.stdout.read_line(&mut line))
+            .await
+            .map_err(|_| "Windows TTS timed out".to_string())?
+            .map_err(|e| format!("Windows TTS read failed: {e}"))?;
+        if n == 0 {
+            return Err("Windows TTS worker exited unexpectedly".into());
+        }
+        let resp = line.trim();
+        if resp == "OK" {
+            Ok(())
+        } else if let Some(err) = resp.strip_prefix("ERR:") {
+            Err(format!("Windows TTS error: {err}"))
+        } else {
+            Err(format!("Windows TTS unexpected response: {resp}"))
+        }
+    }
+}
+
+/// Synthesizes speech into a WAV byte buffer using a persistent Windows WinRT OneCore worker (falling back to SAPI5).
 pub async fn synthesize_windows_tts(
     text: &str,
     rate: f32,
@@ -842,62 +1117,30 @@ pub async fn synthesize_windows_tts(
     let voice_sel = voice.unwrap_or("").trim();
     let lang_sel = lang.unwrap_or("").trim();
 
-    let ps = "$ErrorActionPreference = 'Stop'; \
-        $wanted = $env:RELIE_TTS_VOICE; \
-        $lang = $env:RELIE_TTS_LANG; \
-        $done = $false; \
-        try { \
-            Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-            [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
-            $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
-            function AwaitOp($op, $t) { $asTask.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }; \
-            $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; \
-            $all = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices; \
-            $pick = $null; \
-            if ($wanted) { $pick = $all | Where-Object { $_.DisplayName -eq $wanted -or $_.Id -eq $wanted -or $_.DisplayName -like \"*$wanted*\" } | Select-Object -First 1 }; \
-            if (-not $pick -and $lang -and $lang -ne 'auto') { $pick = $all | Where-Object { $_.Language -like \"$lang*\" } | Select-Object -First 1 }; \
-            if ($pick) { $synth.Voice = $pick }; \
-            $synth.Options.SpeakingRate = [double]$env:RELIE_TTS_WINRT_RATE; \
-            $stream = AwaitOp ($synth.SynthesizeTextToStreamAsync($env:RELIE_TTS_TEXT)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]); \
-            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0)); \
-            $len = [uint32]$stream.Size; \
-            $null = AwaitOp ($reader.LoadAsync($len)) ([uint32]); \
-            $bytes = New-Object byte[] $len; \
-            $reader.ReadBytes($bytes); \
-            [System.IO.File]::WriteAllBytes($env:RELIE_TTS_OUT, $bytes); \
-            $reader.Dispose(); $stream.Dispose(); $synth.Dispose(); \
-            $done = $true \
-        } catch {}; \
-        if (-not $done) { \
-            Add-Type -AssemblyName System.Speech; \
-            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-            if ($wanted) { try { $s.SelectVoice($wanted) } catch {} }; \
-            $s.Rate = [int]$env:RELIE_TTS_RATE; \
-            $s.SetOutputToWaveFile($env:RELIE_TTS_OUT); \
-            $s.Speak($env:RELIE_TTS_TEXT); \
-            $s.Dispose() \
-        }";
+    let payload = serde_json::json!({
+        "text": trimmed,
+        "winrtRate": winrt_rate,
+        "sapiRate": sapi_rate,
+        "voice": voice_sel,
+        "lang": lang_sel,
+        "out": wav_path.to_string_lossy(),
+    })
+    .to_string();
 
-    let run = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .env("RELIE_TTS_TEXT", trimmed)
-        .env("RELIE_TTS_RATE", sapi_rate.to_string())
-        .env("RELIE_TTS_WINRT_RATE", format!("{winrt_rate:.2}"))
-        .env("RELIE_TTS_VOICE", voice_sel)
-        .env("RELIE_TTS_LANG", lang_sel)
-        .env("RELIE_TTS_OUT", &wav_path)
-        .creation_flags(crate::infra::os::NO_WINDOW)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-
-    let out = tokio::time::timeout(Duration::from_secs(20), run)
-        .await
-        .map_err(|_| "Windows TTS timed out".to_string())?
-        .map_err(|e| format!("Windows TTS failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Windows TTS error: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let lock = WIN_TTS_WORKER.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = lock.lock().await;
+    if guard.is_none() {
+        *guard = Some(WinTtsWorker::spawn()?);
     }
+
+    let res = guard.as_mut().unwrap().synthesize(&payload).await;
+    if let Err(err) = res {
+        // Drop the broken/timed-out worker so the next call respawns cleanly.
+        *guard = None;
+        return Err(err);
+    }
+    drop(guard);
+
     std::fs::read(&wav_path).map_err(|e| format!("read TTS wav: {e}"))
 }
 

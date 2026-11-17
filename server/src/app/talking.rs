@@ -278,7 +278,7 @@ async fn run_talking_turn(
                 .ok_or_else(|| "Groq API key not configured for Talking Agent".to_string())?;
             infra_voice::talk_openai_compat(infra_voice::GROQ_CHAT_URL, "Groq", &key, model, system_prompt, user_prompt).await
         }
-        _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt).await,
+        _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port).await,
     }
 }
 
@@ -472,8 +472,11 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
             }
             None => Err("Groq API key not configured for Talking Agent".to_string()),
         },
+        "claude" => {
+            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, |d| emitter.push(d)).await
+        }
         _ => {
-            let res = infra_voice::talk_cli(&engine, &model, SYS_ASK_STREAM, &user_prompt).await;
+            let res = infra_voice::talk_cli(&engine, &model, SYS_ASK_STREAM, &user_prompt, s.port).await;
             if let Ok(ref r) = res {
                 emitter.push(&r.text);
             }

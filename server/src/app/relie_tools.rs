@@ -1,0 +1,304 @@
+//! Relie's tools, defined once: what an agent (over the `relie-backend` MCP) or the Talking Agent (over MCP on
+//! the claude/agy CLIs, or native function calling on the Gemini/Groq/OpenAI/Anthropic APIs) can do in Relie.
+//! Callers never define tools themselves: the MCP endpoint and the talking tool loop are thin adapters over
+//! `list` and `call`.
+//!
+//! Audiences:
+//! - `Agent`: agent sessions. Built-ins only. They run plugin scripts through their shell, scoped to their own
+//!   links and @mention grants, so plugins aren't served here a second time.
+//! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and one `plugin_<name>` tool per
+//!   open plugin tool, read fresh from the plugin folders so a new plugin needs no change here.
+use super::{approvals, clock, emit, goals, plugins, sessions, AppState};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    Agent,
+    Talk,
+}
+
+impl Audience {
+    /// `?audience=talk` on the MCP URL selects the Talking Agent's tool set; anything else is an agent session.
+    pub fn from_query(q: Option<&str>) -> Self {
+        if q == Some("talk") {
+            Self::Talk
+        } else {
+            Self::Agent
+        }
+    }
+}
+
+struct Builtin {
+    name: &'static str,
+    talk_only: bool,
+    description: &'static str,
+    schema: fn() -> Value,
+}
+
+const BUILTINS: &[Builtin] = &[
+    Builtin {
+        name: "list_sessions",
+        talk_only: false,
+        description: "List Relie agent sessions (id, status, project, goal, prompt). Open ones by default.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "include_closed": { "type": "boolean", "description": "Include closed sessions (default false)." },
+                "query": { "type": "string", "description": "Optional search filter." }
+            }})
+        },
+    },
+    Builtin {
+        name: "focus_session",
+        talk_only: false,
+        description: "Show a session in the Relie Desktop UI.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "id": { "type": "string", "description": "Session ID (sess-...)." }
+            }, "required": ["id"] })
+        },
+    },
+    Builtin {
+        name: "send_to_session",
+        talk_only: false,
+        description: "Send a message to an existing Relie session; it resumes if idle, or is queued if the session is busy.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "id": { "type": "string", "description": "Target session ID." },
+                "message": { "type": "string", "description": "Prompt text to send." }
+            }, "required": ["id", "message"] })
+        },
+    },
+    Builtin {
+        name: "clock_action",
+        talk_only: false,
+        description: "Inspect or drive the Relie Work Clock: status, in (clock in), out (clock out), pause, back (end the pause), \
+snooze (push the next pause), skip (skip this pause).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "action": { "type": "string", "enum": ["status", "in", "out", "pause", "back", "snooze", "skip"] },
+                "note": { "type": "string", "description": "Optional note for the work block (clock in)." },
+                "minutes": { "type": "integer", "description": "Optional work block length for clock in (5-240)." }
+            }, "required": ["action"] })
+        },
+    },
+    Builtin {
+        name: "duck_audio",
+        talk_only: false,
+        description: "Lower (duck) or restore other Windows apps' audio so Relie's voice is clearly heard.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "active": { "type": "boolean", "description": "true to duck other apps, false to restore." },
+                "factor": { "type": "number", "description": "Volume multiplier when ducking (default 0.25)." }
+            }, "required": ["active"] })
+        },
+    },
+    Builtin {
+        name: "create_session",
+        talk_only: true,
+        description: "Start a new Relie agent session that works on a task.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "prompt": { "type": "string", "description": "What the agent should do." },
+                "project": { "type": "string", "description": "Optional project to file it under." }
+            }, "required": ["prompt"] })
+        },
+    },
+    Builtin {
+        name: "stop_session",
+        talk_only: true,
+        description: "Stop a running Relie agent session (it stays open).",
+        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
+    },
+    Builtin {
+        name: "close_session",
+        talk_only: true,
+        description: "Close a Relie agent session.",
+        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
+    },
+    Builtin {
+        name: "create_goal",
+        talk_only: true,
+        description: "Create a goal in a Relie project.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "title": { "type": "string" },
+                "project": { "type": "string", "description": "Optional project." },
+                "done_when": { "type": "string", "description": "Optional definition of done." }
+            }, "required": ["title"] })
+        },
+    },
+    Builtin {
+        name: "focus_project",
+        talk_only: true,
+        description: "Show a project in the Relie Desktop UI.",
+        schema: || json!({ "type": "object", "properties": { "project": { "type": "string" } }, "required": ["project"] }),
+    },
+    Builtin {
+        name: "answer_approval",
+        talk_only: true,
+        description: "Allow or deny a pending approval (ap-...) an agent is waiting on.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "id": { "type": "string", "description": "Approval ID (ap-...)." },
+                "allow": { "type": "boolean" },
+                "message": { "type": "string", "description": "Optional note for the agent." }
+            }, "required": ["id", "allow"] })
+        },
+    },
+];
+
+/// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
+pub fn list(s: &AppState, audience: Audience) -> Vec<Value> {
+    let mut out: Vec<Value> = BUILTINS
+        .iter()
+        .filter(|b| audience == Audience::Talk || !b.talk_only)
+        .map(|b| json!({ "name": b.name, "description": b.description, "inputSchema": (b.schema)() }))
+        .collect();
+    if audience == Audience::Talk {
+        out.extend(plugins::mcp_tools(&s.ws));
+    }
+    out
+}
+
+fn text(args: &Value, key: &str) -> String {
+    args[key].as_str().unwrap_or("").trim().to_string()
+}
+
+fn opt_text(args: &Value, key: &str) -> Option<String> {
+    Some(text(args, key)).filter(|t| !t.is_empty())
+}
+
+fn need(args: &Value, key: &str) -> Result<String, String> {
+    opt_text(args, key).ok_or_else(|| format!("{key} is required"))
+}
+
+/// Runs one tool. `Err` is a message for the model, not a crash.
+pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
+    if let Some(b) = BUILTINS.iter().find(|b| b.name == name) {
+        if b.talk_only && audience != Audience::Talk {
+            return Err(format!("Unknown tool: {name}"));
+        }
+        let e = |e: super::Error| e.to_string();
+        return match name {
+            "list_sessions" => {
+                sessions::list(s, args["include_closed"].as_bool().unwrap_or(false), args["query"].as_str()).map_err(e)
+            }
+            "focus_session" => {
+                let id = need(args, "id")?;
+                emit(s, json!({ "type": "focus_session", "session": id }));
+                Ok(json!({ "ok": true, "focused": id }))
+            }
+            "send_to_session" => {
+                let (id, msg) = (need(args, "id")?, need(args, "message")?);
+                sessions::send(s, &id, msg, None, Some(true)).await.map_err(e)
+            }
+            "clock_action" => match text(args, "action").as_str() {
+                "" | "status" => Ok(clock::get(s)),
+                action => clock::apply(s, action, &text(args, "note"), args["minutes"].as_i64()).map_err(e),
+            },
+            "duck_audio" => {
+                let active = args["active"].as_bool().unwrap_or(false);
+                let factor = args["factor"].as_f64().map(|f| f as f32);
+                crate::infra::audio_duck::set_ducked(active, factor)
+                    .await
+                    .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(0.25) }))
+            }
+            "create_session" => {
+                let res = sessions::create(s, need(args, "prompt")?, None, opt_text(args, "project")).await.map_err(e)?;
+                Ok(json!({ "ok": true, "session": res["session"]["id"] }))
+            }
+            "stop_session" => {
+                let id = need(args, "id")?;
+                sessions::stop(s, &id);
+                Ok(json!({ "ok": true, "stopped": id }))
+            }
+            "close_session" => {
+                let id = need(args, "id")?;
+                sessions::close(s, &id);
+                Ok(json!({ "ok": true, "closed": id }))
+            }
+            "create_goal" => {
+                let res = goals::create(s, opt_text(args, "project").as_deref(), &need(args, "title")?, &text(args, "done_when"), "", None)
+                    .map_err(e)?;
+                Ok(json!({ "ok": true, "goal": res["goal"]["id"] }))
+            }
+            "focus_project" => {
+                let p = need(args, "project")?;
+                emit(s, json!({ "type": "focus_project", "project": p }));
+                Ok(json!({ "ok": true, "focused": p }))
+            }
+            "answer_approval" => {
+                let id = need(args, "id")?;
+                let allow = args["allow"].as_bool().ok_or("allow is required")?;
+                approvals::answer(s, &id, allow, None, opt_text(args, "message")).map_err(e)?;
+                Ok(json!({ "ok": true, "id": id, "allow": allow }))
+            }
+            _ => Err(format!("Unknown tool: {name}")),
+        };
+    }
+    if audience == Audience::Talk {
+        if let Some(res) = plugins::run_mcp_tool(&s.ws, name, args).await {
+            return res;
+        }
+    }
+    Err(format!("Unknown tool: {name}"))
+}
+
+/// A tool result as model-facing text, capped so a chatty script can't flood the context.
+pub fn result_text(res: &Result<Value, String>) -> String {
+    let t = match res {
+        Ok(Value::String(s)) => s.clone(),
+        Ok(v) => v.to_string(),
+        Err(e) => format!("Error: {e}"),
+    };
+    if t.chars().count() > 6000 {
+        let mut cut: String = t.chars().take(6000).collect();
+        cut.push_str("… (truncated)");
+        cut
+    } else {
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn talk_only_tools_stay_out_of_the_agent_list() {
+        let agent: Vec<_> = BUILTINS.iter().filter(|b| !b.talk_only).map(|b| b.name).collect();
+        assert!(agent.contains(&"clock_action") && !agent.contains(&"create_session"));
+        for b in BUILTINS {
+            let sch = (b.schema)();
+            assert_eq!(sch["type"], "object", "{}", b.name);
+            assert!(sch["properties"].as_object().is_some_and(|p| !p.is_empty()), "{} needs properties (Gemini)", b.name);
+        }
+        assert_eq!(Audience::from_query(Some("talk")), Audience::Talk);
+        assert_eq!(Audience::from_query(None), Audience::Agent);
+    }
+
+    fn state() -> AppState {
+        let ws = std::env::temp_dir().join(format!("relie-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        AppState {
+            ws, db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0,
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plugins_and_voice_actions_reach_the_talking_agent_only() {
+        let s = state();
+        let names = |a| list(&s, a).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (agent, talk) = (names(Audience::Agent), names(Audience::Talk));
+        assert!(agent.iter().all(|n| !n.starts_with("plugin_")) && !agent.contains(&"create_session".to_string()));
+        assert!(talk.contains(&"plugin_music".to_string()) && talk.contains(&"create_session".to_string()));
+        for n in ["plugin_music", "create_session", "focus_project"] {
+            assert!(call(&s, Audience::Agent, n, &json!({})).await.unwrap_err().starts_with("Unknown tool"), "{n}");
+        }
+        assert_eq!(call(&s, Audience::Talk, "create_session", &json!({})).await.unwrap_err(), "prompt is required");
+        let out = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();
+        assert!(out.to_string().contains("exit"), "{out}");
+    }
+}

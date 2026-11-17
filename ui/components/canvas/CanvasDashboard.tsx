@@ -365,6 +365,9 @@ export default function CanvasDashboard() {
       if (msg.type === 'focus_session' && typeof msg.session === 'string') {
         setSelectedId(msg.session);
       }
+      if (msg.type === 'focus_project' && typeof msg.project === 'string') {
+        window.dispatchEvent(new CustomEvent('relie:focus-project', { detail: { project: msg.project } }));
+      }
       if (msg.type === 'session') {
         const s: Session = msg.session;
         const was = statusRef.current[s.id];

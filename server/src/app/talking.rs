@@ -1,8 +1,15 @@
 //! Talking agent process: watches Relie's event stream (sessions, approvals, clock, reminders) and provides
 //! an interactive voice/text assistant backed by a cheap online model (AGY Flash/Hydrogen or Claude Haiku).
-use super::{approvals, clock, emit, goals, sessions, AppState, Error, Result};
-use crate::infra::{db, voice as infra_voice};
-use serde::{Deserialize, Serialize};
+use super::{
+    emit,
+    relie_tools::{self, Audience},
+    AppState, Error, Result,
+};
+use crate::infra::{
+    db, voice as infra_voice,
+    voice_llm::{Convo, Wire},
+};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -104,28 +111,6 @@ fn next_id() -> String {
     format!("spk-{}", SPEAK_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-fn parse_json_object(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if v.is_object() {
-            return Some(v);
-        }
-    }
-    let stripped = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(|s| s.trim_end_matches("```").trim())
-        .unwrap_or(trimmed);
-    if let Ok(v) = serde_json::from_str::<Value>(stripped) {
-        if v.is_object() {
-            return Some(v);
-        }
-    }
-    let start = stripped.find('{')?;
-    let end = stripped.rfind('}')?;
-    serde_json::from_str::<Value>(&stripped[start..=end]).ok().filter(|v| v.is_object())
-}
-
 fn compact_snapshot(s: &AppState) -> String {
     let sessions_list = {
         let c = s.db.lock().unwrap();
@@ -141,8 +126,8 @@ fn compact_snapshot(s: &AppState) -> String {
             })
             .unwrap_or_default()
     };
-    let approvals_list = approvals::list(s);
-    let clock_desc = clock::describe(&clock::get(s));
+    let approvals_list = super::approvals::list(s);
+    let clock_desc = super::clock::describe(&super::clock::get(s));
 
     let mut lines = vec![format!("clock: {clock_desc}"), format!("open_goals: {}", open_goals.len())];
     for g in open_goals.iter().take(12) {
@@ -180,93 +165,6 @@ fn compact_snapshot(s: &AppState) -> String {
     lines.join("\n")
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Action {
-    CreateSession { prompt: String, project: Option<String> },
-    StopSession { id: String },
-    CloseSession { id: String },
-    CreateGoal { title: String, project: Option<String>, done_when: Option<String> },
-    FocusProject { project: String },
-    AnswerApproval { id: String, allow: bool, message: Option<String> },
-    Clock { action: String, note: Option<String> },
-}
-
-async fn execute_action(s: &AppState, val: &Value) -> (Option<String>, Option<Value>) {
-    if val.is_null() {
-        return (None, None);
-    }
-    let Ok(act) = serde_json::from_value::<Action>(val.clone()) else {
-        return (None, None);
-    };
-    match act {
-        Action::CreateSession { prompt, project } => {
-            let p = prompt.trim();
-            if p.is_empty() {
-                return (None, None);
-            }
-            let msg = match sessions::create(s, p.to_string(), None, project).await {
-                Ok(res) => format!("Started session {}", res["session"]["id"].as_str().unwrap_or("")),
-                Err(e) => format!("Failed to start session: {e}"),
-            };
-            (Some(msg), None)
-        }
-        Action::StopSession { id } => {
-            sessions::stop(s, id.trim());
-            (Some(format!("Stopped session {}", id.trim())), None)
-        }
-        Action::CloseSession { id } => {
-            sessions::close(s, id.trim());
-            (Some(format!("Closed session {}", id.trim())), None)
-        }
-        Action::CreateGoal { title, project, done_when } => {
-            let t = title.trim();
-            if t.is_empty() {
-                return (None, None);
-            }
-            let msg = match goals::create(s, project.as_deref(), t, done_when.as_deref().unwrap_or(""), "", None) {
-                Ok(res) => format!("Created goal #{}", res["goal"]["id"].as_i64().unwrap_or(0)),
-                Err(e) => format!("Failed to create goal: {e}"),
-            };
-            (Some(msg), None)
-        }
-        Action::FocusProject { project } => {
-            let p = project.trim();
-            if p.is_empty() {
-                return (None, None);
-            }
-            (
-                Some(format!("Focused project {p}")),
-                Some(json!({ "type": "focus_project", "project": p })),
-            )
-        }
-        Action::AnswerApproval { id, allow, message } => {
-            let msg = match approvals::answer(s, id.trim(), allow, None, message) {
-                Ok(_) => format!("{} approval {}", if allow { "Approved" } else { "Denied" }, id.trim()),
-                Err(e) => format!("Approval error: {e}"),
-            };
-            (Some(msg), None)
-        }
-        Action::Clock { action, note } => {
-            let msg = match clock::apply(s, action.trim(), note.as_deref().unwrap_or(""), None) {
-                Ok(_) => format!("Clock: {}", action.trim()),
-                Err(e) => format!("Clock error: {e}"),
-            };
-            (Some(msg), None)
-        }
-    }
-}
-
-const SYS_ASK: &str = "You are Relie's talking assistant. Speak concisely in 1-3 short natural sentences (no markdown, \
-no bullet lists, no code blocks) in the same language the user used. You can inspect Relie's current state and optionally \
-trigger ONE safe action.\n\
-Reply ONLY with valid JSON: {\"reply\": \"<spoken response>\", \"action\": null | \
-{\"type\":\"create_session\",\"prompt\":\"...\",\"project\":null} | \
-{\"type\":\"stop_session\",\"id\":\"sess-...\"} | \
-{\"type\":\"answer_approval\",\"id\":\"ap-...\",\"allow\":true,\"message\":null} | \
-{\"type\":\"clock\",\"action\":\"in|out|pause|back\",\"note\":\"\"}}.\n\
-Only include an action when the user clearly asks you to start work, stop a running agent, approve/deny a pending prompt, or clock in/out/pause.";
-
 async fn run_talking_turn(
     s: &AppState,
     engine: &str,
@@ -299,67 +197,19 @@ async fn run_talking_turn(
     }
 }
 
-/// Interactive turn with the talking agent: inspects compact Relie state, answers concisely for TTS, and
-/// executes an optional safe action.
+/// Interactive turn with the talking agent, answered in one piece (HTTP callers): the streaming turn, collected.
 pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
-    let prompt_text = user_text.trim();
-    if prompt_text.is_empty() {
-        return Err(Error::Bad("Say or type something first".into()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ask_stream(s, user_text, tx).await;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Done(v) => return Ok(v),
+            StreamEvent::Error(e) if e.starts_with("Say or type") => return Err(Error::Bad(e)),
+            StreamEvent::Error(e) => return Err(Error::Upstream(e)),
+            StreamEvent::Sentence(_) => {}
+        }
     }
-    let (engine, model) = {
-        let st = s.settings.read().unwrap();
-        resolve_talking_engine_and_model(s, &st)
-    };
-    let snapshot = compact_snapshot(s);
-    let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
-
-    let cli_res = run_talking_turn(s, &engine, &model, SYS_ASK, &user_prompt)
-        .await
-        .map_err(Error::Upstream)?;
-
-    let parsed = parse_json_object(&cli_res.text);
-    let reply_text = parsed
-        .as_ref()
-        .and_then(|v| v["reply"].as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| cli_res.text.trim())
-        .to_string();
-
-    let (action_taken, client_action) = if let Some(act_val) = parsed.as_ref().map(|v| &v["action"]) {
-        execute_action(s, act_val).await
-    } else {
-        (None, None)
-    };
-
-    let cost_usd = estimate_cost(&cli_res);
-    let entry = SpokenEntry {
-        id: next_id(),
-        at: chrono::Utc::now().to_rfc3339(),
-        source: "reply".into(),
-        text: reply_text.clone(),
-        priority: "high".into(),
-        engine: engine.clone(),
-        model: model.clone(),
-        cost_usd,
-        action_taken: action_taken.clone(),
-        session_id: None,
-    };
-    record_usage(entry.clone(), Some(&cli_res));
-    emit(s, json!({ "type": "talking" }));
-
-    Ok(json!({
-        "id": entry.id,
-        "reply": reply_text,
-        "actionTaken": action_taken,
-        "clientAction": client_action,
-        "engine": engine,
-        "model": model,
-        "costUsd": cost_usd,
-        "durationMs": cli_res.duration_ms,
-        "inputTokens": cli_res.input_tokens,
-        "outputTokens": cli_res.output_tokens,
-    }))
+    Err(Error::Upstream("Talking agent ended without a reply".into()))
 }
 
 pub enum StreamEvent {
@@ -369,29 +219,76 @@ pub enum StreamEvent {
 }
 
 const SYS_ASK_STREAM: &str = "You are Relie's talking assistant. Speak concisely in 1-3 short natural sentences (no markdown, \
-no bullet lists, no code blocks) in the same language the user used. You can inspect Relie's current state (including open goals, \
-open sessions, pending approvals, and clock) and optionally trigger ONE safe action.\n\
-When your CLI exposes the `relie-backend` MCP server, you DO have Relie MCP access: its tools are list_sessions, \
-focus_session, send_to_session, clock_action and duck_audio, plus one `plugin_<name>` tool per Relie plugin tool \
-(music playback, Jira, documents...). A plugin tool's description is its usage; pass its arguments as `args`. \
-Answer from the state below when it suffices (it is faster) and call tools only when the user asks to see more or to act \
-(on a session, the clock, music...).\n\
-Output ONLY the spoken reply first as plain text.\n\
-If and only if the user clearly asks you to perform an action, append a final line starting with `ACTION:` followed by valid JSON:\n\
-ACTION: {\"type\":\"create_session\",\"prompt\":\"...\",\"project\":null}\n\
-ACTION: {\"type\":\"stop_session\",\"id\":\"sess-...\"}\n\
-ACTION: {\"type\":\"close_session\",\"id\":\"sess-...\"}\n\
-ACTION: {\"type\":\"create_goal\",\"title\":\"...\",\"project\":null,\"done_when\":\"\"}\n\
-ACTION: {\"type\":\"focus_project\",\"project\":\"...\"}\n\
-ACTION: {\"type\":\"answer_approval\",\"id\":\"ap-...\",\"allow\":true,\"message\":null}\n\
-ACTION: {\"type\":\"clock\",\"action\":\"in|out|pause|back\",\"note\":\"\"}";
+no bullet lists, no code blocks) in the same language the user used. The current Relie state (open goals, open sessions, \
+pending approvals, clock) comes with each message: answer from it when it suffices, it is faster.\n\
+You have Relie's tools (natively, or as the `relie-backend` MCP server on a CLI): list_sessions, focus_session, \
+send_to_session, create_session, stop_session, close_session, create_goal, focus_project, answer_approval, clock_action, \
+duck_audio, plus one `plugin_<name>` tool per Relie plugin tool (music playback, Jira, documents...). A plugin tool's \
+description is its usage; pass its command-line arguments as `args`. Call a tool when the user asks you to act or to see \
+something the state doesn't show. You may say one short phrase before a tool call (e.g. \"On it.\"); after it, say \
+briefly what happened, or that it failed and why. Never read raw JSON or IDs aloud unless asked.";
 
-/// Splits streamed LLM text into speakable sentences while holding back any trailing `ACTION:` line.
+/// Tool rounds per voice turn on the API engines; the round after the last one must answer in words.
+const MAX_TOOL_ROUNDS: usize = 4;
+
+/// One Talking Agent turn on an LLM API with native function calling over `relie_tools` (the same tools the
+/// `relie-backend` MCP serves the CLI engines). Returns the summed usage, and the tools it ran in `actions`.
+#[allow(clippy::too_many_arguments)]
+async fn api_turn<F: FnMut(&str)>(
+    s: &AppState,
+    wire: Wire,
+    endpoint: &str,
+    label: &str,
+    key: &str,
+    model: &str,
+    user_prompt: &str,
+    on_delta: &mut F,
+    actions: &mut Vec<String>,
+) -> std::result::Result<infra_voice::CliReply, String> {
+    let tools = relie_tools::list(s, Audience::Talk);
+    let mut convo = Convo::new(wire, endpoint, label, SYS_ASK_STREAM, user_prompt, tools);
+    let mut total = infra_voice::CliReply::default();
+    for round in 0..=MAX_TOOL_ROUNDS {
+        if round == MAX_TOOL_ROUNDS {
+            convo.final_round();
+        }
+        let (r, calls) = convo.step(key, model, on_delta).await?;
+        if !r.text.is_empty() {
+            if !total.text.is_empty() {
+                total.text.push(' ');
+            }
+            total.text.push_str(&r.text);
+        }
+        total.input_tokens += r.input_tokens;
+        total.output_tokens += r.output_tokens;
+        total.cache_read_tokens += r.cache_read_tokens;
+        total.duration_ms += r.duration_ms;
+        if calls.is_empty() {
+            break;
+        }
+        // Whatever was said before the call is spoken now, not glued to the next round's words.
+        on_delta("\n\n");
+        let mut results = Vec::with_capacity(calls.len());
+        for c in calls {
+            let res = relie_tools::call(s, Audience::Talk, &c.name, &c.args).await;
+            let brief = match (&res, c.args.get("args").and_then(Value::as_array)) {
+                (_, Some(a)) => format!("{} {}", c.name, a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                _ => c.name.clone(),
+            };
+            eprintln!("[voice] tool {brief}: {}", if res.is_ok() { "ok" } else { "error" });
+            actions.push(if res.is_ok() { brief } else { format!("{brief} (failed)") });
+            results.push((c, relie_tools::result_text(&res), res.is_err()));
+        }
+        convo.push_results(&results);
+    }
+    Ok(total)
+}
+
+/// Splits streamed LLM text into speakable sentences.
 /// With `whole_reply` the reply is emitted once, when it is complete: a voice that is limited per request
 /// (Gemini TTS) then gets one request per turn instead of one per sentence.
 struct SentenceEmitter {
     buf: String,
-    in_action: bool,
     first_emitted: bool,
     whole_reply: bool,
     tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
@@ -399,24 +296,11 @@ struct SentenceEmitter {
 
 impl SentenceEmitter {
     fn new(tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>, whole_reply: bool) -> Self {
-        Self { buf: String::new(), in_action: false, first_emitted: false, whole_reply, tx }
+        Self { buf: String::new(), first_emitted: false, whole_reply, tx }
     }
 
     fn push(&mut self, delta: &str) {
-        if self.in_action {
-            return;
-        }
         self.buf.push_str(delta);
-        if let Some(idx) = self.buf.find("ACTION:") {
-            let before = self.buf[..idx].trim().to_string();
-            if !before.is_empty() {
-                self.first_emitted = true;
-                let _ = self.tx.send(StreamEvent::Sentence(before));
-            }
-            self.buf.clear();
-            self.in_action = true;
-            return;
-        }
         if self.whole_reply {
             return;
         }
@@ -449,24 +333,11 @@ impl SentenceEmitter {
     }
 
     fn finish(self) {
-        if self.in_action {
-            return;
-        }
         let rem = self.buf.trim().to_string();
         if !rem.is_empty() {
             let _ = self.tx.send(StreamEvent::Sentence(rem));
         }
     }
-}
-
-fn split_reply_and_action(raw: &str) -> (String, Option<Value>) {
-    if let Some(idx) = raw.find("ACTION:") {
-        let reply = raw[..idx].trim().to_string();
-        let act_str = raw[idx + "ACTION:".len()..].trim();
-        let act = parse_json_object(act_str);
-        return (reply, act);
-    }
-    (raw.trim().to_string(), None)
 }
 
 /// Streaming interactive turn with the talking agent: emits `StreamEvent::Sentence` as the LLM generates
@@ -496,54 +367,24 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         first_text_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
         emitter.push(d);
     };
-    let cli_res = match engine.as_str() {
-        "gemini" => match infra_voice::resolve_api_key(&s.ws, "gemini") {
-            Some((key, _)) => {
-                infra_voice::talk_gemini_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, &mut on_delta).await
-            }
-            None => Err("Gemini API key not configured for Talking Agent".to_string()),
+    let mut actions: Vec<String> = Vec::new();
+    let api = match engine.as_str() {
+        "gemini" => Some((Wire::Gemini, "", "Gemini")),
+        "groq" => Some((Wire::OpenAi, infra_voice::GROQ_CHAT_URL, "Groq")),
+        "openai" => Some((Wire::OpenAi, infra_voice::OPENAI_CHAT_URL, "OpenAI")),
+        "anthropic" => Some((Wire::Anthropic, infra_voice::ANTHROPIC_MESSAGES_URL, "Anthropic")),
+        _ => None,
+    };
+    let cli_res = match (api, engine.as_str()) {
+        (Some((wire, endpoint, label)), _) => match infra_voice::resolve_api_key(&s.ws, &engine) {
+            Some((key, _)) => api_turn(s, wire, endpoint, label, &key, &model, &user_prompt, &mut on_delta, &mut actions).await,
+            None => Err(format!("{label} API key not configured for Talking Agent")),
         },
-        "groq" => match infra_voice::resolve_api_key(&s.ws, "groq") {
-            Some((key, _)) => {
-                infra_voice::talk_openai_compat_stream(
-                    infra_voice::GROQ_CHAT_URL,
-                    "Groq",
-                    &key,
-                    &model,
-                    SYS_ASK_STREAM,
-                    &user_prompt,
-                    &mut on_delta,
-                )
-                .await
-            }
-            None => Err("Groq API key not configured for Talking Agent".to_string()),
-        },
-        "openai" => match infra_voice::resolve_api_key(&s.ws, "openai") {
-            Some((key, _)) => {
-                infra_voice::talk_openai_compat_stream(
-                    infra_voice::OPENAI_CHAT_URL,
-                    "OpenAI",
-                    &key,
-                    &model,
-                    SYS_ASK_STREAM,
-                    &user_prompt,
-                    &mut on_delta,
-                )
-                .await
-            }
-            None => Err("OpenAI API key not configured for Talking Agent".to_string()),
-        },
-        "anthropic" => match infra_voice::resolve_api_key(&s.ws, "anthropic") {
-            Some((key, _)) => {
-                infra_voice::talk_anthropic_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, &mut on_delta).await
-            }
-            None => Err("Anthropic API key not configured for Talking Agent".to_string()),
-        },
-        "claude" => {
+        (None, "claude") => {
             infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await
         }
-        "agy" => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await,
-        other => Err(format!("Unsupported talking engine: {other}")),
+        (None, "agy") => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await,
+        (None, other) => Err(format!("Unsupported talking engine: {other}")),
     };
     let llm_ms = started.elapsed().as_millis() as u64;
 
@@ -562,12 +403,8 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         }
     };
 
-    let (reply_text, act_val) = split_reply_and_action(&cli_res.text);
-    let (action_taken, client_action) = if let Some(ref v) = act_val {
-        execute_action(s, v).await
-    } else {
-        (None, None)
-    };
+    let reply_text = cli_res.text.trim().to_string();
+    let action_taken = (!actions.is_empty()).then(|| actions.join(" · "));
 
     let cost_usd = estimate_cost(&cli_res);
     let entry = SpokenEntry {
@@ -589,7 +426,6 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         "id": entry.id,
         "reply": reply_text,
         "actionTaken": action_taken,
-        "clientAction": client_action,
         "engine": engine,
         "model": model,
         "costUsd": cost_usd,
@@ -768,14 +604,6 @@ pub fn start(s: AppState) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_json_reply_with_or_without_fences() {
-        let a = parse_json_object("```json\n{\"reply\":\"Done.\",\"action\":null}\n```").unwrap();
-        assert_eq!(a["reply"], "Done.");
-        let b = parse_json_object("Here:\n{\"reply\":\"Stopping\",\"action\":{\"type\":\"stop_session\",\"id\":\"sess-1\"}}").unwrap();
-        assert_eq!(b["action"]["type"], "stop_session");
-    }
-
     fn emitted(whole_reply: bool, deltas: &[&str]) -> Vec<String> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut em = SentenceEmitter::new(tx, whole_reply);
@@ -790,7 +618,7 @@ mod tests {
 
     #[test]
     fn reply_is_spoken_by_sentence_or_in_one_piece() {
-        let deltas = ["Two sessions are run", "ning. One is waiting ", "for you.\nACTION: {\"type\":\"clock\"", ",\"action\":\"in\"}"];
+        let deltas = ["Two sessions are run", "ning. One is waiting ", "for you."];
         assert_eq!(emitted(false, &deltas), ["Two sessions are running.", "One is waiting for you."]);
         assert_eq!(emitted(true, &deltas), ["Two sessions are running. One is waiting for you."]);
         assert_eq!(emitted(true, &["All quiet.", " Nothing is running."]), ["All quiet. Nothing is running."]);

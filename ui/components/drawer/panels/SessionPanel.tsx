@@ -29,7 +29,7 @@ import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
 import { useApi, pasteImages, withPiece } from '../shared';
 import { chatEnter } from '@/lib/chatKeys';
-import { isDictateHotkey, useDictation } from '@/lib/useDictation';
+import { useDictation } from '@/lib/useDictation';
 import { replyNeedsInput } from '@/lib/goalReply';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
 
@@ -1165,11 +1165,7 @@ export default function SessionPanel({
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
-                if (isDictateHotkey(e)) {
-                  e.preventDefault();
-                  dictation.toggle();
-                  return;
-                }
+                if (dictation.hotkeyDown(e)) return;
                 if (e.key === 'Escape' && dictation.voice === 'recording') {
                   e.preventDefault();
                   void dictation.stop(true);

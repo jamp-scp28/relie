@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod models;
 pub mod notes;
 pub mod plugins;
+pub mod relie_tools;
 pub mod settings;
 pub mod sessions;
 pub mod study;

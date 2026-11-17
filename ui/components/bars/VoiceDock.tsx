@@ -162,10 +162,6 @@ export default function VoiceDock({
             } else if (first) report();
           } else if (ev === 'done') {
             refreshStatus();
-            const ca = payload.clientAction as { type?: string; project?: string } | null | undefined;
-            if (ca?.type === 'focus_project' && ca.project) {
-              window.dispatchEvent(new CustomEvent('relie:focus-project', { detail: { project: ca.project } }));
-            }
           } else if (ev === 'error') {
             const msg = typeof payload.error === 'string' ? payload.error : 'Talking agent error';
             setError(msg);

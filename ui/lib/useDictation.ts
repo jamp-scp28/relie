@@ -8,6 +8,9 @@ import {
   type SttProvider,
 } from './voice';
 
+/** Holding Ctrl+D at least this long counts as hold-to-talk; shorter is a tap that toggles. */
+const HOLD_MS = 350;
+
 export type DictationState = 'idle' | 'recording' | 'transcribing';
 
 export interface UseDictationOptions {
@@ -133,5 +136,54 @@ export function useDictation({
     }
   }, [start, stop, voice]);
 
-  return { voice, start, stop, toggle };
+  // Ctrl+D: hold to talk (release stops and transcribes) or tap to toggle (tap again to stop).
+  // Auto-repeat keydowns while held are swallowed; they used to toggle the mic straight back off.
+  const heldSince = useRef<number | null>(null);
+  const stopLatest = useRef(stop);
+  useEffect(() => {
+    stopLatest.current = stop;
+  });
+
+  const hotkeyDown = useCallback(
+    (e: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; repeat: boolean; preventDefault(): void }): boolean => {
+      if (!isDictateHotkey(e)) return false;
+      e.preventDefault();
+      if (e.repeat || heldSince.current !== null) return true;
+      if (stopRef.current) {
+        void stop(); // tap while recording: stop and transcribe
+      } else if (voice === 'idle') {
+        heldSince.current = Date.now();
+        void start();
+      }
+      return true;
+    },
+    [start, stop, voice]
+  );
+
+  // The release can land anywhere (focus may move), so listen on the window.
+  useEffect(() => {
+    const up = (e: KeyboardEvent) => {
+      const since = heldSince.current;
+      if (since === null) return;
+      const k = e.key.toLowerCase();
+      if (k !== 'd' && k !== 'control' && k !== 'meta') return;
+      heldSince.current = null;
+      if (Date.now() - since >= HOLD_MS) void stopLatest.current(); // it was a hold
+      // a short tap leaves the mic on until the next Ctrl+D, Escape or the mic button
+    };
+    const blur = () => {
+      if (heldSince.current === null) return;
+      const since = heldSince.current;
+      heldSince.current = null;
+      if (Date.now() - since >= HOLD_MS) void stopLatest.current();
+    };
+    window.addEventListener('keyup', up, true);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('keyup', up, true);
+      window.removeEventListener('blur', blur);
+    };
+  }, []);
+
+  return { voice, start, stop, toggle, hotkeyDown };
 }

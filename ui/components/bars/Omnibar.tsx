@@ -9,7 +9,7 @@ import { parseReminder } from '@/lib/remind';
 import { pasteImages, withPiece } from '../drawer/shared';
 import { askNotifyPermission } from '@/lib/notify';
 import type { SttProvider } from '@/lib/voice';
-import { isDictateHotkey, useDictation } from '@/lib/useDictation';
+import { useDictation } from '@/lib/useDictation';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import { chatEnter } from '@/lib/chatKeys';
 
@@ -159,7 +159,7 @@ export default function Omnibar({
     voice,
     start: voiceStart,
     stop: voiceEnd,
-    toggle: toggleDictation,
+    hotkeyDown: dictateHotkeyDown,
   } = useDictation({
     sttProvider,
     voiceLang,
@@ -230,11 +230,7 @@ export default function Omnibar({
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
-    if (isDictateHotkey(e)) {
-      e.preventDefault();
-      toggleDictation();
-      return;
-    }
+    if (dictateHotkeyDown(e)) return;
     if (e.key === 'Escape' && voice === 'recording') {
       e.preventDefault();
       void voiceEnd(true);
@@ -334,12 +330,12 @@ export default function Omnibar({
               onKeyDown={onKeyDown}
               placeholder={
                 voice === 'recording'
-                  ? 'Listening… release Right Ctrl to stop'
+                  ? 'Listening… release Ctrl+D, or tap it again, to stop'
                   : voice === 'transcribing'
                   ? 'Transcribing…'
                   : 'Need help?'
               }
-              title="p:Project · @folder or file · / commands · hold Right Ctrl to speak · Enter to send · Ctrl+Enter for new line"
+              title="p:Project · @folder or file · / commands · hold Ctrl+D to dictate · Enter to send · Ctrl+Enter for new line"
               className="flex-1 min-w-0 bg-transparent text-ink placeholder-faint text-base leading-6 py-0.5 pr-1 resize-none focus:outline-none"
             />
           </div>

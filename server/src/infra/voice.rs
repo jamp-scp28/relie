@@ -23,7 +23,7 @@ pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
-fn http() -> &'static reqwest::Client {
+pub(crate) fn http() -> &'static reqwest::Client {
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
@@ -201,7 +201,7 @@ pub fn voice_keys_status(ws: &Path) -> Value {
     Value::Object(out)
 }
 
-fn extract_gemini_text(v: &Value) -> String {
+pub(crate) fn extract_gemini_text(v: &Value) -> String {
     v["candidates"][0]["content"]["parts"]
         .as_array()
         .map(|parts| {
@@ -237,7 +237,7 @@ fn describe_reqwest(e: reqwest::Error) -> String {
 
 /// POST JSON to Gemini, retrying once when the connection failed or a pooled connection was
 /// dropped by the server. Timeouts are not retried (the request may still be running upstream).
-async fn gemini_post(
+pub(crate) async fn gemini_post(
     url: &str,
     api_key: &str,
     body: &Value,
@@ -259,7 +259,7 @@ async fn gemini_post(
 /// Newest Flash releases are often saturated for days after launch; these answer in ~1s.
 const GEMINI_FALLBACKS: &[&str] = &["gemini-3.5-flash", "gemini-3.1-flash-lite"];
 
-fn gemini_gen_cfg(model: &str, base: Value) -> Value {
+pub(crate) fn gemini_gen_cfg(model: &str, base: Value) -> Value {
     let mut cfg = base;
     if model.starts_with("gemini-2.5") {
         cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
@@ -310,7 +310,7 @@ async fn gemini_generate(
     Err(format!("All Gemini models failed for {what}. {}", errors.join(" | ")))
 }
 
-fn extract_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn extract_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
     let msg = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
@@ -487,143 +487,6 @@ pub async fn talk_openai_compat(
     })
 }
 
-/// Streaming Gemini talking turn via `streamGenerateContent?alt=sse`, invoking `on_delta` per text chunk.
-pub async fn talk_gemini_stream<F>(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    mut on_delta: F,
-) -> Result<CliReply, String>
-where
-    F: FnMut(&str) + Send,
-{
-    let started = Instant::now();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse");
-    let body = json!({
-        "systemInstruction": { "parts": [{ "text": system_prompt }] },
-        "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
-        "generationConfig": gemini_gen_cfg(model, json!({ "temperature": 0.3, "maxOutputTokens": 256 })),
-    });
-    let mut res = gemini_post(&url, api_key, &body, "talking", Duration::from_secs(25)).await?;
-    let status = res.status();
-    if !status.is_success() {
-        let raw = res.text().await.unwrap_or_default();
-        return Err(extract_http_error("Gemini", status, &raw));
-    }
-
-    let mut full_text = String::new();
-    let mut buf = String::new();
-    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-
-    while let Some(chunk) = res.chunk().await.map_err(|e| format!("Gemini stream read failed: {}", e.without_url()))? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                let delta = extract_gemini_text(&v);
-                if !delta.is_empty() {
-                    full_text.push_str(&delta);
-                    on_delta(&delta);
-                }
-                let u = &v["usageMetadata"];
-                if let Some(n) = u["promptTokenCount"].as_u64() { in_tok = n; }
-                if let Some(n) = u["candidatesTokenCount"].as_u64() { out_tok = n; }
-                if let Some(n) = u["cachedContentTokenCount"].as_u64() { cached_tok = n; }
-            }
-        }
-    }
-
-    Ok(CliReply {
-        text: full_text.trim().to_string(),
-        cost_usd: None,
-        input_tokens: in_tok,
-        output_tokens: out_tok,
-        cache_read_tokens: cached_tok,
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
-/// Streaming OpenAI-compatible talking turn (e.g. Groq Llama), invoking `on_delta` per text chunk.
-pub async fn talk_openai_compat_stream<F>(
-    endpoint: &str,
-    label: &str,
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    mut on_delta: F,
-) -> Result<CliReply, String>
-where
-    F: FnMut(&str) + Send,
-{
-    let started = Instant::now();
-    let body = json!({
-        "model": model,
-        "temperature": 0.3,
-        "max_tokens": 256,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    let mut res = http()
-        .post(endpoint)
-        .bearer_auth(api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("{label} talking stream failed: {}", e.without_url()))?;
-    let status = res.status();
-    if !status.is_success() {
-        let raw = res.text().await.unwrap_or_default();
-        return Err(extract_http_error(label, status, &raw));
-    }
-
-    let mut full_text = String::new();
-    let mut buf = String::new();
-    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-
-    while let Some(chunk) = res.chunk().await.map_err(|e| format!("{label} stream read failed: {}", e.without_url()))? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-                    if !delta.is_empty() {
-                        full_text.push_str(delta);
-                        on_delta(delta);
-                    }
-                }
-                let u = &v["usage"];
-                if let Some(n) = u["prompt_tokens"].as_u64() { in_tok = n; }
-                if let Some(n) = u["completion_tokens"].as_u64() { out_tok = n; }
-                if let Some(n) = u["prompt_tokens_details"]["cached_tokens"].as_u64() { cached_tok = n; }
-            }
-        }
-    }
-
-    Ok(CliReply {
-        text: full_text.trim().to_string(),
-        cost_usd: None,
-        input_tokens: in_tok,
-        output_tokens: out_tok,
-        cache_read_tokens: cached_tok,
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
 fn anthropic_request(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str, stream: bool) -> reqwest::RequestBuilder {
     let body = json!({
         "model": model,
@@ -672,82 +535,6 @@ pub async fn talk_anthropic(api_key: &str, model: &str, system_prompt: &str, use
         input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
         output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
         cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
-/// Streaming Anthropic Messages API talking turn, invoking `on_delta` per text chunk.
-pub async fn talk_anthropic_stream<F>(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    mut on_delta: F,
-) -> Result<CliReply, String>
-where
-    F: FnMut(&str) + Send,
-{
-    let started = Instant::now();
-    let mut res = anthropic_request(api_key, model, system_prompt, user_prompt, true)
-        .send()
-        .await
-        .map_err(|e| format!("Anthropic talking stream failed: {}", e.without_url()))?;
-    let status = res.status();
-    if !status.is_success() {
-        let raw = res.text().await.unwrap_or_default();
-        return Err(extract_http_error("Anthropic", status, &raw));
-    }
-
-    let mut full_text = String::new();
-    let mut buf = String::new();
-    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-
-    while let Some(chunk) = res.chunk().await.map_err(|e| format!("Anthropic stream read failed: {}", e.without_url()))? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                match v["type"].as_str() {
-                    Some("message_start") => {
-                        let u = &v["message"]["usage"];
-                        if let Some(n) = u["input_tokens"].as_u64() { in_tok = n; }
-                        if let Some(n) = u["cache_read_input_tokens"].as_u64() { cached_tok = n; }
-                    }
-                    Some("content_block_delta") => {
-                        if v["delta"]["type"].as_str() == Some("text_delta") {
-                            if let Some(delta) = v["delta"]["text"].as_str() {
-                                if !delta.is_empty() {
-                                    full_text.push_str(delta);
-                                    on_delta(delta);
-                                }
-                            }
-                        }
-                    }
-                    Some("message_delta") => {
-                        let u = &v["usage"];
-                        if let Some(n) = u["output_tokens"].as_u64() { out_tok = n; }
-                    }
-                    Some("error") => {
-                        let msg = v["error"]["message"].as_str().unwrap_or("Anthropic stream error");
-                        return Err(format!("Anthropic: {msg}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    Ok(CliReply {
-        text: full_text.trim().to_string(),
-        cost_usd: None,
-        input_tokens: in_tok,
-        output_tokens: out_tok,
-        cache_read_tokens: cached_tok,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -814,7 +601,7 @@ async fn ensure_agy_mcp(port: u16, token: &str) {
         return;
     }
     let header = format!("{}: {token}", crate::api::http::TOKEN_HEADER);
-    let url = format!("http://127.0.0.1:{port}/api/mcp/relie");
+    let url = format!("http://127.0.0.1:{port}/api/mcp/relie?audience=talk");
     let added = Command::new(cli::agy_bin())
         .args(["mcp", "add", "--type", "http", "--header", &header, "relie-backend", &url])
         .envs(cli::NO_SELF_UPDATE)
@@ -832,7 +619,7 @@ fn claude_relie_mcp_config(port: u16, token: &str) -> serde_json::Value {
         "mcpServers": {
             "relie-backend": {
                 "type": "http",
-                "url": format!("http://127.0.0.1:{port}/api/mcp/relie"),
+                "url": format!("http://127.0.0.1:{port}/api/mcp/relie?audience=talk"),
                 "headers": {
                     crate::api::http::TOKEN_HEADER: token
                 }

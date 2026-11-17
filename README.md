@@ -66,6 +66,7 @@ You can enable/disable plugins, configure plugin credentials, or install new plu
   - `voices-v1.0.bin` (from the same release)
   - `onnxruntime.dll` (from `Microsoft.ML.OnnxRuntime.DirectML` `1.20.1` NuGet package, `runtimes/win-x64/native/onnxruntime.dll`)
   - Kokoro selects the dedicated hardware GPU via DXGI and runs on ONNX Runtime (`CUDA` / `DirectML`) without falling back to CPU.
+- **One Tool List (`server/src/app/relie_tools.rs`):** every Relie tool is defined once. Agent sessions get the built-ins (sessions, focus, clock, audio ducking) over the `relie-backend` MCP and run plugin scripts through their shell, within their own links. The Talking Agent also gets the session, goal and approval actions plus one `plugin_<name>` tool per plugin tool (music, Jira, documents…), read fresh from the plugin folders, so a new plugin needs no code change. On `claude`/`agy` it reaches them over MCP (`/api/mcp/relie?audience=talk`); on the Gemini, Groq, OpenAI and Anthropic APIs, Relie runs native function calling itself (`server/src/infra/voice_llm.rs`, up to 4 tool rounds per turn).
 
 ---
 

@@ -1,11 +1,11 @@
 //! Relie server. Onion layout, dependencies point inward:
 //!   api/     ways in: the local HTTP API (UI, plugin tools) and the Telegram bot
 //!   app/     use cases: what Relie does (sessions, library, clock, study, ...)
-//!   infra/   the outside world: SQLite, agent CLIs, Whisper, pandoc, Google Drive, Telegram, plugins on disk
+//!   infra/   the outside world: SQLite, agent CLIs, pandoc, Google Drive, Telegram, plugins on disk
 //!   domain/  rules: pure logic, no I/O
 //!
 //! A library so the dev binary (main.rs, run by start.ps1) and the desktop app run the same server.
-//! Paths that default to this source tree are overridable by env: RELIE_PLUGINS, RELIE_TEMPLATE, RELIE_WHISPER_MODEL.
+//! Paths that default to this source tree are overridable by env: RELIE_PLUGINS, RELIE_TEMPLATE.
 mod api;
 mod app;
 mod domain;

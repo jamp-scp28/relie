@@ -23,13 +23,13 @@ pub struct Settings {
     pub permission_mode: String,
     /// Speech-to-text language: "auto", "es", "en", ...
     pub voice_lang: String,
-    /// Speech-to-text provider: "auto" (fastest configured direct API or AGY, with local Whisper fallback),
-    /// "groq", "gemini", "openai", "agy", "whisper", or "browser".
+    /// Speech-to-text provider: "auto" (first configured direct API, else AGY),
+    /// "groq", "gemini", "openai", "agy", or "browser". Nothing runs on this PC.
     pub stt_provider: String,
     /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-3.8-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
-    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server WinRT/SAPI WAV), "openai", or "off".
+    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server WinRT/SAPI WAV), "gemini" (natural neural WAV), "openai", or "off".
     pub tts_provider: String,
     /// Preferred TTS voice name/ID ("" = auto/default for the chosen provider & language).
     pub tts_voice: String,
@@ -107,7 +107,6 @@ impl Settings {
                         && !v.starts_with("gemini-2")
                 })
                 .unwrap_or("gemini-3.8-flash"),
-            "whisper" => "ggml-large-v3-turbo",
             _ => custom.unwrap_or("gemini-3.8-flash-low"),
         }
     }
@@ -158,14 +157,14 @@ impl Settings {
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());
         }
-        if !matches!(self.stt_provider.as_str(), "auto" | "groq" | "gemini" | "openai" | "agy" | "whisper" | "browser") {
-            return Err("STT provider must be auto, groq, gemini, openai, agy, whisper or browser".into());
+        if !matches!(self.stt_provider.as_str(), "auto" | "groq" | "gemini" | "openai" | "agy" | "browser") {
+            return Err("STT provider must be auto, groq, gemini, openai, agy or browser".into());
         }
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
         }
-        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "openai" | "off") {
-            return Err("TTS provider must be browser, windows, openai or off".into());
+        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "openai" | "off") {
+            return Err("TTS provider must be browser, windows, gemini, openai or off".into());
         }
         if self.tts_voice.len() > 160 || self.tts_voice.chars().any(char::is_control) {
             return Err("Invalid TTS voice name".into());

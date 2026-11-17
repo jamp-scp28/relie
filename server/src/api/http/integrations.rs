@@ -72,7 +72,7 @@ pub async fn convert(State(s): State<AppState>, Json(r): Json<ConvertReq>) -> An
 pub struct VoiceQ {
     /// "es", "en", ... default: detect
     lang: Option<String>,
-    /// "auto", "groq", "gemini", "openai", "agy", "whisper", "browser"
+    /// "auto", "groq", "gemini", "openai", "agy", "browser"
     provider: Option<String>,
 }
 
@@ -95,6 +95,33 @@ pub async fn voice_ask(State(s): State<AppState>, Json(r): Json<VoiceAskReq>) ->
     talking::ask(&s, &r.text).await.map(Json)
 }
 
+pub async fn voice_ask_stream(
+    State(s): State<AppState>,
+    Json(r): Json<VoiceAskReq>,
+) -> axum::response::Sse<impl tokio_stream::Stream<Item = std::result::Result<axum::response::sse::Event, std::convert::Infallible>>> {
+    use axum::response::sse::Event;
+    use tokio_stream::StreamExt;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        talking::ask_stream(&s, &r.text, tx).await;
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(|ev| {
+        let sse = match ev {
+            talking::StreamEvent::Sentence(text) => {
+                Event::default().event("sentence").data(serde_json::json!({ "text": text }).to_string())
+            }
+            talking::StreamEvent::Done(val) => {
+                Event::default().event("done").data(val.to_string())
+            }
+            talking::StreamEvent::Error(msg) => {
+                Event::default().event("error").data(serde_json::json!({ "error": msg }).to_string())
+            }
+        };
+        Ok(sse)
+    });
+    axum::response::Sse::new(stream)
+}
+
 #[derive(Deserialize)]
 pub struct VoiceVoicesQ {
     provider: Option<String>,
@@ -102,6 +129,19 @@ pub struct VoiceVoicesQ {
 
 pub async fn voice_voices(Query(q): Query<VoiceVoicesQ>) -> Answer {
     voice::list_voices(q.provider).await.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct VoiceDuckReq {
+    active: bool,
+    factor: Option<f32>,
+}
+
+pub async fn voice_duck(Json(r): Json<VoiceDuckReq>) -> Answer {
+    crate::infra::audio_duck::set_ducked(r.active, r.factor)
+        .await
+        .map(|()| Json(serde_json::json!({ "ok": true })))
+        .map_err(crate::app::Error::Bad)
 }
 
 #[derive(Deserialize)]

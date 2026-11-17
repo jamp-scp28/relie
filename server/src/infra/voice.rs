@@ -484,6 +484,143 @@ pub async fn talk_openai_compat(
     })
 }
 
+/// Streaming Gemini talking turn via `streamGenerateContent?alt=sse`, invoking `on_delta` per text chunk.
+pub async fn talk_gemini_stream<F>(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut on_delta: F,
+) -> Result<CliReply, String>
+where
+    F: FnMut(&str) + Send,
+{
+    let started = Instant::now();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse");
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": system_prompt }] },
+        "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+        "generationConfig": gemini_gen_cfg(model, json!({ "temperature": 0.3, "maxOutputTokens": 256 })),
+    });
+    let mut res = gemini_post(&url, api_key, &body, "talking", Duration::from_secs(25)).await?;
+    let status = res.status();
+    if !status.is_success() {
+        let raw = res.text().await.unwrap_or_default();
+        return Err(extract_http_error("Gemini", status, &raw));
+    }
+
+    let mut full_text = String::new();
+    let mut buf = String::new();
+    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("Gemini stream read failed: {}", e.without_url()))? {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                let delta = extract_gemini_text(&v);
+                if !delta.is_empty() {
+                    full_text.push_str(&delta);
+                    on_delta(&delta);
+                }
+                let u = &v["usageMetadata"];
+                if let Some(n) = u["promptTokenCount"].as_u64() { in_tok = n; }
+                if let Some(n) = u["candidatesTokenCount"].as_u64() { out_tok = n; }
+                if let Some(n) = u["cachedContentTokenCount"].as_u64() { cached_tok = n; }
+            }
+        }
+    }
+
+    Ok(CliReply {
+        text: full_text.trim().to_string(),
+        cost_usd: None,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cached_tok,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Streaming OpenAI-compatible talking turn (e.g. Groq Llama), invoking `on_delta` per text chunk.
+pub async fn talk_openai_compat_stream<F>(
+    endpoint: &str,
+    label: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut on_delta: F,
+) -> Result<CliReply, String>
+where
+    F: FnMut(&str) + Send,
+{
+    let started = Instant::now();
+    let body = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": 256,
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let mut res = http()
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{label} talking stream failed: {}", e.without_url()))?;
+    let status = res.status();
+    if !status.is_success() {
+        let raw = res.text().await.unwrap_or_default();
+        return Err(extract_http_error(label, status, &raw));
+    }
+
+    let mut full_text = String::new();
+    let mut buf = String::new();
+    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("{label} stream read failed: {}", e.without_url()))? {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+                    if !delta.is_empty() {
+                        full_text.push_str(delta);
+                        on_delta(delta);
+                    }
+                }
+                let u = &v["usage"];
+                if let Some(n) = u["prompt_tokens"].as_u64() { in_tok = n; }
+                if let Some(n) = u["completion_tokens"].as_u64() { out_tok = n; }
+                if let Some(n) = u["prompt_tokens_details"]["cached_tokens"].as_u64() { cached_tok = n; }
+            }
+        }
+    }
+
+    Ok(CliReply {
+        text: full_text.trim().to_string(),
+        cost_usd: None,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cached_tok,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 /// Transcribes 16 kHz mono audio via `agy` (Gemini Flash / Hydrogen). Runs in an isolated temp dir so
 /// workspace files aren't loaded into context.
 pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&str>) -> Result<CliReply, String> {
@@ -799,9 +936,136 @@ pub async fn synthesize_openai_tts(text: &str, api_key: &str, voice: Option<&str
         .map_err(|e| format!("OpenAI TTS read failed: {}", e.without_url()))
 }
 
+/// Gemini prebuilt TTS voices (id, style, gender) shown in Settings.
+pub const GEMINI_TTS_VOICES: &[(&str, &str, &str)] = &[
+    ("Puck", "Upbeat", "Male"),
+    ("Kore", "Firm", "Female"),
+    ("Charon", "Informative", "Male"),
+    ("Aoede", "Breezy", "Female"),
+    ("Fenrir", "Excitable", "Male"),
+    ("Leda", "Youthful", "Female"),
+    ("Orus", "Firm", "Male"),
+    ("Zephyr", "Bright", "Female"),
+    ("Achird", "Friendly", "Male"),
+    ("Sulafat", "Warm", "Female"),
+    ("Umbriel", "Easy-going", "Male"),
+    ("Callirrhoe", "Easy-going", "Female"),
+    ("Iapetus", "Clear", "Male"),
+    ("Despina", "Smooth", "Female"),
+    ("Algieba", "Smooth", "Male"),
+    ("Vindemiatrix", "Gentle", "Female"),
+    ("Sadachbia", "Lively", "Male"),
+    ("Laomedeia", "Upbeat", "Female"),
+    ("Enceladus", "Breathy", "Male"),
+    ("Achernar", "Soft", "Female"),
+];
+
+/// Same ~3s per sentence (measured 2026-11); flash keeps punctuation pauses better than lite.
+const GEMINI_TTS_MODELS: &[&str] = &["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"];
+
+/// Wraps raw 16-bit little-endian mono PCM in a WAV header.
+fn wav_from_pcm16(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Gemini answers either a full WAV or raw L16 PCM ("audio/L16;codec=pcm;rate=24000").
+fn gemini_audio_to_wav(mime: &str, bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.starts_with(b"RIFF") {
+        return bytes;
+    }
+    let rate = mime
+        .split(';')
+        .filter_map(|p| p.trim().strip_prefix("rate="))
+        .find_map(|r| r.parse::<u32>().ok())
+        .unwrap_or(24_000);
+    wav_from_pcm16(&bytes, rate)
+}
+
+/// Natural neural speech (WAV) via Gemini TTS `generateContent`, using the saved Gemini key.
+/// Tries `GEMINI_TTS_MODELS` in order on 404/429/5xx/timeout.
+pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str>, rate: f32) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to speak".into());
+    }
+    let chosen = voice
+        .map(str::trim)
+        .and_then(|v| GEMINI_TTS_VOICES.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(v)))
+        .map(|(id, _, _)| *id)
+        .unwrap_or("Puck");
+    // Plain text only: style directions ("Say warmly: ...") get read aloud by the lite model and make
+    // requests 5-8x slower (measured 2026-11). Gemini has no speed knob, so `rate` is unused.
+    let _ = rate;
+    let body = json!({
+        "contents": [{ "parts": [{ "text": trimmed }] }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": chosen } } }
+        }
+    });
+    let mut errors = Vec::new();
+    for (i, m) in GEMINI_TTS_MODELS.iter().enumerate() {
+        let last = i + 1 == GEMINI_TTS_MODELS.len();
+        let timeout = Duration::from_secs(if last { 20 } else { 10 });
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent");
+        let res = match gemini_post(&url, api_key, &body, "TTS", timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("{m}: {e}"));
+                continue;
+            }
+        };
+        let status = res.status();
+        let raw = res.text().await.map_err(|e| format!("Gemini TTS read failed: {}", e.without_url()))?;
+        if !status.is_success() {
+            let err = extract_http_error("Gemini TTS", status, &raw);
+            if !matches!(status.as_u16(), 404 | 429 | 500 | 502 | 503 | 504) {
+                return Err(err);
+            }
+            errors.push(format!("{m}: {err}"));
+            continue;
+        }
+        let v: Value = serde_json::from_str(&raw).map_err(|_| "Gemini TTS returned non-JSON".to_string())?;
+        let part = v["candidates"][0]["content"]["parts"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["inlineData"]["data"].is_string()))
+            .ok_or_else(|| "Gemini TTS returned no audio".to_string())?;
+        let mime = part["inlineData"]["mimeType"].as_str().unwrap_or("");
+        let bytes = B64
+            .decode(part["inlineData"]["data"].as_str().unwrap_or(""))
+            .map_err(|e| format!("Gemini TTS audio decode: {e}"))?;
+        return Ok(gemini_audio_to_wav(mime, bytes));
+    }
+    Err(format!("All Gemini TTS models failed. {}", errors.join(" | ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_pcm_gets_wav_header() {
+        let wav = gemini_audio_to_wav("audio/L16;codec=pcm;rate=24000", vec![0u8; 480]);
+        assert!(wav.starts_with(b"RIFF"));
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(wav.len(), 44 + 480);
+        let passthrough = gemini_audio_to_wav("audio/wav", b"RIFFxxxx".to_vec());
+        assert_eq!(passthrough, b"RIFFxxxx");
+    }
 
     #[test]
     fn wav_header_and_clean_transcript() {

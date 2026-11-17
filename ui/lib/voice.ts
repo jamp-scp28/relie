@@ -1,9 +1,11 @@
 // Push-to-talk recording, provider-agnostic STT, and queued TTS playback.
 // The microphone is opened by startRecording() and released immediately by the stop() it returns.
 
-export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy' | 'whisper' | 'browser';
+export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy' | 'browser';
 export type TalkingEngine = 'agy' | 'claude' | 'gemini' | 'groq';
-export type TtsProvider = 'browser' | 'windows' | 'openai' | 'off';
+export type TtsProvider = 'browser' | 'windows' | 'gemini' | 'openai' | 'off';
+type ServerTts = 'windows' | 'gemini' | 'openai';
+const isServerTts = (p: TtsProvider): p is ServerTts => p === 'windows' || p === 'gemini' || p === 'openai';
 
 export type VoiceOption = {
   id: string;
@@ -65,6 +67,7 @@ export async function startRecording(): Promise<() => Promise<Float32Array>> {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
+  duckAudio(true);
   const ctx = new AudioContext();
   if (ctx.state === 'suspended') {
     await ctx.resume().catch(() => {});
@@ -79,6 +82,7 @@ export async function startRecording(): Promise<() => Promise<Float32Array>> {
   tap.connect(ctx.destination);
 
   return async () => {
+    duckAudio(false);
     tap.disconnect();
     source.disconnect();
     stream.getTracks().forEach((t) => t.stop());
@@ -190,6 +194,8 @@ type SpeakItem = {
   lang?: string;
   voice?: string;
   resolve: () => void;
+  /** Server audio requested ahead of playback so the next sentence is ready when this one ends. */
+  audio?: Promise<Blob>;
 };
 
 const ttsQueue: SpeakItem[] = [];
@@ -197,7 +203,18 @@ let ttsRunning = false;
 let currentAudio: HTMLAudioElement | null = null;
 const speakingListeners = new Set<(speaking: boolean) => void>();
 
+function duckAudio(active: boolean) {
+  if (typeof fetch === 'undefined') return;
+  fetch('/api/voice/duck', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ active }),
+    keepalive: !active,
+  }).catch(() => {});
+}
+
 function notifySpeaking(active: boolean) {
+  duckAudio(active);
   speakingListeners.forEach((fn) => fn(active));
 }
 
@@ -266,13 +283,13 @@ export function stopSpeaking() {
   notifySpeaking(false);
 }
 
-async function playServerTts(
+async function fetchServerTts(
   text: string,
-  provider: 'windows' | 'openai',
+  provider: ServerTts,
   rate: number,
   voice?: string,
   lang?: string
-): Promise<void> {
+): Promise<Blob> {
   const res = await fetch('/api/voice/speak', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -285,10 +302,33 @@ async function playServerTts(
     }),
   });
   if (!res.ok) throw new Error((await res.text()) || `TTS HTTP ${res.status}`);
-  const blob = await res.blob();
+  return res.blob();
+}
+
+function prefetch(item: SpeakItem): Promise<Blob> | undefined {
+  if (!isServerTts(item.provider)) return undefined;
+  if (!item.audio) {
+    item.audio = fetchServerTts(item.text, item.provider, item.rate, item.voice, detectSpeechLang(item.text) ?? item.lang);
+    item.audio.catch(() => {}); // handled when played
+  }
+  return item.audio;
+}
+
+async function playServerTts(
+  text: string,
+  provider: ServerTts,
+  rate: number,
+  voice?: string,
+  lang?: string
+): Promise<void> {
+  await playBlob(await fetchServerTts(text, provider, rate, voice, lang));
+}
+
+async function playBlob(blob: Blob, playbackRate = 1): Promise<void> {
   const url = URL.createObjectURL(blob);
   await new Promise<void>((resolve, reject) => {
     const audio = new Audio(url);
+    audio.playbackRate = Math.max(0.5, Math.min(2, playbackRate)); // pitch is preserved
     currentAudio = audio;
     const done = (err?: unknown) => {
       if (currentAudio === audio) currentAudio = null;
@@ -347,8 +387,17 @@ async function drainTts() {
           item.resolve();
           continue;
         }
-        if (item.provider === 'windows' || item.provider === 'openai') {
-          await playServerTts(item.text, item.provider, item.rate, item.voice, detectedLang);
+        if (isServerTts(item.provider)) {
+          const audio = prefetch(item)!;
+          if (ttsQueue[0]) prefetch(ttsQueue[0]);
+          try {
+            // Gemini has no server-side speed control; apply the user's rate at playback.
+            await playBlob(await audio, item.provider === 'gemini' ? item.rate : 1);
+          } catch (err) {
+            if (item.provider === 'windows') throw err;
+            // Neural voice unavailable (no key, offline): say it with the WebView voice instead of nothing.
+            await playBrowserSpeech(item.text, item.rate, detectedLang);
+          }
         } else {
           try {
             await playBrowserSpeech(item.text, item.rate, detectedLang, item.voice);
@@ -376,15 +425,36 @@ export function speakText(
   const clean = text.trim();
   const provider = opts?.provider ?? 'browser';
   if (!clean || provider === 'off') return Promise.resolve();
+  // Neural voices take ~1s per short sentence to synthesize: split so the first sentence starts
+  // playing while the rest are still being generated.
+  const chunks = provider === 'gemini' || provider === 'openai' ? splitSentences(clean) : [clean];
   return new Promise((resolve) => {
-    ttsQueue.push({
-      text: clean,
-      provider,
-      rate: opts?.rate ?? 1.05,
-      lang: opts?.lang,
-      voice: opts?.voice,
-      resolve,
-    });
+    chunks.forEach((chunk, i) =>
+      ttsQueue.push({
+        text: chunk,
+        provider,
+        rate: opts?.rate ?? 1.05,
+        lang: opts?.lang,
+        voice: opts?.voice,
+        resolve: i === chunks.length - 1 ? resolve : () => {},
+      })
+    );
     void drainTts();
   });
+}
+
+/** Sentences, merged so no chunk is tiny (each costs a round trip) and none runs past ~300 chars. */
+export function splitSentences(text: string): string[] {
+  const parts = text.match(/[^.!?\n]+[.!?]*["')\]]*\s*|\n+/g) ?? [text];
+  const out: string[] = [];
+  let cur = '';
+  for (const p of parts) {
+    if (cur && (cur.length >= 60 || cur.length + p.length > 300)) {
+      out.push(cur.trim());
+      cur = '';
+    }
+    cur += p;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out.length ? out : [text];
 }

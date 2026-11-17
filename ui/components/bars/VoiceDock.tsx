@@ -102,21 +102,64 @@ export default function VoiceDock({
       setError(null);
       setBusyLabel('Thinking…');
       try {
-        const res = await fetch('/api/voice/ask', {
+        const res = await fetch('/api/voice/ask/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: q }),
         });
-        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-        const data = (await res.json()) as { reply?: string };
-        refreshStatus();
-        if (data.reply && config.ttsProvider !== 'off') {
-          void speakText(data.reply, {
-            provider: config.ttsProvider,
-            rate: config.ttsRate,
-            lang: config.voiceLang,
-            voice: config.ttsVoice,
-          });
+        if (!res.ok || !res.body) throw new Error((await res.text()) || `HTTP ${res.status}`);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let eventName = '';
+
+        const handleEvent = (ev: string, dataStr: string) => {
+          if (!dataStr) return;
+          let payload: Record<string, unknown>;
+          try {
+            payload = JSON.parse(dataStr) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (ev === 'sentence') {
+            const sentence = typeof payload.text === 'string' ? payload.text.trim() : '';
+            if (sentence && config.ttsProvider !== 'off') {
+              setBusyLabel(null);
+              void speakText(sentence, {
+                provider: config.ttsProvider,
+                rate: config.ttsRate,
+                lang: config.voiceLang,
+                voice: config.ttsVoice,
+              });
+            }
+          } else if (ev === 'done') {
+            refreshStatus();
+            const ca = payload.clientAction as { type?: string; project?: string } | null | undefined;
+            if (ca?.type === 'focus_project' && ca.project) {
+              window.dispatchEvent(new CustomEvent('relie:focus-project', { detail: { project: ca.project } }));
+            }
+          } else if (ev === 'error') {
+            const msg = typeof payload.error === 'string' ? payload.error : 'Talking agent error';
+            setError(msg);
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              handleEvent(eventName, line.slice(5).trim());
+              eventName = '';
+            }
+          }
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));

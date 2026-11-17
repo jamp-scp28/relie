@@ -41,7 +41,7 @@ Instead of reinventing the agent or locking you into separate API billing, Relie
 
 ### 4. Telegram Remote Control
 - Pair your own private Telegram bot (created via `@BotFather`) to your local Relie instance with a one-time 6-digit pairing code.
-- Send text prompts, documents, photos, or voice notes (transcribed locally via `ffmpeg` + `whisper.cpp`) from your phone.
+- Send text prompts, documents, photos, or voice notes (transcribed with your configured online STT: Groq, Gemini, OpenAI or the AGY CLI) from your phone.
 - Reply to any bot message to continue that specific agent session, or use `/engine`, `/model`, `/new`, `/status`, `/tasks`, `/study`, and `/clock` on the go.
 
 ### 5. Plugins Hub (`skills/` + `tools/`)
@@ -89,11 +89,10 @@ npm install
 cd ..
 
 # Start the Rust server (:7777) + Next.js dev UI (:3001) and open the browser
-# (Note: start.ps1 enables the `gpu` CUDA feature by default; see below for CPU builds)
 .\start.ps1
 ```
 
-To run the server without CUDA (CPU-only Whisper) or run the test suite:
+To run the server on its own or run the test suite:
 
 ```powershell
 # Run server unit tests
@@ -119,7 +118,7 @@ relie/
 ├── server/              Rust (Axum + SQLite) backend library & dev binary
 │   └── src/
 │       ├── domain/      Pure business rules (paths, clock, study FSRS, markdown, settings)
-│       ├── infra/       OS/IO adapters (SQLite, CLI spawning, DPAPI, Whisper, Drive, Telegram)
+│       ├── infra/       OS/IO adapters (SQLite, CLI spawning, DPAPI, Drive, Telegram)
 │       ├── app/         Use cases orchestrating domain + infra + SSE events
 │       └── api/         HTTP handlers (127.0.0.1) and Telegram long-polling bot
 ├── ui/                  Next.js + Tailwind CSS visual canvas & drawer panels

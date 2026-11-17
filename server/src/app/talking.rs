@@ -1,6 +1,6 @@
 //! Talking agent process: watches Relie's event stream (sessions, approvals, clock, reminders) and provides
 //! an interactive voice/text assistant backed by a cheap online model (AGY Flash/Hydrogen or Claude Haiku).
-use super::{approvals, clock, emit, sessions, AppState, Error, Result};
+use super::{approvals, clock, emit, goals, sessions, AppState, Error, Result};
 use crate::infra::{db, voice as infra_voice};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,8 +84,6 @@ pub fn status(s: &AppState) -> Value {
         "sttModel": st.effective_stt_model(),
         "ttsProvider": st.tts_provider,
         "ttsVoice": st.tts_voice,
-        "gpuWhisperReady": cfg!(feature = "gpu") && crate::infra::whisper::model_path().is_file(),
-        "whisperModelReady": crate::infra::whisper::model_path().is_file(),
         "calls": g.calls,
         "inputTokens": g.input_tokens,
         "outputTokens": g.output_tokens,
@@ -126,16 +124,27 @@ fn compact_snapshot(s: &AppState) -> String {
         let c = s.db.lock().unwrap();
         db::list_sessions(&c, true, None, 12).unwrap_or_default()
     };
-    let open_goals_count = {
+    let open_goals: Vec<Value> = {
         let c = s.db.lock().unwrap();
         db::list_goals(&c)
-            .map(|gs| gs.into_iter().filter(|g| !matches!(g["status"].as_str(), Some("done" | "dropped"))).count())
-            .unwrap_or(0)
+            .map(|gs| {
+                gs.into_iter()
+                    .filter(|g| !matches!(g["status"].as_str(), Some("done" | "dropped")))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     let approvals_list = approvals::list(s);
     let clock_desc = clock::describe(&clock::get(s));
 
-    let mut lines = vec![format!("clock: {clock_desc}"), format!("open_goals: {open_goals_count}")];
+    let mut lines = vec![format!("clock: {clock_desc}"), format!("open_goals: {}", open_goals.len())];
+    for g in open_goals.iter().take(12) {
+        let id = g["id"].as_i64().unwrap_or(0);
+        let proj = g["project"].as_str().unwrap_or("General");
+        let status = g["status"].as_str().unwrap_or("open");
+        let title: String = g["title"].as_str().unwrap_or("").chars().take(60).collect();
+        lines.push(format!("- #{id} [{status}] p:{proj} \"{title}\""));
+    }
     if sessions_list.is_empty() {
         lines.push("open_sessions: none".into());
     } else {
@@ -169,41 +178,74 @@ fn compact_snapshot(s: &AppState) -> String {
 enum Action {
     CreateSession { prompt: String, project: Option<String> },
     StopSession { id: String },
+    CloseSession { id: String },
+    CreateGoal { title: String, project: Option<String>, done_when: Option<String> },
+    FocusProject { project: String },
     AnswerApproval { id: String, allow: bool, message: Option<String> },
     Clock { action: String, note: Option<String> },
 }
 
-async fn execute_action(s: &AppState, val: &Value) -> Option<String> {
+async fn execute_action(s: &AppState, val: &Value) -> (Option<String>, Option<Value>) {
     if val.is_null() {
-        return None;
+        return (None, None);
     }
-    let act: Action = serde_json::from_value(val.clone()).ok()?;
+    let Ok(act) = serde_json::from_value::<Action>(val.clone()) else {
+        return (None, None);
+    };
     match act {
         Action::CreateSession { prompt, project } => {
             let p = prompt.trim();
             if p.is_empty() {
-                return None;
+                return (None, None);
             }
-            match sessions::create(s, p.to_string(), None, project).await {
-                Ok(res) => Some(format!("Started session {}", res["session"]["id"].as_str().unwrap_or(""))),
-                Err(e) => Some(format!("Failed to start session: {e}")),
-            }
+            let msg = match sessions::create(s, p.to_string(), None, project).await {
+                Ok(res) => format!("Started session {}", res["session"]["id"].as_str().unwrap_or("")),
+                Err(e) => format!("Failed to start session: {e}"),
+            };
+            (Some(msg), None)
         }
         Action::StopSession { id } => {
             sessions::stop(s, id.trim());
-            Some(format!("Stopped session {}", id.trim()))
+            (Some(format!("Stopped session {}", id.trim())), None)
+        }
+        Action::CloseSession { id } => {
+            sessions::close(s, id.trim());
+            (Some(format!("Closed session {}", id.trim())), None)
+        }
+        Action::CreateGoal { title, project, done_when } => {
+            let t = title.trim();
+            if t.is_empty() {
+                return (None, None);
+            }
+            let msg = match goals::create(s, project.as_deref(), t, done_when.as_deref().unwrap_or(""), "", None) {
+                Ok(res) => format!("Created goal #{}", res["goal"]["id"].as_i64().unwrap_or(0)),
+                Err(e) => format!("Failed to create goal: {e}"),
+            };
+            (Some(msg), None)
+        }
+        Action::FocusProject { project } => {
+            let p = project.trim();
+            if p.is_empty() {
+                return (None, None);
+            }
+            (
+                Some(format!("Focused project {p}")),
+                Some(json!({ "type": "focus_project", "project": p })),
+            )
         }
         Action::AnswerApproval { id, allow, message } => {
-            match approvals::answer(s, id.trim(), allow, None, message) {
-                Ok(_) => Some(format!("{} approval {}", if allow { "Approved" } else { "Denied" }, id.trim())),
-                Err(e) => Some(format!("Approval error: {e}")),
-            }
+            let msg = match approvals::answer(s, id.trim(), allow, None, message) {
+                Ok(_) => format!("{} approval {}", if allow { "Approved" } else { "Denied" }, id.trim()),
+                Err(e) => format!("Approval error: {e}"),
+            };
+            (Some(msg), None)
         }
         Action::Clock { action, note } => {
-            match clock::apply(s, action.trim(), note.as_deref().unwrap_or(""), None) {
-                Ok(_) => Some(format!("Clock: {}", action.trim())),
-                Err(e) => Some(format!("Clock error: {e}")),
-            }
+            let msg = match clock::apply(s, action.trim(), note.as_deref().unwrap_or(""), None) {
+                Ok(_) => format!("Clock: {}", action.trim()),
+                Err(e) => format!("Clock error: {e}"),
+            };
+            (Some(msg), None)
         }
     }
 }
@@ -267,10 +309,10 @@ pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
         .unwrap_or_else(|| cli_res.text.trim())
         .to_string();
 
-    let action_taken = if let Some(act_val) = parsed.as_ref().map(|v| &v["action"]) {
+    let (action_taken, client_action) = if let Some(act_val) = parsed.as_ref().map(|v| &v["action"]) {
         execute_action(s, act_val).await
     } else {
-        None
+        (None, None)
     };
 
     let cost_usd = estimate_cost(&cli_res);
@@ -293,6 +335,7 @@ pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
         "id": entry.id,
         "reply": reply_text,
         "actionTaken": action_taken,
+        "clientAction": client_action,
         "engine": engine,
         "model": model,
         "costUsd": cost_usd,
@@ -300,6 +343,190 @@ pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
         "inputTokens": cli_res.input_tokens,
         "outputTokens": cli_res.output_tokens,
     }))
+}
+
+pub enum StreamEvent {
+    Sentence(String),
+    Done(Value),
+    Error(String),
+}
+
+const SYS_ASK_STREAM: &str = "You are Relie's talking assistant. Speak concisely in 1-3 short natural sentences (no markdown, \
+no bullet lists, no code blocks) in the same language the user used. You can inspect Relie's current state (including open goals, \
+open sessions, pending approvals, and clock) and optionally trigger ONE safe action.\n\
+Output ONLY the spoken reply first as plain text.\n\
+If and only if the user clearly asks you to perform an action, append a final line starting with `ACTION:` followed by valid JSON:\n\
+ACTION: {\"type\":\"create_session\",\"prompt\":\"...\",\"project\":null}\n\
+ACTION: {\"type\":\"stop_session\",\"id\":\"sess-...\"}\n\
+ACTION: {\"type\":\"close_session\",\"id\":\"sess-...\"}\n\
+ACTION: {\"type\":\"create_goal\",\"title\":\"...\",\"project\":null,\"done_when\":\"\"}\n\
+ACTION: {\"type\":\"focus_project\",\"project\":\"...\"}\n\
+ACTION: {\"type\":\"answer_approval\",\"id\":\"ap-...\",\"allow\":true,\"message\":null}\n\
+ACTION: {\"type\":\"clock\",\"action\":\"in|out|pause|back\",\"note\":\"\"}";
+
+/// Splits streamed LLM text into speakable sentences while holding back any trailing `ACTION:` line.
+struct SentenceEmitter {
+    buf: String,
+    in_action: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
+}
+
+impl SentenceEmitter {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>) -> Self {
+        Self { buf: String::new(), in_action: false, tx }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if self.in_action {
+            return;
+        }
+        self.buf.push_str(delta);
+        if let Some(idx) = self.buf.find("ACTION:") {
+            let before = self.buf[..idx].trim().to_string();
+            if !before.is_empty() {
+                let _ = self.tx.send(StreamEvent::Sentence(before));
+            }
+            self.buf.clear();
+            self.in_action = true;
+            return;
+        }
+        // Flush complete sentences (ending in `.`, `?`, `!`, or `\n` followed by whitespace or end).
+        while let Some(pos) = self.find_sentence_end() {
+            let sentence = self.buf[..=pos].trim().to_string();
+            self.buf.drain(..=pos);
+            if !sentence.is_empty() {
+                let _ = self.tx.send(StreamEvent::Sentence(sentence));
+            }
+        }
+    }
+
+    fn find_sentence_end(&self) -> Option<usize> {
+        let bytes = self.buf.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if matches!(b, b'.' | b'?' | b'!' | b'\n') {
+                // Wait for a following space/newline so we don't split on e.g. "0.3.26"
+                if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn finish(self) {
+        if self.in_action {
+            return;
+        }
+        let rem = self.buf.trim().to_string();
+        if !rem.is_empty() {
+            let _ = self.tx.send(StreamEvent::Sentence(rem));
+        }
+    }
+}
+
+fn split_reply_and_action(raw: &str) -> (String, Option<Value>) {
+    if let Some(idx) = raw.find("ACTION:") {
+        let reply = raw[..idx].trim().to_string();
+        let act_str = raw[idx + "ACTION:".len()..].trim();
+        let act = parse_json_object(act_str);
+        return (reply, act);
+    }
+    (raw.trim().to_string(), None)
+}
+
+/// Streaming interactive turn with the talking agent: emits `StreamEvent::Sentence` as the LLM generates
+/// and `StreamEvent::Done` with final metadata and any executed action.
+pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>) {
+    let prompt_text = user_text.trim();
+    if prompt_text.is_empty() {
+        let _ = tx.send(StreamEvent::Error("Say or type something first".into()));
+        return;
+    }
+    let (engine, model) = {
+        let st = s.settings.read().unwrap();
+        (st.talking_engine.clone(), st.effective_talking_model().to_string())
+    };
+    let snapshot = compact_snapshot(s);
+    let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
+
+    let mut emitter = SentenceEmitter::new(tx.clone());
+    let cli_res = match engine.as_str() {
+        "gemini" => match infra_voice::resolve_api_key(&s.ws, "gemini") {
+            Some((key, _)) => {
+                infra_voice::talk_gemini_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, |d| emitter.push(d)).await
+            }
+            None => Err("Gemini API key not configured for Talking Agent".to_string()),
+        },
+        "groq" => match infra_voice::resolve_api_key(&s.ws, "groq") {
+            Some((key, _)) => {
+                infra_voice::talk_openai_compat_stream(
+                    infra_voice::GROQ_CHAT_URL,
+                    "Groq",
+                    &key,
+                    &model,
+                    SYS_ASK_STREAM,
+                    &user_prompt,
+                    |d| emitter.push(d),
+                )
+                .await
+            }
+            None => Err("Groq API key not configured for Talking Agent".to_string()),
+        },
+        _ => {
+            let res = infra_voice::talk_cli(&engine, &model, SYS_ASK_STREAM, &user_prompt).await;
+            if let Ok(ref r) = res {
+                emitter.push(&r.text);
+            }
+            res
+        }
+    };
+
+    let cli_res = match cli_res {
+        Ok(r) => {
+            emitter.finish();
+            r
+        }
+        Err(e) => {
+            let _ = tx.send(StreamEvent::Error(e));
+            return;
+        }
+    };
+
+    let (reply_text, act_val) = split_reply_and_action(&cli_res.text);
+    let (action_taken, client_action) = if let Some(ref v) = act_val {
+        execute_action(s, v).await
+    } else {
+        (None, None)
+    };
+
+    let cost_usd = estimate_cost(&cli_res);
+    let entry = SpokenEntry {
+        id: next_id(),
+        at: chrono::Utc::now().to_rfc3339(),
+        source: "reply".into(),
+        text: reply_text.clone(),
+        priority: "high".into(),
+        engine: engine.clone(),
+        model: model.clone(),
+        cost_usd,
+        action_taken: action_taken.clone(),
+        session_id: None,
+    };
+    record_usage(entry.clone(), Some(&cli_res));
+    emit(s, json!({ "type": "talking" }));
+
+    let _ = tx.send(StreamEvent::Done(json!({
+        "id": entry.id,
+        "reply": reply_text,
+        "actionTaken": action_taken,
+        "clientAction": client_action,
+        "engine": engine,
+        "model": model,
+        "costUsd": cost_usd,
+        "durationMs": cli_res.duration_ms,
+        "inputTokens": cli_res.input_tokens,
+        "outputTokens": cli_res.output_tokens,
+    })));
 }
 
 const SYS_EVENT: &str = "You are Relie's background voice narrator. Turn one workspace event into 1-2 short, natural \

@@ -180,7 +180,9 @@ fn api() -> Router<AppState> {
         .route("/voice/status", get(integrations::voice_status))
         .route("/voice/voices", get(integrations::voice_voices))
         .route("/voice/ask", post(integrations::voice_ask))
+        .route("/voice/ask/stream", post(integrations::voice_ask_stream))
         .route("/voice/speak", post(integrations::voice_speak))
+        .route("/voice/duck", post(integrations::voice_duck))
         // settings and setup
         .route("/settings", get(settings::get).patch(settings::update))
         .route("/settings/workspace", post(settings::choose_workspace))

@@ -1,5 +1,6 @@
-//! Adapters to the outside world: SQLite, the agent CLIs (ACP), Whisper, pandoc, Google Drive, Telegram, Windows.
+//! Adapters to the outside world: SQLite, the agent CLIs (ACP), pandoc, Google Drive, Telegram, Windows.
 pub mod acp;
+pub mod audio_duck;
 pub mod checks;
 pub mod cli;
 pub mod codemap;

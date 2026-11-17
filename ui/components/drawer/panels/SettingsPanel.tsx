@@ -242,12 +242,11 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 onChange={(e) => setDraft({ ...draft, sttProvider: e.target.value as SttProvider, sttModel: '' })}
                 className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[165px]"
               >
-                <option value="auto">Auto (Direct API / AGY → Whisper)</option>
+                <option value="auto">Auto (Direct API → AGY)</option>
                 <option value="groq">Groq Whisper API (Fastest)</option>
                 <option value="gemini">Gemini API (Direct WAV)</option>
                 <option value="openai">OpenAI Whisper API</option>
                 <option value="agy">AGY CLI (Slowest online)</option>
-                <option value="whisper">Local Whisper</option>
                 <option value="browser">Browser Speech</option>
               </select>
             </label>
@@ -269,15 +268,13 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                     ? 'Default (gemini-3.8-flash)'
                     : draft.sttProvider === 'openai'
                       ? 'Default (gpt-4o-mini-transcribe)'
-                      : draft.sttProvider === 'whisper'
-                        ? 'Default (ggml-large-v3-turbo)'
-                        : 'Default (provider automatic)';
+                      : 'Default (provider automatic)';
               return (
                 <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
                   STT model
                   <select
                     value={draft.sttModel ?? ''}
-                    disabled={draft.sttProvider === 'whisper' || draft.sttProvider === 'browser'}
+                    disabled={draft.sttProvider === 'browser'}
                     onChange={(e) => setDraft({ ...draft, sttModel: e.target.value })}
                     className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink disabled:opacity-50"
                   >
@@ -303,6 +300,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[165px]"
               >
                 <option value="browser">Browser / WebView Voices</option>
+                <option value="gemini">Gemini Natural Voices (API key)</option>
                 <option value="windows">Windows Voices (Server)</option>
                 <option value="openai">OpenAI Neural TTS (API key)</option>
                 <option value="off">Off</option>
@@ -469,10 +467,10 @@ function TtsVoiceSelect({
       }
       return;
     }
-    if (provider === 'windows') {
+    if (provider === 'windows' || provider === 'gemini') {
       setLoading(true);
       try {
-        const res = await fetch('/api/voice/voices?provider=windows');
+        const res = await fetch(`/api/voice/voices?provider=${provider}`);
         if (res.ok) {
           const data = (await res.json()) as { voices?: VoiceOption[] };
           setVoices(data.voices ?? []);
@@ -507,12 +505,14 @@ function TtsVoiceSelect({
             <option value="">
               {provider === 'openai'
                 ? 'Default (nova · warm neural)'
-                : 'Auto (match spoken language)'}
+                : provider === 'gemini'
+                  ? 'Default (Puck · upbeat)'
+                  : 'Auto (match spoken language)'}
             </option>
             {voices.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.name}
-                {v.gender && provider === 'windows' ? ` · ${v.gender}` : ''}
+                {v.gender && (provider === 'windows' || provider === 'gemini') ? ` · ${v.gender}` : ''}
               </option>
             ))}
             {value && !voices.some((v) => v.id === value) && <option value={value}>{value}</option>}
@@ -535,7 +535,12 @@ function TtsVoiceSelect({
           Uses your OpenAI Direct API key above (`gpt-4o-mini-tts`). Studio-quality human voices.
         </p>
       )}
-      {provider !== 'openai' && voices.length > 0 && voices.length <= 6 && (
+      {provider === 'gemini' && (
+        <p className="text-[10px] text-muted">
+          Uses your Gemini Direct API key above. Human-sounding voices, ~1-3 s per sentence; falls back to a Windows voice if Gemini is down.
+        </p>
+      )}
+      {provider !== 'openai' && provider !== 'gemini' && voices.length > 0 && voices.length <= 6 && (
         <p className="text-[10px] text-muted">
           {voices.length} system voice{voices.length === 1 ? '' : 's'} found. Add more in Windows Settings → Time &amp; language → Speech, or pick OpenAI Neural TTS.
         </p>
@@ -547,7 +552,6 @@ function TtsVoiceSelect({
 /** Direct REST API keys for fast online STT/Talking (DPAPI-encrypted in workspace/secrets). */
 function VoiceKeysCard({ version }: { version: unknown }) {
   const [keys, setKeys] = useState<VoiceKeysStatus | null>(null);
-  const [gpuWhisperReady, setGpuWhisperReady] = useState<boolean | null>(null);
   const [provider, setProvider] = useState<VoiceKeyProvider>('groq');
   const [apiKey, setApiKey] = useState('');
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -558,12 +562,6 @@ function VoiceKeysCard({ version }: { version: unknown }) {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d) setKeys(d as VoiceKeysStatus);
-      })
-      .catch(() => {});
-    fetch('/api/voice/status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d && typeof d.gpuWhisperReady === 'boolean') setGpuWhisperReady(d.gpuWhisperReady);
       })
       .catch(() => {});
   }, []);
@@ -670,11 +668,9 @@ function VoiceKeysCard({ version }: { version: unknown }) {
       </div>
       {note && <p className={`text-[10px] ${note.ok ? 'text-emerald-700' : 'text-red-700'}`}>{note.text}</p>}
       <p className="text-[10px] text-muted">
-        {gpuWhisperReady
-          ? 'Local CUDA GPU Whisper is active (<1s, $0 offline). Add a Groq/Gemini key only if you prefer cloud STT.'
-          : keys?.groq?.configured || keys?.gemini?.configured || keys?.openai?.configured
-            ? 'Direct API key ready for fast (<1s) online STT when STT provider is Auto or that provider.'
-            : 'No direct key set & desktop build is CPU-only for Whisper — Auto falls back to AGY CLI (~7–9s/clip). Add a free Groq/Gemini key or build with -Gpu.'}
+        {keys?.groq?.configured || keys?.gemini?.configured || keys?.openai?.configured
+          ? 'Direct API key ready for fast (<1s) online STT when STT provider is Auto or that provider.'
+          : 'No direct key set — Auto uses the AGY CLI (~7–9s/clip). Add a free Groq/Gemini key for faster STT.'}
       </p>
     </div>
   );

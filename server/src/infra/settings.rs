@@ -10,7 +10,13 @@ fn file(ws: &Path) -> PathBuf {
 /// The settings, and whether the file existed (no file = the setup wizard hasn't run yet).
 pub fn load(ws: &Path) -> (Settings, bool) {
     match std::fs::read(file(ws)) {
-        Ok(bytes) => (serde_json::from_slice(&bytes).unwrap_or_default(), true),
+        Ok(bytes) => {
+            let mut s: Settings = serde_json::from_slice(&bytes).unwrap_or_default();
+            if s.stt_provider == "whisper" {
+                s.stt_provider = "auto".into(); // local Whisper was removed
+            }
+            (s, true)
+        }
         Err(_) => (Settings::default(), false),
     }
 }

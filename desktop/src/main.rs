@@ -10,7 +10,6 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
-const WHISPER_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 
 /// Point the server at what the installer ships (plugins, the workspace template, the built UI) and at a workspace
 /// in Documents until one is chosen in Settings. Anything already set in the environment wins.
@@ -27,10 +26,6 @@ fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
         if res.join(dir).is_dir() {
             set(var, &res.join(dir));
         }
-    }
-    // ponytail: the model isn't bundled (~550 MB); voice reports it missing until it's put here. Downloader: later.
-    if !cfg!(debug_assertions) {
-        set("RELIE_WHISPER_MODEL", &app.path().app_data_dir()?.join("models").join(WHISPER_MODEL));
     }
     let pointer = std::env::var_os("APPDATA").map(|a| Path::new(&a).join("Relie").join("config.json"));
     if !pointer.is_some_and(|p| p.is_file()) {

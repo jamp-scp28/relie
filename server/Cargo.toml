@@ -16,11 +16,10 @@ chrono = "0.4"
 # HTTP to Google and Telegram; DPAPI keeps their tokens encrypted for your Windows account.
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
 # Google Drive uploads: OAuth PKCE (random + SHA-256) and base64url. Both were already in the dependency tree.
 ring = "0.17"
 base64 = "0.22"
-# Speech-to-text (offline Whisper). Build needs LLVM (LIBCLANG_PATH) and CMake; CPU by default.
-whisper-rs = "0.16"
 # Code maps of linked repos (infra/codemap): tree-sitter parses each language; the grammars are C, compiled with MSVC.
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
@@ -30,7 +29,3 @@ tree-sitter-typescript = "0.23"
 tree-sitter-c-sharp = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
-
-[features]
-# Whisper on an NVIDIA GPU: needs CUDA 12 to build (.cargo/config.toml). start.ps1 builds with it.
-gpu = ["whisper-rs/cuda"]

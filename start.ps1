@@ -42,7 +42,7 @@ if (Listening $server) {
   Write-Host 'Relie server: starting (first build can take a minute)...'
   # Output also goes to relie/server.log, so a crash (panic, error) can be read after the window is gone.
   # cmd merges stderr: Windows PowerShell would wrap cargo's stderr status lines ("Finished", "Running") as fake NativeCommandErrors.
-  Launch 'Relie server' "$root\server" "cmd /c 'cargo run --release --features gpu 2>&1' | Tee-Object -FilePath '$root\server.log' -Append"
+  Launch 'Relie server' "$root\server" "cmd /c 'cargo run --release 2>&1' | Tee-Object -FilePath '$root\server.log' -Append"
 }
 
 # 2. UI (Next.js), localhost only.

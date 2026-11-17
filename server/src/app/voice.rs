@@ -1,7 +1,7 @@
-//! Speech-to-text (direct Groq/Gemini/OpenAI APIs + AGY CLI, with local Whisper fallback) & TTS helper.
-use super::{e500, e502, Error, Result};
+//! Speech-to-text (direct Groq/Gemini/OpenAI APIs + AGY CLI; nothing runs locally) & TTS helper.
+use super::{e502, Error, Result};
 use crate::domain::settings::Settings;
-use crate::infra::{voice as infra_voice, whisper};
+use crate::infra::voice as infra_voice;
 use serde_json::{json, Value};
 
 fn reply_json(
@@ -83,71 +83,18 @@ pub async fn transcribe_samples(
 
     match provider.as_str() {
         "browser" => Err(Error::Bad("Browser speech mode runs in the UI, not /api/transcribe".into())),
-        "whisper" => {
-            let text = tokio::task::spawn_blocking(move || whisper::transcribe(audio, lang))
-                .await
-                .map_err(e500)?
-                .map_err(Error::Internal)?;
-            Ok(json!({
-                "text": text,
-                "audioSecs": secs,
-                "tookSecs": started.elapsed().as_secs_f32(),
-                "provider": "whisper",
-                "model": "ggml-large-v3-turbo"
-            }))
-        }
         p @ ("groq" | "gemini" | "openai" | "agy") => {
             let (reply, model) = run_online(s, &st, p, audio, lang.as_deref()).await.map_err(e502)?;
             Ok(reply_json(reply, secs, started, p, &model))
         }
-        // "auto" (default): fastest configured direct online API (Groq → Gemini → OpenAI),
-        // else local CUDA GPU Whisper (<1s, $0) if built with `gpu` and model is present, else AGY
-        // (falling back to local Whisper on online error if model is present).
+        // "auto" (default, and legacy "whisper"): the first configured direct API (Groq → Gemini → OpenAI), else AGY.
         _ => {
-            let direct = ["groq", "gemini", "openai"]
+            let chosen = ["groq", "gemini", "openai"]
                 .into_iter()
-                .find(|p| infra_voice::resolve_api_key(&s.ws, p).is_some());
-            if direct.is_none() && cfg!(feature = "gpu") && whisper::model_path().is_file() {
-                let w_audio = audio.clone();
-                let w_lang = lang.clone();
-                match tokio::task::spawn_blocking(move || whisper::transcribe(w_audio, w_lang)).await {
-                    Ok(Ok(text)) => {
-                        return Ok(json!({
-                            "text": text,
-                            "audioSecs": secs,
-                            "tookSecs": started.elapsed().as_secs_f32(),
-                            "provider": "whisper",
-                            "model": "ggml-large-v3-turbo",
-                        }));
-                    }
-                    Ok(Err(_)) | Err(_) => {}
-                }
-            }
-            let chosen = direct.unwrap_or("agy");
-            let whisper_audio = audio.clone();
-            let whisper_lang = lang.clone();
-            match run_online(s, &st, chosen, audio, lang.as_deref()).await {
-                Ok((reply, model)) => Ok(reply_json(reply, secs, started, chosen, &model)),
-                Err(online_err) => {
-                    if whisper::model_path().is_file() {
-                        let text = tokio::task::spawn_blocking(move || whisper::transcribe(whisper_audio, whisper_lang))
-                            .await
-                            .map_err(e500)?
-                            .map_err(|w_err| e502(format!("{chosen} failed ({online_err}); Whisper fallback failed ({w_err})")))?;
-                        Ok(json!({
-                            "text": text,
-                            "audioSecs": secs,
-                            "tookSecs": started.elapsed().as_secs_f32(),
-                            "provider": "whisper",
-                            "model": "ggml-large-v3-turbo",
-                            "fallbackFrom": chosen,
-                            "fallbackReason": online_err,
-                        }))
-                    } else {
-                        Err(e502(online_err))
-                    }
-                }
-            }
+                .find(|p| infra_voice::resolve_api_key(&s.ws, p).is_some())
+                .unwrap_or("agy");
+            let (reply, model) = run_online(s, &st, chosen, audio, lang.as_deref()).await.map_err(e502)?;
+            Ok(reply_json(reply, secs, started, chosen, &model))
         }
     }
 }
@@ -155,6 +102,15 @@ pub async fn transcribe_samples(
 /// Lists available server-side TTS voices for the given provider ("windows" or "openai").
 pub async fn list_voices(provider: Option<String>) -> Result<Value> {
     match provider.as_deref().unwrap_or("windows") {
+        "gemini" => {
+            let voices = infra_voice::GEMINI_TTS_VOICES
+                .iter()
+                .map(|(id, style, gender)| {
+                    json!({ "id": id, "name": format!("{id} ({})", style.to_lowercase()), "lang": "multi", "gender": gender, "engine": "gemini" })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "provider": "gemini", "voices": voices }))
+        }
         "openai" => {
             let voices = [
                 ("nova", "Nova (warm, natural)", "Female"),
@@ -180,7 +136,7 @@ pub async fn list_voices(provider: Option<String>) -> Result<Value> {
     }
 }
 
-/// Synthesizes text to audio bytes (`audio/wav` for Windows OneCore/SAPI or `audio/mpeg` for OpenAI).
+/// Synthesizes text to audio bytes (`audio/wav` for Gemini or Windows OneCore/SAPI, `audio/mpeg` for OpenAI).
 pub async fn speak_audio(
     s: &super::AppState,
     text: &str,
@@ -198,6 +154,20 @@ pub async fn speak_audio(
     });
     let lang = lang.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| st.voice_lang.clone());
 
+    if provider == "gemini" {
+        let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini").ok_or_else(|| {
+            Error::Bad("Gemini API key not configured. Add it in Settings → Direct API Keys.".into())
+        })?;
+        match infra_voice::synthesize_gemini_tts(text, &key, voice.as_deref(), rate).await {
+            Ok(wav) => return Ok((wav, "audio/wav")),
+            // Natural voice unavailable right now: speak with the local Windows voice rather than stay silent.
+            Err(e) => eprintln!("[voice] Gemini TTS failed, using Windows voice: {e}"),
+        }
+        let wav = infra_voice::synthesize_windows_tts(text, rate, None, Some(&lang))
+            .await
+            .map_err(Error::Internal)?;
+        return Ok((wav, "audio/wav"));
+    }
     if provider == "openai" {
         let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai").ok_or_else(|| {
             Error::Bad("OpenAI API key not configured. Add it in Settings → Direct API Keys.".into())

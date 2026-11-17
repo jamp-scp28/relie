@@ -1,5 +1,4 @@
 # Tests and the Windows installer on every push and PR; a v* tag also publishes the installer as a GitHub Release.
-# CPU-only voice (no CUDA on the runner). The runner image ships LLVM and CMake (.cargo/config.toml's path).
 name: build
 
 on:
@@ -15,8 +14,6 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -26,7 +26,7 @@ pub struct Settings {
     /// Speech-to-text provider: "auto" (fastest configured direct API or AGY, with local Whisper fallback),
     /// "groq", "gemini", "openai", "agy", "whisper", or "browser".
     pub stt_provider: String,
-    /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-2.5-flash for Gemini,
+    /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-3.8-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
     /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server WinRT/SAPI WAV), "openai", or "off".
@@ -102,10 +102,11 @@ impl Settings {
                         && !v.contains("hydrogen")
                         && !v.contains("argon")
                         && !v.ends_with("-low")
+                        && !v.ends_with("-medium")
                         && !v.ends_with("-high")
-                        && !v.contains("3.8")
+                        && !v.starts_with("gemini-2")
                 })
-                .unwrap_or("gemini-2.5-flash"),
+                .unwrap_or("gemini-3.8-flash"),
             "whisper" => "ggml-large-v3-turbo",
             _ => custom.unwrap_or("gemini-3.8-flash-low"),
         }
@@ -122,10 +123,11 @@ impl Settings {
                         && !v.contains("hydrogen")
                         && !v.contains("argon")
                         && !v.ends_with("-low")
+                        && !v.ends_with("-medium")
                         && !v.ends_with("-high")
-                        && !v.contains("3.8")
+                        && !v.starts_with("gemini-2")
                 })
-                .unwrap_or("gemini-2.5-flash"),
+                .unwrap_or("gemini-3.8-flash"),
             "groq" => custom.filter(|v| !v.starts_with("gemini-")).unwrap_or("llama-3.1-8b-instant"),
             _ => custom.unwrap_or("gemini-3.8-flash-low"),
         }
@@ -255,7 +257,7 @@ mod tests {
         assert_eq!(tv.effective_stt_model(), "gemini-4-hydrogen-low");
         // Switching to direct providers ignores AGY-only model aliases
         assert_eq!(tv.effective_stt_model_for("groq"), "whisper-large-v3-turbo");
-        assert_eq!(tv.effective_stt_model_for("gemini"), "gemini-2.5-flash");
+        assert_eq!(tv.effective_stt_model_for("gemini"), "gemini-3.8-flash");
         assert_eq!(tv.effective_stt_model_for("openai"), "gpt-4o-mini-transcribe");
         assert_eq!(tv.effective_talking_model(), "haiku");
 
@@ -266,7 +268,8 @@ mod tests {
             "talkingModel": "gemini-2.5-flash-lite"
         })).unwrap();
         assert_eq!(direct.effective_stt_model(), "whisper-large-v3");
-        assert_eq!(direct.effective_talking_model(), "gemini-2.5-flash-lite");
+        // Retired 2.x IDs fall back to the current Gemini Flash
+        assert_eq!(direct.effective_talking_model(), "gemini-3.8-flash");
 
         assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "openai", "ttsVoice": "nova" })).is_ok());

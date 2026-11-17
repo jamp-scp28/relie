@@ -24,9 +24,7 @@ const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string
     { id: 'whisper-large-v3', label: 'whisper-large-v3 (most accurate)' },
   ],
   gemini: [
-    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (fast inline WAV)' },
-    { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (cheapest)' },
-    { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+    { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (fast inline WAV)' },
   ],
   openai: [
     { id: 'gpt-4o-mini-transcribe', label: 'gpt-4o-mini-transcribe (fast)' },
@@ -36,9 +34,7 @@ const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string
 
 const DIRECT_TALK_MODELS: Partial<Record<TalkingEngine, { id: string; label: string }[]>> = {
   gemini: [
-    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
-    { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
-    { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+    { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
   ],
   groq: [
     { id: 'llama-3.1-8b-instant', label: 'llama-3.1-8b-instant (fastest)' },
@@ -270,7 +266,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 draft.sttProvider === 'groq'
                   ? 'Default (whisper-large-v3-turbo)'
                   : draft.sttProvider === 'gemini'
-                    ? 'Default (gemini-2.5-flash)'
+                    ? 'Default (gemini-3.8-flash)'
                     : draft.sttProvider === 'openai'
                       ? 'Default (gpt-4o-mini-transcribe)'
                       : draft.sttProvider === 'whisper'
@@ -384,7 +380,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 draft.talkingEngine === 'claude'
                   ? 'Default (haiku)'
                   : draft.talkingEngine === 'gemini'
-                    ? 'Default (gemini-2.5-flash)'
+                    ? 'Default (gemini-3.8-flash)'
                     : draft.talkingEngine === 'groq'
                       ? 'Default (llama-3.1-8b-instant)'
                       : 'Default (gemini-3.8-flash-low)';

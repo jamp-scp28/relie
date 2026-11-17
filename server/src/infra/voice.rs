@@ -234,6 +234,8 @@ pub async fn transcribe_gemini(
     let mut gen_cfg = json!({ "temperature": 0.0, "maxOutputTokens": 512 });
     if model.starts_with("gemini-2.5") {
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    } else if model.starts_with("gemini-3") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
     }
     let body = json!({
         "contents": [{
@@ -340,6 +342,8 @@ pub async fn talk_gemini(api_key: &str, model: &str, system_prompt: &str, user_p
     let mut gen_cfg = json!({ "temperature": 0.3, "maxOutputTokens": 256 });
     if model.starts_with("gemini-2.5") {
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    } else if model.starts_with("gemini-3") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
     }
     let body = json!({
         "systemInstruction": { "parts": [{ "text": system_prompt }] },

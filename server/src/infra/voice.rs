@@ -19,6 +19,7 @@ static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 pub const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 pub const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 pub const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
+pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 
 fn http() -> &'static reqwest::Client {

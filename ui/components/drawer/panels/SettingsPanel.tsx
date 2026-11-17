@@ -10,7 +10,6 @@ import {
   speakText,
   type ServerTts,
   type SttProvider,
-  type TalkingEngine,
   type TtsProvider,
   type VoiceOption,
 } from '../../../lib/voice';
@@ -39,16 +38,6 @@ const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string
   ],
 };
 
-const DIRECT_TALK_MODELS: Partial<Record<TalkingEngine, { id: string; label: string }[]>> = {
-  gemini: [
-    { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
-  ],
-  groq: [
-    { id: 'llama-3.1-8b-instant', label: 'llama-3.1-8b-instant (fastest)' },
-    { id: 'llama-3.3-70b-versatile', label: 'llama-3.3-70b-versatile' },
-  ],
-};
-
 export type Settings = {
   workMin: number;
   pauseMin: number;
@@ -70,8 +59,8 @@ export type Settings = {
   ttsVoice: string;
   ttsRate: number;
   talkingEnabled: boolean;
-  talkingEngine: TalkingEngine;
-  talkingModel: string;
+  talkingEngine?: string;
+  talkingModel?: string;
 };
 
 type SettingsInfo = { settings: Settings; firstRun: boolean; workspace: string; nextWorkspace: string | null };
@@ -462,7 +451,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               <div>
                 <p className="font-medium text-ink">Talking Agent (auto-narrate events)</p>
                 <p className="text-[10px] text-muted font-normal">
-                  Summarizes finished agents, approvals &amp; reminders aloud using a fast model.
+                  Summarizes finished agents, approvals &amp; reminders aloud. Auto-picks a fast model from your TTS / API keys, falling back to your main engine.
                 </p>
               </div>
               <input
@@ -472,52 +461,6 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 className="w-4 h-4 accent-azure cursor-pointer"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-              Talking engine
-              <select
-                value={draft.talkingEngine || 'agy'}
-                onChange={(e) => setDraft({ ...draft, talkingEngine: e.target.value as TalkingEngine, talkingModel: '' })}
-                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
-              >
-                <option value="gemini">gemini (Direct API · Fast)</option>
-                <option value="groq">groq (Direct API · Fastest)</option>
-                <option value="agy">agy (CLI)</option>
-                <option value="claude">claude (CLI · Haiku)</option>
-              </select>
-            </label>
-            {(() => {
-              const talkChoices =
-                DIRECT_TALK_MODELS[draft.talkingEngine] ??
-                (draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).filter((m) => m.id);
-              const defaultTalkLabel =
-                draft.talkingEngine === 'claude'
-                  ? 'Default (haiku)'
-                  : draft.talkingEngine === 'gemini'
-                    ? 'Default (gemini-3.8-flash)'
-                    : draft.talkingEngine === 'groq'
-                      ? 'Default (llama-3.1-8b-instant)'
-                      : 'Default (gemini-3.8-flash-low)';
-              return (
-                <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-                  Talking model
-                  <select
-                    value={draft.talkingModel ?? ''}
-                    onChange={(e) => setDraft({ ...draft, talkingModel: e.target.value })}
-                    className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[170px]"
-                  >
-                    <option value="">{defaultTalkLabel}</option>
-                    {talkChoices.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                    {draft.talkingModel && !talkChoices.some((m) => m.id === draft.talkingModel) && (
-                      <option value={draft.talkingModel}>{draft.talkingModel}</option>
-                    )}
-                  </select>
-                </label>
-              );
-            })()}
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -547,15 +490,27 @@ export default function SettingsPanel({ version }: { version: unknown }) {
   );
 }
 
+type KokoroProgress = {
+  stage: string;
+  bytesDone: number;
+  bytesTotal?: number | null;
+  percent: number;
+};
+
 type KokoroStatus = {
   installed: boolean;
   loaded: boolean;
   executionProvider?: string | null;
   downloading: boolean;
+  progress?: KokoroProgress | null;
   gpuName?: string | null;
   gpuVramMb?: number | null;
   error?: string | null;
 };
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function KokoroSetupCard() {
   const [st, setSt] = useState<KokoroStatus | null>(null);
@@ -575,6 +530,14 @@ function KokoroSetupCard() {
     void refresh();
   }, [refresh]);
 
+  React.useEffect(() => {
+    if (!busy && !st?.downloading) return;
+    const id = window.setInterval(() => {
+      void refresh();
+    }, 400);
+    return () => window.clearInterval(id);
+  }, [busy, st?.downloading, refresh]);
+
   const install = async () => {
     setBusy(true);
     setErr(null);
@@ -589,11 +552,15 @@ function KokoroSetupCard() {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+      void refresh();
     }
   };
 
+  const prog = st?.progress;
+  const isDownloading = busy || !!st?.downloading;
+
   return (
-    <div className="col-span-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[11px] text-muted space-y-1">
+    <div className="col-span-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[11px] text-muted space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <div>
           <p className="font-medium text-ink">Kokoro-82M (Local GPU, on-demand)</p>
@@ -609,14 +576,32 @@ function KokoroSetupCard() {
         {!st?.installed && (
           <button
             type="button"
-            disabled={busy || st?.downloading}
+            disabled={isDownloading}
             onClick={() => void install()}
             className="rounded border border-line bg-paper px-2 py-1 text-[10px] font-medium text-ink hover:border-azure cursor-pointer disabled:opacity-40"
           >
-            {busy || st?.downloading ? 'Downloading…' : 'Download Kokoro'}
+            {isDownloading ? 'Downloading…' : 'Download Kokoro'}
           </button>
         )}
       </div>
+      {isDownloading && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-muted">
+            <span>{prog?.stage ?? 'Starting Kokoro download…'}</span>
+            <span className="font-mono">
+              {prog?.bytesTotal
+                ? `${formatMb(prog.bytesDone)} / ${formatMb(prog.bytesTotal)} · ${prog.percent}%`
+                : `${prog?.percent ?? 0}%`}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-paper overflow-hidden border border-line">
+            <div
+              className="h-full bg-azure transition-all duration-200"
+              style={{ width: `${Math.max(2, prog?.percent ?? 0)}%` }}
+            />
+          </div>
+        </div>
+      )}
       {(err || st?.error) && <p className="text-[10px] text-red-500">{err ?? st?.error}</p>}
     </div>
   );

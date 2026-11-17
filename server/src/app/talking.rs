@@ -72,14 +72,57 @@ fn record_usage(entry: SpokenEntry, reply: Option<&infra_voice::CliReply>) {
     }
 }
 
+/// Auto-picks a fast Talking Agent `(engine, model)` matching the configured TTS chain / API keys,
+/// falling back to the user's main engine (`claude` -> `haiku`, `agy` -> `gemini-3.8-flash-low`).
+pub fn resolve_talking_engine_and_model(s: &AppState, st: &crate::domain::settings::Settings) -> (String, String) {
+    // 1. Match TTS chain ordering for any API-backed LLM provider (e.g. gemini, openai).
+    for p in st.effective_tts_chain() {
+        match p.as_str() {
+            "gemini" if infra_voice::resolve_api_key(&s.ws, "gemini").is_some() => {
+                return ("gemini".into(), "gemini-3.8-flash".into());
+            }
+            "openai" if infra_voice::resolve_api_key(&s.ws, "openai").is_some() => {
+                return ("openai".into(), "gpt-4o-mini".into());
+            }
+            _ => {}
+        }
+    }
+    // 2. Match explicit STT direct API provider if configured, else fastest configured API key.
+    if matches!(st.stt_provider.as_str(), "groq" | "gemini" | "openai")
+        && infra_voice::resolve_api_key(&s.ws, &st.stt_provider).is_some()
+    {
+        return match st.stt_provider.as_str() {
+            "groq" => ("groq".into(), "llama-3.1-8b-instant".into()),
+            "gemini" => ("gemini".into(), "gemini-3.8-flash".into()),
+            _ => ("openai".into(), "gpt-4o-mini".into()),
+        };
+    }
+    for (p, m) in [
+        ("groq", "llama-3.1-8b-instant"),
+        ("gemini", "gemini-3.8-flash"),
+        ("openai", "gpt-4o-mini"),
+    ] {
+        if infra_voice::resolve_api_key(&s.ws, p).is_some() {
+            return (p.into(), m.into());
+        }
+    }
+    // 3. Fallback to main engine's fast model.
+    if st.engine == "claude" {
+        ("claude".into(), "haiku".into())
+    } else {
+        ("agy".into(), "gemini-3.8-flash-low".into())
+    }
+}
+
 pub fn status(s: &AppState) -> Value {
     let st = s.settings.read().unwrap().clone();
+    let (engine, model) = resolve_talking_engine_and_model(s, &st);
     let g = state().lock().unwrap();
     let history: Vec<SpokenEntry> = g.history.iter().cloned().collect();
     json!({
         "enabled": st.talking_enabled,
-        "engine": st.talking_engine,
-        "model": st.effective_talking_model(),
+        "engine": engine,
+        "model": model,
         "sttProvider": st.stt_provider,
         "sttModel": st.effective_stt_model(),
         "ttsProvider": st.tts_provider,
@@ -279,6 +322,11 @@ async fn run_talking_turn(
                 .ok_or_else(|| "Groq API key not configured for Talking Agent".to_string())?;
             infra_voice::talk_openai_compat(infra_voice::GROQ_CHAT_URL, "Groq", &key, model, system_prompt, user_prompt).await
         }
+        "openai" => {
+            let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai")
+                .ok_or_else(|| "OpenAI API key not configured for Talking Agent".to_string())?;
+            infra_voice::talk_openai_compat(infra_voice::OPENAI_CHAT_URL, "OpenAI", &key, model, system_prompt, user_prompt).await
+        }
         _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port).await,
     }
 }
@@ -292,7 +340,7 @@ pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
     }
     let (engine, model) = {
         let st = s.settings.read().unwrap();
-        (st.talking_engine.clone(), st.effective_talking_model().to_string())
+        resolve_talking_engine_and_model(s, &st)
     };
     let snapshot = compact_snapshot(s);
     let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
@@ -462,7 +510,8 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
     let (engine, model, primary_tts) = {
         let st = s.settings.read().unwrap();
         let first_tts = st.effective_tts_chain().into_iter().next().unwrap_or_else(|| "off".into());
-        (st.talking_engine.clone(), st.effective_talking_model().to_string(), first_tts)
+        let (eng, mdl) = resolve_talking_engine_and_model(s, &st);
+        (eng, mdl, first_tts)
     };
     let snapshot = compact_snapshot(s);
     let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
@@ -498,6 +547,21 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
                 .await
             }
             None => Err("Groq API key not configured for Talking Agent".to_string()),
+        },
+        "openai" => match infra_voice::resolve_api_key(&s.ws, "openai") {
+            Some((key, _)) => {
+                infra_voice::talk_openai_compat_stream(
+                    infra_voice::OPENAI_CHAT_URL,
+                    "OpenAI",
+                    &key,
+                    &model,
+                    SYS_ASK_STREAM,
+                    &user_prompt,
+                    &mut on_delta,
+                )
+                .await
+            }
+            None => Err("OpenAI API key not configured for Talking Agent".to_string()),
         },
         "claude" => {
             infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await
@@ -565,7 +629,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
 pub fn warm(s: &AppState) {
     let (engine, model) = {
         let st = s.settings.read().unwrap();
-        (st.talking_engine.clone(), st.effective_talking_model().to_string())
+        resolve_talking_engine_and_model(s, &st)
     };
     if engine == "agy" {
         tokio::spawn(infra_voice::warm_agy_talker(model, SYS_ASK_STREAM.to_string(), s.port));
@@ -578,7 +642,8 @@ spoken sentences (under 30 words, plain text, no markdown or symbols) so the use
 async fn narrate_event(s: &AppState, raw_summary: &str, fallback_text: String, priority: &str, session_id: Option<String>) {
     let (enabled, engine, model) = {
         let st = s.settings.read().unwrap();
-        (st.talking_enabled, st.talking_engine.clone(), st.effective_talking_model().to_string())
+        let (eng, mdl) = resolve_talking_engine_and_model(s, &st);
+        (st.talking_enabled, eng, mdl)
     };
     if !enabled {
         return;

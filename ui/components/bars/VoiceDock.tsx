@@ -98,7 +98,7 @@ export default function VoiceDock({
 
   useEffect(() => {
     refreshStatus();
-  }, [refreshStatus, statusVersion, config.talkingEnabled, config.talkingEngine, config.talkingModel]);
+  }, [refreshStatus, statusVersion, config.talkingEnabled, config.talkingEngine, config.talkingModel, config.ttsProvider, config.ttsProviders?.join(','), config.sttProvider]);
 
   useEffect(() => subscribeSpeaking(setSpeaking), []);
   useEffect(() => subscribeTtsError(setError), []);

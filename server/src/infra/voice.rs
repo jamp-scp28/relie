@@ -1,0 +1,771 @@
+//! Online voice (direct Groq/Gemini/OpenAI REST APIs + AGY/Claude CLI) and Windows SAPI TTS fallback.
+use crate::infra::{cli, dpapi, whisper};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use tokio::process::Command;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+pub const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+pub const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+pub const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
+pub const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
+
+fn http() -> &'static reqwest::Client {
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("reqwest client")
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CliReply {
+    pub text: String,
+    pub cost_usd: Option<f64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub duration_ms: u64,
+}
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+        Ok(Self(dir))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Encodes normalized [-1.0, 1.0] 16 kHz mono float samples as a standard 16-bit PCM RIFF/WAVE file.
+pub fn encode_wav_16k_mono(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_len.to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    buf.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate = 16000 * 1 * 2
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        buf.extend_from_slice(&q.to_le_bytes());
+    }
+    buf
+}
+
+fn parse_last_json(raw: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+        return Some(v);
+    }
+    for (idx, _) in raw.match_indices('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw[idx..]) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn clean_transcript(raw: &str) -> String {
+    let t = raw.trim().trim_matches('"').trim();
+    if t.eq_ignore_ascii_case("[SILENCE]") || t.eq_ignore_ascii_case("SILENCE") {
+        return String::new();
+    }
+    whisper::strip_noise_tags(t)
+}
+
+fn prepare_wav(samples: &mut Vec<f32>) -> Option<Vec<u8>> {
+    if samples.len() < 4000 || !whisper::normalize(samples) {
+        return None;
+    }
+    Some(encode_wav_16k_mono(samples))
+}
+
+fn stt_prompt(target_ref: &str, lang: Option<&str>) -> String {
+    let lang_hint = match lang {
+        Some("es") => " The speaker is likely speaking Spanish.".to_string(),
+        Some("en") => " The speaker is likely speaking English.".to_string(),
+        Some(l) if !l.is_empty() && l != "auto" => format!(" The speaker language hint is '{l}'."),
+        _ => String::new(),
+    };
+    format!(
+        "Transcribe verbatim the spoken words {target_ref}.{lang_hint} Return ONLY the spoken text with natural punctuation, \
+         no quotes, no explanation. If there is no intelligible speech, output exactly [SILENCE]."
+    )
+}
+
+fn key_file(ws: &Path, provider: &str) -> Result<PathBuf, String> {
+    if !matches!(provider, "gemini" | "groq" | "openai") {
+        return Err(format!("Unsupported voice API key provider: {provider}"));
+    }
+    Ok(ws.join("secrets").join(format!("{provider}.key.dpapi")))
+}
+
+fn env_vars_for(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "groq" => &["GROQ_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Resolves an API key for `provider` ("gemini", "groq", "openai"), preferring DPAPI-encrypted workspace secrets,
+/// then standard environment variables. Returns `(key, source)` where `source` is `"saved"` or `"env"`.
+pub fn resolve_api_key(ws: &Path, provider: &str) -> Option<(String, &'static str)> {
+    if let Ok(path) = key_file(ws, provider) {
+        if let Ok(enc) = std::fs::read(path) {
+            if let Ok(raw) = dpapi::unprotect(&enc) {
+                if let Ok(s) = String::from_utf8(raw) {
+                    let k = s.trim().to_string();
+                    if !k.is_empty() {
+                        return Some((k, "saved"));
+                    }
+                }
+            }
+        }
+    }
+    for name in env_vars_for(provider) {
+        if let Ok(val) = std::env::var(name) {
+            let k = val.trim().to_string();
+            if !k.is_empty() {
+                return Some((k, "env"));
+            }
+        }
+    }
+    None
+}
+
+pub fn save_api_key(ws: &Path, provider: &str, api_key: &str) -> Result<(), String> {
+    let path = key_file(ws, provider)?;
+    let trimmed = api_key.trim();
+    if trimmed.len() < 12 || trimmed.chars().any(char::is_whitespace) {
+        return Err("API key looks invalid (too short or contains whitespace)".into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create secrets dir: {e}"))?;
+    }
+    let enc = dpapi::protect(trimmed.as_bytes()).map_err(|e| format!("DPAPI protect failed: {e}"))?;
+    std::fs::write(path, enc).map_err(|e| format!("write key file: {e}"))
+}
+
+pub fn delete_api_key(ws: &Path, provider: &str) -> Result<(), String> {
+    let path = key_file(ws, provider)?;
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| format!("remove key file: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn voice_keys_status(ws: &Path) -> Value {
+    let mut out = serde_json::Map::new();
+    for p in ["groq", "gemini", "openai"] {
+        let info = match resolve_api_key(ws, p) {
+            Some((_, src)) => json!({ "configured": true, "source": src }),
+            None => json!({ "configured": false, "source": Value::Null }),
+        };
+        out.insert(p.to_string(), info);
+    }
+    Value::Object(out)
+}
+
+fn extract_gemini_text(v: &Value) -> String {
+    v["candidates"][0]["content"]["parts"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+fn extract_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let msg = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.trim().chars().take(200).collect());
+    format!("{provider} API HTTP {status}: {msg}")
+}
+
+/// Direct Gemini REST `generateContent` STT with inline base64 WAV (bypasses CLI boot & tool-call overhead).
+pub async fn transcribe_gemini(
+    mut samples: Vec<f32>,
+    api_key: &str,
+    model: &str,
+    lang: Option<&str>,
+) -> Result<CliReply, String> {
+    let Some(wav) = prepare_wav(&mut samples) else {
+        return Ok(CliReply::default());
+    };
+    let started = Instant::now();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let mut gen_cfg = json!({ "temperature": 0.0, "maxOutputTokens": 512 });
+    if model.starts_with("gemini-2.5") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    }
+    let body = json!({
+        "contents": [{
+            "parts": [
+                { "text": stt_prompt("in this audio clip", lang) },
+                { "inlineData": { "mimeType": "audio/wav", "data": B64.encode(&wav) } }
+            ]
+        }],
+        "generationConfig": gen_cfg,
+    });
+
+    let res = http()
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Gemini STT request failed: {}", e.without_url()))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("Gemini STT read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        return Err(extract_http_error("Gemini", status, &raw));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Gemini STT returned non-JSON".to_string())?;
+    let text = clean_transcript(&extract_gemini_text(&parsed));
+    let u = &parsed["usageMetadata"];
+    let in_tok = u["promptTokenCount"].as_u64().unwrap_or(0);
+    let out_tok = u["candidatesTokenCount"].as_u64().unwrap_or(0);
+    let cached_tok = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
+    // Conservative Gemini Flash audio rate estimate (~$1.00/1M audio input, ~$2.50/1M output for 2.5-flash; less for 2.0/lite).
+    let cost = Some((in_tok as f64 * 1.00 + out_tok as f64 * 2.50) / 1_000_000.0);
+    Ok(CliReply {
+        text,
+        cost_usd: cost,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cached_tok,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Direct OpenAI-compatible Whisper REST STT (Groq `whisper-large-v3-turbo` or OpenAI `/v1/audio/transcriptions`).
+pub async fn transcribe_whisper_api(
+    endpoint: &str,
+    label: &str,
+    mut samples: Vec<f32>,
+    api_key: &str,
+    model: &str,
+    lang: Option<&str>,
+) -> Result<CliReply, String> {
+    let Some(wav) = prepare_wav(&mut samples) else {
+        return Ok(CliReply::default());
+    };
+    let audio_secs = samples.len() as f64 / 16_000.0;
+    let started = Instant::now();
+    let part = reqwest::multipart::Part::bytes(wav)
+        .file_name("clip.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| format!("multipart wav: {e}"))?;
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("model", model.to_string())
+        .text("response_format", "json")
+        .text("temperature", "0");
+    if let Some(l) = lang.filter(|l| !l.is_empty() && *l != "auto") {
+        form = form.text("language", l.to_string());
+    }
+
+    let res = http()
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| format!("{label} STT request failed: {}", e.without_url()))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("{label} STT read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        return Err(extract_http_error(label, status, &raw));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| format!("{label} STT returned non-JSON"))?;
+    let text = clean_transcript(parsed["text"].as_str().unwrap_or_default());
+    let cost_per_sec = if label == "Groq" {
+        0.04 / 3600.0
+    } else if model.contains("mini") {
+        0.003 / 60.0
+    } else {
+        0.006 / 60.0
+    };
+    Ok(CliReply {
+        text,
+        cost_usd: Some(audio_secs * cost_per_sec),
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Direct Gemini REST text completion for the talking agent (fast, no CLI boot).
+pub async fn talk_gemini(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+    let started = Instant::now();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let mut gen_cfg = json!({ "temperature": 0.3, "maxOutputTokens": 256 });
+    if model.starts_with("gemini-2.5") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    }
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": system_prompt }] },
+        "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+        "generationConfig": gen_cfg,
+    });
+    let res = http()
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Gemini talking request failed: {}", e.without_url()))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("Gemini talking read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        return Err(extract_http_error("Gemini", status, &raw));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Gemini talking returned non-JSON".to_string())?;
+    let u = &parsed["usageMetadata"];
+    let in_tok = u["promptTokenCount"].as_u64().unwrap_or(0);
+    let out_tok = u["candidatesTokenCount"].as_u64().unwrap_or(0);
+    let cached_tok = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
+    Ok(CliReply {
+        text: extract_gemini_text(&parsed).trim().to_string(),
+        cost_usd: None,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cached_tok,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Direct OpenAI-compatible chat completion for the talking agent (e.g. Groq Llama).
+pub async fn talk_openai_compat(
+    endpoint: &str,
+    label: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<CliReply, String> {
+    let started = Instant::now();
+    let body = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": 256,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let res = http()
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{label} talking request failed: {}", e.without_url()))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("{label} talking read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        return Err(extract_http_error(label, status, &raw));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| format!("{label} talking returned non-JSON"))?;
+    let text = parsed["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string();
+    let u = &parsed["usage"];
+    Ok(CliReply {
+        text,
+        cost_usd: None,
+        input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+        output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Transcribes 16 kHz mono audio via `agy` (Gemini Flash / Hydrogen). Runs in an isolated temp dir so
+/// workspace files aren't loaded into context.
+pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&str>) -> Result<CliReply, String> {
+    let Some(wav) = prepare_wav(&mut samples) else {
+        return Ok(CliReply::default());
+    };
+    let tmp = TempDirGuard::new("relie-stt")?;
+    let clip_path = tmp.path().join("clip.wav");
+    std::fs::write(&clip_path, wav).map_err(|e| format!("write clip.wav: {e}"))?;
+
+    let prompt = stt_prompt("in clip.wav", lang);
+
+    let run = Command::new(cli::agy_bin())
+        .args([
+            "--model",
+            model,
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "json",
+            &format!("-p={prompt}"),
+        ])
+        .current_dir(tmp.path())
+        .envs(cli::NO_SELF_UPDATE)
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let out = tokio::time::timeout(Duration::from_secs(35), run)
+        .await
+        .map_err(|_| "AGY transcription timed out".to_string())?
+        .map_err(|e| format!("AGY STT failed to launch: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let detail = stderr.trim().chars().chain(stdout.trim().chars()).take(240).collect::<String>();
+        return Err(format!("AGY STT error: {detail}"));
+    }
+    let parsed = parse_last_json(&stdout).ok_or_else(|| "AGY STT returned non-JSON output".to_string())?;
+    let text = clean_transcript(parsed["response"].as_str().unwrap_or_default());
+    let u = &parsed["usage"];
+    Ok(CliReply {
+        text,
+        cost_usd: None,
+        input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: u["cache_read_tokens"].as_u64().unwrap_or(0),
+        duration_ms: (parsed["duration_seconds"].as_f64().unwrap_or(0.0) * 1000.0).round() as u64,
+    })
+}
+
+/// Runs a lightweight single-turn text completion on `agy` or `claude` in an empty temp dir with tools disabled
+/// (for claude) so latency and token cost stay minimal.
+pub async fn talk_cli(engine: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+    let tmp = TempDirGuard::new("relie-talk")?;
+    let mut cmd = match engine {
+        "claude" => {
+            let mut c = Command::new(cli::claude_bin());
+            c.args([
+                "-p",
+                user_prompt,
+                "--model",
+                model,
+                "--tools",
+                "",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--system-prompt",
+                system_prompt,
+                "--output-format",
+                "json",
+            ]);
+            c
+        }
+        "agy" => {
+            let mut c = Command::new(cli::agy_bin());
+            c.args([
+                "--model",
+                model,
+                "--disable-slash-commands",
+                "--output-format",
+                "json",
+                &format!("-p={system_prompt}\n\n{user_prompt}"),
+            ]);
+            c
+        }
+        other => return Err(format!("Unsupported talking engine: {other}")),
+    };
+
+    let run = cmd
+        .current_dir(tmp.path())
+        .envs(cli::NO_SELF_UPDATE)
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let out = tokio::time::timeout(Duration::from_secs(25), run)
+        .await
+        .map_err(|_| format!("{engine} talking agent timed out"))?
+        .map_err(|e| format!("{engine} talking agent failed: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let detail = stderr.trim().chars().chain(stdout.trim().chars()).take(240).collect::<String>();
+        return Err(format!("{engine} talking error: {detail}"));
+    }
+
+    let parsed = parse_last_json(&stdout).ok_or_else(|| format!("{engine} talking returned non-JSON output"))?;
+    if engine == "claude" {
+        let u = &parsed["usage"];
+        Ok(CliReply {
+            text: parsed["result"].as_str().unwrap_or_default().trim().to_string(),
+            cost_usd: parsed["total_cost_usd"].as_f64(),
+            input_tokens: u["input_tokens"].as_u64().unwrap_or(0) + u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+            output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+            cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+            duration_ms: parsed["duration_ms"].as_u64().unwrap_or(0),
+        })
+    } else {
+        let u = &parsed["usage"];
+        Ok(CliReply {
+            text: parsed["response"].as_str().unwrap_or_default().trim().to_string(),
+            cost_usd: None,
+            input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
+            output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+            cache_read_tokens: u["cache_read_tokens"].as_u64().unwrap_or(0),
+            duration_ms: (parsed["duration_seconds"].as_f64().unwrap_or(0.0) * 1000.0).round() as u64,
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsVoice {
+    pub id: String,
+    pub name: String,
+    pub lang: String,
+    pub gender: String,
+    pub engine: String,
+}
+
+/// Lists installed Windows OneCore (WinRT) voices, falling back to SAPI5 desktop voices.
+pub async fn list_windows_voices() -> Vec<WindowsVoice> {
+    let ps = "$ErrorActionPreference = 'Stop'; \
+        $out = @(); \
+        try { \
+            [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
+            foreach ($v in [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices) { \
+                $out += [pscustomobject]@{ id=$v.DisplayName; name=\"$($v.DisplayName) ($($v.Language))\"; lang=$v.Language; gender=\"$($v.Gender)\"; engine='winrt' } \
+            } \
+        } catch {}; \
+        if ($out.Count -eq 0) { \
+            Add-Type -AssemblyName System.Speech; \
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+            foreach ($v in $s.GetInstalledVoices()) { \
+                $i = $v.VoiceInfo; \
+                $out += [pscustomobject]@{ id=$i.Name; name=\"$($i.Name) ($($i.Culture.Name))\"; lang=$i.Culture.Name; gender=\"$($i.Gender)\"; engine='sapi' } \
+            }; \
+            $s.Dispose() \
+        }; \
+        ConvertTo-Json -InputObject @($out) -Compress";
+
+    let run = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), run).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let arr = match val {
+        Value::Array(a) => a,
+        obj @ Value::Object(_) => vec![obj],
+        _ => return Vec::new(),
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let id = v["id"].as_str()?.trim().to_string();
+            let name = v["name"].as_str().unwrap_or(&id).trim().to_string();
+            Some(WindowsVoice {
+                id,
+                name,
+                lang: v["lang"].as_str().unwrap_or("").to_string(),
+                gender: v["gender"].as_str().unwrap_or("").to_string(),
+                engine: v["engine"].as_str().unwrap_or("winrt").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Synthesizes speech into a WAV byte buffer using Windows WinRT OneCore voices (falling back to SAPI5).
+pub async fn synthesize_windows_tts(
+    text: &str,
+    rate: f32,
+    voice: Option<&str>,
+    lang: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to speak".into());
+    }
+    let tmp = TempDirGuard::new("relie-tts")?;
+    let wav_path = tmp.path().join("speech.wav");
+    let winrt_rate = rate.clamp(0.5, 2.0);
+    let sapi_rate = ((winrt_rate - 1.0) * 8.0).round().clamp(-10.0, 10.0) as i32;
+    let voice_sel = voice.unwrap_or("").trim();
+    let lang_sel = lang.unwrap_or("").trim();
+
+    let ps = "$ErrorActionPreference = 'Stop'; \
+        $wanted = $env:RELIE_TTS_VOICE; \
+        $lang = $env:RELIE_TTS_LANG; \
+        $done = $false; \
+        try { \
+            Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+            [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
+            $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
+            function AwaitOp($op, $t) { $asTask.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }; \
+            $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; \
+            $all = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices; \
+            $pick = $null; \
+            if ($wanted) { $pick = $all | Where-Object { $_.DisplayName -eq $wanted -or $_.Id -eq $wanted -or $_.DisplayName -like \"*$wanted*\" } | Select-Object -First 1 }; \
+            if (-not $pick -and $lang -and $lang -ne 'auto') { $pick = $all | Where-Object { $_.Language -like \"$lang*\" } | Select-Object -First 1 }; \
+            if ($pick) { $synth.Voice = $pick }; \
+            $synth.Options.SpeakingRate = [double]$env:RELIE_TTS_WINRT_RATE; \
+            $stream = AwaitOp ($synth.SynthesizeTextToStreamAsync($env:RELIE_TTS_TEXT)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]); \
+            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0)); \
+            $len = [uint32]$stream.Size; \
+            $null = AwaitOp ($reader.LoadAsync($len)) ([uint32]); \
+            $bytes = New-Object byte[] $len; \
+            $reader.ReadBytes($bytes); \
+            [System.IO.File]::WriteAllBytes($env:RELIE_TTS_OUT, $bytes); \
+            $reader.Dispose(); $stream.Dispose(); $synth.Dispose(); \
+            $done = $true \
+        } catch {}; \
+        if (-not $done) { \
+            Add-Type -AssemblyName System.Speech; \
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+            if ($wanted) { try { $s.SelectVoice($wanted) } catch {} }; \
+            $s.Rate = [int]$env:RELIE_TTS_RATE; \
+            $s.SetOutputToWaveFile($env:RELIE_TTS_OUT); \
+            $s.Speak($env:RELIE_TTS_TEXT); \
+            $s.Dispose() \
+        }";
+
+    let run = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("RELIE_TTS_TEXT", trimmed)
+        .env("RELIE_TTS_RATE", sapi_rate.to_string())
+        .env("RELIE_TTS_WINRT_RATE", format!("{winrt_rate:.2}"))
+        .env("RELIE_TTS_VOICE", voice_sel)
+        .env("RELIE_TTS_LANG", lang_sel)
+        .env("RELIE_TTS_OUT", &wav_path)
+        .creation_flags(crate::infra::os::NO_WINDOW)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let out = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .map_err(|_| "Windows TTS timed out".to_string())?
+        .map_err(|e| format!("Windows TTS failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Windows TTS error: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    std::fs::read(&wav_path).map_err(|e| format!("read TTS wav: {e}"))
+}
+
+/// Synthesizes natural neural speech (MP3) via OpenAI `/v1/audio/speech`.
+pub async fn synthesize_openai_tts(text: &str, api_key: &str, voice: Option<&str>, rate: f32) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to speak".into());
+    }
+    let chosen = voice
+        .map(str::trim)
+        .filter(|v| matches!(*v, "alloy" | "ash" | "ballad" | "coral" | "echo" | "fable" | "nova" | "onyx" | "sage" | "shimmer"))
+        .unwrap_or("nova");
+    let body = json!({
+        "model": "gpt-4o-mini-tts",
+        "input": trimmed,
+        "voice": chosen,
+        "speed": rate.clamp(0.5, 2.0),
+        "response_format": "mp3",
+    });
+    let res = http()
+        .post(OPENAI_TTS_URL)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("OpenAI TTS request failed: {}", e.without_url()))?;
+    let status = res.status();
+    if !status.is_success() {
+        let raw = res.text().await.unwrap_or_default();
+        return Err(extract_http_error("OpenAI TTS", status, &raw));
+    }
+    res.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("OpenAI TTS read failed: {}", e.without_url()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_header_and_clean_transcript() {
+        let wav = encode_wav_16k_mono(&[0.0, 0.5, -0.5]);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 6);
+        assert_eq!(clean_transcript(" \"[SILENCE]\" "), "");
+        assert_eq!(clean_transcript(" \"Hello Relie\" "), "Hello Relie");
+        let parsed = parse_last_json("Fetching...\n{\"response\":\"hi\"}\n").unwrap();
+        assert_eq!(parsed["response"], "hi");
+    }
+
+    #[test]
+    fn gemini_parsing_and_dpapi_key_roundtrip() {
+        let resp = json!({
+            "candidates": [{ "content": { "parts": [{ "text": "Hola " }, { "text": "mundo" }] } }]
+        });
+        assert_eq!(extract_gemini_text(&resp), "Hola mundo");
+        assert!(extract_http_error("Gemini", reqwest::StatusCode::BAD_REQUEST, "{\"error\":{\"message\":\"bad key\"}}").contains("bad key"));
+        assert!(stt_prompt("in clip.wav", Some("es")).contains("Spanish"));
+
+        let tmp = TempDirGuard::new("relie-key-test").unwrap();
+        assert!(save_api_key(tmp.path(), "groq", "short").is_err());
+        assert!(save_api_key(tmp.path(), "nope", "gsk_123456789012345").is_err());
+        save_api_key(tmp.path(), "groq", "gsk_test_1234567890abcdef").unwrap();
+        let (k, src) = resolve_api_key(tmp.path(), "groq").unwrap();
+        assert_eq!(k, "gsk_test_1234567890abcdef");
+        assert_eq!(src, "saved");
+        assert_eq!(voice_keys_status(tmp.path())["groq"]["configured"], true);
+        delete_api_key(tmp.path(), "groq").unwrap();
+        assert_eq!(voice_keys_status(tmp.path())["groq"]["configured"], false);
+    }
+}

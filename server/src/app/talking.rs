@@ -290,6 +290,11 @@ async fn run_talking_turn(
                 .ok_or_else(|| "OpenAI API key not configured for Talking Agent".to_string())?;
             infra_voice::talk_openai_compat(infra_voice::OPENAI_CHAT_URL, "OpenAI", &key, model, system_prompt, user_prompt).await
         }
+        "anthropic" => {
+            let (key, _) = infra_voice::resolve_api_key(&s.ws, "anthropic")
+                .ok_or_else(|| "Anthropic API key not configured for Talking Agent".to_string())?;
+            infra_voice::talk_anthropic(&key, model, system_prompt, user_prompt).await
+        }
         _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port).await,
     }
 }
@@ -525,6 +530,12 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
                 .await
             }
             None => Err("OpenAI API key not configured for Talking Agent".to_string()),
+        },
+        "anthropic" => match infra_voice::resolve_api_key(&s.ws, "anthropic") {
+            Some((key, _)) => {
+                infra_voice::talk_anthropic_stream(&key, &model, SYS_ASK_STREAM, &user_prompt, &mut on_delta).await
+            }
+            None => Err("Anthropic API key not configured for Talking Agent".to_string()),
         },
         "claude" => {
             infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &mut on_delta).await

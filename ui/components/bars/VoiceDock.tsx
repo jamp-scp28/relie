@@ -429,7 +429,7 @@ export default function VoiceDock({
         <div className="fixed bottom-16 right-4 z-50 w-[360px] max-w-[calc(100vw-2rem)] rounded-2xl bg-card border border-line shadow-2xl p-3 space-y-2.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              {config.talkingEngine === 'claude' ? (
+              {config.talkingEngine === 'claude' || config.talkingEngine === 'anthropic' ? (
                 <Sparkles className="w-3.5 h-3.5 text-apricot" />
               ) : (
                 <Zap className="w-3.5 h-3.5 text-azure" />

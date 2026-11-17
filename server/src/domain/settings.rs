@@ -119,6 +119,7 @@ impl Settings {
         let custom = if m.is_empty() || m.eq_ignore_ascii_case("default") { None } else { Some(m) };
         match self.talking_engine.as_str() {
             "claude" => custom.unwrap_or("haiku"),
+            "anthropic" => custom.unwrap_or("claude-haiku-4-5-20251001"),
             "gemini" => custom
                 .filter(|v| {
                     v.starts_with("gemini-")
@@ -194,8 +195,8 @@ impl Settings {
         if !self.tts_rate.is_finite() || !(0.5..=2.0).contains(&self.tts_rate) {
             return Err("TTS rate must be 0.5 to 2.0".into());
         }
-        if !matches!(self.talking_engine.as_str(), "agy" | "claude" | "gemini" | "groq" | "openai") {
-            return Err("Talking engine must be agy, claude, gemini, groq or openai".into());
+        if !matches!(self.talking_engine.as_str(), "agy" | "claude" | "anthropic" | "gemini" | "groq" | "openai") {
+            return Err("Talking engine must be agy, claude, anthropic, gemini, groq or openai".into());
         }
         if !valid_model(&self.talking_model) {
             return Err("Invalid talking model name".into());
@@ -317,5 +318,7 @@ mod tests {
         assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsRate": 3.0 })).is_err());
         assert!(d.merged(&json!({ "talkingEngine": "gpt" })).is_err());
+        let anth = d.merged(&json!({ "talkingEngine": "anthropic", "talkingModel": "" })).unwrap();
+        assert_eq!(anth.effective_talking_model(), "claude-haiku-4-5-20251001");
     }
 }

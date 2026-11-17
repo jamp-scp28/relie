@@ -2,7 +2,7 @@
 // The microphone is opened by startRecording() and released immediately by the stop() it returns.
 
 export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy';
-export type TalkingEngine = 'agy' | 'claude' | 'gemini' | 'groq' | 'openai';
+export type TalkingEngine = 'agy' | 'claude' | 'anthropic' | 'gemini' | 'groq' | 'openai';
 export type ServerTts = 'kokoro' | 'gemini' | 'openai' | 'windows';
 export type TtsProvider = ServerTts | 'off';
 

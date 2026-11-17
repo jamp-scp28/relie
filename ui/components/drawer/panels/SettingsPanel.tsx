@@ -364,6 +364,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               >
                 <option value="agy">AGY CLI (gemini-3.8-flash-low)</option>
                 <option value="claude">Claude CLI (haiku)</option>
+                <option value="anthropic">Claude API (claude-haiku-4-5-20251001)</option>
                 <option value="gemini">Gemini API (gemini-3.8-flash)</option>
                 <option value="groq">Groq API (llama-3.1-8b-instant)</option>
                 <option value="openai">OpenAI API (gpt-4o-mini)</option>

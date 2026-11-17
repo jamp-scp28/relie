@@ -21,6 +21,7 @@ pub const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions
 pub const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
 pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 pub const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
+pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
 fn http() -> &'static reqwest::Client {
     HTTP.get_or_init(|| {
@@ -609,6 +610,134 @@ where
                 if let Some(n) = u["prompt_tokens"].as_u64() { in_tok = n; }
                 if let Some(n) = u["completion_tokens"].as_u64() { out_tok = n; }
                 if let Some(n) = u["prompt_tokens_details"]["cached_tokens"].as_u64() { cached_tok = n; }
+            }
+        }
+    }
+
+    Ok(CliReply {
+        text: full_text.trim().to_string(),
+        cost_usd: None,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cached_tok,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn anthropic_request(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str, stream: bool) -> reqwest::RequestBuilder {
+    let body = json!({
+        "model": model,
+        "max_tokens": 256,
+        "temperature": 0.3,
+        "stream": stream,
+        "system": system_prompt,
+        "messages": [
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    http()
+        .post(ANTHROPIC_MESSAGES_URL)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+}
+
+/// Direct Anthropic Messages API completion for the talking agent.
+pub async fn talk_anthropic(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+    let started = Instant::now();
+    let res = anthropic_request(api_key, model, system_prompt, user_prompt, false)
+        .send()
+        .await
+        .map_err(|e| format!("Anthropic talking request failed: {}", e.without_url()))?;
+    let status = res.status();
+    let raw = res.text().await.map_err(|e| format!("Anthropic talking read failed: {}", e.without_url()))?;
+    if !status.is_success() {
+        return Err(extract_http_error("Anthropic", status, &raw));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Anthropic talking returned non-JSON".to_string())?;
+    let text = parsed["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"].as_str() == Some("text"))
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+        .trim()
+        .to_string();
+    let u = &parsed["usage"];
+    Ok(CliReply {
+        text,
+        cost_usd: None,
+        input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Streaming Anthropic Messages API talking turn, invoking `on_delta` per text chunk.
+pub async fn talk_anthropic_stream<F>(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut on_delta: F,
+) -> Result<CliReply, String>
+where
+    F: FnMut(&str) + Send,
+{
+    let started = Instant::now();
+    let mut res = anthropic_request(api_key, model, system_prompt, user_prompt, true)
+        .send()
+        .await
+        .map_err(|e| format!("Anthropic talking stream failed: {}", e.without_url()))?;
+    let status = res.status();
+    if !status.is_success() {
+        let raw = res.text().await.unwrap_or_default();
+        return Err(extract_http_error("Anthropic", status, &raw));
+    }
+
+    let mut full_text = String::new();
+    let mut buf = String::new();
+    let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("Anthropic stream read failed: {}", e.without_url()))? {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                match v["type"].as_str() {
+                    Some("message_start") => {
+                        let u = &v["message"]["usage"];
+                        if let Some(n) = u["input_tokens"].as_u64() { in_tok = n; }
+                        if let Some(n) = u["cache_read_input_tokens"].as_u64() { cached_tok = n; }
+                    }
+                    Some("content_block_delta") => {
+                        if v["delta"]["type"].as_str() == Some("text_delta") {
+                            if let Some(delta) = v["delta"]["text"].as_str() {
+                                if !delta.is_empty() {
+                                    full_text.push_str(delta);
+                                    on_delta(delta);
+                                }
+                            }
+                        }
+                    }
+                    Some("message_delta") => {
+                        let u = &v["usage"];
+                        if let Some(n) = u["output_tokens"].as_u64() { out_tok = n; }
+                    }
+                    Some("error") => {
+                        let msg = v["error"]["message"].as_str().unwrap_or("Anthropic stream error");
+                        return Err(format!("Anthropic: {msg}"));
+                    }
+                    _ => {}
+                }
             }
         }
     }

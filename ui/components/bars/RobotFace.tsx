@@ -80,8 +80,11 @@ export default function RobotFace({ mode, getLevel, size = 56, className = '', s
 
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     const cursor = { x: 0, y: 0 };
+    let lastMoveAt = 0;
     const onMove = (e: PointerEvent) => {
       if (reduced) return;
+      lastMoveAt = performance.now();
+      wake();
       const r = root.getBoundingClientRect();
       const dx = (e.clientX - (r.left + r.width / 2)) / 320;
       const dy = (e.clientY - (r.top + r.height / 2)) / 320;
@@ -97,8 +100,41 @@ export default function RobotFace({ mode, getLevel, size = 56, className = '', s
     let blinkUntil = 0;
     let doubleBlinkAt = 0;
     let raf = 0;
+    let sleep = 0;
+    let lastFrame = 0;
+
+    // Frame pacing. The face sits on the dashboard all the time, so a plain rAF loop repainted this SVG on every
+    // display refresh (144 Hz) forever and kept WebView2's compositor awake even while nothing else moved.
+    // Busy (a voice mode, a blink, the cursor moving) -> ~30 fps; idle breathing -> 10 fps; page hidden -> stopped.
+    // Between frames the loop sleeps on a timer, not on rAF, so idle frames don't wake the page every vsync.
+    const BUSY_MS = 33;
+    const IDLE_MS = 100;
+    const schedule = (now: number) => {
+      if (document.visibilityState === 'hidden') return; // `wake` restarts it on visibilitychange
+      const busy = modeRef.current !== 'idle' || now < blinkUntil + 250 || doubleBlinkAt > 0 || now - lastMoveAt < 800;
+      sleep = window.setTimeout(() => {
+        sleep = 0;
+        raf = requestAnimationFrame(frame);
+      }, busy ? BUSY_MS : Math.max(0, Math.min(IDLE_MS, nextBlink - now)));
+    };
+    const wake = () => {
+      if (raf || document.visibilityState === 'hidden') return;
+      if (sleep) {
+        // Already scheduled: only pull an idle wait forward, never push a frame back.
+        if (performance.now() - lastFrame < BUSY_MS) return;
+        window.clearTimeout(sleep);
+        sleep = 0;
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    const onVisibility = () => wake();
+    document.addEventListener('visibilitychange', onVisibility);
 
     const frame = (now: number) => {
+      raf = 0;
+      // Easing is per 60 Hz frame; scale it by the real gap so slower pacing doesn't slow the motion down.
+      const steps = lastFrame ? Math.min(6, Math.max(0.25, (now - lastFrame) / (1000 / 60))) : 1;
+      lastFrame = now;
       const t = now / 1000;
       const m = modeRef.current;
       const level = Math.max(0, Math.min(1, levelRef.current?.() ?? 0));
@@ -117,7 +153,7 @@ export default function RobotFace({ mode, getLevel, size = 56, className = '', s
       if (now < blinkUntil) tg.eyeOpen = 0.06;
 
       const ease = (k: keyof Targets, f: number) => {
-        cur[k] += (tg[k] - cur[k]) * f;
+        cur[k] += (tg[k] - cur[k]) * (1 - Math.pow(1 - f, steps));
       };
       ease('eyeOpen', now < blinkUntil ? 0.55 : 0.22);
       ease('gazeX', 0.12);
@@ -177,11 +213,13 @@ export default function RobotFace({ mode, getLevel, size = 56, className = '', s
       halo.setAttribute('r', String(46 + cur.glow * 3));
       tip.setAttribute('opacity', String(0.5 + cur.glow * 0.5));
 
-      raf = requestAnimationFrame(frame);
+      schedule(now);
     };
     raf = requestAnimationFrame(frame);
     return () => {
       cancelAnimationFrame(raf);
+      if (sleep) window.clearTimeout(sleep);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pointermove', onMove);
     };
   }, []);

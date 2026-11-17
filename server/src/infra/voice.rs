@@ -234,8 +234,14 @@ fn describe_reqwest(e: reqwest::Error) -> String {
 
 /// POST JSON to Gemini, retrying once when the connection failed or a pooled connection was
 /// dropped by the server. Timeouts are not retried (the request may still be running upstream).
-async fn gemini_post(url: &str, api_key: &str, body: &Value, what: &str) -> Result<reqwest::Response, String> {
-    let send = || http().post(url).header("x-goog-api-key", api_key).json(body).send();
+async fn gemini_post(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    what: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    let send = || http().post(url).header("x-goog-api-key", api_key).timeout(timeout).json(body).send();
     match send().await {
         Ok(res) => Ok(res),
         Err(e) if !e.is_timeout() && (e.is_connect() || e.is_request()) => {
@@ -244,6 +250,61 @@ async fn gemini_post(url: &str, api_key: &str, body: &Value, what: &str) -> Resu
         }
         Err(e) => Err(format!("Gemini {what} request failed: {}", describe_reqwest(e))),
     }
+}
+
+/// Stable models tried when the configured one is retired (404), overloaded (429/500/503) or hangs.
+/// Newest Flash releases are often saturated for days after launch; these answer in ~1s.
+const GEMINI_FALLBACKS: &[&str] = &["gemini-3.5-flash", "gemini-3.1-flash-lite"];
+
+fn gemini_gen_cfg(model: &str, base: Value) -> Value {
+    let mut cfg = base;
+    if model.starts_with("gemini-2.5") {
+        cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    } else if model.starts_with("gemini-3") {
+        cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+    }
+    cfg
+}
+
+/// `generateContent` on `model`, falling back through `GEMINI_FALLBACKS` on 404/429/5xx/timeout.
+/// The primary gets a short deadline when a fallback remains so a saturated model can't eat the
+/// whole voice turn. Returns the parsed JSON on success.
+async fn gemini_generate(
+    api_key: &str,
+    model: &str,
+    what: &str,
+    build_body: impl Fn(&str) -> Value,
+) -> Result<Value, String> {
+    let mut chain: Vec<&str> = vec![model];
+    chain.extend(GEMINI_FALLBACKS.iter().copied().filter(|m| *m != model));
+    let mut errors = Vec::new();
+    for (i, m) in chain.iter().enumerate() {
+        let last = i + 1 == chain.len();
+        let timeout = Duration::from_secs(if last { 20 } else { 8 });
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent");
+        let res = match gemini_post(&url, api_key, &build_body(m), what, timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("{m}: {e}"));
+                continue;
+            }
+        };
+        let status = res.status();
+        let raw = res.text().await.map_err(|e| format!("Gemini {what} read failed: {}", e.without_url()))?;
+        if status.is_success() {
+            if i > 0 {
+                eprintln!("[voice] Gemini {what}: {model} unavailable, answered by {m}");
+            }
+            return serde_json::from_str(&raw).map_err(|_| format!("Gemini {what} returned non-JSON"));
+        }
+        let err = extract_http_error("Gemini", status, &raw);
+        let retryable = matches!(status.as_u16(), 404 | 429 | 500 | 502 | 503 | 504);
+        if !retryable {
+            return Err(err);
+        }
+        errors.push(format!("{m}: {err}"));
+    }
+    Err(format!("All Gemini models failed for {what}. {}", errors.join(" | ")))
 }
 
 fn extract_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
@@ -265,30 +326,20 @@ pub async fn transcribe_gemini(
         return Ok(CliReply::default());
     };
     let started = Instant::now();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let mut gen_cfg = json!({ "temperature": 0.0, "maxOutputTokens": 512 });
-    if model.starts_with("gemini-2.5") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-    } else if model.starts_with("gemini-3") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
-    }
-    let body = json!({
-        "contents": [{
-            "parts": [
-                { "text": stt_prompt("in this audio clip", lang) },
-                { "inlineData": { "mimeType": "audio/wav", "data": B64.encode(&wav) } }
-            ]
-        }],
-        "generationConfig": gen_cfg,
-    });
-
-    let res = gemini_post(&url, api_key, &body, "STT").await?;
-    let status = res.status();
-    let raw = res.text().await.map_err(|e| format!("Gemini STT read failed: {}", e.without_url()))?;
-    if !status.is_success() {
-        return Err(extract_http_error("Gemini", status, &raw));
-    }
-    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Gemini STT returned non-JSON".to_string())?;
+    let prompt = stt_prompt("in this audio clip", lang);
+    let audio_b64 = B64.encode(&wav);
+    let parsed = gemini_generate(api_key, model, "STT", |m| {
+        json!({
+            "contents": [{
+                "parts": [
+                    { "text": prompt },
+                    { "inlineData": { "mimeType": "audio/wav", "data": audio_b64 } }
+                ]
+            }],
+            "generationConfig": gemini_gen_cfg(m, json!({ "temperature": 0.0, "maxOutputTokens": 512 })),
+        })
+    })
+    .await?;
     let text = clean_transcript(&extract_gemini_text(&parsed));
     let u = &parsed["usageMetadata"];
     let in_tok = u["promptTokenCount"].as_u64().unwrap_or(0);
@@ -367,25 +418,14 @@ pub async fn transcribe_whisper_api(
 /// Direct Gemini REST text completion for the talking agent (fast, no CLI boot).
 pub async fn talk_gemini(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
     let started = Instant::now();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let mut gen_cfg = json!({ "temperature": 0.3, "maxOutputTokens": 256 });
-    if model.starts_with("gemini-2.5") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-    } else if model.starts_with("gemini-3") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
-    }
-    let body = json!({
-        "systemInstruction": { "parts": [{ "text": system_prompt }] },
-        "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
-        "generationConfig": gen_cfg,
-    });
-    let res = gemini_post(&url, api_key, &body, "talking").await?;
-    let status = res.status();
-    let raw = res.text().await.map_err(|e| format!("Gemini talking read failed: {}", e.without_url()))?;
-    if !status.is_success() {
-        return Err(extract_http_error("Gemini", status, &raw));
-    }
-    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Gemini talking returned non-JSON".to_string())?;
+    let parsed = gemini_generate(api_key, model, "talking", |m| {
+        json!({
+            "systemInstruction": { "parts": [{ "text": system_prompt }] },
+            "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+            "generationConfig": gemini_gen_cfg(m, json!({ "temperature": 0.3, "maxOutputTokens": 256 })),
+        })
+    })
+    .await?;
     let u = &parsed["usageMetadata"];
     let in_tok = u["promptTokenCount"].as_u64().unwrap_or(0);
     let out_tok = u["candidatesTokenCount"].as_u64().unwrap_or(0);

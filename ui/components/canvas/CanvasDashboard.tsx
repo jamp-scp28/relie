@@ -291,7 +291,7 @@ export default function CanvasDashboard() {
           ttsVoice: v.settings.ttsVoice ?? '',
           ttsRate: typeof v.settings.ttsRate === 'number' ? v.settings.ttsRate : 1.05,
           talkingEnabled: !!v.settings.talkingEnabled,
-          talkingEngine: (['agy', 'claude', 'gemini', 'groq'].includes(v.settings.talkingEngine)
+          talkingEngine: (['agy', 'claude', 'gemini', 'groq', 'openai'].includes(v.settings.talkingEngine)
             ? v.settings.talkingEngine
             : 'agy') as VoiceConfig['talkingEngine'],
           talkingModel: v.settings.talkingModel ?? '',

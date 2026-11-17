@@ -179,8 +179,8 @@ async fn try_provider(
     }
 }
 
-/// Synthesizes text to audio bytes via the configured ordered TTS fallback chain
-/// (e.g. ["kokoro", "gemini", "windows"]). Returns `(bytes, mime, fallback_reason, used_provider)`.
+/// Synthesizes text to audio bytes using ONLY the single configured TTS provider (no fallback).
+/// Returns `(bytes, mime, None, used_provider)`.
 pub async fn speak_audio(
     s: &super::AppState,
     text: &str,
@@ -197,31 +197,24 @@ pub async fn speak_audio(
     });
     let lang = lang.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| st.voice_lang.clone());
 
-    let chain: Vec<String> = match provider.filter(|p| !p.trim().is_empty()) {
-        Some(p) if p != "auto" => vec![if p == "browser" { "windows".to_string() } else { p }],
-        _ => st.effective_tts_chain(),
+    let chosen = match provider.filter(|p| !p.trim().is_empty()) {
+        Some(p) if p != "auto" => {
+            if p == "browser" { "windows".to_string() } else { p }
+        }
+        _ => st
+            .effective_tts_chain()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "off".to_string()),
     };
-    if chain.is_empty() {
+    if chosen == "off" {
         return Err(Error::Bad("TTS is turned off in Settings".into()));
     }
 
-    let mut errors = Vec::new();
-    for (idx, p) in chain.iter().enumerate() {
-        match try_provider(s, p, text, rate, voice.as_deref(), &lang, idx == 0).await {
-            Ok((bytes, mime)) => {
-                let fallback = if errors.is_empty() {
-                    None
-                } else {
-                    Some(format!("{} (using {p})", errors.join(" | ")))
-                };
-                return Ok((bytes, mime, fallback, p.clone()));
-            }
-            Err(why) => {
-                errors.push(format!("{p}: {why}"));
-            }
-        }
+    match try_provider(s, &chosen, text, rate, voice.as_deref(), &lang, true).await {
+        Ok((bytes, mime)) => Ok((bytes, mime, None, chosen)),
+        Err(why) => Err(e502(format!("{chosen}: {why}"))),
     }
-    Err(e502(format!("All TTS providers failed: {}", errors.join(" | "))))
 }
 
 pub fn kokoro_status(s: &super::AppState) -> Value {

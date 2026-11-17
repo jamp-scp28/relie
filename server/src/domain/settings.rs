@@ -131,31 +131,22 @@ impl Settings {
                 })
                 .unwrap_or("gemini-3.8-flash"),
             "groq" => custom.filter(|v| !v.starts_with("gemini-")).unwrap_or("llama-3.1-8b-instant"),
+            "openai" => custom.unwrap_or("gpt-4o-mini"),
             _ => custom.unwrap_or("gemini-3.8-flash-low"),
         }
     }
 
-    /// Ordered list of server-side TTS providers to try (empty when TTS is "off").
+    /// Single configured server-side TTS provider (empty when TTS is "off"; no fallback chain).
     pub fn effective_tts_chain(&self) -> Vec<String> {
         if self.tts_provider == "off" {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for p in &self.tts_providers {
-            let norm = if p == "browser" { "windows" } else { p.as_str() };
-            if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") && !out.iter().any(|x| x == norm) {
-                out.push(norm.to_string());
-            }
+        let norm = if self.tts_provider == "browser" { "windows" } else { self.tts_provider.as_str() };
+        if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") {
+            vec![norm.to_string()]
+        } else {
+            vec!["windows".to_string()]
         }
-        if out.is_empty() {
-            let norm = if self.tts_provider == "browser" { "windows" } else { self.tts_provider.as_str() };
-            if matches!(norm, "kokoro" | "gemini" | "openai" | "windows") {
-                out.push(norm.to_string());
-            } else {
-                out.push("windows".to_string());
-            }
-        }
-        out
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -203,8 +194,8 @@ impl Settings {
         if !self.tts_rate.is_finite() || !(0.5..=2.0).contains(&self.tts_rate) {
             return Err("TTS rate must be 0.5 to 2.0".into());
         }
-        if !matches!(self.talking_engine.as_str(), "agy" | "claude" | "gemini" | "groq") {
-            return Err("Talking engine must be agy, claude, gemini or groq".into());
+        if !matches!(self.talking_engine.as_str(), "agy" | "claude" | "gemini" | "groq" | "openai") {
+            return Err("Talking engine must be agy, claude, gemini, groq or openai".into());
         }
         if !valid_model(&self.talking_model) {
             return Err("Invalid talking model name".into());
@@ -320,7 +311,7 @@ mod tests {
         assert!(d.merged(&json!({ "ttsProvider": "openai", "ttsVoice": "nova" })).is_ok());
         let chain = d.merged(&json!({ "ttsProviders": ["kokoro", "gemini", "windows"] })).unwrap();
         assert_eq!(chain.tts_provider, "kokoro");
-        assert_eq!(chain.effective_tts_chain(), vec!["kokoro", "gemini", "windows"]);
+        assert_eq!(chain.effective_tts_chain(), vec!["kokoro"]);
         assert!(d.merged(&json!({ "ttsProviders": ["invalid"] })).is_err());
         assert!(d.merged(&json!({ "ttsVoice": "bad\nvoice" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());

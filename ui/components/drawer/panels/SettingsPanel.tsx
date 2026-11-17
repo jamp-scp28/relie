@@ -15,7 +15,7 @@ import {
 } from '../../../lib/voice';
 
 const ALL_TTS_PROVIDERS: { id: ServerTts; label: string }[] = [
-  { id: 'kokoro', label: 'Kokoro-82M (Local GPU)' },
+  { id: 'kokoro', label: 'Kokoro-82M (Local)' },
   { id: 'gemini', label: 'Gemini Natural Voices (API key)' },
   { id: 'windows', label: 'Windows Voices (Server)' },
   { id: 'openai', label: 'OpenAI Neural TTS (API key)' },
@@ -288,124 +288,32 @@ export default function SettingsPanel({ version }: { version: unknown }) {
             })()}
             <VoiceKeysCard version={version} />
             {(() => {
-              const chain: ServerTts[] =
-                draft.ttsProviders && draft.ttsProviders.length > 0
-                  ? draft.ttsProviders
-                  : draft.ttsProvider !== 'off'
-                    ? [draft.ttsProvider as ServerTts]
-                    : ['windows'];
-              const isOff = draft.ttsProvider === 'off';
-              const availableToAdd = ALL_TTS_PROVIDERS.filter((p) => !chain.includes(p.id));
-              const updateChain = (next: ServerTts[]) => {
-                const normalized = next.length > 0 ? next : (['windows'] as ServerTts[]);
-                setDraft({
-                  ...draft,
-                  ttsProviders: normalized,
-                  ttsProvider: isOff ? 'off' : normalized[0],
-                  ttsVoice: '',
-                });
-              };
-              const move = (idx: number, dir: -1 | 1) => {
-                const to = idx + dir;
-                if (to < 0 || to >= chain.length) return;
-                const copy = [...chain];
-                [copy[idx], copy[to]] = [copy[to], copy[idx]];
-                updateChain(copy);
-              };
-              const primaryProvider: TtsProvider = isOff ? 'off' : chain[0];
+              const primaryProvider: TtsProvider = draft.ttsProvider || 'windows';
               return (
                 <>
-                  <div className="col-span-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[11px] text-muted space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <span className="font-medium text-ink">TTS Fallback Chain (Rust Server)</span>
-                        <p className="text-[10px] text-muted">
-                          Tried in order; if one fails or hits 429 quota, the next speaks automatically.
-                        </p>
-                      </div>
-                      <label className="flex items-center gap-1.5 text-[10px] text-ink cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!isOff}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              ttsProvider: e.target.checked ? chain[0] : 'off',
-                              ttsProviders: chain,
-                            })
-                          }
-                          className="accent-azure cursor-pointer"
-                        />
-                        Enabled
-                      </label>
-                    </div>
-                    {!isOff && (
-                      <div className="space-y-1">
-                        {chain.map((id, idx) => {
-                          const meta = ALL_TTS_PROVIDERS.find((p) => p.id === id);
-                          return (
-                            <div
-                              key={id}
-                              className="flex items-center justify-between gap-2 rounded border border-line bg-paper px-2 py-1 text-xs text-ink"
-                            >
-                              <span>
-                                <span className="font-mono text-[10px] text-muted mr-1.5">{idx + 1}.</span>
-                                {meta?.label ?? id}
-                              </span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={idx === 0}
-                                  onClick={() => move(idx, -1)}
-                                  className="rounded border border-line px-1.5 py-0.5 text-[10px] disabled:opacity-30 cursor-pointer"
-                                  title="Move up"
-                                >
-                                  ▲
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={idx === chain.length - 1}
-                                  onClick={() => move(idx, 1)}
-                                  className="rounded border border-line px-1.5 py-0.5 text-[10px] disabled:opacity-30 cursor-pointer"
-                                  title="Move down"
-                                >
-                                  ▼
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={chain.length <= 1}
-                                  onClick={() => updateChain(chain.filter((p) => p !== id))}
-                                  className="rounded border border-line px-1.5 py-0.5 text-[10px] text-red-500 disabled:opacity-30 cursor-pointer"
-                                  title="Remove"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                        {availableToAdd.length > 0 && (
-                          <div className="flex items-center gap-1.5 pt-0.5">
-                            <select
-                              value=""
-                              onChange={(e) => {
-                                const val = e.target.value as ServerTts;
-                                if (val) updateChain([...chain, val]);
-                              }}
-                              className="bg-paper border border-line rounded px-1.5 py-0.5 text-[11px] text-ink"
-                            >
-                              <option value="">+ Add fallback provider…</option>
-                              {availableToAdd.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.label}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+                    TTS provider
+                    <select
+                      value={primaryProvider}
+                      onChange={(e) => {
+                        const next = e.target.value as TtsProvider;
+                        setDraft({
+                          ...draft,
+                          ttsProvider: next,
+                          ttsProviders: next === 'off' ? [] : [next],
+                          ttsVoice: '',
+                        });
+                      }}
+                      className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[220px]"
+                    >
+                      <option value="off">Off</option>
+                      {ALL_TTS_PROVIDERS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <KokoroSetupCard />
                   <div className="col-span-2 flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
                     <span>Rate</span>
@@ -448,10 +356,24 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               );
             })()}
             <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+              Talking LLM (generates reply text)
+              <select
+                value={draft.talkingEngine || 'agy'}
+                onChange={(e) => setDraft({ ...draft, talkingEngine: e.target.value, talkingModel: '' })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[220px]"
+              >
+                <option value="agy">AGY CLI (gemini-3.8-flash-low)</option>
+                <option value="claude">Claude CLI (haiku)</option>
+                <option value="gemini">Gemini API (gemini-3.8-flash)</option>
+                <option value="groq">Groq API (llama-3.1-8b-instant)</option>
+                <option value="openai">OpenAI API (gpt-4o-mini)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
               <div>
                 <p className="font-medium text-ink">Talking Agent (auto-narrate events)</p>
                 <p className="text-[10px] text-muted font-normal">
-                  Summarizes finished agents, approvals &amp; reminders aloud. Auto-picks a fast model from your TTS / API keys, falling back to your main engine.
+                  Summarizes finished agents, approvals &amp; reminders aloud using the Talking LLM above and your TTS provider.
                 </p>
               </div>
               <input

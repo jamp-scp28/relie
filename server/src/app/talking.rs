@@ -72,46 +72,9 @@ fn record_usage(entry: SpokenEntry, reply: Option<&infra_voice::CliReply>) {
     }
 }
 
-/// Auto-picks a fast Talking Agent `(engine, model)` matching the configured TTS chain / API keys,
-/// falling back to the user's main engine (`claude` -> `haiku`, `agy` -> `gemini-3.8-flash-low`).
-pub fn resolve_talking_engine_and_model(s: &AppState, st: &crate::domain::settings::Settings) -> (String, String) {
-    // 1. Match TTS chain ordering for any API-backed LLM provider (e.g. gemini, openai).
-    for p in st.effective_tts_chain() {
-        match p.as_str() {
-            "gemini" if infra_voice::resolve_api_key(&s.ws, "gemini").is_some() => {
-                return ("gemini".into(), "gemini-3.8-flash".into());
-            }
-            "openai" if infra_voice::resolve_api_key(&s.ws, "openai").is_some() => {
-                return ("openai".into(), "gpt-4o-mini".into());
-            }
-            _ => {}
-        }
-    }
-    // 2. Match explicit STT direct API provider if configured, else fastest configured API key.
-    if matches!(st.stt_provider.as_str(), "groq" | "gemini" | "openai")
-        && infra_voice::resolve_api_key(&s.ws, &st.stt_provider).is_some()
-    {
-        return match st.stt_provider.as_str() {
-            "groq" => ("groq".into(), "llama-3.1-8b-instant".into()),
-            "gemini" => ("gemini".into(), "gemini-3.8-flash".into()),
-            _ => ("openai".into(), "gpt-4o-mini".into()),
-        };
-    }
-    for (p, m) in [
-        ("groq", "llama-3.1-8b-instant"),
-        ("gemini", "gemini-3.8-flash"),
-        ("openai", "gpt-4o-mini"),
-    ] {
-        if infra_voice::resolve_api_key(&s.ws, p).is_some() {
-            return (p.into(), m.into());
-        }
-    }
-    // 3. Fallback to main engine's fast model.
-    if st.engine == "claude" {
-        ("claude".into(), "haiku".into())
-    } else {
-        ("agy".into(), "gemini-3.8-flash-low".into())
-    }
+/// Uses ONLY the configured Talking Agent `(engine, model)` with no fallback to other providers.
+pub fn resolve_talking_engine_and_model(_s: &AppState, st: &crate::domain::settings::Settings) -> (String, String) {
+    (st.talking_engine.clone(), st.effective_talking_model().to_string())
 }
 
 pub fn status(s: &AppState) -> Value {

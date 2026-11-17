@@ -436,7 +436,7 @@ export default function VoiceDock({
               )}
               <span className="font-bold text-ink">Talking Agent</span>
               <span className="text-[10px] font-mono text-muted">
-                {config.talkingEngine} · {status?.model || config.talkingModel || 'default'}
+                {status?.engine ?? config.talkingEngine} · {status?.model || config.talkingModel || 'default'}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -463,7 +463,7 @@ export default function VoiceDock({
               {typeof lastStt?.tookSecs === 'number' ? ` (${lastStt.tookSecs.toFixed(1)}s)` : ''}
             </span>
             <span>
-              TTS: {config.ttsProvider === 'off' ? 'off' : (config.ttsProviders?.length ? config.ttsProviders.join(' → ') : config.ttsProvider)}
+              TTS: {config.ttsProvider}
             </span>
             <span>
               {status?.calls ?? 0} calls · ${(status?.estimatedCostUsd ?? 0).toFixed(4)}

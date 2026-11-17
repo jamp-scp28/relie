@@ -101,6 +101,8 @@ param(
 
     [switch]$SkipTests,
 
+    [switch]$Gpu,
+
     [switch]$Push,
 
     [switch]$DryRun
@@ -411,14 +413,16 @@ if ($doBuild) {
     }
 
     # 3.3: Build Desktop NSIS Installer via Tauri CLI
-    Write-Info "Building desktop application and NSIS installer..."
+    $tauriArgs = @('-y', '@tauri-apps/cli@2', 'build')
+    if ($Gpu) { $tauriArgs += @('--features', 'gpu') }
+    Write-Info ("Building desktop application and NSIS installer" + ($(if ($Gpu) { " (CUDA GPU Whisper enabled)" } else { "" })) + "...")
     if ($DryRun) {
-        Write-Warn "[DryRun] Would run: npx -y @tauri-apps/cli@2 build in desktop/"
+        Write-Warn "[DryRun] Would run: npx $($tauriArgs -join ' ') in desktop/"
     }
     else {
         Push-Location (Join-Path $RepoRoot "desktop")
         try {
-            npx -y @tauri-apps/cli@2 build
+            & npx @tauriArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "Tauri build failed with exit code $LASTEXITCODE"
             }

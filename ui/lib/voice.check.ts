@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types lib/voice.check.ts
 import assert from 'node:assert/strict';
-import { resampleTo16k, toPcm16 } from './voice.ts';
+import { detectSpeechLang, resampleTo16k, toPcm16 } from './voice.ts';
 
 const pcm = new DataView(toPcm16(new Float32Array([0, 1, -1, 2, 0.5])));
 assert.equal(pcm.byteLength, 10);
@@ -9,4 +9,7 @@ assert.deepEqual([0, 1, 2, 3, 4].map((i) => pcm.getInt16(i * 2, true)), [0, 3276
 const down = resampleTo16k(new Float32Array(48000).fill(0.25), 48000);
 assert.equal(down.length, 16000);
 assert.ok(Math.abs(down[100] - 0.25) < 1e-5);
+
+assert.equal(detectSpeechLang('Relie voice output is ready.'), 'en');
+assert.equal(detectSpeechLang('La sesión está lista para continuar.'), 'es');
 console.log('voice ok');

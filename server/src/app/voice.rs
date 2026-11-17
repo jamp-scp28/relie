@@ -100,13 +100,30 @@ pub async fn transcribe_samples(
             let (reply, model) = run_online(s, &st, p, audio, lang.as_deref()).await.map_err(e502)?;
             Ok(reply_json(reply, secs, started, p, &model))
         }
-        // "auto" (default): fastest configured direct online API (Groq → Gemini → OpenAI), else AGY,
-        // falling back to local Whisper only if the model file exists.
+        // "auto" (default): fastest configured direct online API (Groq → Gemini → OpenAI),
+        // else local CUDA GPU Whisper (<1s, $0) if built with `gpu` and model is present, else AGY
+        // (falling back to local Whisper on online error if model is present).
         _ => {
-            let chosen = ["groq", "gemini", "openai"]
+            let direct = ["groq", "gemini", "openai"]
                 .into_iter()
-                .find(|p| infra_voice::resolve_api_key(&s.ws, p).is_some())
-                .unwrap_or("agy");
+                .find(|p| infra_voice::resolve_api_key(&s.ws, p).is_some());
+            if direct.is_none() && cfg!(feature = "gpu") && whisper::model_path().is_file() {
+                let w_audio = audio.clone();
+                let w_lang = lang.clone();
+                match tokio::task::spawn_blocking(move || whisper::transcribe(w_audio, w_lang)).await {
+                    Ok(Ok(text)) => {
+                        return Ok(json!({
+                            "text": text,
+                            "audioSecs": secs,
+                            "tookSecs": started.elapsed().as_secs_f32(),
+                            "provider": "whisper",
+                            "model": "ggml-large-v3-turbo",
+                        }));
+                    }
+                    Ok(Err(_)) | Err(_) => {}
+                }
+            }
+            let chosen = direct.unwrap_or("agy");
             let whisper_audio = audio.clone();
             let whisper_lang = lang.clone();
             match run_online(s, &st, chosen, audio, lang.as_deref()).await {
@@ -135,8 +152,64 @@ pub async fn transcribe_samples(
     }
 }
 
-/// Synthesizes text to WAV bytes using Windows SAPI (used when TTS provider is "windows" or browser fallback).
-pub async fn speak_wav(s: &super::AppState, text: &str, rate: Option<f32>) -> Result<Vec<u8>> {
-    let rate = rate.unwrap_or_else(|| s.settings.read().unwrap().tts_rate);
-    infra_voice::synthesize_windows_sapi(text, rate).await.map_err(Error::Internal)
+/// Lists available server-side TTS voices for the given provider ("windows" or "openai").
+pub async fn list_voices(provider: Option<String>) -> Result<Value> {
+    match provider.as_deref().unwrap_or("windows") {
+        "openai" => {
+            let voices = [
+                ("nova", "Nova (warm, natural)", "Female"),
+                ("alloy", "Alloy (balanced)", "Neutral"),
+                ("ash", "Ash (clear, conversational)", "Male"),
+                ("ballad", "Ballad (expressive)", "Male"),
+                ("coral", "Coral (bright, friendly)", "Female"),
+                ("echo", "Echo (smooth, calm)", "Male"),
+                ("fable", "Fable (storyteller)", "Neutral"),
+                ("onyx", "Onyx (deep, crisp)", "Male"),
+                ("sage", "Sage (calm, steady)", "Female"),
+                ("shimmer", "Shimmer (soft, light)", "Female"),
+            ]
+            .into_iter()
+            .map(|(id, name, gender)| json!({ "id": id, "name": name, "lang": "multi", "gender": gender, "engine": "openai" }))
+            .collect::<Vec<_>>();
+            Ok(json!({ "provider": "openai", "voices": voices }))
+        }
+        _ => {
+            let voices = infra_voice::list_windows_voices().await;
+            Ok(json!({ "provider": "windows", "voices": voices }))
+        }
+    }
+}
+
+/// Synthesizes text to audio bytes (`audio/wav` for Windows OneCore/SAPI or `audio/mpeg` for OpenAI).
+pub async fn speak_audio(
+    s: &super::AppState,
+    text: &str,
+    rate: Option<f32>,
+    voice: Option<String>,
+    provider: Option<String>,
+    lang: Option<String>,
+) -> Result<(Vec<u8>, &'static str)> {
+    let st = s.settings.read().unwrap().clone();
+    let rate = rate.unwrap_or(st.tts_rate);
+    let provider = provider.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| st.tts_provider.clone());
+    let voice = voice.filter(|v| !v.trim().is_empty()).or_else(|| {
+        let v = st.tts_voice.trim();
+        if v.is_empty() { None } else { Some(v.to_string()) }
+    });
+    let lang = lang.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| st.voice_lang.clone());
+
+    if provider == "openai" {
+        let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai").ok_or_else(|| {
+            Error::Bad("OpenAI API key not configured. Add it in Settings → Direct API Keys.".into())
+        })?;
+        let mp3 = infra_voice::synthesize_openai_tts(text, &key, voice.as_deref(), rate)
+            .await
+            .map_err(e502)?;
+        return Ok((mp3, "audio/mpeg"));
+    }
+
+    let wav = infra_voice::synthesize_windows_tts(text, rate, voice.as_deref(), Some(&lang))
+        .await
+        .map_err(Error::Internal)?;
+    Ok((wav, "audio/wav"))
 }

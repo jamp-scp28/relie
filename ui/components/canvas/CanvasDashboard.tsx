@@ -175,6 +175,7 @@ export default function CanvasDashboard() {
     voiceLang: 'auto',
     sttProvider: 'auto',
     ttsProvider: 'browser',
+    ttsVoice: '',
     ttsRate: 1.05,
     talkingEnabled: false,
     talkingEngine: 'agy',
@@ -285,6 +286,7 @@ export default function CanvasDashboard() {
           voiceLang: v.settings.voiceLang ?? 'auto',
           sttProvider: v.settings.sttProvider ?? 'auto',
           ttsProvider: v.settings.ttsProvider ?? 'browser',
+          ttsVoice: v.settings.ttsVoice ?? '',
           ttsRate: typeof v.settings.ttsRate === 'number' ? v.settings.ttsRate : 1.05,
           talkingEnabled: !!v.settings.talkingEnabled,
           talkingEngine: (['agy', 'claude', 'gemini', 'groq'].includes(v.settings.talkingEngine)
@@ -417,7 +419,7 @@ export default function CanvasDashboard() {
         setVoiceVersion((v) => v + 1);
         const vc = voiceConfigRef.current;
         if (vc.talkingEnabled && vc.ttsProvider !== 'off' && typeof msg.text === 'string') {
-          void speakText(msg.text, { provider: vc.ttsProvider, rate: vc.ttsRate, lang: vc.voiceLang });
+          void speakText(msg.text, { provider: vc.ttsProvider, rate: vc.ttsRate, lang: vc.voiceLang, voice: vc.ttsVoice });
         }
       } else if (msg.type === 'talking') {
         setVoiceVersion((v) => v + 1);

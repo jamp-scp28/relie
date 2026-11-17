@@ -385,6 +385,8 @@ export default function CockpitHud({
         refreshing={refreshing}
       />
 
+      {/* Right column: fleet on top, deadlines stacked under it (the bottom-right corner belongs to the voice face). */}
+      <div className="absolute top-16 right-5 z-10 flex flex-col gap-3 pointer-events-none">
       <FleetCard
         running={running}
         needsYou={needsYou}
@@ -392,10 +394,10 @@ export default function CockpitHud({
         activeGoals={activeGoals}
         doneGoals={doneGoals}
         errored={errored}
-        className="top-16 right-5"
+        className="relative!"
       />
 
-      <HudCard label="Next deadlines" code="T-MINUS" className="bottom-5 right-5">
+      <HudCard label="Next deadlines" code="T-MINUS" className="relative!">
         {upcoming.length > 0 ? (
           <ul className="space-y-2">
             {upcoming.map((t) => {
@@ -416,6 +418,7 @@ export default function CockpitHud({
           <p className="text-[10.5px] text-white/40">Nothing with a date. Clear skies.</p>
         )}
       </HudCard>
+      </div>
     </div>
   );
 }

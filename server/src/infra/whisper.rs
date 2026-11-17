@@ -6,11 +6,16 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 /// recordings take turns on the GPU.
 pub static ENGINE: Mutex<Option<WhisperState>> = Mutex::new(None);
 
-/// RELIE_WHISPER_MODEL, else relie/models/ggml-large-v3-turbo-q5_0.bin (next to server/ and workspace/).
+/// RELIE_WHISPER_MODEL (when that file exists), else relie/models/ggml-large-v3-turbo-q5_0.bin.
 pub fn model_path() -> std::path::PathBuf {
-    std::env::var("RELIE_WHISPER_MODEL").map(Into::into).unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/ggml-large-v3-turbo-q5_0.bin")
-    })
+    let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/ggml-large-v3-turbo-q5_0.bin");
+    if let Ok(p) = std::env::var("RELIE_WHISPER_MODEL") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() || !fallback.is_file() {
+            return pb;
+        }
+    }
+    fallback
 }
 
 pub fn load() -> Result<WhisperState, String> {

@@ -178,6 +178,7 @@ fn api() -> Router<AppState> {
         // up to 5 minutes of 16 kHz 16-bit audio (9.6 MB); axum's default limit is 2 MB
         .route("/transcribe", post(integrations::transcribe).layer(DefaultBodyLimit::max(10_000_000)))
         .route("/voice/status", get(integrations::voice_status))
+        .route("/voice/voices", get(integrations::voice_voices))
         .route("/voice/ask", post(integrations::voice_ask))
         .route("/voice/speak", post(integrations::voice_speak))
         // settings and setup

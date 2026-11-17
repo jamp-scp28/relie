@@ -96,14 +96,26 @@ pub async fn voice_ask(State(s): State<AppState>, Json(r): Json<VoiceAskReq>) ->
 }
 
 #[derive(Deserialize)]
+pub struct VoiceVoicesQ {
+    provider: Option<String>,
+}
+
+pub async fn voice_voices(Query(q): Query<VoiceVoicesQ>) -> Answer {
+    voice::list_voices(q.provider).await.map(Json)
+}
+
+#[derive(Deserialize)]
 pub struct VoiceSpeakReq {
     text: String,
     rate: Option<f32>,
+    voice: Option<String>,
+    provider: Option<String>,
+    lang: Option<String>,
 }
 
 pub async fn voice_speak(State(s): State<AppState>, Json(r): Json<VoiceSpeakReq>) -> Response {
-    match voice::speak_wav(&s, &r.text, r.rate).await {
-        Ok(wav) => (StatusCode::OK, [(header::CONTENT_TYPE, "audio/wav")], wav).into_response(),
+    match voice::speak_audio(&s, &r.text, r.rate, r.voice, r.provider, r.lang).await {
+        Ok((bytes, mime)) => (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response(),
         Err(e) => e.into_response(),
     }
 }

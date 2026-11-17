@@ -20,6 +20,7 @@ pub mod settings;
 pub mod sessions;
 pub mod study;
 pub mod talking;
+pub mod talking_memory;
 pub mod tasks;
 pub mod voice;
 

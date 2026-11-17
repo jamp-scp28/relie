@@ -29,8 +29,10 @@ pub struct Settings {
     /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-2.5-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
-    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server SAPI WAV), or "off".
+    /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server WinRT/SAPI WAV), "openai", or "off".
     pub tts_provider: String,
+    /// Preferred TTS voice name/ID ("" = auto/default for the chosen provider & language).
+    pub tts_voice: String,
     /// TTS speech rate multiplier (0.5 to 2.0).
     pub tts_rate: f32,
     /// Talking agent background narrator & interactive voice assistant.
@@ -60,6 +62,7 @@ impl Default for Settings {
             stt_provider: "auto".into(),
             stt_model: String::new(),
             tts_provider: "browser".into(),
+            tts_voice: String::new(),
             tts_rate: 1.05,
             talking_enabled: false,
             talking_engine: "agy".into(),
@@ -159,8 +162,11 @@ impl Settings {
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
         }
-        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "off") {
-            return Err("TTS provider must be browser, windows or off".into());
+        if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "openai" | "off") {
+            return Err("TTS provider must be browser, windows, openai or off".into());
+        }
+        if self.tts_voice.len() > 160 || self.tts_voice.chars().any(char::is_control) {
+            return Err("Invalid TTS voice name".into());
         }
         if !self.tts_rate.is_finite() || !(0.5..=2.0).contains(&self.tts_rate) {
             return Err("TTS rate must be 0.5 to 2.0".into());
@@ -185,7 +191,7 @@ impl Settings {
             obj.insert(k.clone(), val.clone());
         }
         let mut s: Settings = serde_json::from_value(v).map_err(|e| format!("Bad value: {e}"))?;
-        for field in [&mut s.claude_model, &mut s.agy_model, &mut s.stt_model, &mut s.talking_model] {
+        for field in [&mut s.claude_model, &mut s.agy_model, &mut s.stt_model, &mut s.tts_voice, &mut s.talking_model] {
             if field.trim().eq_ignore_ascii_case("default") {
                 field.clear();
             } else {
@@ -239,11 +245,13 @@ mod tests {
             "sttProvider": "agy",
             "sttModel": "gemini-4-hydrogen-low",
             "ttsProvider": "windows",
+            "ttsVoice": "Microsoft Mark",
             "ttsRate": 1.25,
             "talkingEnabled": true,
             "talkingEngine": "claude",
             "talkingModel": ""
         })).unwrap();
+        assert_eq!(tv.tts_voice, "Microsoft Mark");
         assert_eq!(tv.effective_stt_model(), "gemini-4-hydrogen-low");
         // Switching to direct providers ignores AGY-only model aliases
         assert_eq!(tv.effective_stt_model_for("groq"), "whisper-large-v3-turbo");
@@ -261,6 +269,8 @@ mod tests {
         assert_eq!(direct.effective_talking_model(), "gemini-2.5-flash-lite");
 
         assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
+        assert!(d.merged(&json!({ "ttsProvider": "openai", "ttsVoice": "nova" })).is_ok());
+        assert!(d.merged(&json!({ "ttsVoice": "bad\nvoice" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsRate": 3.0 })).is_err());
         assert!(d.merged(&json!({ "talkingEngine": "gpt" })).is_err());

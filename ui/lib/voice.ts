@@ -3,7 +3,28 @@
 
 export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy' | 'whisper' | 'browser';
 export type TalkingEngine = 'agy' | 'claude' | 'gemini' | 'groq';
-export type TtsProvider = 'browser' | 'windows' | 'off';
+export type TtsProvider = 'browser' | 'windows' | 'openai' | 'off';
+
+export type VoiceOption = {
+  id: string;
+  name: string;
+  lang: string;
+  gender?: string;
+  engine?: string;
+};
+
+export const OPENAI_TTS_VOICES: VoiceOption[] = [
+  { id: 'nova', name: 'Nova (warm, natural)', lang: 'multi', gender: 'Female', engine: 'openai' },
+  { id: 'alloy', name: 'Alloy (balanced)', lang: 'multi', gender: 'Neutral', engine: 'openai' },
+  { id: 'ash', name: 'Ash (clear, conversational)', lang: 'multi', gender: 'Male', engine: 'openai' },
+  { id: 'ballad', name: 'Ballad (expressive)', lang: 'multi', gender: 'Male', engine: 'openai' },
+  { id: 'coral', name: 'Coral (bright, friendly)', lang: 'multi', gender: 'Female', engine: 'openai' },
+  { id: 'echo', name: 'Echo (smooth, calm)', lang: 'multi', gender: 'Male', engine: 'openai' },
+  { id: 'fable', name: 'Fable (storyteller)', lang: 'multi', gender: 'Neutral', engine: 'openai' },
+  { id: 'onyx', name: 'Onyx (deep, crisp)', lang: 'multi', gender: 'Male', engine: 'openai' },
+  { id: 'sage', name: 'Sage (calm, steady)', lang: 'multi', gender: 'Female', engine: 'openai' },
+  { id: 'shimmer', name: 'Shimmer (soft, light)', lang: 'multi', gender: 'Female', engine: 'openai' },
+];
 
 export type TranscribeResult = {
   text: string;
@@ -167,6 +188,7 @@ type SpeakItem = {
   provider: TtsProvider;
   rate: number;
   lang?: string;
+  voice?: string;
   resolve: () => void;
 };
 
@@ -183,6 +205,47 @@ export function subscribeSpeaking(fn: (speaking: boolean) => void): () => void {
   speakingListeners.add(fn);
   fn(ttsRunning);
   return () => speakingListeners.delete(fn);
+}
+
+/** Lightweight language detection so English UI/agent text isn't read by a Spanish voice (or vice versa). */
+export function detectSpeechLang(text: string): 'es' | 'en' | null {
+  const s = text.trim();
+  if (!s) return null;
+  if (/[áéíóúüñ¿¡]/i.test(s)) return 'es';
+  const words = s.toLowerCase().split(/\s+/);
+  let esScore = 0;
+  let enScore = 0;
+  for (const w of words) {
+    const clean = w.replace(/[^a-záéíóúüñ]/gi, '');
+    if (['el', 'la', 'los', 'las', 'de', 'del', 'que', 'en', 'con', 'para', 'por', 'una', 'está', 'están', 'hola', 'listo', 'tarea'].includes(clean)) {
+      esScore++;
+    }
+    if (['the', 'is', 'are', 'and', 'for', 'with', 'that', 'this', 'you', 'your', 'ready', 'voice', 'output', 'idle', 'done', 'open', 'goal', 'session'].includes(clean)) {
+      enScore++;
+    }
+  }
+  if (esScore > enScore && esScore > 0) return 'es';
+  if (enScore > esScore && enScore > 0) return 'en';
+  return null;
+}
+
+/** Waits briefly for WebView2/Chrome speechSynthesis.getVoices() to populate. */
+export async function getBrowserVoices(): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  const synth = window.speechSynthesis;
+  const existing = synth.getVoices();
+  if (existing.length > 0) return existing;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      synth.removeEventListener('voiceschanged', finish);
+      resolve(synth.getVoices());
+    };
+    synth.addEventListener('voiceschanged', finish);
+    setTimeout(finish, 300);
+  });
 }
 
 export function stopSpeaking() {
@@ -203,11 +266,23 @@ export function stopSpeaking() {
   notifySpeaking(false);
 }
 
-async function playWindowsSapi(text: string, rate: number): Promise<void> {
+async function playServerTts(
+  text: string,
+  provider: 'windows' | 'openai',
+  rate: number,
+  voice?: string,
+  lang?: string
+): Promise<void> {
   const res = await fetch('/api/voice/speak', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, rate }),
+    body: JSON.stringify({
+      text,
+      rate,
+      provider,
+      voice: voice && voice !== 'auto' ? voice : undefined,
+      lang: lang && lang !== 'auto' ? lang : undefined,
+    }),
   });
   if (!res.ok) throw new Error((await res.text()) || `TTS HTTP ${res.status}`);
   const blob = await res.blob();
@@ -227,20 +302,31 @@ async function playWindowsSapi(text: string, rate: number): Promise<void> {
   });
 }
 
-function playBrowserSpeech(text: string, rate: number, lang?: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      reject(new Error('speechSynthesis unavailable'));
-      return;
-    }
-    const synth = window.speechSynthesis;
-    const voices = synth.getVoices();
+async function playBrowserSpeech(text: string, rate: number, lang?: string, voiceName?: string): Promise<void> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    throw new Error('speechSynthesis unavailable');
+  }
+  const synth = window.speechSynthesis;
+  const voices = await getBrowserVoices();
+  await new Promise<void>((resolve, reject) => {
     const u = new SpeechSynthesisUtterance(text);
     u.rate = Math.max(0.5, Math.min(2.0, rate));
-    if (lang && lang !== 'auto') {
-      u.lang = lang;
-      const match = voices.find((v) => v.lang.toLowerCase().startsWith(lang.toLowerCase()));
-      if (match) u.voice = match;
+    const wantedVoice = voiceName?.trim();
+    if (wantedVoice && wantedVoice !== 'auto') {
+      const exact =
+        voices.find((v) => v.name === wantedVoice || v.voiceURI === wantedVoice) ??
+        voices.find((v) => v.name.toLowerCase().includes(wantedVoice.toLowerCase()));
+      if (exact) {
+        u.voice = exact;
+        u.lang = exact.lang;
+      }
+    } else {
+      const targetLang = detectSpeechLang(text) ?? (lang && lang !== 'auto' ? lang : undefined);
+      if (targetLang) {
+        u.lang = targetLang;
+        const match = voices.find((v) => v.lang.toLowerCase().startsWith(targetLang.toLowerCase()));
+        if (match) u.voice = match;
+      }
     }
     u.onend = () => resolve();
     u.onerror = (e) => reject(new Error(e.error || 'speechSynthesis error'));
@@ -255,19 +341,20 @@ async function drainTts() {
   try {
     while (ttsQueue.length > 0) {
       const item = ttsQueue.shift()!;
+      const detectedLang = detectSpeechLang(item.text) ?? item.lang;
       try {
         if (item.provider === 'off') {
           item.resolve();
           continue;
         }
-        if (item.provider === 'windows') {
-          await playWindowsSapi(item.text, item.rate);
+        if (item.provider === 'windows' || item.provider === 'openai') {
+          await playServerTts(item.text, item.provider, item.rate, item.voice, detectedLang);
         } else {
           try {
-            await playBrowserSpeech(item.text, item.rate, item.lang);
+            await playBrowserSpeech(item.text, item.rate, detectedLang, item.voice);
           } catch {
-            // Fallback to server Windows SAPI WAV when WebView speechSynthesis fails or has no voice.
-            await playWindowsSapi(item.text, item.rate);
+            // Fallback to server Windows TTS when WebView speechSynthesis fails or has no voice.
+            await playServerTts(item.text, 'windows', item.rate, undefined, detectedLang);
           }
         }
       } catch {
@@ -284,7 +371,7 @@ async function drainTts() {
 
 export function speakText(
   text: string,
-  opts?: { provider?: TtsProvider; rate?: number; lang?: string }
+  opts?: { provider?: TtsProvider; rate?: number; lang?: string; voice?: string }
 ): Promise<void> {
   const clean = text.trim();
   const provider = opts?.provider ?? 'browser';
@@ -295,6 +382,7 @@ export function speakText(
       provider,
       rate: opts?.rate ?? 1.05,
       lang: opts?.lang,
+      voice: opts?.voice,
       resolve,
     });
     void drainTts();

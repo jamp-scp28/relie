@@ -23,9 +23,11 @@ pub struct Settings {
     pub permission_mode: String,
     /// Speech-to-text language: "auto", "es", "en", ...
     pub voice_lang: String,
-    /// Speech-to-text provider: "auto" (AGY online with local Whisper fallback), "agy", "whisper", or "browser".
+    /// Speech-to-text provider: "auto" (fastest configured direct API or AGY, with local Whisper fallback),
+    /// "groq", "gemini", "openai", "agy", "whisper", or "browser".
     pub stt_provider: String,
-    /// AGY model ID for STT ("" = "gemini-3.8-flash-low"). Supports Flash / Hydrogen models.
+    /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-2.5-flash for Gemini,
+    /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
     /// Text-to-speech output: "browser" (Web Speech synthesis), "windows" (server SAPI WAV), or "off".
     pub tts_provider: String,
@@ -33,9 +35,9 @@ pub struct Settings {
     pub tts_rate: f32,
     /// Talking agent background narrator & interactive voice assistant.
     pub talking_enabled: bool,
-    /// Talking agent brain engine: "agy" or "claude".
+    /// Talking agent brain engine: "agy", "claude", "gemini", or "groq".
     pub talking_engine: String,
-    /// Talking agent model ("" = cheap default: "gemini-3.8-flash-low" for agy, "haiku" for claude).
+    /// Talking agent model ("" = cheap default per engine).
     pub talking_model: String,
 }
 
@@ -82,16 +84,48 @@ impl Settings {
     }
 
     pub fn effective_stt_model(&self) -> &str {
+        self.effective_stt_model_for(&self.stt_provider)
+    }
+
+    pub fn effective_stt_model_for(&self, provider: &str) -> &str {
         let m = self.stt_model.trim();
-        if m.is_empty() || m.eq_ignore_ascii_case("default") { "gemini-3.8-flash-low" } else { m }
+        let custom = if m.is_empty() || m.eq_ignore_ascii_case("default") { None } else { Some(m) };
+        match provider {
+            "groq" => custom.filter(|v| v.starts_with("whisper-") || v.starts_with("distil-whisper")).unwrap_or("whisper-large-v3-turbo"),
+            "openai" => custom.filter(|v| *v == "whisper-1" || v.starts_with("gpt-4o-")).unwrap_or("gpt-4o-mini-transcribe"),
+            "gemini" => custom
+                .filter(|v| {
+                    v.starts_with("gemini-")
+                        && !v.contains("hydrogen")
+                        && !v.contains("argon")
+                        && !v.ends_with("-low")
+                        && !v.ends_with("-high")
+                        && !v.contains("3.8")
+                })
+                .unwrap_or("gemini-2.5-flash"),
+            "whisper" => "ggml-large-v3-turbo",
+            _ => custom.unwrap_or("gemini-3.8-flash-low"),
+        }
     }
 
     pub fn effective_talking_model(&self) -> &str {
         let m = self.talking_model.trim();
-        if !m.is_empty() && !m.eq_ignore_ascii_case("default") {
-            return m;
+        let custom = if m.is_empty() || m.eq_ignore_ascii_case("default") { None } else { Some(m) };
+        match self.talking_engine.as_str() {
+            "claude" => custom.unwrap_or("haiku"),
+            "gemini" => custom
+                .filter(|v| {
+                    v.starts_with("gemini-")
+                        && !v.contains("hydrogen")
+                        && !v.contains("argon")
+                        && !v.ends_with("-low")
+                        && !v.ends_with("-high")
+                        && !v.contains("3.8")
+                })
+                .unwrap_or("gemini-2.5-flash"),
+            "groq" => custom.filter(|v| !v.starts_with("gemini-")).unwrap_or("llama-3.1-8b-instant"),
+            _ => custom.unwrap_or("gemini-3.8-flash-low"),
         }
-        if self.talking_engine == "claude" { "haiku" } else { "gemini-3.8-flash-low" }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -119,8 +153,8 @@ impl Settings {
         if !(self.voice_lang == "auto" || (self.voice_lang.len() == 2 && self.voice_lang.chars().all(|c| c.is_ascii_lowercase()))) {
             return Err("Voice language is auto or a 2-letter code (es, en, ...)".into());
         }
-        if !matches!(self.stt_provider.as_str(), "auto" | "agy" | "whisper" | "browser") {
-            return Err("STT provider must be auto, agy, whisper or browser".into());
+        if !matches!(self.stt_provider.as_str(), "auto" | "groq" | "gemini" | "openai" | "agy" | "whisper" | "browser") {
+            return Err("STT provider must be auto, groq, gemini, openai, agy, whisper or browser".into());
         }
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
@@ -131,8 +165,8 @@ impl Settings {
         if !self.tts_rate.is_finite() || !(0.5..=2.0).contains(&self.tts_rate) {
             return Err("TTS rate must be 0.5 to 2.0".into());
         }
-        if !matches!(self.talking_engine.as_str(), "agy" | "claude") {
-            return Err("Talking engine must be agy or claude".into());
+        if !matches!(self.talking_engine.as_str(), "agy" | "claude" | "gemini" | "groq") {
+            return Err("Talking engine must be agy, claude, gemini or groq".into());
         }
         if !valid_model(&self.talking_model) {
             return Err("Invalid talking model name".into());
@@ -211,7 +245,21 @@ mod tests {
             "talkingModel": ""
         })).unwrap();
         assert_eq!(tv.effective_stt_model(), "gemini-4-hydrogen-low");
+        // Switching to direct providers ignores AGY-only model aliases
+        assert_eq!(tv.effective_stt_model_for("groq"), "whisper-large-v3-turbo");
+        assert_eq!(tv.effective_stt_model_for("gemini"), "gemini-2.5-flash");
+        assert_eq!(tv.effective_stt_model_for("openai"), "gpt-4o-mini-transcribe");
         assert_eq!(tv.effective_talking_model(), "haiku");
+
+        let direct = d.merged(&json!({
+            "sttProvider": "groq",
+            "sttModel": "whisper-large-v3",
+            "talkingEngine": "gemini",
+            "talkingModel": "gemini-2.5-flash-lite"
+        })).unwrap();
+        assert_eq!(direct.effective_stt_model(), "whisper-large-v3");
+        assert_eq!(direct.effective_talking_model(), "gemini-2.5-flash-lite");
+
         assert!(d.merged(&json!({ "sttProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsProvider": "nope" })).is_err());
         assert!(d.merged(&json!({ "ttsRate": 3.0 })).is_err());

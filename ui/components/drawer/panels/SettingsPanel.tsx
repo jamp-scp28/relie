@@ -5,7 +5,38 @@ import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
 import Integrations from '../../settings/Integrations';
 import { useModels, refreshAgyModels } from '../../../lib/models';
-import { speakText, type SttProvider, type TtsProvider } from '../../../lib/voice';
+import { speakText, type SttProvider, type TalkingEngine, type TtsProvider } from '../../../lib/voice';
+
+type VoiceKeyProvider = 'groq' | 'gemini' | 'openai';
+type VoiceKeysStatus = Record<VoiceKeyProvider, { configured: boolean; source: 'saved' | 'env' | null }>;
+
+const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string }[]>> = {
+  groq: [
+    { id: 'whisper-large-v3-turbo', label: 'whisper-large-v3-turbo (fastest)' },
+    { id: 'whisper-large-v3', label: 'whisper-large-v3 (most accurate)' },
+  ],
+  gemini: [
+    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (fast inline WAV)' },
+    { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite (cheapest)' },
+    { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+  ],
+  openai: [
+    { id: 'gpt-4o-mini-transcribe', label: 'gpt-4o-mini-transcribe (fast)' },
+    { id: 'whisper-1', label: 'whisper-1' },
+  ],
+};
+
+const DIRECT_TALK_MODELS: Partial<Record<TalkingEngine, { id: string; label: string }[]>> = {
+  gemini: [
+    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
+    { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+    { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash' },
+  ],
+  groq: [
+    { id: 'llama-3.1-8b-instant', label: 'llama-3.1-8b-instant (fastest)' },
+    { id: 'llama-3.3-70b-versatile', label: 'llama-3.3-70b-versatile' },
+  ],
+};
 
 export type Settings = {
   workMin: number;
@@ -26,7 +57,7 @@ export type Settings = {
   ttsProvider: TtsProvider;
   ttsRate: number;
   talkingEnabled: boolean;
-  talkingEngine: 'agy' | 'claude';
+  talkingEngine: TalkingEngine;
   talkingModel: string;
 };
 
@@ -203,11 +234,14 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               STT provider
               <select
                 value={draft.sttProvider || 'auto'}
-                onChange={(e) => setDraft({ ...draft, sttProvider: e.target.value as SttProvider })}
-                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
+                onChange={(e) => setDraft({ ...draft, sttProvider: e.target.value as SttProvider, sttModel: '' })}
+                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[165px]"
               >
-                <option value="auto">Auto (AGY → Whisper)</option>
-                <option value="agy">AGY Online</option>
+                <option value="auto">Auto (Direct API / AGY → Whisper)</option>
+                <option value="groq">Groq Whisper API (Fastest)</option>
+                <option value="gemini">Gemini API (Direct WAV)</option>
+                <option value="openai">OpenAI Whisper API</option>
+                <option value="agy">AGY CLI (Slowest online)</option>
                 <option value="whisper">Local Whisper</option>
                 <option value="browser">Browser Speech</option>
               </select>
@@ -221,24 +255,41 @@ export default function SettingsPanel({ version }: { version: unknown }) {
                 className="w-16 bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink text-right"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
-              STT model (AGY)
-              <select
-                value={draft.sttModel ?? ''}
-                onChange={(e) => setDraft({ ...draft, sttModel: e.target.value })}
-                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
-              >
-                <option value="">Default (gemini-3.8-flash-low)</option>
-                {AGY_MODELS.filter((m) => m.id).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                {draft.sttModel && !AGY_MODELS.some((m) => m.id === draft.sttModel) && (
-                  <option value={draft.sttModel}>{draft.sttModel}</option>
-                )}
-              </select>
-            </label>
+            {(() => {
+              const sttChoices = DIRECT_STT_MODELS[draft.sttProvider] ?? AGY_MODELS.filter((m) => m.id);
+              const defaultSttLabel =
+                draft.sttProvider === 'groq'
+                  ? 'Default (whisper-large-v3-turbo)'
+                  : draft.sttProvider === 'gemini'
+                    ? 'Default (gemini-2.5-flash)'
+                    : draft.sttProvider === 'openai'
+                      ? 'Default (gpt-4o-mini-transcribe)'
+                      : draft.sttProvider === 'whisper'
+                        ? 'Default (ggml-large-v3-turbo)'
+                        : 'Default (provider automatic)';
+              return (
+                <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted col-span-2">
+                  STT model
+                  <select
+                    value={draft.sttModel ?? ''}
+                    disabled={draft.sttProvider === 'whisper' || draft.sttProvider === 'browser'}
+                    onChange={(e) => setDraft({ ...draft, sttModel: e.target.value })}
+                    className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink disabled:opacity-50"
+                  >
+                    <option value="">{defaultSttLabel}</option>
+                    {sttChoices.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                    {draft.sttModel && !sttChoices.some((m) => m.id === draft.sttModel) && (
+                      <option value={draft.sttModel}>{draft.sttModel}</option>
+                    )}
+                  </select>
+                </label>
+              );
+            })()}
+            <VoiceKeysCard version={version} />
             <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
               TTS output
               <select
@@ -284,7 +335,7 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               <div>
                 <p className="font-medium text-ink">Talking Agent (auto-narrate events)</p>
                 <p className="text-[10px] text-muted font-normal">
-                  Summarizes finished agents, approvals &amp; reminders aloud using a cheap model.
+                  Summarizes finished agents, approvals &amp; reminders aloud using a fast model.
                 </p>
               </div>
               <input
@@ -298,36 +349,48 @@ export default function SettingsPanel({ version }: { version: unknown }) {
               Talking engine
               <select
                 value={draft.talkingEngine || 'agy'}
-                onChange={(e) => setDraft({ ...draft, talkingEngine: e.target.value as 'agy' | 'claude', talkingModel: '' })}
+                onChange={(e) => setDraft({ ...draft, talkingEngine: e.target.value as TalkingEngine, talkingModel: '' })}
                 className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink"
               >
-                <option value="agy">agy (Flash / Hydrogen)</option>
-                <option value="claude">claude (Haiku)</option>
+                <option value="gemini">gemini (Direct API · Fast)</option>
+                <option value="groq">groq (Direct API · Fastest)</option>
+                <option value="agy">agy (CLI)</option>
+                <option value="claude">claude (CLI · Haiku)</option>
               </select>
             </label>
-            <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-              Talking model
-              <select
-                value={draft.talkingModel ?? ''}
-                onChange={(e) => setDraft({ ...draft, talkingModel: e.target.value })}
-                className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[170px]"
-              >
-                <option value="">
-                  {draft.talkingEngine === 'claude' ? 'Default (haiku)' : 'Default (gemini-3.8-flash-low)'}
-                </option>
-                {(draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS)
-                  .filter((m) => m.id)
-                  .map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                {draft.talkingModel &&
-                  !(draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).some((m) => m.id === draft.talkingModel) && (
-                    <option value={draft.talkingModel}>{draft.talkingModel}</option>
-                  )}
-              </select>
-            </label>
+            {(() => {
+              const talkChoices =
+                DIRECT_TALK_MODELS[draft.talkingEngine] ??
+                (draft.talkingEngine === 'claude' ? CLAUDE_MODELS : AGY_MODELS).filter((m) => m.id);
+              const defaultTalkLabel =
+                draft.talkingEngine === 'claude'
+                  ? 'Default (haiku)'
+                  : draft.talkingEngine === 'gemini'
+                    ? 'Default (gemini-2.5-flash)'
+                    : draft.talkingEngine === 'groq'
+                      ? 'Default (llama-3.1-8b-instant)'
+                      : 'Default (gemini-3.8-flash-low)';
+              return (
+                <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
+                  Talking model
+                  <select
+                    value={draft.talkingModel ?? ''}
+                    onChange={(e) => setDraft({ ...draft, talkingModel: e.target.value })}
+                    className="bg-paper border border-line rounded px-1.5 py-0.5 text-xs text-ink max-w-[170px]"
+                  >
+                    <option value="">{defaultTalkLabel}</option>
+                    {talkChoices.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                    {draft.talkingModel && !talkChoices.some((m) => m.id === draft.talkingModel) && (
+                      <option value={draft.talkingModel}>{draft.talkingModel}</option>
+                    )}
+                  </select>
+                </label>
+              );
+            })()}
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -353,6 +416,128 @@ export default function SettingsPanel({ version }: { version: unknown }) {
         <h3 className={h}>Integrations</h3>
         <Integrations version={version} />
       </section>
+    </div>
+  );
+}
+
+/** Direct REST API keys for fast online STT/Talking (DPAPI-encrypted in workspace/secrets). */
+function VoiceKeysCard({ version }: { version: unknown }) {
+  const [keys, setKeys] = useState<VoiceKeysStatus | null>(null);
+  const [provider, setProvider] = useState<VoiceKeyProvider>('groq');
+  const [apiKey, setApiKey] = useState('');
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = React.useCallback(() => {
+    fetch('/api/settings/voice-keys')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setKeys(d as VoiceKeysStatus);
+      })
+      .catch(() => {});
+  }, []);
+
+  React.useEffect(load, [load, version]);
+
+  const saveKey = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const res = await fetch('/api/settings/voice-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, apiKey }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setKeys((await res.json()) as VoiceKeysStatus);
+      setApiKey('');
+      setNote({ ok: true, text: `Saved ${provider} key (DPAPI encrypted).` });
+    } catch (e) {
+      setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearKey = async (p: VoiceKeyProvider) => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const res = await fetch(`/api/settings/voice-keys/${p}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await res.text());
+      setKeys((await res.json()) as VoiceKeysStatus);
+      setNote({ ok: true, text: `Removed saved ${p} key.` });
+    } catch (e) {
+      setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="col-span-2 rounded-lg border border-line bg-card p-2 space-y-1.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-ink">Direct API Keys (Fast online STT / Talking)</span>
+        <div className="flex items-center gap-1.5 text-[10px]">
+          {(['groq', 'gemini', 'openai'] as VoiceKeyProvider[]).map((p) => {
+            const st = keys?.[p];
+            return (
+              <span
+                key={p}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 border ${
+                  st?.configured
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700'
+                    : 'border-line bg-paper text-muted'
+                }`}
+              >
+                {p}
+                {st?.configured ? ` (${st.source})` : ''}
+                {st?.source === 'saved' && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void clearKey(p)}
+                    title={`Forget saved ${p} key`}
+                    className="ml-0.5 hover:text-red-700 cursor-pointer"
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+      <div className="flex gap-1.5">
+        <select
+          value={provider}
+          onChange={(e) => setProvider(e.target.value as VoiceKeyProvider)}
+          className="bg-paper border border-line rounded px-1.5 py-1 text-xs text-ink"
+        >
+          <option value="groq">Groq</option>
+          <option value="gemini">Gemini</option>
+          <option value="openai">OpenAI</option>
+        </select>
+        <input
+          type="password"
+          value={apiKey}
+          onChange={(e) => setApiKey(e.target.value)}
+          placeholder={
+            provider === 'groq' ? 'gsk_… (GROQ_API_KEY)' : provider === 'gemini' ? 'AIza… (GEMINI_API_KEY)' : 'sk-… (OPENAI_API_KEY)'
+          }
+          autoComplete="off"
+          className="flex-1 min-w-0 bg-paper border border-line rounded px-2 py-1 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure"
+        />
+        <button
+          type="button"
+          disabled={busy || !apiKey.trim()}
+          onClick={() => void saveKey()}
+          className="shrink-0 text-[11px] font-semibold rounded px-2.5 py-1 border border-line bg-paper hover:bg-card text-ink disabled:opacity-40 cursor-pointer"
+        >
+          Save
+        </button>
+      </div>
+      {note && <p className={`text-[10px] ${note.ok ? 'text-emerald-700' : 'text-red-700'}`}>{note.text}</p>}
     </div>
   );
 }

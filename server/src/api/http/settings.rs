@@ -1,7 +1,7 @@
 //! Settings, setup checks and the optional connections (Telegram, Google Drive).
 use super::Answer;
 use crate::app::{connections, settings, AppState};
-use axum::{body::Bytes, extract::State, Json};
+use axum::{body::Bytes, extract::{Path, State}, Json};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -65,4 +65,23 @@ pub async fn drive_client(State(s): State<AppState>, body: Bytes) -> Answer {
 
 pub async fn drive_sign_out(State(s): State<AppState>) -> Answer {
     connections::drive_sign_out(&s).map(Json)
+}
+
+pub async fn voice_keys(State(s): State<AppState>) -> Answer {
+    Ok(Json(connections::voice_keys_status(&s)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceKeyReq {
+    provider: String,
+    api_key: String,
+}
+
+pub async fn voice_key_save(State(s): State<AppState>, Json(r): Json<VoiceKeyReq>) -> Answer {
+    connections::voice_set_key(&s, &r.provider, &r.api_key).map(Json)
+}
+
+pub async fn voice_key_delete(State(s): State<AppState>, Path(provider): Path<String>) -> Answer {
+    connections::voice_delete_key(&s, &provider).map(Json)
 }

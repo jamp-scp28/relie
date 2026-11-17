@@ -66,3 +66,19 @@ pub fn drive_sign_out(s: &AppState) -> Result<Value> {
     emit(s, json!({ "type": "settings" }));
     Ok(drive_status(s))
 }
+
+pub fn voice_keys_status(s: &AppState) -> Value {
+    crate::infra::voice::voice_keys_status(&s.ws)
+}
+
+pub fn voice_set_key(s: &AppState, provider: &str, api_key: &str) -> Result<Value> {
+    crate::infra::voice::save_api_key(&s.ws, provider, api_key).map_err(bad)?;
+    emit(s, json!({ "type": "settings" }));
+    Ok(voice_keys_status(s))
+}
+
+pub fn voice_delete_key(s: &AppState, provider: &str) -> Result<Value> {
+    crate::infra::voice::delete_api_key(&s.ws, provider).map_err(bad)?;
+    emit(s, json!({ "type": "settings" }));
+    Ok(voice_keys_status(s))
+}

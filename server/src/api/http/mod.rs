@@ -191,5 +191,7 @@ fn api() -> Router<AppState> {
         .route("/settings/telegram/token", post(settings::telegram_token))
         .route("/settings/drive/client", post(settings::drive_client))
         .route("/settings/drive/token", delete(settings::drive_sign_out))
+        .route("/settings/voice-keys", get(settings::voice_keys).post(settings::voice_key_save))
+        .route("/settings/voice-keys/{provider}", delete(settings::voice_key_delete))
         .route("/telegram/status", get(telegram_setup::status))
 }

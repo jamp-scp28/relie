@@ -72,7 +72,7 @@ pub async fn convert(State(s): State<AppState>, Json(r): Json<ConvertReq>) -> An
 pub struct VoiceQ {
     /// "es", "en", ... default: detect
     lang: Option<String>,
-    /// "auto", "agy", "whisper", "browser"
+    /// "auto", "groq", "gemini", "openai", "agy", "whisper", "browser"
     provider: Option<String>,
 }
 

@@ -287,7 +287,9 @@ export default function CanvasDashboard() {
           ttsProvider: v.settings.ttsProvider ?? 'browser',
           ttsRate: typeof v.settings.ttsRate === 'number' ? v.settings.ttsRate : 1.05,
           talkingEnabled: !!v.settings.talkingEnabled,
-          talkingEngine: v.settings.talkingEngine === 'claude' ? 'claude' : 'agy',
+          talkingEngine: (['agy', 'claude', 'gemini', 'groq'].includes(v.settings.talkingEngine)
+            ? v.settings.talkingEngine
+            : 'agy') as VoiceConfig['talkingEngine'],
           talkingModel: v.settings.talkingModel ?? '',
         });
       }

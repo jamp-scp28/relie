@@ -1,7 +1,8 @@
 // Push-to-talk recording, provider-agnostic STT, and queued TTS playback.
 // The microphone is opened by startRecording() and released immediately by the stop() it returns.
 
-export type SttProvider = 'auto' | 'agy' | 'whisper' | 'browser';
+export type SttProvider = 'auto' | 'groq' | 'gemini' | 'openai' | 'agy' | 'whisper' | 'browser';
+export type TalkingEngine = 'agy' | 'claude' | 'gemini' | 'groq';
 export type TtsProvider = 'browser' | 'windows' | 'off';
 
 export type TranscribeResult = {

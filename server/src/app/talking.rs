@@ -91,7 +91,7 @@ pub fn status(s: &AppState) -> Value {
     let history: Vec<SpokenEntry> = g.history.iter().cloned().collect();
     json!({
         "enabled": st.talking_enabled,
-        "dnd": dnd(),
+        "dnd": st.talking_dnd,
         "missed": missed_count(),
         "engine": engine,
         "model": model,
@@ -165,8 +165,8 @@ fn compact_snapshot(s: &AppState) -> String {
         lines.push("pending_approvals: none".into());
     }
     let missed = MISSED.lock().unwrap();
-    if dnd() || !missed.is_empty() {
-        lines.push(format!("do_not_disturb: {} (narrations held back: {})", if dnd() { "on" } else { "off" }, missed.len()));
+    if dnd(s) || !missed.is_empty() {
+        lines.push(format!("do_not_disturb: {} (narrations held back: {})", if dnd(s) { "on" } else { "off" }, missed.len()));
         for m in missed.iter().rev().take(8) {
             let line: String = m.summary.replace('\n', " ").chars().take(160).collect();
             lines.push(format!("- {line}"));
@@ -511,11 +511,11 @@ enum MissedKind {
     Other,
 }
 
-static DND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MISSED: Mutex<Vec<Missed>> = Mutex::new(Vec::new());
 
-pub fn dnd() -> bool {
-    DND.load(Ordering::Relaxed)
+/// Do-not-disturb lives in settings.json (`talkingDnd`), so it survives a restart.
+pub fn dnd(s: &AppState) -> bool {
+    s.settings.read().unwrap().talking_dnd
 }
 
 fn missed_count() -> usize {
@@ -524,7 +524,14 @@ fn missed_count() -> usize {
 
 /// Turns do-not-disturb on or off. Turning it off speaks one digest of what was held back.
 pub fn set_dnd(s: &AppState, on: bool) -> Value {
-    let was = DND.swap(on, Ordering::Relaxed);
+    let was = dnd(s);
+    if was != on {
+        if let Err(e) = crate::app::settings::update(s, &json!({ "talkingDnd": on })) {
+            // Couldn't save it: still honour it for this run.
+            eprintln!("talking: couldn't save do-not-disturb: {e:?}");
+            s.settings.write().unwrap().talking_dnd = on;
+        }
+    }
     if was && !on {
         let missed = std::mem::take(&mut *MISSED.lock().unwrap());
         // A question answered meanwhile (in the UI, on Telegram) is no longer waiting.
@@ -686,7 +693,7 @@ async fn narrate_event(
     if !s.settings.read().unwrap().talking_enabled {
         return;
     }
-    if dnd() {
+    if dnd(s) {
         let mut m = MISSED.lock().unwrap();
         m.push(Missed {
             at: chrono::Local::now().to_rfc3339(),

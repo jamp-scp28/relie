@@ -47,6 +47,8 @@ pub struct Settings {
     pub talking_engine: String,
     /// Talking agent model ("" = cheap default per engine).
     pub talking_model: String,
+    /// Do-not-disturb: narrations are held back (and spoken as one digest when it's turned off). Saved so a restart keeps it.
+    pub talking_dnd: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             talking_enabled: false,
             talking_engine: "agy".into(),
             talking_model: String::new(),
+            talking_dnd: false,
         }
     }
 }
@@ -340,5 +343,7 @@ mod tests {
         assert_eq!(variants.tts_variant, "fp32");
         assert!(d.merged(&json!({ "sttVariant": "q4" })).is_err());
         assert!(d.merged(&json!({ "ttsVariant": "q4" })).is_err());
+        assert!(!old.talking_dnd);
+        assert!(d.merged(&json!({ "talkingDnd": true })).unwrap().talking_dnd);
     }
 }

@@ -96,7 +96,10 @@ export default function SettingsPanel({ version }: { version: unknown }) {
   const say = (ok: boolean, text: string) => setMsg({ ok, text });
   const changed = JSON.stringify(draft) !== JSON.stringify(info.settings);
   const save = async () => {
-    const res = await fetch('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) });
+    // Do-not-disturb is toggled on the robot face; don't send back a stale copy of it from this form.
+    const body: Record<string, unknown> = { ...draft };
+    delete body.talkingDnd;
+    const res = await fetch('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (res.ok) {
       setEdits({}); // the "settings" event reloads the saved values
       say(true, 'Saved.');

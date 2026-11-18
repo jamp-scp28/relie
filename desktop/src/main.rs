@@ -1,5 +1,6 @@
 //! Relie desktop: a thin shell around the server. It runs relie_server in-process and opens a window on it; all
-//! logic stays in the server, so the app and a browser at http://127.0.0.1:<port> behave the same. No Tauri commands.
+//! logic stays in the server, so the app and a browser at http://127.0.0.1:<port> behave the same. No Tauri commands;
+//! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::path::Path;
 use tauri::{
@@ -9,6 +10,20 @@ use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+/// System-wide push-to-talk: holding this anywhere in Windows (Relie focused, behind other apps or in the tray)
+/// talks to the voice agent. Keep in step with PTT_LABEL in ui/lib/pttHotkey.ts.
+const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
+
+/// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as a DOM event
+/// (`relie:ptt`, detail "down" | "up") that ui/components/bars/VoiceDock.tsx listens for.
+fn ptt(app: &AppHandle, state: ShortcutState) {
+    if let Some(w) = app.get_webview_window("main") {
+        let phase = if state == ShortcutState::Pressed { "down" } else { "up" };
+        let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('relie:ptt', {{ detail: '{phase}' }}))"));
+    }
+}
 
 
 /// Point the server at what the installer ships (plugins, the workspace template, the built UI) and at a workspace
@@ -102,6 +117,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             point_at_bundle(app.handle())?;
             let (port, token, server) = tauri::async_runtime::block_on(relie_server::start());
@@ -148,6 +164,11 @@ fn main() {
                 })
                 .build()?;
             tray(app.handle())?;
+            // Another app may already own the combo: Relie still runs, and the in-page handler covers Ctrl+Alt+S
+            // while Relie is focused.
+            if let Err(e) = app.global_shortcut().on_shortcut(PTT_SHORTCUT, |app, _, e| ptt(app, e.state)) {
+                eprintln!("push-to-talk hotkey {PTT_SHORTCUT} not registered: {e}");
+            }
             Ok(())
         })
         // closing the window keeps Relie (agents, reminders, Telegram) running in the tray; Quit is in the tray menu

@@ -2052,7 +2052,7 @@ export default function CockpitRadarView({
         return;
       }
 
-      // Plain S only: Ctrl+S is the global push-to-talk hotkey (lib/pttHotkey.ts).
+      // Plain S only: Ctrl+Alt+S is the push-to-talk hotkey (lib/pttHotkey.ts).
       if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         setSnoozedIds((prev) => new Set(prev).add(currentTarget.id));

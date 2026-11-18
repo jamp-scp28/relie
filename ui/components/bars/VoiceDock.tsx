@@ -270,17 +270,22 @@ export default function VoiceDock({
     capRef.current = { beginCapture, endCapture };
   });
 
-  // Global push-to-talk (hold Ctrl+S, or legacy Right Ctrl, anywhere in Relie): talks to the agent
-  // directly, never touches the Omnibar. Capture phase so
+  // Push-to-talk (hold Ctrl+Alt+S, or legacy Right Ctrl, in Relie): talks to the agent
+  // directly, never touches the Omnibar. The desktop shell also sends `relie:ptt` down/up for the same combo
+  // pressed anywhere in Windows (Relie behind other apps or in the tray). Capture phase so
   // inner handlers (radar S = snooze, inputs) never see the combo first.
   useEffect(() => {
     const capturing = () => !!stopRecRef.current;
+    let fromShell = false; // capture started by the system-wide hotkey
     const down = (e: KeyboardEvent) => {
       const t = pttKeyDown(e);
       if (t) {
         e.preventDefault();
         e.stopPropagation();
-        if (t === 'start' && !capturing()) capRef.current.beginCapture('talk');
+        if (t === 'start' && !capturing()) {
+          fromShell = false;
+          capRef.current.beginCapture('talk');
+        }
       } else if (!isPttKey(e.code) && capturing()) {
         void capRef.current.endCapture(true);
       }
@@ -288,11 +293,26 @@ export default function VoiceDock({
     const up = (e: KeyboardEvent) => {
       if (pttKeyUp(e, capturing())) void capRef.current.endCapture();
     };
-    const blur = () => void capRef.current.endCapture(true);
+    // Losing focus cancels an in-app hold, but not one started by the system-wide hotkey (Relie isn't focused then).
+    const blur = () => {
+      if (!fromShell) void capRef.current.endCapture(true);
+    };
+    const shell = (e: Event) => {
+      const phase = (e as CustomEvent<string>).detail;
+      if (phase === 'down' && !capturing()) {
+        fromShell = true;
+        capRef.current.beginCapture('talk');
+      } else if (phase === 'up') {
+        fromShell = false;
+        if (capturing()) void capRef.current.endCapture();
+      }
+    };
     window.addEventListener('keydown', down, true);
     window.addEventListener('keyup', up, true);
     window.addEventListener('blur', blur);
+    window.addEventListener('relie:ptt', shell);
     return () => {
+      window.removeEventListener('relie:ptt', shell);
       window.removeEventListener('keydown', down, true);
       window.removeEventListener('keyup', up, true);
       window.removeEventListener('blur', blur);

@@ -91,6 +91,8 @@ pub fn status(s: &AppState) -> Value {
     let history: Vec<SpokenEntry> = g.history.iter().cloned().collect();
     json!({
         "enabled": st.talking_enabled,
+        "dnd": dnd(),
+        "missed": missed_count(),
         "engine": engine,
         "model": model,
         "sttProvider": st.stt_provider,
@@ -161,6 +163,14 @@ fn compact_snapshot(s: &AppState) -> String {
         }
     } else {
         lines.push("pending_approvals: none".into());
+    }
+    let missed = MISSED.lock().unwrap();
+    if dnd() || !missed.is_empty() {
+        lines.push(format!("do_not_disturb: {} (narrations held back: {})", if dnd() { "on" } else { "off" }, missed.len()));
+        for m in missed.iter().rev().take(8) {
+            let line: String = m.summary.replace('\n', " ").chars().take(160).collect();
+            lines.push(format!("- {line}"));
+        }
     }
     lines.join("\n")
 }
@@ -355,7 +365,10 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         (eng, mdl, first_tts)
     };
     let snapshot = compact_snapshot(s);
-    let user_prompt = format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}");
+    let user_prompt = match take_recent_narrated() {
+        Some(ctx) => format!("Current Relie state:\n{snapshot}\n\nJust narrated:\n{ctx}\n\nUser said:\n{prompt_text}"),
+        None => format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}"),
+    };
 
     // Gemini's voice is limited per request (10 a day per model on the free tier), so it gets the reply in
     // one piece. While it is out of quota (or when Kokoro/Windows is first) it can start on the first sentence.
@@ -448,25 +461,273 @@ pub fn warm(s: &AppState) {
     }
 }
 
-const SYS_EVENT: &str = "You are Relie's background voice narrator. Turn one workspace event into 1-2 short, natural \
-spoken sentences (under 30 words, plain text, no markdown or symbols) so the user knows what happened without looking at the screen.";
+const SYS_EVENT: &str = "You are Relie's background voice narrator. Turn one workspace event into short, natural spoken \
+sentences (plain text, no markdown, symbols or IDs) so the user knows what happened without looking at the screen. \
+For a finished task: in one or two sentences (under 45 words) say what was actually done and name the top next step if \
+one is listed. For a question waiting on the user: say which project asks, read the question, then each option as \
+its letter and label (\"A, Postgres. B, SQLite.\"), briefly. For a permission request: say which project wants to do \
+what, in plain words. Anything else: 1-2 sentences under 30 words.";
 
-async fn narrate_event(s: &AppState, raw_summary: &str, fallback_text: String, priority: &str, session_id: Option<String>) {
-    let (enabled, engine, model) = {
-        let st = s.settings.read().unwrap();
-        let (eng, mdl) = resolve_talking_engine_and_model(s, &st);
-        (st.talking_enabled, eng, mdl)
-    };
-    if !enabled {
+const SYS_DIGEST: &str = "You are Relie's background voice narrator. The user turned off do-not-disturb; these are the \
+events they missed, oldest first. Give a spoken digest in 2-4 short sentences (under 60 words, plain text, no markdown): \
+lead with what still needs them (questions or permissions waiting, errors), then group what finished. Don't list \
+every event one by one.";
+
+/// How long after a narration the next push-to-talk turn is treated as a possible reply to it.
+const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// The agent's final reply the narrator sees (it used to get the last 240 characters only).
+const REPLY_CAP: usize = 2000;
+/// Missed narrations kept while do-not-disturb is on.
+const MISSED_CAP: usize = 40;
+
+/// What the narrator last said about a session, so the next push-to-talk turn can answer it.
+#[derive(Clone, Debug)]
+struct Narrated {
+    at: std::time::Instant,
+    session_id: String,
+    project: String,
+    approval_id: Option<String>,
+    /// The question(s) with their options (AskUserQuestion), what a permission is for, or the finished task's title.
+    what: String,
+    next_steps: Vec<String>,
+}
+
+static LAST_NARRATED: Mutex<Option<Narrated>> = Mutex::new(None);
+
+/// One narration held back while do-not-disturb was on.
+#[derive(Clone, Debug)]
+struct Missed {
+    at: String,
+    summary: String,
+    kind: MissedKind,
+    approval_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MissedKind {
+    Finished,
+    Error,
+    Waiting,
+    Other,
+}
+
+static DND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MISSED: Mutex<Vec<Missed>> = Mutex::new(Vec::new());
+
+pub fn dnd() -> bool {
+    DND.load(Ordering::Relaxed)
+}
+
+fn missed_count() -> usize {
+    MISSED.lock().unwrap().len()
+}
+
+/// Turns do-not-disturb on or off. Turning it off speaks one digest of what was held back.
+pub fn set_dnd(s: &AppState, on: bool) -> Value {
+    let was = DND.swap(on, Ordering::Relaxed);
+    if was && !on {
+        let missed = std::mem::take(&mut *MISSED.lock().unwrap());
+        // A question answered meanwhile (in the UI, on Telegram) is no longer waiting.
+        let open: HashSet<String> = s.approvals.lock().unwrap().keys().cloned().collect();
+        let missed: Vec<Missed> = missed
+            .into_iter()
+            .filter(|m| m.approval_id.as_ref().is_none_or(|id| open.contains(id)))
+            .collect();
+        if !missed.is_empty() {
+            let s2 = s.clone();
+            tokio::spawn(async move { speak_digest(&s2, missed).await });
+        }
+    }
+    emit(s, json!({ "type": "talking" }));
+    json!({ "dnd": on, "missed": missed_count() })
+}
+
+/// The digest's zero-token version: "While you were away: 2 tasks finished and 1 question is waiting on you."
+fn digest_fallback(missed: &[Missed]) -> String {
+    let n = |k: MissedKind| missed.iter().filter(|m| m.kind == k).count();
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    let waiting = n(MissedKind::Waiting);
+    if waiting > 0 {
+        parts.push(format!("{} waiting on you", plural(waiting, "agent is", "agents are")));
+    }
+    let errors = n(MissedKind::Error);
+    if errors > 0 {
+        parts.push(format!("{} an error", plural(errors, "task hit", "tasks hit")));
+    }
+    let finished = n(MissedKind::Finished);
+    if finished > 0 {
+        parts.push(format!("{} finished", plural(finished, "task", "tasks")));
+    }
+    let other = n(MissedKind::Other);
+    if other > 0 {
+        parts.push(plural(other, "other update", "other updates"));
+    }
+    match parts.len() {
+        0 => "Nothing happened while you were away.".into(),
+        1 => format!("While you were away, {}.", parts[0]),
+        _ => {
+            let last = parts.pop().unwrap();
+            format!("While you were away, {} and {last}.", parts.join(", "))
+        }
+    }
+}
+
+async fn speak_digest(s: &AppState, missed: Vec<Missed>) {
+    let fallback = digest_fallback(&missed);
+    let list: Vec<String> = missed
+        .iter()
+        .map(|m| format!("- [{}] {}", m.at.get(11..16).unwrap_or(""), m.summary.chars().take(500).collect::<String>()))
+        .collect();
+    let prompt = format!("Missed events:\n{}", list.join("\n"));
+    speak(s, SYS_DIGEST, &prompt, fallback, "normal", None, None).await;
+}
+
+/// The ask-turn context for a reply to the last narration, if it was recent. Taken once: one reply per narration.
+fn take_recent_narrated() -> Option<String> {
+    let n = LAST_NARRATED.lock().unwrap().take()?;
+    let ago = n.at.elapsed();
+    if ago > REPLY_WINDOW {
+        return None;
+    }
+    Some(followup_context(&n, ago.as_secs()))
+}
+
+fn followup_context(n: &Narrated, secs_ago: u64) -> String {
+    let mut out = format!(
+        "You narrated this {secs_ago}s ago, about session {} (project {}): {}",
+        n.session_id, n.project, n.what
+    );
+    match &n.approval_id {
+        Some(id) => out.push_str(&format!(
+            "\nIt is pending approval {id}. If the user's words answer it, call answer_approval with id={id}: for a \
+question, allow=true and answers=[{{\"question\": \"<exact question text>\", \"answer\": \"<chosen option label, or \
+their own words>\"}}] (an option letter means that option); for a permission, allow=true or false, with their note as message."
+        )),
+        None => out.push_str(&format!(
+            "\nIf the user's words are an instruction for that agent (e.g. \"keep going\", \"do the first one\", \"now \
+commit it\"), call send_to_session with id={} and their instruction written out as a clear prompt.",
+            n.session_id
+        )),
+    }
+    if !n.next_steps.is_empty() {
+        out.push_str("\nIts next steps, in order: ");
+        let steps: Vec<String> = n.next_steps.iter().enumerate().map(|(i, st)| format!("{}. {st}", i + 1)).collect();
+        out.push_str(&steps.join(" "));
+    }
+    out.push_str("\nIf the user is clearly asking about something else, ignore this.");
+    out
+}
+
+/// "Event: task finished…" with the agent's final reply (capped) and its Next up steps, for the narrator.
+fn finished_summary(proj: &str, title: &str, failed: bool, reply: &str, steps: &[String]) -> String {
+    let reply = reply.trim();
+    let mut body: String = reply.chars().take(REPLY_CAP).collect();
+    if reply.chars().count() > REPLY_CAP {
+        body.push('…');
+    }
+    let what = if failed { "task hit an error" } else { "task finished" };
+    let mut out = format!("Event: {what} in project {proj}. Task: \"{title}\".\nAgent's final reply:\n{body}");
+    if !steps.is_empty() {
+        out.push_str("\nNext up steps it proposed, top first:");
+        for st in steps.iter().take(3) {
+            out.push_str(&format!("\n- {}", st.chars().take(240).collect::<String>()));
+        }
+    }
+    out
+}
+
+/// What a pending approval asks, in words: the AskUserQuestion questions with lettered options, or what a tool wants.
+/// Returns (for the narrator, zero-token spoken version).
+fn describe_approval(tool: &str, input: &Value) -> (String, String) {
+    if tool == "AskUserQuestion" {
+        let mut text = Vec::new();
+        let mut spoken = Vec::new();
+        for q in input["questions"].as_array().into_iter().flatten().take(3) {
+            let question = q["question"].as_str().unwrap_or("").trim();
+            if question.is_empty() {
+                continue;
+            }
+            let opts: Vec<String> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o["label"].as_str())
+                .enumerate()
+                .map(|(i, label)| format!("{}, {label}", (b'A' + i as u8) as char))
+                .collect();
+            text.push(format!("Question: \"{question}\" Options: {}", opts.join("; ")));
+            spoken.push(if opts.is_empty() { question.to_string() } else { format!("{question} {}.", opts.join(". ")) });
+        }
+        if !text.is_empty() {
+            return (text.join("\n"), spoken.join(" "));
+        }
+        return ("a question (no text)".into(), "a question waiting for you.".into());
+    }
+    let detail = ["command", "file_path", "url", "path", "pattern"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .map(|d| d.replace('\n', " ").chars().take(160).collect::<String>());
+    match detail {
+        Some(d) => (format!("Permission to use {tool}: {d}"), format!("needs permission to use {tool}.")),
+        None => (format!("Permission to use {tool}"), format!("needs permission to use {tool}.")),
+    }
+}
+
+async fn narrate_event(
+    s: &AppState,
+    raw_summary: &str,
+    fallback_text: String,
+    priority: &str,
+    session_id: Option<String>,
+    kind: MissedKind,
+    narrated: Option<Narrated>,
+) {
+    if !s.settings.read().unwrap().talking_enabled {
         return;
     }
-    let (spoken, cost_usd, used_cli) = match run_talking_turn(s, &engine, &model, SYS_EVENT, raw_summary).await {
+    if dnd() {
+        let mut m = MISSED.lock().unwrap();
+        m.push(Missed {
+            at: chrono::Local::now().to_rfc3339(),
+            summary: raw_summary.to_string(),
+            kind,
+            approval_id: narrated.and_then(|n| n.approval_id),
+        });
+        let excess = m.len().saturating_sub(MISSED_CAP);
+        m.drain(..excess);
+        drop(m);
+        emit(s, json!({ "type": "talking" }));
+        return;
+    }
+    speak(s, SYS_EVENT, raw_summary, fallback_text, priority, session_id, narrated).await;
+}
+
+/// One narration: the talking model words it (the template if that fails), then the UI speaks it.
+async fn speak(
+    s: &AppState,
+    system: &str,
+    raw_summary: &str,
+    fallback_text: String,
+    priority: &str,
+    session_id: Option<String>,
+    narrated: Option<Narrated>,
+) {
+    let (engine, model) = {
+        let st = s.settings.read().unwrap();
+        resolve_talking_engine_and_model(s, &st)
+    };
+    let (spoken, cost_usd, used_cli) = match run_talking_turn(s, &engine, &model, system, raw_summary).await {
         Ok(r) if !r.text.trim().is_empty() => {
             let cost = estimate_cost(&r);
             (r.text.trim().to_string(), cost, Some(r))
         }
         _ => (fallback_text, 0.0, None),
     };
+    if let Some(mut n) = narrated {
+        n.at = std::time::Instant::now();
+        *LAST_NARRATED.lock().unwrap() = Some(n);
+    }
     let id = next_id();
     let entry = SpokenEntry {
         id: id.clone(),
@@ -497,6 +758,20 @@ async fn narrate_event(s: &AppState, raw_summary: &str, fallback_text: String, p
     );
 }
 
+/// A session's Next up steps (its latest finished turn's `<next-steps>`), top first.
+fn session_steps(s: &AppState, session: &str) -> Vec<String> {
+    let c = s.db.lock().unwrap();
+    let Ok(mut st) = c.prepare("SELECT text FROM proposals WHERE session_id = ?1 AND kind = 'step' ORDER BY id LIMIT 3") else {
+        return Vec::new();
+    };
+    st.query_map([session], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
+
+fn session_title(s: &AppState, session: &str) -> Option<String> {
+    let c = s.db.lock().unwrap();
+    c.query_row("SELECT title FROM sessions WHERE id = ?1", [session], |r| r.get(0)).ok()
+}
+
 /// Watches Relie's broadcast events and narrates key transitions when `talkingEnabled` is true.
 pub fn start(s: AppState) {
     tokio::spawn(async move {
@@ -519,28 +794,26 @@ pub fn start(s: AppState) {
                     let status = sess["status"].as_str().unwrap_or("");
                     let prev = session_status.insert(id.to_string(), status.to_string());
                     if prev.as_deref() == Some("running") && matches!(status, "idle" | "error") {
-                        let proj = sess["project"].as_str().unwrap_or("General");
-                        let title = sess["title"].as_str().unwrap_or("agent");
-                        let last: String = sess["last"].as_str().unwrap_or("").replace('\n', " ").chars().take(240).collect();
-                        let summary = if status == "idle" {
-                            format!(
-                                "Event: task finished in project {proj}. Task: \"{title}\". Last output: \"{last}\""
-                            )
-                        } else {
-                            format!(
-                                "Event: task hit an error in project {proj}. Task: \"{title}\". Last output: \"{last}\""
-                            )
-                        };
-                        let fallback = if status == "idle" {
-                            format!("{proj} finished {title}.")
-                        } else {
-                            format!("{proj} hit an error on {title}.")
-                        };
+                        let proj = sess["project"].as_str().unwrap_or("General").to_string();
+                        let title = sess["title"].as_str().unwrap_or("agent").to_string();
+                        let reply = sess["last"].as_str().unwrap_or("").to_string();
+                        let failed = status == "error";
+                        let fallback = if failed { format!("{proj} hit an error on {title}.") } else { format!("{proj} finished {title}.") };
                         let s2 = s.clone();
                         let sid = id.to_string();
-                        let prio = if status == "error" { "high" } else { "normal" };
                         tokio::spawn(async move {
-                            narrate_event(&s2, &summary, fallback, prio, Some(sid)).await;
+                            let steps = if failed { Vec::new() } else { session_steps(&s2, &sid) };
+                            let summary = finished_summary(&proj, &title, failed, &reply, &steps);
+                            let narrated = Narrated {
+                                at: std::time::Instant::now(),
+                                session_id: sid.clone(),
+                                project: proj,
+                                approval_id: None,
+                                what: format!("task \"{title}\" {}", if failed { "hit an error" } else { "finished" }),
+                                next_steps: steps,
+                            };
+                            let (prio, kind) = if failed { ("high", MissedKind::Error) } else { ("normal", MissedKind::Finished) };
+                            narrate_event(&s2, &summary, fallback, prio, Some(sid), kind, Some(narrated)).await;
                         });
                     }
                 }
@@ -551,20 +824,27 @@ pub fn start(s: AppState) {
                         let Some(id) = ap["id"].as_str() else { continue };
                         current_ids.insert(id.to_string());
                         if seen_approvals.insert(id.to_string()) {
-                            let tool = ap["tool"].as_str().unwrap_or("tool");
-                            let proj = ap["project"].as_str().unwrap_or("General");
+                            let tool = ap["tool"].as_str().unwrap_or("tool").to_string();
+                            let proj = ap["project"].as_str().unwrap_or("General").to_string();
                             let sid = ap["session"].as_str().map(String::from);
-                            let summary = format!(
-                                "Event: agent in project {proj} is waiting for your decision on {tool}."
-                            );
-                            let fallback = if tool == "AskUserQuestion" {
-                                format!("{proj} has a question waiting for you.")
-                            } else {
-                                format!("{proj} needs permission to use {tool}.")
-                            };
+                            let (what, spoken) = describe_approval(&tool, &ap["input"]);
+                            let fallback = if tool == "AskUserQuestion" { format!("{proj} asks: {spoken}") } else { format!("{proj} {spoken}") };
                             let s2 = s.clone();
+                            let apid = id.to_string();
                             tokio::spawn(async move {
-                                narrate_event(&s2, &summary, fallback, "high", sid).await;
+                                let title = sid.as_deref().and_then(|x| session_title(&s2, x)).unwrap_or_else(|| "agent".into());
+                                let summary = format!(
+                                    "Event: the agent in project {proj} (task \"{title}\") is waiting for your decision.\n{what}"
+                                );
+                                let narrated = sid.clone().map(|session_id| Narrated {
+                                    at: std::time::Instant::now(),
+                                    session_id,
+                                    project: proj.clone(),
+                                    approval_id: Some(apid),
+                                    what,
+                                    next_steps: Vec::new(),
+                                });
+                                narrate_event(&s2, &summary, fallback, "high", sid, MissedKind::Waiting, narrated).await;
                             });
                         }
                     }
@@ -581,7 +861,7 @@ pub fn start(s: AppState) {
                         let s2 = s.clone();
                         let summary = format!("Event: work clock {ev}.");
                         tokio::spawn(async move {
-                            narrate_event(&s2, &summary, fallback, "normal", None).await;
+                            narrate_event(&s2, &summary, fallback, "normal", None, MissedKind::Other, None).await;
                         });
                     }
                 }
@@ -591,7 +871,7 @@ pub fn start(s: AppState) {
                     let fallback = format!("Reminder: {title}.");
                     let s2 = s.clone();
                     tokio::spawn(async move {
-                        narrate_event(&s2, &summary, fallback, "high", None).await;
+                        narrate_event(&s2, &summary, fallback, "high", None, MissedKind::Other, None).await;
                     });
                 }
                 _ => {}
@@ -622,6 +902,60 @@ mod tests {
         assert_eq!(emitted(false, &deltas), ["Two sessions are running.", "One is waiting for you."]);
         assert_eq!(emitted(true, &deltas), ["Two sessions are running. One is waiting for you."]);
         assert_eq!(emitted(true, &["All quiet.", " Nothing is running."]), ["All quiet. Nothing is running."]);
+    }
+
+    #[test]
+    fn finished_summary_carries_the_full_reply_and_top_next_steps() {
+        let reply = format!("Added the DND toggle. {}", "x".repeat(3000));
+        let steps: Vec<String> = ["Ship it", "Write docs", "Add telemetry", "Fourth"].iter().map(|s| s.to_string()).collect();
+        let s = finished_summary("Relie", "DND", false, &reply, &steps);
+        assert!(s.starts_with("Event: task finished in project Relie. Task: \"DND\"."));
+        assert!(s.contains("Added the DND toggle."), "keeps the start of the reply, not just its tail");
+        assert!(s.contains('…'), "a long reply is capped");
+        assert!(s.contains("- Ship it") && s.contains("- Add telemetry") && !s.contains("Fourth"));
+        assert!(s.len() < REPLY_CAP + 400);
+        let e = finished_summary("Relie", "DND", true, "boom", &[]);
+        assert!(e.contains("task hit an error") && !e.contains("Next up"));
+    }
+
+    #[test]
+    fn approval_questions_are_read_with_lettered_options() {
+        let input = json!({ "questions": [{ "question": "Which db?", "options": [{ "label": "Postgres" }, { "label": "SQLite" }] }] });
+        let (what, spoken) = describe_approval("AskUserQuestion", &input);
+        assert_eq!(what, "Question: \"Which db?\" Options: A, Postgres; B, SQLite");
+        assert_eq!(spoken, "Which db? A, Postgres. B, SQLite.");
+        let (what, spoken) = describe_approval("Bash", &json!({ "command": "git push" }));
+        assert_eq!((what.as_str(), spoken.as_str()), ("Permission to use Bash: git push", "needs permission to use Bash."));
+    }
+
+    #[test]
+    fn followup_context_routes_replies_to_the_narrated_session() {
+        let mut n = Narrated {
+            at: std::time::Instant::now(),
+            session_id: "sess-1".into(),
+            project: "Relie".into(),
+            approval_id: Some("ap-3".into()),
+            what: "Question: \"Which db?\" Options: A, Postgres; B, SQLite".into(),
+            next_steps: vec![],
+        };
+        let ctx = followup_context(&n, 5);
+        assert!(ctx.contains("answer_approval with id=ap-3") && ctx.contains("Which db?"));
+        n.approval_id = None;
+        n.next_steps = vec!["Ship it".into()];
+        let ctx = followup_context(&n, 5);
+        assert!(ctx.contains("send_to_session with id=sess-1") && ctx.contains("1. Ship it"));
+    }
+
+    #[test]
+    fn digest_fallback_leads_with_what_needs_the_user() {
+        let m = |kind| Missed { at: String::new(), summary: String::new(), kind, approval_id: None };
+        assert_eq!(digest_fallback(&[]), "Nothing happened while you were away.");
+        assert_eq!(digest_fallback(&[m(MissedKind::Finished)]), "While you were away, 1 task finished.");
+        let all = [m(MissedKind::Finished), m(MissedKind::Finished), m(MissedKind::Waiting), m(MissedKind::Error)];
+        assert_eq!(
+            digest_fallback(&all),
+            "While you were away, 1 agent is waiting on you, 1 task hit an error and 2 tasks finished."
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, Mic, Send, Sparkles, Square, Volume2, VolumeX, X, Zap } from 'lucide-react';
+import { BellOff, Loader2, Mic, Moon, Send, Sparkles, Square, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import {
   speakText,
   startRecording,
@@ -34,6 +34,9 @@ type SpokenEntry = {
 
 type VoiceStatus = {
   enabled: boolean;
+  /** Do-not-disturb: narrations are held back, then spoken as one digest when it's turned off. */
+  dnd?: boolean;
+  missed?: number;
   engine: TalkingEngine;
   model: string;
   sttProvider: SttProvider;
@@ -329,6 +332,22 @@ export default function VoiceDock({
           ? 'worried'
           : 'idle';
 
+  const toggleDnd = async () => {
+    const on = !status?.dnd;
+    setStatus((s) => (s ? { ...s, dnd: on } : s));
+    const res = await fetch('/api/voice/dnd', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    }).catch(() => null);
+    if (res?.ok) {
+      const d = (await res.json()) as { dnd: boolean; missed: number };
+      setStatus((s) => (s ? { ...s, dnd: d.dnd, missed: d.missed } : s));
+    } else refreshStatus();
+  };
+  const dndOn = !!status?.dnd;
+  const missed = status?.missed ?? 0;
+
   const toggleTalking = async () => {
     await fetch('/api/settings', {
       method: 'PATCH',
@@ -408,6 +427,22 @@ export default function VoiceDock({
                     {status?.calls ?? 0} calls · ${(status?.estimatedCostUsd ?? 0).toFixed(4)}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={toggleDnd}
+                  title={dndOn ? 'Turn off and hear what you missed' : 'Hold narrations back until you turn this off'}
+                  className={`w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                    dndOn ? 'bg-violet-500/15 border-violet-500/40 text-violet-700' : 'bg-paper hover:bg-card border-line text-ink'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {dndOn ? <BellOff className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5 text-muted" />}
+                    Do not disturb
+                  </span>
+                  <span className="text-[10px] font-mono opacity-80">
+                    {dndOn ? (missed ? `${missed} held` : 'ON') : 'OFF'}
+                  </span>
+                </button>
                 <ul className="space-y-0.5 text-muted leading-snug">
                   <li><span className="text-ink font-medium">Tap</span> the face to open the Omnibar</li>
                   <li><span className="text-ink font-medium">Hold</span> the face to dictate into it</li>
@@ -435,8 +470,28 @@ export default function VoiceDock({
             }}
             onPointerCancel={() => void endCapture(true)}
             aria-label="Relie voice: tap to open the Omnibar, hold to dictate"
-            className="cursor-pointer select-none drop-shadow-lg"
+            className={`cursor-pointer select-none drop-shadow-lg transition ${dndOn ? 'opacity-60 saturate-50' : ''}`}
           />
+          {/* Do-not-disturb switch on the face itself: always shown while on, on hover while off. */}
+          <button
+            type="button"
+            onClick={toggleDnd}
+            title={dndOn ? `Do not disturb is on${missed ? ` · ${missed} held back` : ''}. Click to hear what you missed.` : 'Do not disturb'}
+            aria-label={dndOn ? 'Turn off do not disturb' : 'Turn on do not disturb'}
+            aria-pressed={dndOn}
+            className={`absolute -top-1 -left-1 z-10 inline-flex items-center justify-center w-5 h-5 rounded-full border shadow-md transition cursor-pointer ${
+              dndOn
+                ? 'bg-violet-600 border-violet-700 text-white'
+                : 'bg-card border-line text-muted hover:text-ink opacity-0 group-hover:opacity-100 focus:opacity-100'
+            }`}
+          >
+            <Moon className="w-3 h-3" />
+            {dndOn && missed > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-red-600 text-white text-[9px] font-bold leading-[14px] text-center">
+                {missed > 9 ? '9+' : missed}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 

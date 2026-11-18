@@ -202,3 +202,13 @@ pub async fn voice_warm(State(s): State<AppState>) -> Answer {
     talking::warm(&s);
     Ok(Json(json!({ "ok": true })))
 }
+
+#[derive(Deserialize)]
+pub struct DndReq {
+    on: bool,
+}
+
+/// POST /voice/dnd `{on}`: do-not-disturb holds narrations back; turning it off speaks one digest of them.
+pub async fn voice_dnd(State(s): State<AppState>, Json(r): Json<DndReq>) -> Answer {
+    Ok(Json(talking::set_dnd(&s, r.on)))
+}

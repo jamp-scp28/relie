@@ -136,12 +136,17 @@ snooze (push the next pause), skip (skip this pause).",
     Builtin {
         name: "answer_approval",
         talk_only: true,
-        description: "Allow or deny a pending approval (ap-...) an agent is waiting on.",
+        description: "Allow or deny a pending approval (ap-...) an agent is waiting on. For an AskUserQuestion approval, allow it and pass `answers` with the user's choice for each question.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "id": { "type": "string", "description": "Approval ID (ap-...)." },
                 "allow": { "type": "boolean" },
-                "message": { "type": "string", "description": "Optional note for the agent." }
+                "message": { "type": "string", "description": "Optional note for the agent." },
+                "answers": { "type": "array", "description": "AskUserQuestion only: one entry per question.",
+                    "items": { "type": "object", "properties": {
+                        "question": { "type": "string", "description": "The exact question text." },
+                        "answer": { "type": "string", "description": "The chosen option's label, or the user's own words." }
+                    }, "required": ["question", "answer"] } }
             }, "required": ["id", "allow"] })
         },
     },
@@ -230,7 +235,8 @@ pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) ->
             "answer_approval" => {
                 let id = need(args, "id")?;
                 let allow = args["allow"].as_bool().ok_or("allow is required")?;
-                approvals::answer(s, &id, allow, None, opt_text(args, "message")).map_err(e)?;
+                let answers = approval_answers(&args["answers"]);
+                approvals::answer(s, &id, allow, answers, opt_text(args, "message")).map_err(e)?;
                 Ok(json!({ "ok": true, "id": id, "allow": allow }))
             }
             _ => Err(format!("Unknown tool: {name}")),
@@ -242,6 +248,19 @@ pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) ->
         }
     }
     Err(format!("Unknown tool: {name}"))
+}
+
+/// `answer_approval`'s `answers` list as the `{question: answer}` map AskUserQuestion takes (a map passes through).
+fn approval_answers(v: &Value) -> Option<Value> {
+    let map: serde_json::Map<String, Value> = match v {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|it| Some((it["question"].as_str()?.to_string(), json!(it["answer"].as_str()?))))
+            .collect(),
+        Value::Object(m) => m.clone(),
+        _ => return None,
+    };
+    (!map.is_empty()).then_some(Value::Object(map))
 }
 
 /// A tool result as model-facing text, capped so a chatty script can't flood the context.
@@ -275,6 +294,15 @@ mod tests {
         }
         assert_eq!(Audience::from_query(Some("talk")), Audience::Talk);
         assert_eq!(Audience::from_query(None), Audience::Agent);
+    }
+
+    #[test]
+    fn approval_answers_become_the_question_map() {
+        let list = json!([{ "question": "Which db?", "answer": "Postgres" }, { "question": "x" }]);
+        assert_eq!(approval_answers(&list), Some(json!({ "Which db?": "Postgres" })));
+        assert_eq!(approval_answers(&json!({ "Which db?": "SQLite" })), Some(json!({ "Which db?": "SQLite" })));
+        assert_eq!(approval_answers(&json!([])), None);
+        assert_eq!(approval_answers(&Value::Null), None);
     }
 
     fn state() -> AppState {

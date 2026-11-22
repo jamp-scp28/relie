@@ -4,13 +4,13 @@
 ## Instructions
 Everything goes through one tool, run from the workspace root:
 
-`music.ps1 <command> [url]`
+`music.ps1 <command> [url|track]`
 
 | User says | Command |
 |---|---|
 | "play music", "play something random", "put some music on" | `random` |
 | "play <a specific station / playlist / album link>" | `random <https://music.apple.com/... url>` |
-| "resume", "continue" | `play` |
+| "play", "resume", "continue" | `play` (auto-launches Apple Music & starts playback if no session is active) |
 | "stop", "pause", "silence" | `stop` |
 | "next song" / "previous song" | `next` / `previous` |
 | "what's playing?" | `status` |

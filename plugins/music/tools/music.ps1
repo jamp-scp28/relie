@@ -1,17 +1,21 @@
 # Control the Apple Music Windows app.
-# Usage: music.ps1 <open|random|play|pause|stop|toggle|next|previous|status> [station-url]
+# Usage: music.ps1 <open|random|play|pause|stop|toggle|next|previous|status> [station-url|track]
 #   random  = open the app and start a radio station (random music by nature). Default: Apple Music Hits,
 #             a LIVE broadcast: always fresh, but it can't be skipped. Pass any Apple Music station /
 #             playlist / album URL to play that instead (those can use next/previous).
+#   play    = resume playback, or launch Apple Music and start playback if no media session is active.
 #   stop    = pause (Apple Music has no separate stop).
 # Uses the Windows media session API (Windows PowerShell 5.1 WinRT), targeting Apple Music only,
 # so it never pauses other players (browser, Spotify...). Prints one line of JSON.
 param(
   [Parameter(Mandatory)][ValidateSet('open', 'random', 'play', 'pause', 'stop', 'toggle', 'next', 'previous', 'status')][string]$Command,
-  [string]$Url = 'https://music.apple.com/us/station/apple-music-hits/ra.1498155548'
+  [string]$Url = '',
+  [Parameter(ValueFromRemainingArguments)][string[]]$Rest
 )
 
 $ErrorActionPreference = 'Stop'
+$DefaultStationUrl = 'https://music.apple.com/us/station/apple-music-hits/ra.1498155548'
+
 $pkg = Get-AppxPackage AppleInc.AppleMusicWin
 if (-not $pkg) { @{ ok = $false; error = 'Apple Music app is not installed' } | ConvertTo-Json -Compress; exit 1 }
 $appId = "$($pkg.PackageFamilyName)!App"
@@ -34,21 +38,63 @@ function Get-MusicSession {
   $mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -like 'AppleInc.AppleMusicWin*' } | Select-Object -First 1
 }
 
-function Open-Music {
-  if (-not (Get-Process AppleMusic -ErrorAction SilentlyContinue)) {
-    Start-Process "shell:AppsFolder\$appId"
+function Ensure-MusicApp([switch]$Focus) {
+  $proc = Get-Process AppleMusic -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $proc) {
+    # Launch via explorer.exe so UWP activation succeeds even from background/agent processes.
+    explorer.exe "shell:AppsFolder\$appId"
+    for ($i = 0; $i -lt 30; $i++) {
+      Start-Sleep -Milliseconds 500
+      $proc = Get-Process AppleMusic -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($proc) { break }
+    }
+    if ($proc) {
+      # Allow the WinUI3 app to finish initializing before sending a music:// URI.
+      Start-Sleep -Seconds 4
+    }
+  } elseif ($Focus) {
+    explorer.exe "shell:AppsFolder\$appId"
+    Start-Sleep -Milliseconds 800
   }
-  # The app registers its media session once it's up; wait for it (up to ~20s).
-  for ($i = 0; $i -lt 40; $i++) {
-    $s = Get-MusicSession
-    if ($s) { return $s }
+  [bool]$proc
+}
+
+function Resolve-TargetUri([string]$target) {
+  if (-not $target) { return $DefaultStationUrl }
+  if ($target -match '^(https?://music\.apple\.com/|music://)') { return $target }
+  $encoded = [uri]::EscapeDataString($target)
+  try {
+    $res = Invoke-RestMethod -Uri "https://itunes.apple.com/search?term=$encoded&entity=song&limit=1" -TimeoutSec 5
+    if ($res.results -and $res.results.Count -gt 0 -and $res.results[0].trackViewUrl) {
+      return $res.results[0].trackViewUrl
+    }
+  } catch { }
+  return "https://music.apple.com/us/search?term=$encoded"
+}
+
+function Start-MusicUri([string]$uri) {
+  $musicUri = $uri -replace '^https?://', 'music://'
+  Start-Process $musicUri
+  for ($i = 0; $i -lt 24; $i++) {
     Start-Sleep -Milliseconds 500
+    $s = Get-MusicSession
+    if ($s) {
+      $st = "$($s.GetPlaybackInfo().PlaybackStatus)"
+      if ($st -eq 'Playing') { return $s }
+      if ($i -ge 6) {
+        Await ($s.TryPlayAsync()) ([bool]) | Out-Null
+        Start-Sleep -Milliseconds 500
+        if ("$($s.GetPlaybackInfo().PlaybackStatus)" -eq 'Playing') { return $s }
+      }
+    }
   }
-  $null
+  Get-MusicSession
 }
 
 function Status($s) {
-  if (-not $s) { return @{ ok = $true; running = [bool](Get-Process AppleMusic -ErrorAction SilentlyContinue); playing = $false; note = 'no media session yet' } }
+  if (-not $s) {
+    return @{ ok = $true; running = [bool](Get-Process AppleMusic -ErrorAction SilentlyContinue); playing = $false; note = 'no media session yet' }
+  }
   Start-Sleep -Milliseconds 700 # let the app report the new state
   $info = $s.GetPlaybackInfo()
   $p = Await ($s.TryGetMediaPropertiesAsync()) $PropsType
@@ -60,25 +106,70 @@ function Status($s) {
 }
 
 try {
-  $s = if ($Command -in 'open', 'random') { Open-Music } else { Get-MusicSession }
-  if (-not $s -and $Command -notin 'open', 'status') {
-    throw 'Apple Music has no active media session. Open it and play anything once, then try again.'
-  }
+  $target = ((@($Url) + @($Rest)) | Where-Object { $_ -and $_.Trim() }) -join ' '
+  $s = Get-MusicSession
+
   switch ($Command) {
-    'random' {
-      # The app can't shuffle through the media API (IsShuffleEnabled=false), so start a station instead:
-      # open its music:// link in the app, give it a moment to load, then play.
-      if ($Url -notmatch '^https://music\.apple\.com/') { throw 'Url must be an https://music.apple.com/... link' }
-      Start-Process ($Url -replace '^https://', 'music://')
-      Start-Sleep -Seconds 5
-      Await ($s.TryPlayAsync()) ([bool]) | Out-Null
+    'open' {
+      Ensure-MusicApp -Focus | Out-Null
+      $s = Get-MusicSession
     }
-    'play' { Await ($s.TryPlayAsync()) ([bool]) | Out-Null }
-    { $_ -in 'pause', 'stop' } { Await ($s.TryPauseAsync()) ([bool]) | Out-Null }
-    'toggle' { Await ($s.TryTogglePlayPauseAsync()) ([bool]) | Out-Null }
-    'next' { Await ($s.TrySkipNextAsync()) ([bool]) | Out-Null }
-    'previous' { Await ($s.TrySkipPreviousAsync()) ([bool]) | Out-Null }
+    'status' { }
+    { $_ -in 'pause', 'stop' } {
+      if ($s) { Await ($s.TryPauseAsync()) ([bool]) | Out-Null }
+    }
+    'next' {
+      if (-not $s) { throw "Apple Music has no active media session to skip. Run 'play' or 'random' first." }
+      Await ($s.TrySkipNextAsync()) ([bool]) | Out-Null
+    }
+    'previous' {
+      if (-not $s) { throw "Apple Music has no active media session to skip. Run 'play' or 'random' first." }
+      Await ($s.TrySkipPreviousAsync()) ([bool]) | Out-Null
+    }
+    'random' {
+      if (-not (Ensure-MusicApp)) { throw 'Failed to launch Apple Music.' }
+      if ($target -and $target -notmatch '^(https?://music\.apple\.com/|music://)') {
+        throw 'Url must be an https://music.apple.com/... link'
+      }
+      $uri = if ($target) { $target } else { $DefaultStationUrl }
+      $s = Start-MusicUri $uri
+    }
+    'play' {
+      if ($target) {
+        if (-not (Ensure-MusicApp)) { throw 'Failed to launch Apple Music.' }
+        $uri = Resolve-TargetUri $target
+        $s = Start-MusicUri $uri
+        if (-not $s) {
+          # Track/album pages may not auto-start when no prior session exists; start radio fallback.
+          $s = Start-MusicUri $DefaultStationUrl
+        }
+      } elseif ($s) {
+        Await ($s.TryPlayAsync()) ([bool]) | Out-Null
+      } else {
+        if (-not (Ensure-MusicApp)) { throw 'Failed to launch Apple Music.' }
+        $s = Get-MusicSession
+        if ($s) {
+          Await ($s.TryPlayAsync()) ([bool]) | Out-Null
+        } else {
+          $s = Start-MusicUri $DefaultStationUrl
+        }
+      }
+    }
+    'toggle' {
+      if ($s) {
+        Await ($s.TryTogglePlayPauseAsync()) ([bool]) | Out-Null
+      } else {
+        if (-not (Ensure-MusicApp)) { throw 'Failed to launch Apple Music.' }
+        $s = Get-MusicSession
+        if ($s) {
+          Await ($s.TryPlayAsync()) ([bool]) | Out-Null
+        } else {
+          $s = Start-MusicUri $DefaultStationUrl
+        }
+      }
+    }
   }
+
   (Status $s) + @{ command = $Command } | ConvertTo-Json -Compress
 } catch {
   @{ ok = $false; command = $Command; error = $_.Exception.Message } | ConvertTo-Json -Compress

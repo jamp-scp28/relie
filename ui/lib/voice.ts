@@ -154,6 +154,21 @@ let isPlayingAudio = false;
 let currentAudio: HTMLAudioElement | null = null;
 const speakingListeners = new Set<(speaking: boolean) => void>();
 
+const voiceChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relie-voice') : null;
+if (voiceChannel) {
+  voiceChannel.onmessage = (ev) => {
+    const msg = ev.data as { type?: string; active?: boolean } | null;
+    if (!msg) return;
+    if (msg.type === 'speaking' && typeof msg.active === 'boolean') {
+      if (isPlayingAudio === msg.active) return;
+      isPlayingAudio = msg.active;
+      speakingListeners.forEach((fn) => fn(msg.active!));
+    } else if (msg.type === 'stop') {
+      stopSpeaking(false);
+    }
+  };
+}
+
 function duckAudio(active: boolean) {
   if (typeof fetch === 'undefined') return;
   fetch('/api/voice/duck', {
@@ -168,6 +183,7 @@ function notifySpeaking(active: boolean) {
   if (isPlayingAudio === active) return;
   isPlayingAudio = active;
   duckAudio(active);
+  voiceChannel?.postMessage({ type: 'speaking', active });
   speakingListeners.forEach((fn) => fn(active));
 }
 
@@ -220,7 +236,7 @@ export function detectSpeechLang(text: string): 'es' | 'en' | null {
   return null;
 }
 
-export function stopSpeaking() {
+export function stopSpeaking(broadcast = true) {
   while (ttsQueue.length) ttsQueue.shift()?.resolve();
   if (currentAudio) {
     try {
@@ -231,6 +247,9 @@ export function stopSpeaking() {
   }
   ttsRunning = false;
   notifySpeaking(false);
+  if (broadcast) {
+    voiceChannel?.postMessage({ type: 'stop' });
+  }
 }
 
 async function fetchServerTts(

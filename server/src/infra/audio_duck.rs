@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-const DEFAULT_DUCK_FACTOR: f32 = 0.25;
+pub const DEFAULT_DUCK_FACTOR: f32 = 0.10;
 const SAFETY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]

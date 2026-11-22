@@ -88,7 +88,7 @@ snooze (push the next pause), skip (skip this pause).",
         schema: || {
             json!({ "type": "object", "properties": {
                 "active": { "type": "boolean", "description": "true to duck other apps, false to restore." },
-                "factor": { "type": "number", "description": "Volume multiplier when ducking (default 0.25)." }
+                "factor": { "type": "number", "description": "Volume multiplier when ducking (default 0.10)." }
             }, "required": ["active"] })
         },
     },
@@ -261,7 +261,7 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 let factor = args["factor"].as_f64().map(|f| f as f32);
                 crate::infra::audio_duck::set_ducked(active, factor)
                     .await
-                    .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(0.25) }))
+                    .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(crate::infra::audio_duck::DEFAULT_DUCK_FACTOR) }))
             }
             "create_session" => {
                 let res = sessions::create(s, need(args, "prompt")?, None, opt_text(args, "project")).await.map_err(e)?;

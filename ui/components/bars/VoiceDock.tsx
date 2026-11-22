@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BellOff, Loader2, Mic, Moon, Send, Sparkles, Square, Volume2, VolumeX, X, Zap } from 'lucide-react';
+import { BellOff, Loader2, Mic, Moon, Send, Sparkles, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import {
   speakText,
   startRecording,
@@ -393,17 +393,6 @@ export default function VoiceDock({
 
       {/* Floating Voice & Talking Agent Pill (bottom-right) */}
       <div className={`fixed bottom-4 ${notesFloatingVisible ? 'right-28' : 'right-4'} z-40 flex items-center gap-1.5`}>
-        {speaking && (
-          <button
-            type="button"
-            onClick={stopSpeaking}
-            title="Stop speaking"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-red-600/90 hover:bg-red-600 text-white text-[11px] font-semibold shadow-lg cursor-pointer"
-          >
-            <Square className="w-3 h-3 fill-current" />
-            <span>Stop</span>
-          </button>
-        )}
         <div className="relative group">
           {/* Hover card: voice status, live cost and the console button live here; only the face sits in the dock. */}
           {!open && !recordingMode && (
@@ -472,6 +461,21 @@ export default function VoiceDock({
             aria-label="Relie voice: tap to open the Omnibar, hold to dictate"
             className={`cursor-pointer select-none drop-shadow-lg transition ${dndOn ? 'opacity-60 saturate-50' : ''}`}
           />
+          {/* Stop-speaking badge on the face itself when talking */}
+          {speaking && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                stopSpeaking();
+              }}
+              title="Stop speaking"
+              aria-label="Stop speaking"
+              className="absolute -top-1 -right-1 z-10 inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-900/90 hover:bg-rose-600 border border-white/20 text-slate-200 hover:text-white shadow-md transition cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
           {/* Do-not-disturb switch on the face itself: always shown while on, on hover while off. */}
           <button
             type="button"

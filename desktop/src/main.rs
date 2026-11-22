@@ -35,10 +35,14 @@ fn point_and_ask(app: &AppHandle, state: ShortcutState) {
     if state != ShortcutState::Pressed {
         return;
     }
+    // Capture screen context BEFORE showing/focusing the island window so we read the user's actual target app and cursor.
+    let ctx_json = relie_server::capture_screen_context().to_string();
     if let Some(w) = app.get_webview_window("island") {
         let _ = w.show();
         let _ = w.set_focus();
-        let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:point-ask'))");
+        let _ = w.eval(format!(
+            "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
+        ));
     }
 }
 
@@ -201,10 +205,10 @@ fn main() {
                 })
                 .build()?;
 
-            // Floating Island pill (top-center, always-on-top, excluded from capture)
+            // Floating Robot Face overlay (bottom-right, always-on-top, excluded from capture)
             let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
             const ISLAND_W: f64 = 280.0;
-            const ISLAND_H: f64 = 200.0;
+            const ISLAND_H: f64 = 300.0;
             let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
                 .title("Relie Island")
                 .additional_browser_args(BROWSER_ARGS)
@@ -220,8 +224,10 @@ fn main() {
             if let Ok(Some(mon)) = island_w.primary_monitor() {
                 let scale = mon.scale_factor();
                 let logical_w = mon.size().width as f64 / scale;
-                let x = ((logical_w - ISLAND_W) / 2.0).max(12.0);
-                let _ = island_w.set_position(tauri::LogicalPosition::new(x, 12.0));
+                let logical_h = mon.size().height as f64 / scale;
+                let x = (logical_w - ISLAND_W - 16.0).max(12.0);
+                let y = (logical_h - ISLAND_H - 56.0).max(12.0);
+                let _ = island_w.set_position(tauri::LogicalPosition::new(x, y));
             }
             exclude_from_capture(&island_w);
 

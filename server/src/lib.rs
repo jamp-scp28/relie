@@ -24,6 +24,11 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     infra::os::open_url(url)
 }
 
+/// Captures the active Windows screen context (foreground window, cursor, controls) for Point & Ask.
+pub fn capture_screen_context() -> serde_json::Value {
+    serde_json::to_value(app::screen::capture_context()).unwrap_or_default()
+}
+
 pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     // RELIE_WORKSPACE, else the folder chosen in Settings, else ../workspace (running from source)
     let ws = std::env::var("RELIE_WORKSPACE").map(PathBuf::from).ok().or_else(infra::settings::chosen_workspace).unwrap_or_else(|| PathBuf::from("../workspace"));

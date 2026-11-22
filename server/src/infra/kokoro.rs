@@ -898,6 +898,46 @@ fn run_kokoro_chunk(
     Ok(audio_slice.to_vec())
 }
 
+/// Applies a second-order IIR notch (band-stop) filter in place.
+fn apply_notch_biquad(samples: &mut [f32], freq_hz: f64, q: f64) {
+    let w0 = 2.0 * std::f64::consts::PI * freq_hz / f64::from(SAMPLE_RATE);
+    let alpha = w0.sin() / (2.0 * q);
+    let cw = w0.cos();
+    let a0 = 1.0 + alpha;
+    let b0 = 1.0 / a0;
+    let b1 = (-2.0 * cw) / a0;
+    let b2 = b0;
+    let a1 = b1;
+    let a2 = (1.0 - alpha) / a0;
+
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for s in samples.iter_mut() {
+        let x0 = f64::from(*s);
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        *s = y0 as f32;
+    }
+}
+
+/// Removes the DC offset and the 4800 / 9600 Hz iSTFT hop-5 carrier whine amplified on DirectML.
+fn clean_vocoder_artifacts(samples: &mut [f32]) {
+    // First-order DC blocker (~19 Hz cutoff at 24 kHz).
+    let (mut x1, mut y1) = (0.0f64, 0.0f64);
+    for s in samples.iter_mut() {
+        let x0 = f64::from(*s);
+        let y0 = x0 - x1 + 0.995 * y1;
+        x1 = x0;
+        y1 = y0;
+        *s = y0 as f32;
+    }
+    // Narrow notches (Q=25) at 24000/5 = 4800 Hz and its 9600 Hz harmonic.
+    apply_notch_biquad(samples, 4800.0, 25.0);
+    apply_notch_biquad(samples, 9600.0, 25.0);
+}
+
 /// Synthesizes `text` to 24 kHz mono WAV using Kokoro-82M (GPU with automatic CPU fallback, or INT8 on CPU).
 pub async fn synthesize_kokoro_tts(
     ws: &Path,
@@ -981,6 +1021,8 @@ pub async fn synthesize_kokoro_tts(
             all_samples.extend_from_slice(&samples);
         }
 
+        clean_vocoder_artifacts(&mut all_samples);
+
         let mut pcm16 = Vec::with_capacity(all_samples.len() * 2);
         for s in all_samples {
             let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
@@ -1034,6 +1076,39 @@ mod tests {
         assert_eq!(ModelVariant::from_str_opt(Some("FP32")), Some(ModelVariant::Fp32));
         assert_eq!(ModelVariant::from_str_opt(Some("auto")), None);
         assert_eq!(ModelVariant::from_str_opt(None), None);
+    }
+
+    #[test]
+    fn clean_vocoder_artifacts_removes_whine_and_preserves_speech() {
+        let n = 24_000;
+        let tau = std::f64::consts::TAU;
+        let sr = f64::from(SAMPLE_RATE);
+        // 440 Hz speech-band tone + DC offset + 4800 Hz & 9600 Hz whine.
+        let mut buf: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr;
+                (0.2 * (tau * 440.0 * t).sin() - 0.01 + 0.05 * (tau * 4800.0 * t).sin() + 0.05 * (tau * 9600.0 * t).sin())
+                    as f32
+            })
+            .collect();
+        clean_vocoder_artifacts(&mut buf);
+
+        // Measure steady-state tail (second half) via single-bin DFT.
+        let tail = &buf[n / 2..];
+        let amp = |freq: f64| -> f64 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (k, &s) in tail.iter().enumerate() {
+                let ph = tau * freq * k as f64 / sr;
+                re += f64::from(s) * ph.cos();
+                im -= f64::from(s) * ph.sin();
+            }
+            2.0 * re.hypot(im) / tail.len() as f64
+        };
+        let dc = (tail.iter().map(|&s| f64::from(s)).sum::<f64>() / tail.len() as f64).abs();
+        assert!(dc < 1e-4, "expected DC removed, got {dc}");
+        assert!(amp(4800.0) < 1e-4, "expected 4800 Hz notched, got {}", amp(4800.0));
+        assert!(amp(9600.0) < 1e-4, "expected 9600 Hz notched, got {}", amp(9600.0));
+        assert!((amp(440.0) - 0.2).abs() < 0.005, "expected 440 Hz preserved, got {}", amp(440.0));
     }
 
     #[tokio::test]

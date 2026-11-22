@@ -1132,3 +1132,25 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   .ops2d-wave,
   .ops2d-twinkle { animation: none; }
 }
+
+/* Subtle animated click indicator for the walkthrough overlay */
+@keyframes relie-click-ripple {
+  0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.78; }
+  75% { opacity: 0.22; }
+  100% { transform: translate(-50%, -50%) scale(2.25); opacity: 0; }
+}
+.relie-click-ripple {
+  animation: relie-click-ripple 1.65s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+.relie-click-ripple-delayed {
+  animation: relie-click-ripple 1.65s cubic-bezier(0.16, 1, 0.3, 1) 0.82s infinite;
+}
+@keyframes relie-click-tap {
+  0%, 100% { transform: translate(-50%, -50%) scale(1); }
+  20% { transform: translate(-50%, -50%) scale(0.76); }
+  40% { transform: translate(-50%, -50%) scale(1.06); }
+  55% { transform: translate(-50%, -50%) scale(1); }
+}
+.relie-click-tap {
+  animation: relie-click-tap 1.65s ease-in-out infinite;
+}

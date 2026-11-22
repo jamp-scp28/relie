@@ -204,14 +204,25 @@ export default function IslandPage() {
     }
   };
 
-  const clearGuide = async () => {
+  const clearGuide = useCallback(async () => {
     try {
       await fetch('/api/guide/clear', { method: 'POST' });
       setGuide(null);
     } catch {
       // ignore
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!guide) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        void clearGuide();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [guide, clearGuide]);
 
   const streamAskAndSpeak = useCallback(async (fullPrompt: string, showInBubble: boolean) => {
     const speakSentence = (text: string) => {
@@ -425,8 +436,13 @@ export default function IslandPage() {
             <span className="flex items-center gap-1">
               <Eye className="w-3 h-3" /> Step {guide.step}/{guide.total}
             </span>
-            <button type="button" onClick={() => void clearGuide()} className="text-slate-400 hover:text-white">
-              <X className="w-3 h-3" />
+            <button
+              type="button"
+              onClick={() => void clearGuide()}
+              title="Dismiss (Esc)"
+              className="text-slate-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
           <p className="text-xs text-slate-100 mt-0.5 font-medium">{guide.caption}</p>

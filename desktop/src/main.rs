@@ -413,7 +413,7 @@ fn main() {
             // Floating Robot Face overlay (bottom-right, always-on-top, excluded from capture)
             let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
             const ISLAND_W: f64 = 280.0;
-            const ISLAND_H: f64 = 300.0;
+            const ISLAND_H: f64 = 340.0;
             let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
                 .title("Relie Island")
                 .additional_browser_args(BROWSER_ARGS)
@@ -453,9 +453,11 @@ fn main() {
                 .focused(false);
             if let Ok(Some(mon)) = app.primary_monitor() {
                 let scale = mon.scale_factor();
+                let x = mon.position().x as f64 / scale;
+                let y = mon.position().y as f64 / scale;
                 let w = mon.size().width as f64 / scale;
                 let h = mon.size().height as f64 / scale;
-                overlay_builder = overlay_builder.inner_size(w, h).position(0.0, 0.0);
+                overlay_builder = overlay_builder.inner_size(w, h).position(x, y);
             }
             let overlay_w = overlay_builder.build()?;
             let _ = overlay_w.set_ignore_cursor_events(true);

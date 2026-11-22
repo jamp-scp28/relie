@@ -72,11 +72,14 @@ fn ui_dir() -> std::path::PathBuf {
 
 /// The API under /api; pages a browser opens directly at the root; everything else is the UI's files.
 pub fn router(state: AppState) -> Router {
+    let ui = ui_dir();
     Router::new()
         .nest("/api", api())
         .route("/drive/callback", get(integrations::drive_callback))
         .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
-        .fallback_service(tower_http::services::ServeDir::new(ui_dir()))
+        .route_service("/island", tower_http::services::ServeFile::new(ui.join("island.html")))
+        .route_service("/overlay", tower_http::services::ServeFile::new(ui.join("overlay.html")))
+        .fallback_service(tower_http::services::ServeDir::new(ui))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
         .with_state(state)
 }
@@ -192,6 +195,14 @@ fn api() -> Router<AppState> {
         .route("/voice/warm", post(integrations::voice_warm))
         .route("/voice/dnd", post(integrations::voice_dnd))
         .route("/voice/duck", post(integrations::voice_duck))
+        .route("/voice/state", post(integrations::voice_state))
+        .route("/screen/context", get(integrations::screen_context))
+        .route("/guide", get(integrations::guide_get))
+        .route("/guide/feedback", post(integrations::guide_feedback))
+        .route("/guide/clear", post(integrations::guide_clear))
+        .route("/routines", get(integrations::routines_list))
+        .route("/routines/{name}/run", post(integrations::routines_run))
+        .route("/routines/{name}", delete(integrations::routines_delete))
         // settings and setup
         .route("/settings", get(settings::get).patch(settings::update))
         .route("/settings/workspace", post(settings::choose_workspace))

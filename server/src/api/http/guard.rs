@@ -71,6 +71,7 @@ pub async fn check(State(s): State<AppState>, req: Request, next: Next) -> Respo
 #[derive(serde::Deserialize)]
 pub struct AuthQuery {
     t: String,
+    next: Option<String>,
 }
 
 /// GET /api/auth?t=<token>: the token becomes an HttpOnly cookie, then on to the UI. A redirect to "/" stays on the
@@ -80,7 +81,13 @@ pub async fn auth(State(s): State<AppState>, axum::extract::Query(q): axum::extr
         return (StatusCode::FORBIDDEN, "Wrong token: open the link start.ps1 or the app gives you").into_response();
     }
     let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(s.port), q.t);
-    let loc = format!("/?v={}", &q.t[..q.t.len().min(8)]);
+    let base = q
+        .next
+        .as_deref()
+        .filter(|n| n.starts_with('/') && !n.starts_with("//"))
+        .unwrap_or("/");
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let loc = format!("{base}{sep}v={}", &q.t[..q.t.len().min(8)]);
     (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, loc)]).into_response()
 }
 

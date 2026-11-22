@@ -15,6 +15,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 /// System-wide push-to-talk: holding this anywhere in Windows (Relie focused, behind other apps or in the tray)
 /// talks to the voice agent. Keep in step with PTT_LABEL in ui/lib/pttHotkey.ts.
 const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
+const POINT_ASK_SHORTCUT: &str = "ctrl+shift+KeyT";
 
 /// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as a DOM event
 /// (`relie:ptt`, detail "down" | "up") that ui/components/bars/VoiceDock.tsx listens for.
@@ -23,6 +24,30 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
         let phase = if state == ShortcutState::Pressed { "down" } else { "up" };
         let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('relie:ptt', {{ detail: '{phase}' }}))"));
     }
+}
+
+fn point_and_ask(app: &AppHandle, state: ShortcutState) {
+    if state != ShortcutState::Pressed {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("island") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:point-ask'))");
+    }
+}
+
+fn exclude_from_capture(w: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = w.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+        unsafe {
+            let _ = SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = w;
 }
 
 
@@ -86,15 +111,25 @@ fn show(app: &AppHandle) {
 
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Relie", true, None::<&str>)?;
+    let island = MenuItem::with_id(app, "toggle_island", "Toggle Floating Island", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Relie", true, None::<&str>)?;
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().expect("app icon"))
         .tooltip("Relie")
-        .menu(&Menu::with_items(app, &[&open, &autostart, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &island, &autostart, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show(app),
+            "toggle_island" => {
+                if let Some(w) = app.get_webview_window("island") {
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = w.hide();
+                    } else {
+                        let _ = w.show();
+                    }
+                }
+            }
             "autostart" => {
                 let a = app.autolaunch();
                 let _ = if a.is_enabled().unwrap_or(false) { a.disable() } else { a.enable() };
@@ -163,11 +198,54 @@ fn main() {
                     }
                 })
                 .build()?;
+
+            // Floating Island pill (top-center, always-on-top, excluded from capture)
+            let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
+            let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
+                .title("Relie Island")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .inner_size(380.0, 240.0)
+                .build()?;
+            if let Ok(Some(mon)) = island_w.primary_monitor() {
+                let scale = mon.scale_factor();
+                let logical_w = mon.size().width as f64 / scale;
+                let x = ((logical_w - 380.0) / 2.0).max(12.0);
+                let _ = island_w.set_position(tauri::LogicalPosition::new(x, 12.0));
+            }
+            exclude_from_capture(&island_w);
+
+            // Click-through Walkthrough Overlay (full primary monitor, permanently ignores cursor events)
+            let overlay_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/overlay").parse().expect("overlay url");
+            let mut overlay_builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::External(overlay_url))
+                .title("Relie Overlay")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false);
+            if let Ok(Some(mon)) = app.primary_monitor() {
+                let scale = mon.scale_factor();
+                let w = mon.size().width as f64 / scale;
+                let h = mon.size().height as f64 / scale;
+                overlay_builder = overlay_builder.inner_size(w, h).position(0.0, 0.0);
+            }
+            let overlay_w = overlay_builder.build()?;
+            let _ = overlay_w.set_ignore_cursor_events(true);
+            exclude_from_capture(&overlay_w);
+
             tray(app.handle())?;
             // Another app may already own the combo: Relie still runs, and the in-page handler covers Ctrl+Alt+S
             // while Relie is focused.
             if let Err(e) = app.global_shortcut().on_shortcut(PTT_SHORTCUT, |app, _, e| ptt(app, e.state)) {
                 eprintln!("push-to-talk hotkey {PTT_SHORTCUT} not registered: {e}");
+            }
+            if let Err(e) = app.global_shortcut().on_shortcut(POINT_ASK_SHORTCUT, |app, _, e| point_and_ask(app, e.state)) {
+                eprintln!("point-and-ask hotkey {POINT_ASK_SHORTCUT} not registered: {e}");
             }
             Ok(())
         })

@@ -10,6 +10,7 @@ mod links;
 mod sessions;
 mod notes;
 mod proposals;
+mod routines;
 mod shortcuts;
 mod tasks;
 
@@ -23,6 +24,7 @@ pub use links::*;
 pub use sessions::*;
 pub use notes::*;
 pub use proposals::*;
+pub use routines::*;
 pub use shortcuts::*;
 pub use tasks::*;
 
@@ -128,6 +130,12 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            PRIMARY KEY (engine, pool, win));
          -- Dedup index of goal titles + done_when (trigram, so partial words and accents still match). Rebuilt on use.
          CREATE VIRTUAL TABLE IF NOT EXISTS goals_fts USING fts5(title, done_when, tokenize = 'trigram');
+         -- Voice routines (saved deterministic tool macros) and walkthrough fading-guidance levels.
+         CREATE TABLE IF NOT EXISTS voice_routines (
+           name TEXT PRIMARY KEY COLLATE NOCASE, steps_json TEXT NOT NULL, created_at TEXT NOT NULL,
+           last_run_at TEXT, run_count INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS guide_progress (
+           step_key TEXT PRIMARY KEY, level INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
          UPDATE sessions SET status = 'idle' WHERE status = 'running';",
     )?;

@@ -683,6 +683,18 @@ function TtsVoiceSelect({
           )}
         </div>
       </div>
+      {provider === 'kokoro' && (
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <span className="text-[10px] text-muted shrink-0">Custom blend</span>
+          <input
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. af_heart:0.65,af_bella:0.35"
+            className="w-full max-w-[260px] bg-paper border border-line rounded px-1.5 py-0.5 text-[11px] font-mono text-ink placeholder:text-faint"
+          />
+        </div>
+      )}
       {provider === 'openai' && (
         <p className="text-[10px] text-muted">
           Uses your OpenAI Direct API key above (`gpt-4o-mini-tts`). Studio-quality human voices.

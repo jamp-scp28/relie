@@ -10,51 +10,182 @@ pub fn allowed_tools(plugins: &[Plugin], services: &[String]) -> Vec<String> {
     plugins.iter().filter(|p| open_for(p, services)).flat_map(|p| p.tools.iter().map(|t| t.command.clone())).collect()
 }
 
-/// Plugin tools on the Relie MCP: every tool of an active plugin that needs no @mention, as an MCP tool named
-/// `plugin_<stem>` whose description is the script's own usage header. Callers (the Talking Agent, ACP agents)
-/// discover them through tools/list, so a new plugin needs no MCP or prompt change.
-fn mcp_plugin_tools(ws: &Path) -> Vec<(String, crate::domain::plugins::Tool, String)> {
+/// Plugin tools on the Relie MCP: exposed through a fixed O(1) meta-tool pair (`plugin_discover` + `plugin_run`)
+/// so adding plugins never bloats the Talking Agent's prompt. Direct `plugin_<stem>` calls remain supported in
+/// `run_mcp_tool` for saved voice routines.
+fn mcp_plugin_tools(ws: &Path) -> Vec<(String, String, crate::domain::plugins::Tool, String)> {
     crate::infra::plugins::scan(ws)
         .into_iter()
         .filter(|p| open_for(p, &[]))
-        .flat_map(|p| p.tools.into_iter().map(move |t| (crate::domain::plugins::mcp_name(&t), t, p.name.clone())))
-        .collect()
-}
-
-/// tools/list entries for `mcp_plugin_tools`.
-pub fn mcp_tools(ws: &Path) -> Vec<Value> {
-    use crate::domain::plugins::{tool_file, tool_usage};
-    mcp_plugin_tools(ws)
-        .into_iter()
-        .map(|(name, t, plugin)| {
-            let usage = tool_file(&t.command).and_then(|f| std::fs::read_to_string(f).ok()).map(|x| tool_usage(&x)).unwrap_or_default();
-            let usage = if usage.is_empty() { t.description.clone() } else { usage };
-            json!({
-                "name": name,
-                "description": format!("Relie plugin tool `{}` (plugin: {plugin}). Runs from the workspace root and returns its exit code, stdout and stderr.\n{usage}", t.name),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "args": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Command-line arguments after the script name, one per item, exactly as its usage shows (e.g. [\"status\"] or [\"issue\", \"-Key\", \"ABC-1\"])."
-                        }
-                    }
-                }
+        .flat_map(|p| {
+            p.tools.into_iter().map(move |t| {
+                let mcp = crate::domain::plugins::mcp_name(&t);
+                let short = mcp.strip_prefix("plugin_").unwrap_or(&mcp).to_string();
+                (mcp, short, t, p.name.clone())
             })
         })
         .collect()
 }
 
-/// Runs a `plugin_*` MCP tool. None when no open plugin tool has that name.
-pub async fn run_mcp_tool(ws: &Path, name: &str, args: &Value) -> Option<std::result::Result<Value, String>> {
-    let (_, tool, _) = mcp_plugin_tools(ws).into_iter().find(|(n, _, _)| n == name)?;
-    let args: Vec<String> = match args["args"].as_array() {
+fn find_mcp_tool(ws: &Path, query: &str) -> Option<(String, String, crate::domain::plugins::Tool, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let q_short = q.strip_prefix("plugin_").unwrap_or(&q);
+    mcp_plugin_tools(ws).into_iter().find(|(mcp, short, t, _)| {
+        mcp.eq_ignore_ascii_case(&q)
+            || short.eq_ignore_ascii_case(q_short)
+            || t.name.eq_ignore_ascii_case(&q)
+    })
+}
+
+/// tools/list entries for `mcp_plugin_tools` (O(1) `plugin_discover` + `plugin_run`).
+pub fn mcp_tools(ws: &Path) -> Vec<Value> {
+    let tools = mcp_plugin_tools(ws);
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let available: String = tools.iter().map(|(_, short, _, _)| short.as_str()).collect::<Vec<_>>().join(", ");
+    vec![
+        json!({
+            "name": "plugin_discover",
+            "description": "List available Relie plugins or inspect one plugin's full usage and flags. Call this before plugin_run when you need exact subcommands or arguments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Plugin tool name (e.g. 'music', 'jira-api') to get its full usage header. Omit to list all plugins."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keyword filter when listing plugins."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "plugin_run",
+            "description": format!(
+                "Run a Relie plugin tool from the workspace root. Available: {available}. \
+Use plugin_discover first for exact flags/subcommands, or pass grep/max_lines to filter large outputs."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Plugin tool name (e.g. 'music', 'jira-api', 'brief')."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Command-line arguments after the script name, one per item (e.g. [\"status\"] or [\"issue\", \"-Key\", \"ABC-1\"])."
+                    },
+                    "grep": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter applied to stdout/stderr lines before returning."
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "description": "Optional max stdout lines to return (default 40, max 200)."
+                    }
+                },
+                "required": ["name"]
+            }
+        }),
+    ]
+}
+
+fn filter_lines(text: &str, grep: Option<&str>, max_lines: usize) -> String {
+    let needle = grep.map(|g| g.trim().to_ascii_lowercase()).filter(|g| !g.is_empty());
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| match &needle {
+            Some(n) => line.to_ascii_lowercase().contains(n),
+            None => true,
+        })
+        .collect();
+    let total = lines.len();
+    if total > max_lines {
+        lines.truncate(max_lines);
+        let mut out = lines.join("\n");
+        out.push_str(&format!("\n... ({} more lines)", total - max_lines));
+        out
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn project_tool_output(res: std::result::Result<Value, String>, grep: Option<&str>, max_lines: usize) -> std::result::Result<Value, String> {
+    res.map(|v| {
+        let exit_code = v["exitCode"].as_i64().unwrap_or(0);
+        let stdout = filter_lines(v["stdout"].as_str().unwrap_or(""), grep, max_lines);
+        let stderr = filter_lines(v["stderr"].as_str().unwrap_or(""), grep, max_lines);
+        if exit_code == 0 && stderr.is_empty() {
+            json!({ "exitCode": exit_code, "stdout": stdout })
+        } else {
+            json!({ "exitCode": exit_code, "stdout": stdout, "stderr": stderr })
+        }
+    })
+}
+
+fn extract_cli_args(args: &Value) -> Vec<String> {
+    match args["args"].as_array() {
         Some(a) => a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect(),
         None => Vec::new(),
-    };
-    Some(crate::infra::plugins::run_tool(&tool.command, &args, ws, std::time::Duration::from_secs(120)).await)
+    }
+}
+
+/// Runs `plugin_discover`, `plugin_run`, or a direct `plugin_<name>` MCP tool (kept for routine replay).
+/// Returns `None` when `name` is not a plugin tool.
+pub async fn run_mcp_tool(ws: &Path, name: &str, args: &Value) -> Option<std::result::Result<Value, String>> {
+    use crate::domain::plugins::{tool_file, tool_usage};
+    if name == "plugin_discover" {
+        let target = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target) = target {
+            let Some((_, short, t, plugin)) = find_mcp_tool(ws, target) else {
+                let avail: String = mcp_plugin_tools(ws).into_iter().map(|(_, s, _, _)| s).collect::<Vec<_>>().join(", ");
+                return Some(Err(format!("Unknown plugin '{target}'. Available: {avail}")));
+            };
+            let usage = tool_file(&t.command).and_then(|f| std::fs::read_to_string(f).ok()).map(|x| tool_usage(&x)).unwrap_or_default();
+            let usage = if usage.is_empty() { t.description.clone() } else { usage };
+            return Some(Ok(json!({ "name": short, "plugin": plugin, "script": t.name, "usage": usage })));
+        }
+        let query = args["query"].as_str().map(|q| q.trim().to_ascii_lowercase()).filter(|q| !q.is_empty());
+        let list: Vec<Value> = mcp_plugin_tools(ws)
+            .into_iter()
+            .filter(|(_, short, t, plugin)| match &query {
+                Some(q) => {
+                    short.to_ascii_lowercase().contains(q)
+                        || plugin.to_ascii_lowercase().contains(q)
+                        || t.description.to_ascii_lowercase().contains(q)
+                }
+                None => true,
+            })
+            .map(|(_, short, t, plugin)| json!({ "name": short, "plugin": plugin, "summary": t.description }))
+            .collect();
+        return Some(Ok(json!({ "plugins": list })));
+    }
+    if name == "plugin_run" {
+        let target = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let Some(target) = target else {
+            return Some(Err("name is required".into()));
+        };
+        let Some((_, _, tool, _)) = find_mcp_tool(ws, target) else {
+            let avail: String = mcp_plugin_tools(ws).into_iter().map(|(_, s, _, _)| s).collect::<Vec<_>>().join(", ");
+            return Some(Err(format!("Unknown plugin '{target}'. Available: {avail}")));
+        };
+        let cli_args = extract_cli_args(args);
+        let grep = args["grep"].as_str();
+        let max_lines = args["max_lines"].as_u64().map(|n| n.clamp(1, 200) as usize).unwrap_or(40);
+        let res = crate::infra::plugins::run_tool(&tool.command, &cli_args, ws, std::time::Duration::from_secs(120)).await;
+        return Some(project_tool_output(res, grep, max_lines));
+    }
+    let (_, _, tool, _) = mcp_plugin_tools(ws).into_iter().find(|(n, _, _, _)| n == name)?;
+    let cli_args = extract_cli_args(args);
+    Some(crate::infra::plugins::run_tool(&tool.command, &cli_args, ws, std::time::Duration::from_secs(120)).await)
 }
 
 /// Built-in plugins live outside the workspace: agents may read them (skills), not edit them.
@@ -266,12 +397,36 @@ mod tests {
         let ws = std::env::temp_dir().join("relie-mcp-plugin-test");
         std::fs::create_dir_all(&ws).unwrap();
         let tools = mcp_tools(&ws);
-        let music = tools.iter().find(|t| t["name"] == "plugin_music").expect("plugin_music listed");
-        assert!(music["description"].as_str().unwrap().contains("Usage: music.ps1"));
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["plugin_discover", "plugin_run"]);
+        assert!(tools[1]["description"].as_str().unwrap().contains("music"));
+
+        let catalog = run_mcp_tool(&ws, "plugin_discover", &json!({})).await.unwrap().unwrap();
+        assert!(catalog["plugins"].as_array().unwrap().iter().any(|p| p["name"] == "music"), "{catalog}");
+
+        let music_help = run_mcp_tool(&ws, "plugin_discover", &json!({ "name": "music" })).await.unwrap().unwrap();
+        assert!(music_help["usage"].as_str().unwrap().contains("Usage: music.ps1"), "{music_help}");
+
         assert!(run_mcp_tool(&ws, "plugin_nope", &json!({})).await.is_none());
+        assert_eq!(run_mcp_tool(&ws, "plugin_run", &json!({})).await.unwrap().unwrap_err(), "name is required");
+
         // status only reads (Apple Music may be missing: then ok=false, but the tool still ran and answered JSON)
-        let out = run_mcp_tool(&ws, "plugin_music", &json!({ "args": ["status"] })).await.unwrap().unwrap();
+        let out = run_mcp_tool(&ws, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap().unwrap();
         assert!(out["exitCode"].is_number() && out["stdout"].as_str().unwrap().starts_with('{'), "{out}");
+
+        // Legacy direct plugin_<name> call remains supported for saved voice routines
+        let legacy = run_mcp_tool(&ws, "plugin_music", &json!({ "args": ["status"] })).await.unwrap().unwrap();
+        assert!(legacy["exitCode"].is_number() && legacy["stdout"].as_str().unwrap().starts_with('{'), "{legacy}");
+
+        // Server-side line projection (grep + max_lines)
+        let projected = project_tool_output(
+            Ok(json!({ "exitCode": 0, "stdout": "alpha\nbeta 1\nbeta 2\nbeta 3\ngamma", "stderr": "" })),
+            Some("BETA"),
+            2,
+        )
+        .unwrap();
+        assert_eq!(projected["stdout"], "beta 1\nbeta 2\n... (1 more lines)");
+        assert!(projected.get("stderr").is_none());
     }
 
     #[test]

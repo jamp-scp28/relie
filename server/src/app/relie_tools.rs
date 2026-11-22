@@ -6,9 +6,9 @@
 //! Audiences:
 //! - `Agent`: agent sessions. Built-ins only. They run plugin scripts through their shell, scoped to their own
 //!   links and @mention grants, so plugins aren't served here a second time.
-//! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and one `plugin_<name>` tool per
-//!   open plugin tool, read fresh from the plugin folders so a new plugin needs no change here.
-use super::{approvals, clock, emit, goals, plugins, sessions, AppState};
+//! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and the O(1) plugin meta-tools
+//!   (`plugin_discover` + `plugin_run`), read fresh from the plugin folders so a new plugin needs no change here.
+use super::{approvals, clock, emit, goals, guide, plugins, routines, screen, sessions, AppState};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +150,52 @@ snooze (push the next pause), skip (skip this pause).",
             }, "required": ["id", "allow"] })
         },
     },
+    Builtin {
+        name: "screen_context",
+        talk_only: false,
+        description: "Inspect the current Windows foreground window, process name, cursor position, and visible control rects (privacy denylist enforced).",
+        schema: || json!({ "type": "object", "properties": {
+            "include_controls": { "type": "boolean", "description": "Include visible child controls (default true)." }
+        } }),
+    },
+    Builtin {
+        name: "guide_show",
+        talk_only: false,
+        description: "Show a click-through guided walkthrough highlight on screen with fading guidance (full lasso -> ring hint -> solo).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "step_key": { "type": "string", "description": "Stable key for fading guidance, e.g. 'excel:export'." },
+                "caption": { "type": "string", "description": "Short step instruction." },
+                "detail": { "type": "string", "description": "Optional longer explanation." },
+                "x": { "type": "integer" },
+                "y": { "type": "integer" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "step": { "type": "integer" },
+                "total": { "type": "integer" },
+                "force": { "type": "boolean" }
+            }, "required": ["step_key", "caption", "x", "y", "width", "height"] })
+        },
+    },
+    Builtin {
+        name: "guide_clear",
+        talk_only: false,
+        description: "Clear the active walkthrough highlight overlay.",
+        schema: || json!({ "type": "object", "properties": {
+            "reason": { "type": "string", "description": "Optional reason for clearing." }
+        } }),
+    },
+    Builtin {
+        name: "voice_routine",
+        talk_only: true,
+        description: "Save, run, list, or delete deterministic voice routines (macros).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "action": { "type": "string", "enum": ["save_recent", "run", "list", "delete"] },
+                "name": { "type": "string", "description": "Routine name (required for save_recent, run, delete)." }
+            }, "required": ["action"] })
+        },
+    },
 ];
 
 /// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
@@ -177,8 +223,17 @@ fn need(args: &Value, key: &str) -> Result<String, String> {
     opt_text(args, key).ok_or_else(|| format!("{key} is required"))
 }
 
-/// Runs one tool. `Err` is a message for the model, not a crash.
+/// Runs one tool and records it for voice routine capture. `Err` is a message for the model, not a crash.
 pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
+    let res = call_raw(s, audience, name, args).await;
+    if res.is_ok() {
+        routines::record_step(name, args);
+    }
+    res
+}
+
+/// Runs one tool without recording it into the recent-steps macro buffer (used by routine replay and reflex).
+pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
     if let Some(b) = BUILTINS.iter().find(|b| b.name == name) {
         if b.talk_only && audience != Audience::Talk {
             return Err(format!("Unknown tool: {name}"));
@@ -239,6 +294,53 @@ pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) ->
                 approvals::answer(s, &id, allow, answers, opt_text(args, "message")).map_err(e)?;
                 Ok(json!({ "ok": true, "id": id, "allow": allow }))
             }
+            "screen_context" => {
+                let ctx = tokio::task::spawn_blocking(screen::capture_context)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(ctx).unwrap_or_else(|_| json!({})))
+            }
+            "guide_show" => {
+                let step_key = need(args, "step_key")?;
+                let caption = need(args, "caption")?;
+                let detail = text(args, "detail");
+                let rect = screen::Rect {
+                    x: args["x"].as_i64().ok_or("x is required")? as i32,
+                    y: args["y"].as_i64().ok_or("y is required")? as i32,
+                    width: args["width"].as_i64().unwrap_or(120).max(16) as i32,
+                    height: args["height"].as_i64().unwrap_or(40).max(16) as i32,
+                };
+                let step = args["step"].as_u64().unwrap_or(1) as usize;
+                let total = args["total"].as_u64().unwrap_or(1) as usize;
+                let force = args["force"].as_bool().unwrap_or(false);
+                let g = guide::show(s, &step_key, &caption, &detail, rect, step, total, force);
+                Ok(serde_json::to_value(g).unwrap_or_else(|_| json!({ "ok": true })))
+            }
+            "guide_clear" => {
+                guide::clear(s);
+                Ok(json!({ "ok": true }))
+            }
+            "voice_routine" => match text(args, "action").as_str() {
+                "save_recent" => {
+                    let name = need(args, "name")?;
+                    let r = routines::save_recent(s, &name)?;
+                    Ok(serde_json::to_value(r).unwrap_or_else(|_| json!({ "ok": true })))
+                }
+                "run" => {
+                    let name = need(args, "name")?;
+                    Box::pin(routines::run(s, &name)).await
+                }
+                "list" => {
+                    let list = routines::list(s)?;
+                    Ok(serde_json::to_value(list).unwrap_or_else(|_| json!([])))
+                }
+                "delete" => {
+                    let name = need(args, "name")?;
+                    let deleted = routines::delete(s, &name)?;
+                    Ok(json!({ "ok": true, "deleted": deleted }))
+                }
+                other => Err(format!("Unsupported voice_routine action: {other}")),
+            },
             _ => Err(format!("Unknown tool: {name}")),
         };
     }
@@ -321,12 +423,15 @@ mod tests {
         let names = |a| list(&s, a).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let (agent, talk) = (names(Audience::Agent), names(Audience::Talk));
         assert!(agent.iter().all(|n| !n.starts_with("plugin_")) && !agent.contains(&"create_session".to_string()));
-        assert!(talk.contains(&"plugin_music".to_string()) && talk.contains(&"create_session".to_string()));
-        for n in ["plugin_music", "create_session", "focus_project"] {
+        assert!(talk.contains(&"plugin_discover".to_string()) && talk.contains(&"plugin_run".to_string()) && talk.contains(&"create_session".to_string()));
+        assert!(talk.iter().filter(|n| n.starts_with("plugin_")).count() == 2);
+        for n in ["plugin_discover", "plugin_run", "plugin_music", "create_session", "focus_project"] {
             assert!(call(&s, Audience::Agent, n, &json!({})).await.unwrap_err().starts_with("Unknown tool"), "{n}");
         }
         assert_eq!(call(&s, Audience::Talk, "create_session", &json!({})).await.unwrap_err(), "prompt is required");
-        let out = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();
+        let out = call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap();
         assert!(out.to_string().contains("exit"), "{out}");
+        let legacy = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();
+        assert!(legacy.to_string().contains("exit"), "{legacy}");
     }
 }

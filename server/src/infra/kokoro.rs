@@ -62,7 +62,7 @@ const SAMPLE_RATE: u32 = 24_000;
 const STYLE_DIM: usize = 256;
 const MAX_PHONEME_TOKENS: usize = 510;
 
-/// Popular Kokoro v1.0 voices shown in Settings (id, display name, lang, gender).
+/// Popular Kokoro v1.0 voices and preset blends shown in Settings (id, display name, lang, gender).
 pub const KOKORO_VOICES: &[(&str, &str, &str, &str)] = &[
     ("af_heart", "Heart (US warm, natural)", "en", "Female"),
     ("af_bella", "Bella (US expressive)", "en", "Female"),
@@ -78,6 +78,11 @@ pub const KOKORO_VOICES: &[(&str, &str, &str, &str)] = &[
     ("ef_dora", "Dora (Spanish natural)", "es", "Female"),
     ("em_alex", "Alex (Spanish clear)", "es", "Male"),
     ("em_santa", "Santa (Spanish deep)", "es", "Male"),
+    ("af_heart:0.65,af_bella:0.35", "Blend: Heart + Bella (65/35 warm expressive)", "en", "Female"),
+    ("af_heart:0.5,af_nicole:0.5", "Blend: Heart + Nicole (50/50 soft warm)", "en", "Female"),
+    ("am_adam:0.6,am_michael:0.4", "Blend: Adam + Michael (60/40 deep crisp)", "en", "Male"),
+    ("ef_dora:0.7,af_heart:0.3", "Blend: Dora + Heart (70/30 ES/EN bilingual)", "es", "Female"),
+    ("em_alex:0.7,am_michael:0.3", "Blend: Alex + Michael (70/30 ES/EN bilingual)", "es", "Male"),
 ];
 
 pub fn model_dir(ws: &Path) -> PathBuf {
@@ -938,6 +943,86 @@ fn clean_vocoder_artifacts(samples: &mut [f32]) {
     apply_notch_biquad(samples, 9600.0, 25.0);
 }
 
+/// Parses a single voice id (`"af_heart"`) or a weighted blend (`"af_heart:0.65,af_bella:0.35"`),
+/// returning normalized `(voice_id, weight)` pairs whose weights sum to `1.0`.
+fn parse_voice_spec(spec: &str) -> Result<Vec<(&str, f32)>, String> {
+    let mut parts = Vec::new();
+    for raw in spec.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            return Err(format!("Invalid Kokoro voice spec '{spec}': empty entry"));
+        }
+        let (id, weight) = match item.split_once(':') {
+            Some((name, w_str)) => {
+                let name = name.trim();
+                let w: f32 = w_str
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid Kokoro voice weight in '{item}'"))?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(format!("Kokoro voice weight must be > 0 in '{item}'"));
+                }
+                (name, w)
+            }
+            None => (item, 1.0),
+        };
+        if id.is_empty() {
+            return Err(format!("Invalid Kokoro voice spec '{spec}': empty voice name"));
+        }
+        parts.push((id, weight));
+    }
+    if parts.is_empty() {
+        return Err("Empty Kokoro voice spec".into());
+    }
+    let total: f32 = parts.iter().map(|(_, w)| *w).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(format!("Invalid total weight in Kokoro voice spec '{spec}'"));
+    }
+    for (_, w) in &mut parts {
+        *w /= total;
+    }
+    Ok(parts)
+}
+
+/// Builds the 256-dim style vector for each phoneme chunk from a parsed single voice or weighted blend.
+fn build_chunk_styles(
+    voices: &HashMap<String, Vec<f32>>,
+    parsed: &[(&str, f32)],
+    chunks: &[Vec<i64>],
+) -> Result<Vec<[f32; STYLE_DIM]>, String> {
+    let mut resolved: Vec<(&[f32], f32)> = Vec::with_capacity(parsed.len());
+    if parsed.len() == 1 {
+        let id = parsed[0].0;
+        let vec = voices
+            .get(id)
+            .or_else(|| voices.get("af_heart"))
+            .ok_or_else(|| format!("Kokoro voice '{id}' not found"))?;
+        resolved.push((vec.as_slice(), 1.0));
+    } else {
+        for &(id, weight) in parsed {
+            let vec = voices
+                .get(id)
+                .ok_or_else(|| format!("Kokoro voice '{id}' not found"))?;
+            resolved.push((vec.as_slice(), weight));
+        }
+    }
+
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let mut style = [0.0f32; STYLE_DIM];
+        for &(vec, weight) in &resolved {
+            let max_idx = (vec.len() / STYLE_DIM).saturating_sub(1);
+            let style_idx = chunk.len().min(max_idx);
+            let slice = &vec[style_idx * STYLE_DIM..(style_idx + 1) * STYLE_DIM];
+            for (dst, &src) in style.iter_mut().zip(slice.iter()) {
+                *dst += src * weight;
+            }
+        }
+        out.push(style);
+    }
+    Ok(out)
+}
+
 /// Synthesizes `text` to 24 kHz mono WAV using Kokoro-82M (GPU with automatic CPU fallback, or INT8 on CPU).
 pub async fn synthesize_kokoro_tts(
     ws: &Path,
@@ -964,9 +1049,15 @@ pub async fn synthesize_kokoro_tts(
             .as_deref()
             .filter(|v| !v.is_empty() && *v != "auto")
             .unwrap_or_else(|| default_voice_for_lang(lang.as_deref(), &text));
+        let parsed_voice = parse_voice_spec(chosen_voice)?;
+        let primary_voice = parsed_voice
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| *id)
+            .unwrap_or(chosen_voice);
 
         let use_es = lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("es"))
-            || chosen_voice.starts_with("e");
+            || primary_voice.starts_with("e");
         let phonemes = if use_es {
             spanish_to_phonemes(&text)
         } else {
@@ -981,19 +1072,10 @@ pub async fn synthesize_kokoro_tts(
         let speed = rate.clamp(0.5, 2.0);
         let mut guard = engine_lock().lock().unwrap();
         let engine = guard.as_mut().ok_or_else(|| "Kokoro engine not loaded".to_string())?;
-        let voice_vec = engine
-            .voices
-            .get(chosen_voice)
-            .or_else(|| engine.voices.get("af_heart"))
-            .ok_or_else(|| format!("Kokoro voice '{chosen_voice}' not found"))?
-            .clone();
-        let max_idx = (voice_vec.len() / STYLE_DIM).saturating_sub(1);
+        let chunk_styles = build_chunk_styles(&engine.voices, &parsed_voice, &chunks)?;
 
         let mut all_samples: Vec<f32> = Vec::new();
-        for chunk in chunks {
-            let style_idx = chunk.len().min(max_idx);
-            let style_slice = &voice_vec[style_idx * STYLE_DIM..(style_idx + 1) * STYLE_DIM];
-
+        for (chunk, style_slice) in chunks.into_iter().zip(chunk_styles.iter()) {
             let mut tokens = Vec::with_capacity(chunk.len() + 2);
             tokens.push(0i64);
             tokens.extend_from_slice(&chunk);
@@ -1109,6 +1191,56 @@ mod tests {
         assert!(amp(4800.0) < 1e-4, "expected 4800 Hz notched, got {}", amp(4800.0));
         assert!(amp(9600.0) < 1e-4, "expected 9600 Hz notched, got {}", amp(9600.0));
         assert!((amp(440.0) - 0.2).abs() < 0.005, "expected 440 Hz preserved, got {}", amp(440.0));
+    }
+
+    #[test]
+    fn parses_voice_blend_specs_and_normalizes_weights() {
+        let single = parse_voice_spec("af_heart").unwrap();
+        assert_eq!(single, vec![("af_heart", 1.0)]);
+
+        let weighted = parse_voice_spec(" af_heart : 0.65 , af_bella : 0.35 ").unwrap();
+        assert_eq!(weighted.len(), 2);
+        assert_eq!(weighted[0].0, "af_heart");
+        assert_eq!(weighted[1].0, "af_bella");
+        assert!((weighted[0].1 - 0.65).abs() < 1e-6);
+        assert!((weighted[1].1 - 0.35).abs() < 1e-6);
+
+        let unnormalized = parse_voice_spec("af_heart:2,af_bella:1,af_nicole:1").unwrap();
+        assert!((unnormalized[0].1 - 0.5).abs() < 1e-6);
+        assert!((unnormalized[1].1 - 0.25).abs() < 1e-6);
+        assert!((unnormalized[2].1 - 0.25).abs() < 1e-6);
+
+        let equal = parse_voice_spec("af_heart,af_bella").unwrap();
+        assert!((equal[0].1 - 0.5).abs() < 1e-6);
+        assert!((equal[1].1 - 0.5).abs() < 1e-6);
+
+        assert!(parse_voice_spec("").is_err());
+        assert!(parse_voice_spec("af_heart:0").is_err());
+        assert!(parse_voice_spec("af_heart:-0.5,af_bella:1").is_err());
+        assert!(parse_voice_spec("af_heart:abc").is_err());
+        assert!(parse_voice_spec("af_heart:0.5,").is_err());
+    }
+
+    #[test]
+    fn builds_weighted_blended_style_slices() {
+        let mut voices = HashMap::new();
+        voices.insert("v1".to_string(), vec![1.0; STYLE_DIM * 3]);
+        let mut v2 = vec![0.0; STYLE_DIM * 2];
+        v2[STYLE_DIM..STYLE_DIM * 2].fill(3.0);
+        voices.insert("v2".to_string(), v2);
+
+        let parsed = parse_voice_spec("v1:0.75,v2:0.25").unwrap();
+        let chunks = vec![vec![1, 2], vec![1]];
+        let styles = build_chunk_styles(&voices, &parsed, &chunks).unwrap();
+        assert_eq!(styles.len(), 2);
+        // Chunk 0 has len 2 -> v1[2] = 1.0, v2 clamped to max_idx=1 -> 3.0; 0.75*1 + 0.25*3 = 1.5
+        assert!((styles[0][0] - 1.5).abs() < 1e-6);
+        assert!((styles[0][STYLE_DIM - 1] - 1.5).abs() < 1e-6);
+        // Chunk 1 has len 1 -> v1[1] = 1.0, v2[1] = 3.0; 1.5
+        assert!((styles[1][0] - 1.5).abs() < 1e-6);
+
+        let missing = parse_voice_spec("v1:0.5,missing:0.5").unwrap();
+        assert!(build_chunk_styles(&voices, &missing, &chunks).is_err());
     }
 
     #[tokio::test]

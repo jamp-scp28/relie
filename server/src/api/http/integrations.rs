@@ -212,3 +212,55 @@ pub struct DndReq {
 pub async fn voice_dnd(State(s): State<AppState>, Json(r): Json<DndReq>) -> Answer {
     Ok(Json(talking::set_dnd(&s, r.on)))
 }
+
+#[derive(Deserialize)]
+pub struct VoiceStateReq {
+    state: String,
+    text: Option<String>,
+}
+
+pub async fn voice_state(State(s): State<AppState>, Json(r): Json<VoiceStateReq>) -> Answer {
+    crate::app::emit(&s, json!({ "type": "voice_state", "state": r.state, "text": r.text }));
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn screen_context() -> Answer {
+    let ctx = tokio::task::spawn_blocking(crate::app::screen::capture_context)
+        .await
+        .map_err(crate::app::e500)?;
+    Ok(Json(serde_json::to_value(ctx).unwrap_or_else(|_| json!({}))))
+}
+
+pub async fn guide_get() -> Answer {
+    Ok(Json(json!({ "guide": crate::app::guide::current() })))
+}
+
+#[derive(Deserialize)]
+pub struct GuideFeedbackReq {
+    keep: bool,
+}
+
+pub async fn guide_feedback(State(s): State<AppState>, Json(r): Json<GuideFeedbackReq>) -> Answer {
+    let next_level = crate::app::guide::feedback(&s, r.keep);
+    Ok(Json(json!({ "ok": true, "nextLevel": next_level })))
+}
+
+pub async fn guide_clear(State(s): State<AppState>) -> Answer {
+    crate::app::guide::clear(&s);
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn routines_list(State(s): State<AppState>) -> Answer {
+    let list = crate::app::routines::list(&s).map_err(crate::app::Error::Bad)?;
+    Ok(Json(json!({ "routines": list })))
+}
+
+pub async fn routines_run(State(s): State<AppState>, axum::extract::Path(name): axum::extract::Path<String>) -> Answer {
+    let res = crate::app::routines::run(&s, &name).await.map_err(crate::app::Error::Bad)?;
+    Ok(Json(res))
+}
+
+pub async fn routines_delete(State(s): State<AppState>, axum::extract::Path(name): axum::extract::Path<String>) -> Answer {
+    let deleted = crate::app::routines::delete(&s, &name).map_err(crate::app::Error::Bad)?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}

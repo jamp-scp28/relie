@@ -275,8 +275,9 @@ no bullet lists, no code blocks) in the same language the user used. The current
 pending approvals, clock) comes with each message: answer from it when it suffices, it is faster.\n\
 You have Relie's tools (natively, or as the `relie-backend` MCP server on a CLI): list_sessions, focus_session, \
 send_to_session, create_session, stop_session, close_session, create_goal, focus_project, answer_approval, clock_action, \
-duck_audio, plus one `plugin_<name>` tool per Relie plugin tool (music playback, Jira, documents...). A plugin tool's \
-description is its usage; pass its command-line arguments as `args`. Call a tool when the user asks you to act or to see \
+duck_audio, screen_context, guide_show, guide_clear, voice_routine, plus `plugin_discover` and `plugin_run` to inspect and \
+run Relie plugins (music playback, Jira, documents, brief...). Call `plugin_discover` when you need a plugin's exact flags, \
+and use `plugin_run`'s `grep`/`max_lines` options to keep large outputs short. Call a tool when the user asks you to act or to see \
 something the state doesn't show. You may say one short phrase before a tool call (e.g. \"On it.\"); after it, say \
 briefly what happened, or that it failed and why. Never read raw JSON or IDs aloud unless asked.";
 
@@ -323,8 +324,10 @@ async fn api_turn<F: FnMut(&str)>(
         let mut results = Vec::with_capacity(calls.len());
         for c in calls {
             let res = relie_tools::call(s, Audience::Talk, &c.name, &c.args).await;
-            let brief = match (&res, c.args.get("args").and_then(Value::as_array)) {
-                (_, Some(a)) => format!("{} {}", c.name, a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+            let brief = match (c.name.as_str(), c.args.get("name").and_then(Value::as_str), c.args.get("args").and_then(Value::as_array)) {
+                ("plugin_run", Some(n), Some(a)) => format!("plugin_run {n} {}", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                ("plugin_run" | "plugin_discover", Some(n), None) => format!("{} {n}", c.name),
+                (_, _, Some(a)) => format!("{} {}", c.name, a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
                 _ => c.name.clone(),
             };
             eprintln!("[voice] tool {brief}: {}", if res.is_ok() { "ok" } else { "error" });
@@ -400,6 +403,45 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         let _ = tx.send(StreamEvent::Error("Say or type something first".into()));
         return;
     }
+
+    // Tier 0: zero-cost Rust fuzzy reflex router before touching any LLM.
+    let reflex_started = std::time::Instant::now();
+    if let Some(hit) = super::reflex::try_handle(s, prompt_text).await {
+        let reflex_ms = reflex_started.elapsed().as_millis() as u64;
+        let entry = SpokenEntry {
+            id: next_id(),
+            at: chrono::Utc::now().to_rfc3339(),
+            source: "reply".into(),
+            text: hit.reply.clone(),
+            priority: "high".into(),
+            engine: "reflex".into(),
+            model: "rust-fuzzy".into(),
+            cost_usd: 0.0,
+            action_taken: Some(hit.action.clone()),
+            session_id: None,
+        };
+        record_usage(entry.clone(), None);
+        record_voice_turn(prompt_text, &hit.reply);
+        emit(s, json!({ "type": "talking" }));
+        emit(s, json!({ "type": "voice_state", "state": "speaking", "text": hit.reply, "action": hit.action }));
+        let _ = tx.send(StreamEvent::Sentence(hit.reply.clone()));
+        let _ = tx.send(StreamEvent::Done(json!({
+            "id": entry.id,
+            "reply": hit.reply,
+            "actionTaken": hit.action,
+            "engine": "reflex",
+            "model": "rust-fuzzy",
+            "costUsd": 0.0,
+            "durationMs": reflex_ms,
+            "firstTextMs": reflex_ms,
+            "llmMs": reflex_ms,
+            "inputTokens": 0,
+            "outputTokens": 0,
+        })));
+        return;
+    }
+
+    emit(s, json!({ "type": "voice_state", "state": "thinking", "text": prompt_text }));
     let (engine, model, primary_tts) = {
         let st = s.settings.read().unwrap();
         let first_tts = st.effective_tts_chain().into_iter().next().unwrap_or_else(|| "off".into());
@@ -493,6 +535,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
     record_usage(entry.clone(), Some(&cli_res));
     record_voice_turn(prompt_text, &reply_text);
     emit(s, json!({ "type": "talking" }));
+    emit(s, json!({ "type": "voice_state", "state": "speaking", "text": reply_text, "action": action_taken }));
 
     let _ = tx.send(StreamEvent::Done(json!({
         "id": entry.id,

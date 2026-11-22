@@ -203,20 +203,24 @@ fn main() {
 
             // Floating Island pill (top-center, always-on-top, excluded from capture)
             let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
+            const ISLAND_W: f64 = 280.0;
+            const ISLAND_H: f64 = 200.0;
             let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
                 .title("Relie Island")
                 .additional_browser_args(BROWSER_ARGS)
                 .decorations(false)
                 .transparent(true)
+                .shadow(false)
+                .background_color(tauri::window::Color(0, 0, 0, 0))
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
-                .inner_size(380.0, 240.0)
+                .inner_size(ISLAND_W, ISLAND_H)
                 .build()?;
             if let Ok(Some(mon)) = island_w.primary_monitor() {
                 let scale = mon.scale_factor();
                 let logical_w = mon.size().width as f64 / scale;
-                let x = ((logical_w - 380.0) / 2.0).max(12.0);
+                let x = ((logical_w - ISLAND_W) / 2.0).max(12.0);
                 let _ = island_w.set_position(tauri::LogicalPosition::new(x, 12.0));
             }
             exclude_from_capture(&island_w);
@@ -228,6 +232,8 @@ fn main() {
                 .additional_browser_args(BROWSER_ARGS)
                 .decorations(false)
                 .transparent(true)
+                .shadow(false)
+                .background_color(tauri::window::Color(0, 0, 0, 0))
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)

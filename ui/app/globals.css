@@ -47,6 +47,11 @@ body {
   overflow: hidden;
 }
 
+html.transparent-window,
+html.transparent-window body {
+  background: transparent !important;
+}
+
 /* Dotted canvas background (24x24 sun/amber dots over warm paper radial gradient) */
 .relie-dots-bg {
   background-color: #e8dcc4;

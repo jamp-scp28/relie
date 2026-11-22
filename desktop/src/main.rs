@@ -23,9 +23,10 @@ const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreen
                             --disable-backgrounding-occluded-windows";
 
 /// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as a DOM event
-/// (`relie:ptt`, detail "down" | "up") that ui/components/bars/VoiceDock.tsx listens for.
+/// (`relie:ptt`, detail "down" | "up") to the always-active island webview (falling back to main).
 fn ptt(app: &AppHandle, state: ShortcutState) {
-    if let Some(w) = app.get_webview_window("main") {
+    let target = app.get_webview_window("island").or_else(|| app.get_webview_window("main"));
+    if let Some(w) = target {
         let phase = if state == ShortcutState::Pressed { "down" } else { "up" };
         let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('relie:ptt', {{ detail: '{phase}' }}))"));
     }

@@ -17,7 +17,6 @@ import {
   type TtsProvider,
 } from '@/lib/voice';
 import { addToOmnibar, focusOmnibar } from './Omnibar';
-import RobotFace, { type FaceMode } from './RobotFace';
 import { PTT_LABEL, isPttKey, pttKeyDown, pttKeyUp } from '../../lib/pttHotkey';
 
 type SpokenEntry = {
@@ -322,16 +321,6 @@ export default function VoiceDock({
     };
   }, []);
 
-  const faceMode: FaceMode = recordingMode
-    ? 'listening'
-    : speaking
-      ? 'speaking'
-      : busyLabel
-        ? 'thinking'
-        : error
-          ? 'worried'
-          : 'idle';
-
   const toggleDnd = async () => {
     const on = !status?.dnd;
     setStatus((s) => (s ? { ...s, dnd: on } : s));
@@ -433,18 +422,15 @@ export default function VoiceDock({
                   </span>
                 </button>
                 <ul className="space-y-0.5 text-muted leading-snug">
-                  <li><span className="text-ink font-medium">Tap</span> the face to open the Omnibar</li>
-                  <li><span className="text-ink font-medium">Hold</span> the face to dictate into it</li>
+                  <li><span className="text-ink font-medium">Tap</span> the mic to open the Omnibar</li>
+                  <li><span className="text-ink font-medium">Hold</span> the mic to dictate into it</li>
                   <li><span className="text-ink font-medium">Hold {PTT_LABEL}</span> to talk to Relie</li>
                 </ul>
               </div>
             </div>
           )}
-          <RobotFace
-            mode={faceMode}
-            size={52}
-            role="button"
-            tabIndex={0}
+          <button
+            type="button"
             onPointerDown={(e) => {
               e.currentTarget.setPointerCapture(e.pointerId);
               pressAtRef.current = Date.now();
@@ -459,8 +445,26 @@ export default function VoiceDock({
             }}
             onPointerCancel={() => void endCapture(true)}
             aria-label="Relie voice: tap to open the Omnibar, hold to dictate"
-            className={`cursor-pointer select-none drop-shadow-lg transition ${dndOn ? 'opacity-60 saturate-50' : ''}`}
-          />
+            className={`w-10 h-10 rounded-full border shadow-lg flex items-center justify-center cursor-pointer select-none transition ${
+              recordingMode
+                ? 'bg-red-600 border-red-400 text-white animate-pulse'
+                : speaking
+                  ? 'bg-azure border-azure-line text-white'
+                  : busyLabel
+                    ? 'bg-card border-azure-line text-azure'
+                    : dndOn
+                      ? 'bg-card/80 border-line text-muted opacity-70'
+                      : 'bg-card/95 hover:bg-card border-line text-ink'
+            }`}
+          >
+            {busyLabel ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : speaking ? (
+              <Volume2 className="w-4 h-4" />
+            ) : (
+              <Mic className="w-4 h-4" />
+            )}
+          </button>
           {/* Stop-speaking badge on the face itself when talking */}
           {speaking && (
             <button

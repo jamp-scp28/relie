@@ -223,10 +223,11 @@ fn main() {
                 .build()?;
             if let Ok(Some(mon)) = island_w.primary_monitor() {
                 let scale = mon.scale_factor();
-                let logical_w = mon.size().width as f64 / scale;
-                let logical_h = mon.size().height as f64 / scale;
-                let x = (logical_w - ISLAND_W - 16.0).max(12.0);
-                let y = (logical_h - ISLAND_H - 56.0).max(12.0);
+                let wa = mon.work_area();
+                let work_right = (wa.position.x + wa.size.width as i32) as f64 / scale;
+                let work_bottom = (wa.position.y + wa.size.height as i32) as f64 / scale;
+                let x = (work_right - ISLAND_W).max(12.0);
+                let y = (work_bottom - ISLAND_H).max(12.0);
                 let _ = island_w.set_position(tauri::LogicalPosition::new(x, y));
             }
             exclude_from_capture(&island_w);

@@ -17,6 +17,11 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
 const POINT_ASK_SHORTCUT: &str = "ctrl+shift+KeyT";
 
+/// Every webview shares one WebView2 environment (same user data folder), and WebView2 refuses to create another
+/// with different browser args (0x8007139F: the app panics at startup). So every window must pass exactly these.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+                            --disable-backgrounding-occluded-windows";
+
 /// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as a DOM event
 /// (`relie:ptt`, detail "down" | "up") that ui/components/bars/VoiceDock.tsx listens for.
 fn ptt(app: &AppHandle, state: ShortcutState) {
@@ -173,10 +178,7 @@ fn main() {
                 // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
                 // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
                 // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
-                .additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
-                     --disable-backgrounding-occluded-windows",
-                )
+                .additional_browser_args(BROWSER_ARGS)
                 // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
                 // web goes to the default browser.
                 .on_new_window(move |url, _| {
@@ -203,6 +205,7 @@ fn main() {
             let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
             let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
                 .title("Relie Island")
+                .additional_browser_args(BROWSER_ARGS)
                 .decorations(false)
                 .transparent(true)
                 .always_on_top(true)
@@ -222,6 +225,7 @@ fn main() {
             let overlay_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/overlay").parse().expect("overlay url");
             let mut overlay_builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::External(overlay_url))
                 .title("Relie Overlay")
+                .additional_browser_args(BROWSER_ARGS)
                 .decorations(false)
                 .transparent(true)
                 .always_on_top(true)

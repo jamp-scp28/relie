@@ -4,6 +4,7 @@ pub mod clock;
 pub mod connections;
 pub mod files;
 pub mod brief;
+pub mod calc;
 pub mod dedup;
 pub mod gates;
 pub mod goals;

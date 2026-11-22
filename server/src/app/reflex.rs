@@ -1,7 +1,7 @@
 //! Tier 0 Fast Reflex Router: zero-cost (<5 ms) Rust fuzzy matcher for unambiguous voice commands (EN + ES).
 //! Falls back to the Talking Agent LLM (`talking.rs`) whenever input is conversational, ambiguous, or multi-step.
 use super::{
-    approvals, guide,
+    approvals, calc, guide,
     relie_tools::{self, Audience},
     routines, AppState,
 };
@@ -153,6 +153,7 @@ pub enum ReflexIntent {
     RunRoutine(String),
     ListRoutines,
     FocusProject(String),
+    Calculate { expr: String, result: String },
 }
 
 const MATCH_THRESHOLD: f64 = 0.82;
@@ -204,6 +205,11 @@ pub fn classify(raw: &str, guide_active: bool) -> Option<ReflexIntent> {
     }
     if best_phrase_score(&norm, &["list my routines", "list routines", "mis rutinas", "lista mis rutinas"]) >= MATCH_THRESHOLD {
         return Some(ReflexIntent::ListRoutines);
+    }
+
+    // 1b. Exact arithmetic (checked on raw input so operators like +, *, /, ^, % are preserved)
+    if let Some((expr, result)) = calc::try_eval_voice(raw) {
+        return Some(ReflexIntent::Calculate { expr, result });
     }
 
     // 2. Guide Keep / Skip / Stop (only when a walkthrough guide is active)
@@ -484,6 +490,18 @@ pub async fn try_handle(s: &AppState, user_text: &str) -> Option<ReflexHit> {
             }
             None
         }
+        ReflexIntent::Calculate { expr, result } => {
+            let reply = if es {
+                format!("El resultado es {result}.")
+            } else {
+                format!("The answer is {result}.")
+            };
+            Some(ReflexHit {
+                reply,
+                action: "calculate".into(),
+                detail: json!({ "expression": expr, "result": result }),
+            })
+        }
     }
 }
 
@@ -519,5 +537,17 @@ mod tests {
     fn leaves_conversational_queries_for_llm() {
         assert_eq!(classify("what is the status of my engineering goal and why did it fail", false), None);
         assert_eq!(classify("can you summarize the pdf about kubernetes", false), None);
+    }
+
+    #[test]
+    fn classifies_exact_arithmetic() {
+        assert_eq!(
+            classify("2423 x 2342", false),
+            Some(ReflexIntent::Calculate { expr: "2423 * 2342".into(), result: "5674666".into() })
+        );
+        assert_eq!(
+            classify("Hey Relie, what is 2423 times 2342?", false),
+            Some(ReflexIntent::Calculate { expr: "2423 * 2342".into(), result: "5674666".into() })
+        );
     }
 }

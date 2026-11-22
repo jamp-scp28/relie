@@ -1058,10 +1058,11 @@ pub async fn synthesize_kokoro_tts(
 
         let use_es = lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("es"))
             || primary_voice.starts_with("e");
+        let spoken_text = super::tts_norm::normalize_tts_text(&text, use_es);
         let phonemes = if use_es {
-            spanish_to_phonemes(&text)
+            spanish_to_phonemes(&spoken_text)
         } else {
-            voice_g2p::english_to_phonemes(&text).map_err(|e| format!("Kokoro G2P failed: {e}"))?
+            voice_g2p::english_to_phonemes(&spoken_text).map_err(|e| format!("Kokoro G2P failed: {e}"))?
         };
 
         let chunks = phonemes_to_token_chunks(&phonemes);

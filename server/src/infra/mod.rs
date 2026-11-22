@@ -18,6 +18,7 @@ pub mod pandoc;
 pub mod secrets;
 pub mod settings;
 pub mod telegram_bot;
+pub mod tts_norm;
 pub mod voice;
 pub mod voice_llm;
 pub mod whisper;

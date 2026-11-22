@@ -275,7 +275,7 @@ no bullet lists, no code blocks) in the same language the user used. The current
 pending approvals, clock) comes with each message: answer from it when it suffices, it is faster.\n\
 You have Relie's tools (natively, or as the `relie-backend` MCP server on a CLI): list_sessions, focus_session, \
 send_to_session, create_session, stop_session, close_session, create_goal, focus_project, answer_approval, clock_action, \
-duck_audio, screen_context, guide_show, guide_clear, voice_routine, plus `plugin_discover` and `plugin_run` to inspect and \
+duck_audio, screen_context, guide_show, guide_clear, voice_routine, calculate, plus `plugin_discover` and `plugin_run` to inspect and \
 run Relie plugins (music playback, Jira, documents, brief...). Call `plugin_discover` when you need a plugin's exact flags, \
 and use `plugin_run`'s `grep`/`max_lines` options to keep large outputs short. Call a tool when the user asks you to act or to see \
 something the state doesn't show. You may say one short phrase before a tool call (e.g. \"On it.\"); after it, say \

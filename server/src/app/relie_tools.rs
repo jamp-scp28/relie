@@ -8,7 +8,7 @@
 //!   links and @mention grants, so plugins aren't served here a second time.
 //! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and the O(1) plugin meta-tools
 //!   (`plugin_discover` + `plugin_run`), read fresh from the plugin folders so a new plugin needs no change here.
-use super::{approvals, clock, emit, goals, guide, plugins, routines, screen, sessions, AppState};
+use super::{approvals, calc, clock, emit, goals, guide, plugins, routines, screen, sessions, AppState};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +196,16 @@ snooze (push the next pause), skip (skip this pause).",
             }, "required": ["action"] })
         },
     },
+    Builtin {
+        name: "calculate",
+        talk_only: true,
+        description: "Evaluate an arithmetic expression accurately (+, -, *, /, %, ^, parentheses).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "expression": { "type": "string", "description": "Arithmetic expression, e.g. '2423 * 2342' or '(150 + 45) / 3'." }
+            }, "required": ["expression"] })
+        },
+    },
 ];
 
 /// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
@@ -341,6 +351,12 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 }
                 other => Err(format!("Unsupported voice_routine action: {other}")),
             },
+            "calculate" => {
+                let expr = need(args, "expression")?;
+                let val = calc::eval_expr(&expr)?;
+                let formatted = calc::format_number(val);
+                Ok(json!({ "expression": expr, "result": formatted, "numeric": val }))
+            }
             _ => Err(format!("Unknown tool: {name}")),
         };
     }

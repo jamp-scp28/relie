@@ -304,6 +304,9 @@ export default function VoiceDock({
       if (phase === 'down' && !capturing()) {
         fromShell = true;
         capRef.current.beginCapture('talk');
+      } else if (phase === 'cancel') {
+        fromShell = false;
+        if (capturing()) void capRef.current.endCapture(true);
       } else if (phase === 'up') {
         fromShell = false;
         if (capturing()) void capRef.current.endCapture();
@@ -425,6 +428,7 @@ export default function VoiceDock({
                   <li><span className="text-ink font-medium">Tap</span> the mic to open the Omnibar</li>
                   <li><span className="text-ink font-medium">Hold</span> the mic to dictate into it</li>
                   <li><span className="text-ink font-medium">Hold {PTT_LABEL}</span> to talk to Relie</li>
+                  <li><span className="text-ink font-medium">Tap {PTT_LABEL}</span> for Point &amp; Ask</li>
                 </ul>
               </div>
             </div>

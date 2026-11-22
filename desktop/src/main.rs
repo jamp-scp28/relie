@@ -3,6 +3,8 @@
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -12,38 +14,57 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-/// System-wide push-to-talk: holding this anywhere in Windows (Relie focused, behind other apps or in the tray)
-/// talks to the voice agent. Keep in step with PTT_LABEL in ui/lib/pttHotkey.ts.
+/// System-wide unified voice & Point & Ask hotkey:
+/// - Hold (>= 240ms) anywhere in Windows: push-to-talk with the voice agent (zero focus steal).
+/// - Quick tap (< 240ms): cancels the mic capture and opens Point & Ask with screen context.
+/// Keep in step with PTT_LABEL in ui/lib/pttHotkey.ts.
 const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
-const POINT_ASK_SHORTCUT: &str = "ctrl+shift+KeyT";
+const TAP_THRESHOLD: Duration = Duration::from_millis(240);
+static PTT_PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Every webview shares one WebView2 environment (same user data folder), and WebView2 refuses to create another
 /// with different browser args (0x8007139F: the app panics at startup). So every window must pass exactly these.
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
                             --disable-backgrounding-occluded-windows";
 
-/// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as a DOM event
-/// (`relie:ptt`, detail "down" | "up") to the always-active island webview (falling back to main).
+/// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as DOM events
+/// (`relie:ptt` with "down" | "up" | "cancel", and `relie:point-ask` on quick tap) to the always-active island webview.
 fn ptt(app: &AppHandle, state: ShortcutState) {
     let target = app.get_webview_window("island").or_else(|| app.get_webview_window("main"));
-    if let Some(w) = target {
-        let phase = if state == ShortcutState::Pressed { "down" } else { "up" };
-        let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('relie:ptt', {{ detail: '{phase}' }}))"));
-    }
-}
-
-fn point_and_ask(app: &AppHandle, state: ShortcutState) {
-    if state != ShortcutState::Pressed {
-        return;
-    }
-    // Capture screen context BEFORE showing/focusing the island window so we read the user's actual target app and cursor.
-    let ctx_json = relie_server::capture_screen_context().to_string();
-    if let Some(w) = app.get_webview_window("island") {
-        let _ = w.show();
-        let _ = w.set_focus();
-        let _ = w.eval(format!(
-            "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
-        ));
+    match state {
+        ShortcutState::Pressed => {
+            if let Ok(mut guard) = PTT_PRESSED_AT.lock() {
+                if guard.is_some() {
+                    return; // ignore OS key auto-repeat while held
+                }
+                *guard = Some(Instant::now());
+            }
+            if let Some(w) = target {
+                let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'down' }))");
+            }
+        }
+        ShortcutState::Released => {
+            let started = PTT_PRESSED_AT.lock().ok().and_then(|mut g| g.take());
+            let Some(started) = started else {
+                return;
+            };
+            if started.elapsed() < TAP_THRESHOLD {
+                if let Some(w) = target {
+                    let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'cancel' }))");
+                }
+                if let Some(w) = app.get_webview_window("island") {
+                    // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
+                    let ctx_json = relie_server::capture_screen_context().to_string();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                    let _ = w.eval(format!(
+                        "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
+                    ));
+                }
+            } else if let Some(w) = target {
+                let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'up' }))");
+            }
+        }
     }
 }
 
@@ -261,9 +282,6 @@ fn main() {
             // while Relie is focused.
             if let Err(e) = app.global_shortcut().on_shortcut(PTT_SHORTCUT, |app, _, e| ptt(app, e.state)) {
                 eprintln!("push-to-talk hotkey {PTT_SHORTCUT} not registered: {e}");
-            }
-            if let Err(e) = app.global_shortcut().on_shortcut(POINT_ASK_SHORTCUT, |app, _, e| point_and_ask(app, e.state)) {
-                eprintln!("point-and-ask hotkey {POINT_ASK_SHORTCUT} not registered: {e}");
             }
             Ok(())
         })

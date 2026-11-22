@@ -35,6 +35,451 @@ fn claude_session_settings(claude_ai_connectors: bool) -> Value {
     json!({ "skillListingMaxDescChars": 250, "disableClaudeAiConnectors": !claude_ai_connectors })
 }
 
+/// Claude-only `session/new` params for the lightweight voice talking agent: built-in tools disabled
+/// (`tools: []`), only `relie-backend` MCP allowed, and custom `systemPrompt` so the full coding
+/// prompt (~10k tokens) is not loaded.
+pub fn claude_talk_session_params(
+    cwd: &std::path::Path,
+    claude_mcp: &serde_json::Map<String, Value>,
+    system_prompt: &str,
+) -> Value {
+    json!({
+        "cwd": cwd.display().to_string(),
+        "mcpServers": [],
+        "additionalDirectories": [],
+        "_meta": {
+            "claudeCode": {
+                "options": {
+                    "mcpServers": claude_mcp,
+                    "tools": [],
+                    "allowedTools": ["mcp__relie-backend"],
+                    "additionalDirectories": [],
+                    "extraArgs": {},
+                    "disallowedTools": CLAUDE_DISALLOWED,
+                    "strictMcpConfig": true,
+                    "promptSuggestions": false,
+                    "systemPrompt": system_prompt,
+                    "settings": claude_session_settings(false),
+                    "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": "false" },
+                }
+            }
+        }
+    })
+}
+
+/// Result of a single `AcpClient::prompt_stream` turn.
+#[derive(Default, Debug)]
+pub struct AcpPromptResult {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Persistent ACP JSON-RPC 2.0 client that keeps one child process alive across multiple
+/// `session/prompt` turns and `session/new` rollovers.
+pub struct AcpClient {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    rpc_seq: i64,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl AcpClient {
+    /// Spawns the ACP process and completes `initialize` + optional `authenticate` once.
+    pub async fn connect(
+        bin: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        port: u16,
+        token: &str,
+        links_env: &str,
+        idle: Duration,
+    ) -> Result<Self, String> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .creation_flags(crate::infra::os::NO_WINDOW)
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("CLAUDE_CODE_EXECUTABLE", crate::infra::cli::claude_bin())
+            .env("RELIE_LINKS", links_env)
+            .env("RELIE_PORT", port.to_string())
+            .env("RELIE_TOKEN", token)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Failed to start ACP agent ({bin}): {e}"))?;
+
+        let stdin = child.stdin.take().ok_or_else(|| "Failed to open ACP stdin".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "Failed to open ACP stdout".to_string())?;
+        let stderr = child.stderr.take();
+
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(mut se) = stderr {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match se.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            let mut g = tail.lock().unwrap();
+                            g.push_str(&chunk);
+                            if g.len() > 4096 {
+                                let drain = g.len() - 4096;
+                                let boundary = g.ceil_char_boundary(drain);
+                                g.drain(..boundary);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut client = Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            rpc_seq: 0,
+            stderr_tail,
+        };
+
+        let init_id = client.next_id();
+        send_rpc(
+            &mut client.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "relie",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+        )
+        .await?;
+
+        let init_res = client.wait_rpc(init_id, idle, &mut |_| {}, &mut |_| {}).await?;
+
+        if let Some(methods) = init_res["authMethods"].as_array().filter(|a| !a.is_empty()) {
+            let method_id = methods
+                .iter()
+                .find_map(|m| m["id"].as_str().filter(|id| *id == "oauth-personal"))
+                .or_else(|| methods[0]["id"].as_str())
+                .unwrap_or("oauth-personal");
+            let auth_id = client.next_id();
+            send_rpc(
+                &mut client.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": auth_id,
+                    "method": "authenticate",
+                    "params": { "methodId": method_id }
+                }),
+            )
+            .await?;
+            client.wait_rpc(auth_id, idle, &mut |_| {}, &mut |_| {}).await?;
+        }
+
+        Ok(client)
+    }
+
+    fn next_id(&mut self) -> i64 {
+        self.rpc_seq += 1;
+        self.rpc_seq
+    }
+
+    /// Returns `true` if the underlying ACP child process has not exited yet.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Opens a fresh ACP session (`session/new`), configures `model` and `permission_mode`, and returns `sessionId`.
+    pub async fn new_session(
+        &mut self,
+        engine: &str,
+        new_params: Value,
+        model: Option<&str>,
+        permission_mode: &str,
+        idle: Duration,
+    ) -> Result<String, String> {
+        let new_id = self.next_id();
+        send_rpc(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": new_params,
+            }),
+        )
+        .await?;
+
+        let new_res = match self.wait_rpc(new_id, idle, &mut |_| {}, &mut |_| {}).await {
+            Ok(v) => v,
+            Err(e) if e.contains("Invalid params") && has_mcp(&new_params) => {
+                let retry_id = self.next_id();
+                send_rpc(
+                    &mut self.stdin,
+                    &json!({ "jsonrpc": "2.0", "id": retry_id, "method": "session/new", "params": without_mcp(new_params) }),
+                )
+                .await?;
+                self.wait_rpc(retry_id, idle, &mut |_| {}, &mut |_| {}).await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let acp_sid = new_res["sessionId"]
+            .as_str()
+            .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
+            .to_string();
+
+        let available_modes: Vec<String> = new_res["modes"]["availableModes"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
+
+        if let Some(m) = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        {
+            let model_req_id = self.next_id();
+            let req = if engine == "claude" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": model_req_id,
+                    "method": "session/set_config_option",
+                    "params": { "sessionId": acp_sid, "configId": "model", "value": m }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": model_req_id,
+                    "method": "session/set_model",
+                    "params": { "sessionId": acp_sid, "modelId": m }
+                })
+            };
+            send_rpc(&mut self.stdin, &req).await?;
+            let _ = self.wait_rpc(model_req_id, idle, &mut |_| {}, &mut |_| {}).await;
+        }
+
+        let mode_to_set = resolve_acp_mode(permission_mode, &available_modes);
+        let current_mode = new_res["modes"]["currentModeId"].as_str().unwrap_or("");
+        if !mode_to_set.is_empty() && mode_to_set != current_mode {
+            let mode_req_id = self.next_id();
+            send_rpc(
+                &mut self.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": mode_req_id,
+                    "method": "session/set_mode",
+                    "params": { "sessionId": acp_sid, "modeId": mode_to_set }
+                }),
+            )
+            .await?;
+            let _ = self.wait_rpc(mode_req_id, idle, &mut |_| {}, &mut |_| {}).await;
+        }
+
+        Ok(acp_sid)
+    }
+
+    /// Sends `session/prompt` on `acp_sid`, streaming `agent_message_chunk` deltas and tool logs.
+    pub async fn prompt_stream<F, T>(
+        &mut self,
+        acp_sid: &str,
+        prompt: &str,
+        idle: Duration,
+        mut on_delta: F,
+        mut on_tool: T,
+    ) -> Result<AcpPromptResult, String>
+    where
+        F: FnMut(&str) + Send,
+        T: FnMut(&str) + Send,
+    {
+        let prompt_id = self.next_id();
+        send_rpc(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": acp_sid,
+                    "prompt": [{ "type": "text", "text": prompt }]
+                }
+            }),
+        )
+        .await?;
+
+        let mut text = String::new();
+        let res = self
+            .wait_rpc(
+                prompt_id,
+                idle,
+                &mut |chunk| {
+                    text.push_str(chunk);
+                    on_delta(chunk);
+                },
+                &mut on_tool,
+            )
+            .await?;
+
+        let trimmed = text.trim().to_string();
+        let final_text = if !trimmed.is_empty() {
+            trimmed
+        } else {
+            res["text"]
+                .as_str()
+                .or_else(|| res["response"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let u = &res["usage"];
+        Ok(AcpPromptResult {
+            text: final_text,
+            input_tokens: u["inputTokens"]
+                .as_u64()
+                .or_else(|| u["input_tokens"].as_u64())
+                .unwrap_or(0),
+            output_tokens: u["outputTokens"]
+                .as_u64()
+                .or_else(|| u["output_tokens"].as_u64())
+                .unwrap_or(0),
+            cache_read_tokens: u["cachedReadTokens"]
+                .as_u64()
+                .or_else(|| u["cache_read_tokens"].as_u64())
+                .unwrap_or(0),
+            cost_usd: res["totalCostUsd"]
+                .as_f64()
+                .or_else(|| res["total_cost_usd"].as_f64()),
+        })
+    }
+
+    async fn wait_rpc<F: FnMut(&str) + Send, T: FnMut(&str) + Send>(
+        &mut self,
+        target_id: i64,
+        idle: Duration,
+        on_delta: &mut F,
+        on_tool: &mut T,
+    ) -> Result<Value, String> {
+        let mut tracked_tools: HashMap<String, (String, Value)> = HashMap::new();
+        let mut logged_tools: HashSet<String> = HashSet::new();
+        loop {
+            let line = match tokio::time::timeout(idle, self.lines.next_line()).await {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => {
+                    let tail = self.stderr_tail.lock().unwrap().trim().to_string();
+                    return Err(if tail.is_empty() {
+                        "ACP stream closed unexpectedly".into()
+                    } else {
+                        tail
+                    });
+                }
+                Ok(Err(e)) => return Err(format!("ACP read error: {e}")),
+                Err(_) => return Err("ACP talking agent timed out".into()),
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            if msg.get("id").is_some() && msg.get("method").is_some() {
+                let req_id = msg["id"].clone();
+                let method = msg["method"].as_str().unwrap_or("");
+                if method == "session/request_permission" {
+                    let options = msg["params"]["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    send_permission_reply(&mut self.stdin, req_id, options, true).await?;
+                } else {
+                    send_method_not_found(&mut self.stdin, req_id, method).await?;
+                }
+                continue;
+            }
+
+            if msg["method"].as_str() == Some("session/update") {
+                let effect = parse_session_update(&msg["params"]["update"], &mut tracked_tools, &mut logged_tools);
+                if let Some(chunk) = effect.text_chunk {
+                    on_delta(&chunk);
+                }
+                if let Some(log_text) = effect.log.filter(|t| !t.is_empty()) {
+                    on_tool(&log_text);
+                }
+                continue;
+            }
+
+            if msg["id"].as_i64() == Some(target_id) {
+                return match msg.get("error") {
+                    Some(err) => Err(extract_rpc_error(err)),
+                    None => Ok(msg["result"].clone()),
+                };
+            }
+        }
+    }
+}
+
+async fn send_permission_reply(
+    stdin: &mut ChildStdin,
+    req_id: Value,
+    options: &[Value],
+    allow: bool,
+) -> Result<(), String> {
+    let chosen = select_permission_option(options, allow);
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": chosen,
+                },
+                "decision": chosen,
+            }
+        }),
+    )
+    .await
+}
+
+async fn send_method_not_found(stdin: &mut ChildStdin, req_id: Value, method: &str) -> Result<(), String> {
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not supported by client: {method}")
+            }
+        }),
+    )
+    .await
+}
+
+fn extract_rpc_error(err: &Value) -> String {
+    let message = err["message"].as_str().unwrap_or("ACP error");
+    let details = err
+        .get("data")
+        .and_then(|d| d.as_str().map(String::from).or_else(|| Some(d.to_string())))
+        .filter(|d| !d.is_empty() && d != "null");
+    match details {
+        Some(d) => format!("{message}: {d}"),
+        None => message.to_string(),
+    }
+}
+
 /// Configuration for a single ACP turn.
 pub struct AcpTurnConfig<'a> {
     pub engine: &'a str,
@@ -751,36 +1196,10 @@ async fn wait_for_response(
                     decision["behavior"].as_str() == Some("allow")
                 };
                 let options = params["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                let chosen = select_permission_option(options, allow);
-                send_rpc(
-                    stdin,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "outcome": {
-                                "outcome": "selected",
-                                "optionId": chosen,
-                            },
-                            "decision": chosen,
-                        }
-                    }),
-                )
-                .await?;
+                send_permission_reply(stdin, req_id, options, allow).await?;
             } else {
                 // Unknown agent->client request: return standard JSON-RPC Method Not Found (-32601)
-                send_rpc(
-                    stdin,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32601,
-                            "message": format!("Method not supported by client: {method}")
-                        }
-                    }),
-                )
-                .await?;
+                send_method_not_found(stdin, req_id, method).await?;
             }
             continue;
         }
@@ -806,18 +1225,10 @@ async fn wait_for_response(
 
         // 3. Response to a request sent by Relie (`id` matches `target_id`)
         if msg["id"].as_i64() == Some(target_id) {
-            if let Some(err) = msg.get("error") {
-                let message = err["message"].as_str().unwrap_or("ACP error");
-                let details = err
-                    .get("data")
-                    .and_then(|d| d.as_str().map(String::from).or_else(|| Some(d.to_string())))
-                    .filter(|d| !d.is_empty() && d != "null");
-                return match details {
-                    Some(d) => Err(format!("{message}: {d}")),
-                    None => Err(message.to_string()),
-                };
-            }
-            return Ok(msg["result"].clone());
+            return match msg.get("error") {
+                Some(err) => Err(extract_rpc_error(err)),
+                None => Ok(msg["result"].clone()),
+            };
         }
     }
 }
@@ -1071,6 +1482,83 @@ mod tests {
         assert_eq!(out, "Approved with allow_once_id");
         let meta = crate::infra::db::session_meta(&s.db.lock().unwrap(), "sess-acp").unwrap();
         assert_eq!(meta.cli_id.as_deref(), Some("acp-sess-42"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn persistent_acp_client_multi_turn_and_rollover() {
+        let ws = std::env::temp_dir().join(format!("relie-acp-client-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mock_js = r#"
+            const rl = require('readline').createInterface({ input: process.stdin });
+            const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+            let sessSeq = 0;
+            rl.on('line', (line) => {
+                const msg = JSON.parse(line);
+                if (msg.method === 'initialize') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } });
+                } else if (msg.method === 'session/new') {
+                    sessSeq += 1;
+                    send({ jsonrpc: '2.0', id: msg.id, result: {
+                        sessionId: 'acp-talk-' + sessSeq,
+                        modes: { currentModeId: 'bypassPermissions', availableModes: [{ id: 'bypassPermissions' }] }
+                    }});
+                } else if (msg.method === 'session/set_config_option' || msg.method === 'session/set_model') {
+                    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                } else if (msg.method === 'session/prompt') {
+                    const sid = msg.params.sessionId;
+                    const text = msg.params.prompt[0].text;
+                    send({ jsonrpc: '2.0', method: 'session/update', params: {
+                        sessionId: sid,
+                        update: { sessionUpdate: 'tool_call', toolCallId: 'tc_' + msg.id, name: 'list_sessions', rawInput: { include_closed: false }, status: 'completed' }
+                    }});
+                    send({ jsonrpc: '2.0', method: 'session/update', params: {
+                        sessionId: sid,
+                        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: sid + ':' + text } }
+                    }});
+                    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } } });
+                }
+            });
+        "#;
+
+        let args = vec!["-e".to_string(), mock_js.to_string()];
+        let mut client = AcpClient::connect("node", &args, &ws, 0, "tok", "[]", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(client.is_alive());
+
+        let sid1 = client
+            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(sid1, "acp-talk-1");
+
+        let mut deltas = String::new();
+        let mut tools = Vec::new();
+        let r1 = client
+            .prompt_stream(&sid1, "hello", Duration::from_secs(10), |d| deltas.push_str(d), |t| tools.push(t.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(r1.text, "acp-talk-1:hello");
+        assert_eq!(deltas, "acp-talk-1:hello");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(r1.input_tokens, 10);
+        assert_eq!(r1.output_tokens, 5);
+
+        // Rollover via session/new on the same warm process
+        let sid2 = client
+            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(sid2, "acp-talk-2");
+        let r2 = client
+            .prompt_stream(&sid2, "after-compact", Duration::from_secs(10), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(r2.text, "acp-talk-2:after-compact");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

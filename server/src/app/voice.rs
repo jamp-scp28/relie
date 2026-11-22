@@ -302,6 +302,19 @@ pub fn warm_local_stt(s: &super::AppState) {
     }
 }
 
+/// Loads Kokoro onto the GPU at startup when it will speak (primary or fallback TTS), so the first spoken
+/// reply doesn't pay the model load + DirectML warm-up.
+pub fn warm_local_tts(s: &super::AppState) {
+    let (uses_kokoro, variant) = {
+        let st = s.settings.read().unwrap();
+        let uses = st.tts_provider == "kokoro" || (st.tts_provider != "off" && st.tts_providers.iter().any(|p| p == "kokoro"));
+        (uses, st.tts_variant.clone())
+    };
+    if uses_kokoro {
+        infra_kokoro::warm(&s.ws, Some(&variant));
+    }
+}
+
 pub fn parakeet_status(s: &super::AppState) -> Value {
     let variant = s.settings.read().unwrap().stt_variant.clone();
     infra_parakeet::status(&s.ws, Some(&variant))

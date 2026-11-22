@@ -44,6 +44,7 @@ struct TalkingState {
     cache_read_tokens: u64,
     estimated_cost_usd: f64,
     history: VecDeque<SpokenEntry>,
+    voice_turns: VecDeque<(String, String)>,
 }
 
 static STATE: OnceLock<Mutex<TalkingState>> = OnceLock::new();
@@ -77,6 +78,47 @@ fn record_usage(entry: SpokenEntry, reply: Option<&infra_voice::CliReply>) {
     while g.history.len() > 40 {
         g.history.pop_front();
     }
+}
+
+fn record_voice_turn(user_text: &str, reply_text: &str) {
+    let mut g = state().lock().unwrap();
+    g.voice_turns.push_back((user_text.to_string(), reply_text.to_string()));
+    while g.voice_turns.len() > 12 {
+        g.voice_turns.pop_front();
+    }
+}
+
+/// Builds a compact digest from `TalkingState::history` and recent voice turns to seed a fresh
+/// ACP session after compaction rollover.
+fn compaction_digest() -> String {
+    let g = state().lock().unwrap();
+    compaction_digest_from(&g)
+}
+
+fn compaction_digest_from(g: &TalkingState) -> String {
+    if g.voice_turns.is_empty() && g.history.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["Recent voice conversation before compaction:".to_string()];
+    let recent_turns: Vec<&(String, String)> = g.voice_turns.iter().rev().take(6).collect();
+    for (u, a) in recent_turns.into_iter().rev() {
+        let u_clip: String = u.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+        let a_clip: String = a.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+        lines.push(format!("- User: {u_clip}"));
+        lines.push(format!("- Assistant: {a_clip}"));
+    }
+    let recent_events: Vec<&SpokenEntry> = g
+        .history
+        .iter()
+        .rev()
+        .filter(|e| e.source != "reply")
+        .take(3)
+        .collect();
+    for ev in recent_events.into_iter().rev() {
+        let t: String = ev.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+        lines.push(format!("- Event ({}): {t}", ev.source));
+    }
+    lines.join("\n")
 }
 
 /// Uses ONLY the configured Talking Agent `(engine, model)` with no fallback to other providers.
@@ -365,10 +407,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         (eng, mdl, first_tts)
     };
     let snapshot = compact_snapshot(s);
-    let user_prompt = match take_recent_narrated() {
-        Some(ctx) => format!("Current Relie state:\n{snapshot}\n\nJust narrated:\n{ctx}\n\nUser said:\n{prompt_text}"),
-        None => format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}"),
-    };
+    let narrated_ctx = take_recent_narrated();
 
     // Gemini's voice is limited per request (10 a day per model on the free tier), so it gets the reply in
     // one piece. While it is out of quota (or when Kokoro/Windows is first) it can start on the first sentence.
@@ -389,14 +428,33 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         _ => None,
     };
     let cli_res = match (api, engine.as_str()) {
-        (Some((wire, endpoint, label)), _) => match infra_voice::resolve_api_key(&s.ws, &engine) {
-            Some((key, _)) => api_turn(s, wire, endpoint, label, &key, &model, &user_prompt, &mut on_delta, &mut actions).await,
-            None => Err(format!("{label} API key not configured for Talking Agent")),
-        },
-        (None, "claude") => {
-            infra_voice::talk_claude_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await
+        (Some((wire, endpoint, label)), _) => {
+            let user_prompt = match narrated_ctx.as_deref() {
+                Some(ctx) => format!("Current Relie state:\n{snapshot}\n\nJust narrated:\n{ctx}\n\nUser said:\n{prompt_text}"),
+                None => format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}"),
+            };
+            match infra_voice::resolve_api_key(&s.ws, &engine) {
+                Some((key, _)) => api_turn(s, wire, endpoint, label, &key, &model, &user_prompt, &mut on_delta, &mut actions).await,
+                None => Err(format!("{label} API key not configured for Talking Agent")),
+            }
         }
-        (None, "agy") => infra_voice::talk_agy_stream(&model, SYS_ASK_STREAM, &user_prompt, s.port, &s.token, &mut on_delta).await,
+        (None, "claude" | "agy") => {
+            let seed = compaction_digest();
+            infra_voice::talk_acp_stream(
+                &engine,
+                &model,
+                SYS_ASK_STREAM,
+                &snapshot,
+                narrated_ctx.as_deref(),
+                prompt_text,
+                &seed,
+                s.port,
+                &s.token,
+                &mut on_delta,
+                &mut actions,
+            )
+            .await
+        }
         (None, other) => Err(format!("Unsupported talking engine: {other}")),
     };
     let llm_ms = started.elapsed().as_millis() as u64;
@@ -433,6 +491,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         session_id: None,
     };
     record_usage(entry.clone(), Some(&cli_res));
+    record_voice_turn(prompt_text, &reply_text);
     emit(s, json!({ "type": "talking" }));
 
     let _ = tx.send(StreamEvent::Done(json!({
@@ -450,14 +509,14 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
     })));
 }
 
-/// Gets the talking engine ready before the user finishes speaking. Only agy has something to warm up.
+/// Gets the talking engine ready before the user finishes speaking.
 pub fn warm(s: &AppState) {
     let (engine, model) = {
         let st = s.settings.read().unwrap();
         resolve_talking_engine_and_model(s, &st)
     };
-    if engine == "agy" {
-        tokio::spawn(infra_voice::warm_agy_talker(model, SYS_ASK_STREAM.to_string(), s.port, s.token.to_string()));
+    if matches!(engine.as_str(), "agy" | "claude") {
+        tokio::spawn(infra_voice::warm_acp_talker(engine, model, SYS_ASK_STREAM.to_string(), s.port, s.token.to_string()));
     }
 }
 
@@ -972,5 +1031,28 @@ mod tests {
         let agy = infra_voice::CliReply { input_tokens: 10_000, cache_read_tokens: 7_000, output_tokens: 100, ..Default::default() };
         let c = estimate_cost(&agy);
         assert!(c > 0.0 && c < 0.01);
+    }
+
+    #[test]
+    fn compaction_digest_includes_recent_voice_turns_and_events() {
+        let mut st = TalkingState::default();
+        assert_eq!(compaction_digest_from(&st), "");
+        st.voice_turns.push_back(("What is running?".into(), "Two sessions are active.".into()));
+        st.history.push_back(SpokenEntry {
+            id: "spk-1".into(),
+            at: "now".into(),
+            source: "event".into(),
+            text: "Project Relie finished.".into(),
+            priority: "normal".into(),
+            engine: "claude".into(),
+            model: "haiku".into(),
+            cost_usd: 0.0,
+            action_taken: None,
+            session_id: Some("sess-1".into()),
+        });
+        let digest = compaction_digest_from(&st);
+        assert!(digest.contains("- User: What is running?"));
+        assert!(digest.contains("- Assistant: Two sessions are active."));
+        assert!(digest.contains("- Event (event): Project Relie finished."));
     }
 }

@@ -730,310 +730,285 @@ pub async fn talk_cli(
     }
 }
 
-/// Streams a single-turn text completion from `claude` CLI using `stream-json`
-/// and invokes `on_delta` for each text token as it arrives.
-pub async fn talk_claude_stream<F>(
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    port: u16,
-    token: &str,
-    mut on_delta: F,
-) -> Result<CliReply, String>
-where
-    F: FnMut(&str),
-{
-    use tokio::io::{AsyncBufReadExt, BufReader};
+/// The warm ACP session is rolled over via `session/new` after this many turns or accumulated chars.
+const ACP_TALK_MAX_TURNS: u32 = 10;
+const ACP_TALK_MAX_CHARS: usize = 25_000;
+/// The warm ACP process is stopped after this long without a voice turn.
+const ACP_TALK_IDLE: Duration = Duration::from_secs(600);
+/// Per-turn timeout for the voice talking agent.
+const ACP_TALK_TURN_TIMEOUT: Duration = Duration::from_secs(25);
 
-    let tmp = TempDirGuard::new("relie-talk")?;
-    let mcp_path = tmp.path().join("relie-mcp.json");
-    let mcp_cfg = claude_relie_mcp_config(port, token);
-    std::fs::write(&mcp_path, mcp_cfg.to_string())
-        .map_err(|e| format!("Failed to write talking MCP config: {e}"))?;
-    let mcp_path_str = mcp_path.to_string_lossy().into_owned();
+static ACP_TALKER: OnceLock<tokio::sync::Mutex<Option<AcpTalker>>> = OnceLock::new();
 
-    let mut cmd = Command::new(cli::claude_bin());
-    cmd.args([
-        "-p",
-        user_prompt,
-        "--model",
-        model,
-        "--tools",
-        "",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
-        "--mcp-config",
-        &mcp_path_str,
-        "--dangerously-skip-permissions",
-        "--system-prompt",
-        system_prompt,
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-    ])
-    .current_dir(tmp.path())
-    .envs(cli::NO_SELF_UPDATE)
-    .creation_flags(crate::infra::os::NO_WINDOW)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let mut child = cmd.spawn().map_err(|e| format!("claude talking agent failed: {e}"))?;
-    let stdout = child.stdout.take().ok_or("claude stdout missing")?;
-    let stderr = child.stderr.take();
-
-    let stream_fut = async {
-        let mut lines = BufReader::new(stdout).lines();
-        let mut result_val: Option<serde_json::Value> = None;
-        let mut accumulated = String::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            match v["type"].as_str() {
-                Some("stream_event") => {
-                    let ev = &v["event"];
-                    if ev["type"].as_str() == Some("content_block_delta")
-                        && ev["delta"]["type"].as_str() == Some("text_delta")
-                    {
-                        if let Some(delta) = ev["delta"]["text"].as_str() {
-                            if !delta.is_empty() {
-                                accumulated.push_str(delta);
-                                on_delta(delta);
-                            }
-                        }
-                    }
-                }
-                Some("result") => {
-                    result_val = Some(v);
-                }
-                _ => {}
-            }
-        }
-        (result_val, accumulated)
-    };
-
-    let (result_val, accumulated) = tokio::time::timeout(Duration::from_secs(25), stream_fut)
-        .await
-        .map_err(|_| "claude talking agent timed out".to_string())?;
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("claude talking agent wait failed: {e}"))?;
-
-    if !status.success() {
-        let mut err_buf = String::new();
-        if let Some(mut se) = stderr {
-            use tokio::io::AsyncReadExt;
-            let _ = se.read_to_string(&mut err_buf).await;
-        }
-        let detail = err_buf.trim().chars().take(240).collect::<String>();
-        return Err(format!("claude talking error: {detail}"));
-    }
-
-    let parsed = result_val.ok_or_else(|| "claude talking returned no result event".to_string())?;
-    let u = &parsed["usage"];
-    let text = parsed["result"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| accumulated.trim().to_string());
-
-    Ok(CliReply {
-        text,
-        cost_usd: parsed["total_cost_usd"].as_f64(),
-        input_tokens: u["input_tokens"].as_u64().unwrap_or(0) + u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-        output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
-        cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
-        duration_ms: parsed["duration_ms"].as_u64().unwrap_or(0),
-    })
-}
-
-/// The warm agy process is replaced after this many turns: its conversation (one state snapshot and one
-/// reply per turn) only grows. Turn latency itself stayed flat over 7 turns (measured 2026-11).
-const AGY_TALK_MAX_TURNS: u32 = 12;
-/// The warm agy process is stopped after this long without a voice turn.
-const AGY_TALK_IDLE: Duration = Duration::from_secs(600);
-
-static AGY_TALKER: OnceLock<tokio::sync::Mutex<Option<AgyTalker>>> = OnceLock::new();
-
-/// A warm `agy` print-mode process for the talking agent: one stream-json line in per turn, text deltas out.
-/// Starting agy takes 2-3 s before the model is even called (measured 2026-11), so the process is kept
-/// between turns instead of being spawned for each one.
-struct AgyTalker {
-    child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+/// A warm persistent ACP process (`agy acp` or `claude-agent-acp`) for the voice talking agent.
+/// Keeps `initialize` + `authenticate` + `session/new` warm across turns and compacts via `session/new`
+/// rollover when the session grows long.
+struct AcpTalker {
+    client: crate::infra::acp::AcpClient,
+    engine: String,
     model: String,
     system_prompt: String,
+    acp_sid: String,
     turns: u32,
+    chars: usize,
+    last_snapshot: String,
     last_used: Instant,
-    _tmp: TempDirGuard,
+    port: u16,
+    token: String,
+    tmp: TempDirGuard,
 }
 
-impl AgyTalker {
-    async fn spawn(model: &str, system_prompt: &str, port: u16, token: &str) -> Result<Self, String> {
-        use tokio::io::AsyncBufReadExt;
-        ensure_agy_mcp(port, token).await;
+impl AcpTalker {
+    fn build_session_params(
+        engine: &str,
+        system_prompt: &str,
+        cwd: &std::path::Path,
+        port: u16,
+        token: &str,
+    ) -> serde_json::Value {
+        let url = format!("http://127.0.0.1:{port}/api/mcp/relie?audience=talk");
+        if engine == "claude" {
+            let mut claude_mcp = serde_json::Map::new();
+            claude_mcp.insert(
+                "relie-backend".into(),
+                json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": { crate::api::http::TOKEN_HEADER: token }
+                }),
+            );
+            crate::infra::acp::claude_talk_session_params(cwd, &claude_mcp, system_prompt)
+        } else {
+            json!({
+                "cwd": cwd.display().to_string(),
+                "mcpServers": [{
+                    "type": "http",
+                    "name": "relie-backend",
+                    "url": url,
+                    "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": token }]
+                }],
+                "additionalDirectories": [],
+            })
+        }
+    }
+
+    async fn spawn(
+        engine: &str,
+        model: &str,
+        system_prompt: &str,
+        port: u16,
+        token: &str,
+    ) -> Result<Self, String> {
         let tmp = TempDirGuard::new("relie-talk")?;
-        let mut child = Command::new(cli::agy_bin())
-            .args([
-                "--model",
-                model,
-                "--disable-slash-commands",
-                "--dangerously-skip-permissions",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ])
-            .current_dir(tmp.path())
-            .envs(cli::NO_SELF_UPDATE)
-            .creation_flags(crate::infra::os::NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("agy talking agent failed to start: {e}"))?;
-        let stdin = child.stdin.take().ok_or("agy talking agent missing stdin")?;
-        let stdout = child.stdout.take().ok_or("agy talking agent missing stdout")?;
+        let (bin, args) = cli::acp_command(engine, &[], Some("bypassPermissions"))
+            .ok_or_else(|| format!("Unsupported talking engine: {engine}"))?;
+        let mut client = crate::infra::acp::AcpClient::connect(
+            &bin,
+            &args,
+            tmp.path(),
+            port,
+            token,
+            "[]",
+            ACP_TALK_IDLE,
+        )
+        .await?;
+        let new_params = Self::build_session_params(engine, system_prompt, tmp.path(), port, token);
+        let acp_sid = client
+            .new_session(engine, new_params, Some(model), "bypassPermissions", ACP_TALK_IDLE)
+            .await?;
         Ok(Self {
-            child,
-            stdin,
-            lines: tokio::io::BufReader::new(stdout).lines(),
+            client,
+            engine: engine.to_string(),
             model: model.to_string(),
             system_prompt: system_prompt.to_string(),
+            acp_sid,
             turns: 0,
+            chars: 0,
+            last_snapshot: String::new(),
             last_used: Instant::now(),
-            _tmp: tmp,
+            port,
+            token: token.to_string(),
+            tmp,
         })
     }
 
-    fn usable(&mut self, model: &str, system_prompt: &str) -> bool {
-        self.model == model
+    fn usable(&mut self, engine: &str, model: &str, system_prompt: &str, port: u16) -> bool {
+        self.engine == engine
+            && self.model == model
             && self.system_prompt == system_prompt
-            && self.turns < AGY_TALK_MAX_TURNS
-            && self.last_used.elapsed() < AGY_TALK_IDLE
-            && matches!(self.child.try_wait(), Ok(None))
+            && self.port == port
+            && self.last_used.elapsed() < ACP_TALK_IDLE
+            && self.client.is_alive()
     }
 
-    async fn turn<F: FnMut(&str)>(&mut self, user_prompt: &str, on_delta: &mut F) -> Result<CliReply, String> {
-        use tokio::io::AsyncWriteExt;
-        let started = Instant::now();
-        // agy has no system-prompt flag: the instructions open the conversation and stay in its context.
-        let content = if self.turns == 0 {
-            format!("{}\n\n{user_prompt}", self.system_prompt)
-        } else {
-            user_prompt.to_string()
-        };
-        let mut line = json!({ "event": "user", "message": { "role": "user", "content": content } }).to_string();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("agy talking agent write failed: {e}"))?;
-        self.stdin.flush().await.map_err(|e| format!("agy talking agent write failed: {e}"))?;
-        self.turns += 1;
+    fn needs_compaction(&self) -> bool {
+        self.turns >= ACP_TALK_MAX_TURNS || self.chars >= ACP_TALK_MAX_CHARS
+    }
 
-        let mut reply = CliReply::default();
-        loop {
-            let raw = self
-                .lines
-                .next_line()
-                .await
-                .map_err(|e| format!("agy talking agent read failed: {e}"))?
-                .ok_or("agy talking agent exited mid-turn")?;
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
-            match v["event"].as_str() {
-                Some("step_update") => {
-                    let step = &v["step_update"];
-                    if step["step_type"].as_str() != Some("agent_response") {
-                        continue;
-                    }
-                    if let Some(delta) = step["text_delta"].as_str().filter(|d| !d.is_empty()) {
-                        reply.text.push_str(delta);
-                        on_delta(delta);
-                    }
-                    // Usage arrives on the step's last update. Here `input_tokens` leaves out the cached
-                    // ones, while `CliReply` counts them in.
-                    let u = &step["usage"];
-                    let cached = u["cache_read_tokens"].as_u64().unwrap_or(0);
-                    reply.input_tokens += u["input_tokens"].as_u64().unwrap_or(0) + cached;
-                    reply.output_tokens += u["output_tokens"].as_u64().unwrap_or(0);
-                    reply.cache_read_tokens += cached;
-                }
-                Some("result") => {
-                    let res = &v["result"];
-                    if res["status"].as_str() != Some("SUCCESS") {
-                        let detail: String = res["error"].as_str().unwrap_or("unknown error").chars().take(240).collect();
-                        return Err(format!("agy talking error: {detail}"));
-                    }
-                    if reply.text.trim().is_empty() {
-                        reply.text = res["response"].as_str().unwrap_or_default().to_string();
-                    }
-                    break;
-                }
-                _ => {}
-            }
+    async fn rollover(&mut self) -> Result<(), String> {
+        let new_params = Self::build_session_params(
+            &self.engine,
+            &self.system_prompt,
+            self.tmp.path(),
+            self.port,
+            &self.token,
+        );
+        self.acp_sid = self
+            .client
+            .new_session(
+                &self.engine,
+                new_params,
+                Some(&self.model),
+                "bypassPermissions",
+                ACP_TALK_IDLE,
+            )
+            .await?;
+        self.turns = 0;
+        self.chars = 0;
+        self.last_snapshot.clear();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn turn<F: FnMut(&str) + Send>(
+        &mut self,
+        snapshot: &str,
+        narrated_ctx: Option<&str>,
+        user_text: &str,
+        compaction_seed: &str,
+        on_delta: &mut F,
+        actions: &mut Vec<String>,
+    ) -> Result<CliReply, String> {
+        if self.needs_compaction() {
+            self.rollover().await?;
         }
-        reply.text = reply.text.trim().to_string();
-        reply.duration_ms = started.elapsed().as_millis() as u64;
+        let started = Instant::now();
+        let state_block = if self.turns > 0 && snapshot == self.last_snapshot {
+            "Current Relie state: (unchanged)".to_string()
+        } else {
+            format!("Current Relie state:\n{snapshot}")
+        };
+        let mut body = state_block;
+        if let Some(ctx) = narrated_ctx {
+            body.push_str("\n\nJust narrated:\n");
+            body.push_str(ctx);
+        }
+        body.push_str("\n\nUser said:\n");
+        body.push_str(user_text);
+
+        let prompt = if self.turns == 0 {
+            let mut prefix = String::new();
+            // agy has no systemPrompt option on session/new: prepend instructions on turn 0.
+            if self.engine != "claude" {
+                prefix.push_str(&self.system_prompt);
+                prefix.push_str("\n\n");
+            }
+            if !compaction_seed.is_empty() {
+                prefix.push_str(compaction_seed);
+                prefix.push_str("\n\n");
+            }
+            format!("{prefix}{body}")
+        } else {
+            body
+        };
+
+        let res = self
+            .client
+            .prompt_stream(
+                &self.acp_sid,
+                &prompt,
+                ACP_TALK_TURN_TIMEOUT,
+                |d| on_delta(d),
+                |t| actions.push(t.strip_prefix("→ ").unwrap_or(t).to_string()),
+            )
+            .await?;
+
+        self.turns += 1;
+        self.chars += prompt.len() + res.text.len();
+        self.last_snapshot = snapshot.to_string();
         self.last_used = Instant::now();
-        Ok(reply)
+
+        Ok(CliReply {
+            text: res.text,
+            cost_usd: res.cost_usd,
+            input_tokens: res.input_tokens,
+            output_tokens: res.output_tokens,
+            cache_read_tokens: res.cache_read_tokens,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }
 
-/// Stops the warm agy process once it has sat unused for `AGY_TALK_IDLE`.
-fn reap_agy_talker_later() {
+/// Stops the warm ACP process once it has sat unused for `ACP_TALK_IDLE`.
+fn reap_acp_talker_later() {
     tokio::spawn(async {
-        tokio::time::sleep(AGY_TALK_IDLE + Duration::from_secs(1)).await;
-        let Some(lock) = AGY_TALKER.get() else { return };
+        tokio::time::sleep(ACP_TALK_IDLE + Duration::from_secs(1)).await;
+        let Some(lock) = ACP_TALKER.get() else { return };
         if let Ok(mut guard) = lock.try_lock() {
-            if guard.as_ref().is_some_and(|t| t.last_used.elapsed() >= AGY_TALK_IDLE) {
+            if guard.as_ref().is_some_and(|t| t.last_used.elapsed() >= ACP_TALK_IDLE) {
                 *guard = None;
             }
         }
     });
 }
 
-/// Starts the warm agy process ahead of the next voice turn (the UI calls this when push-to-talk begins,
-/// so agy boots while the user is still speaking). Does nothing when one is ready or a turn is running.
-pub async fn warm_agy_talker(model: String, system_prompt: String, port: u16, token: String) {
-    let lock = AGY_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
+/// Starts (or compacts) the warm ACP talking process ahead of the next voice turn.
+pub async fn warm_acp_talker(
+    engine: String,
+    model: String,
+    system_prompt: String,
+    port: u16,
+    token: String,
+) {
+    let lock = ACP_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
     let Ok(mut guard) = lock.try_lock() else { return };
-    if guard.as_mut().is_some_and(|t| t.usable(&model, &system_prompt)) {
-        return;
+    if let Some(t) = guard.as_mut() {
+        if t.usable(&engine, &model, &system_prompt, port) {
+            if t.needs_compaction() {
+                let _ = t.rollover().await;
+            }
+            return;
+        }
     }
     *guard = None;
-    match AgyTalker::spawn(&model, &system_prompt, port, &token).await {
+    match AcpTalker::spawn(&engine, &model, &system_prompt, port, &token).await {
         Ok(t) => {
             *guard = Some(t);
-            reap_agy_talker_later();
+            reap_acp_talker_later();
         }
         Err(e) => eprintln!("[voice] {e}"),
     }
 }
 
-/// Streaming agy talking turn on the warm process, invoking `on_delta` per text chunk. A warm process that
-/// died while idle is replaced and the turn retried once, as long as nothing was spoken yet.
-pub async fn talk_agy_stream<F>(
+/// Streaming ACP talking turn on the persistent `AcpTalker` for `agy` or `claude`.
+/// A warm process that died while idle is replaced and the turn retried once, as long as nothing was spoken yet.
+#[allow(clippy::too_many_arguments)]
+pub async fn talk_acp_stream<F>(
+    engine: &str,
     model: &str,
     system_prompt: &str,
-    user_prompt: &str,
+    snapshot: &str,
+    narrated_ctx: Option<&str>,
+    user_text: &str,
+    compaction_seed: &str,
     port: u16,
     token: &str,
     mut on_delta: F,
+    actions: &mut Vec<String>,
 ) -> Result<CliReply, String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) + Send,
 {
-    let lock = AGY_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
+    let lock = ACP_TALKER.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = lock.lock().await;
     let mut last_err = String::new();
     for _ in 0..2 {
-        let reused = guard.as_mut().is_some_and(|t| t.usable(model, system_prompt));
+        let reused = guard
+            .as_mut()
+            .is_some_and(|t| t.usable(engine, model, system_prompt, port));
         if !reused {
             *guard = None;
-            *guard = Some(AgyTalker::spawn(model, system_prompt, port, token).await?);
+            *guard = Some(AcpTalker::spawn(engine, model, system_prompt, port, token).await?);
         }
         let talker = guard.as_mut().expect("talker was just ensured");
         let mut emitted = false;
@@ -1041,21 +1016,22 @@ where
             emitted = true;
             on_delta(d);
         };
-        let res = tokio::time::timeout(Duration::from_secs(25), talker.turn(user_prompt, &mut forward))
-            .await
-            .unwrap_or_else(|_| Err("agy talking agent timed out".to_string()));
+        let mut turn_actions = Vec::new();
+        let res = talker
+            .turn(
+                snapshot,
+                narrated_ctx,
+                user_text,
+                compaction_seed,
+                &mut forward,
+                &mut turn_actions,
+            )
+            .await;
         match res {
             Ok(reply) => {
-                let spent = talker.turns >= AGY_TALK_MAX_TURNS;
-                if spent {
-                    *guard = None;
-                }
+                actions.extend(turn_actions);
                 drop(guard);
-                if spent {
-                    tokio::spawn(warm_agy_talker(model.to_string(), system_prompt.to_string(), port, token.to_string()));
-                } else {
-                    reap_agy_talker_later();
-                }
+                reap_acp_talker_later();
                 return Ok(reply);
             }
             Err(e) => {

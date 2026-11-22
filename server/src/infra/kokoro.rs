@@ -1,4 +1,5 @@
-//! Pure-Rust Kokoro-82M TTS on the dedicated GPU via ONNX Runtime (`ort` load-dynamic).
+//! Pure-Rust Kokoro-82M TTS on the dedicated GPU via ONNX Runtime (`ort` load-dynamic): CUDA when its provider
+//! DLL is present, else DirectML (on a rewritten model copy, see `kokoro_dml`), else CPU.
 //! Model weights, voice embeddings, and `onnxruntime.dll` live under `workspace/models/kokoro/`
 //! (downloaded on demand so `relie.exe` stays lightweight).
 use serde::{Deserialize, Serialize};
@@ -417,6 +418,20 @@ pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String
 }
 
 /// Parses a `.npy` buffer of float32 values into a flat `Vec<f32>`.
+/// Loads the model in the background (if downloaded) so the first spoken reply doesn't wait for it.
+pub fn warm(ws: &Path, preferred: Option<&str>) {
+    let variant = resolve_variant(ws, preferred);
+    if !is_variant_installed(ws, variant) {
+        return;
+    }
+    let ws = ws.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = ensure_engine_loaded(&ws, variant) {
+            set_last_error(Some(e));
+        }
+    });
+}
+
 pub(crate) fn parse_npy_f32(data: &[u8]) -> Result<Vec<f32>, String> {
     if data.len() < 10 || &data[..6] != b"\x93NUMPY" {
         return Err("Invalid NPY header".into());
@@ -495,20 +510,10 @@ fn build_session(
 
     if !force_cpu {
         if let Some(g) = gpu {
-            let session = ort::session::Session::builder(env)
-                .map_err(|e| format!("ORT session builder: {e}"))?
-                .with_memory_pattern(false)
-                .map_err(|e| format!("ORT memory_pattern: {e}"))?
-                .with_parallel_execution(false)
-                .map_err(|e| format!("ORT parallel_execution: {e}"))?
-                .with_execution_providers([ort::ep::DirectML::default()
-                    .with_device_id(g.index as i32)
-                    .build()
-                    .error_on_failure()])
-                .map_err(|e| format!("DirectML GPU ({}) execution provider failed: {e}", g.name))?
-                .commit_from_file(&model_path)
-                .map_err(|e| format!("Load Kokoro ONNX on {} (DirectML): {e}", g.name))?;
-            return Ok((session, "DirectML", g.name.clone()));
+            match build_dml_session(env, &model_path, g) {
+                Ok(session) => return Ok((session, "DirectML", g.name.clone())),
+                Err(e) => eprintln!("[relie] Kokoro: {e}; falling back to CPU"),
+            }
         }
     }
 
@@ -522,6 +527,40 @@ fn build_session(
         .commit_from_file(&model_path)
         .map_err(|e| format!("Load Kokoro ONNX (CPU): {e}"))?;
     Ok((session, "CPU", "CPU".into()))
+}
+
+/// Kokoro on the GPU through DirectML. The stock kokoro-v1.0.onnx fails on DirectML at its depthwise
+/// `ConvTranspose` nodes (E_INVALIDARG on the first run), so this loads the rewritten copy from
+/// [`kokoro_dml::ensure_dml_model`], then does one short warm-up run so a GPU failure shows up here,
+/// at load time, instead of mid-reply.
+fn build_dml_session(
+    env: &ort::environment::Environment,
+    model_path: &Path,
+    g: &GpuAdapter,
+) -> Result<ort::session::Session, String> {
+    let dml_model = super::kokoro_dml::ensure_dml_model(model_path)
+        .map_err(|e| format!("prepare DirectML model: {e}"))?;
+    let mut session = ort::session::Session::builder(env)
+        .map_err(|e| format!("ORT session builder: {e}"))?
+        .with_memory_pattern(false)
+        .map_err(|e| format!("ORT memory_pattern: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| format!("ORT parallel_execution: {e}"))?
+        .with_execution_providers([ort::ep::DirectML::default()
+            .with_device_id(g.index as i32)
+            .build()
+            .error_on_failure()])
+        .map_err(|e| format!("DirectML GPU ({}) execution provider failed: {e}", g.name))?
+        .commit_from_file(&dml_model)
+        .map_err(|e| format!("Load Kokoro ONNX on {} (DirectML): {e}", g.name))?;
+    let warm_tokens = [0i64, 50, 83, 54, 156, 0];
+    if let Err(e) = run_kokoro_chunk(&mut session, &warm_tokens, &[0.0; STYLE_DIM], 1.0) {
+        // Never release a DirectML session whose run failed: tearing down a faulted execution provider
+        // access-violated inside onnxruntime.dll's ReleaseSession and killed the app (Nov 20 crashes).
+        std::mem::forget(session);
+        return Err(format!("DirectML warm-up on {} failed: {e}", g.name));
+    }
+    Ok(session)
 }
 
 pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, String> {
@@ -923,13 +962,15 @@ pub async fn synthesize_kokoro_tts(
             let samples = match run_kokoro_chunk(&mut engine.session, &tokens, style_slice, speed) {
                 Ok(s) => s,
                 Err(gpu_err) if engine.ep_name != "CPU" => {
-                    // DirectML can fail at runtime on ConvTranspose nodes in kokoro-v1.0.onnx;
-                    // fall back transparently to CPU ONNX Runtime so local Kokoro keeps working.
+                    // A GPU run failed: fall back transparently to CPU ONNX Runtime so local Kokoro keeps working.
                     let dir = model_dir(&ws);
                     let env = ensure_ort_env(&dir.join(ORT_DLL_FILE))?;
                     let (cpu_session, ep_name, gpu_name) = build_session(&env, &dir, engine.variant, None, true)
                         .map_err(|cpu_err| format!("Kokoro GPU ({gpu_err}) and CPU fallback ({cpu_err}) failed"))?;
-                    engine.session = cpu_session;
+                    // Never release a GPU session whose run just failed: tearing down a faulted execution
+                    // provider can access-violate inside onnxruntime.dll and kill the process. Leaking it
+                    // happens at most once per process (the engine stays on CPU afterwards).
+                    std::mem::forget(std::mem::replace(&mut engine.session, cpu_session));
                     engine.ep_name = ep_name;
                     engine.gpu_name = gpu_name;
                     run_kokoro_chunk(&mut engine.session, &tokens, style_slice, speed)
@@ -1015,7 +1056,7 @@ mod tests {
         assert!(wav.len() > 10_000, "Expected non-trivial WAV, got {} bytes", wav.len());
 
         let t1 = std::time::Instant::now();
-        let wav2 = synthesize_kokoro_tts(ws, "Second sentence should reuse CPU session.", None, 1.0, Some("en"), None)
+        let wav2 = synthesize_kokoro_tts(ws, "Second sentence should reuse the loaded session.", None, 1.0, Some("en"), None)
             .await
             .expect("Second Kokoro synthesis should succeed");
         let elapsed2 = t1.elapsed();
@@ -1029,5 +1070,8 @@ mod tests {
             wav2.len(),
             st["executionProvider"]
         );
+        if find_dedicated_gpu().is_some() {
+            assert_eq!(st["executionProvider"], "DirectML", "Kokoro must run on the dedicated GPU");
+        }
     }
 }

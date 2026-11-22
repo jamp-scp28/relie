@@ -49,28 +49,41 @@ Capabilities in Relie aren't hardcoded into the server—they live as modular **
 
 | Built-in Plugin | Gate | What it gives the agent |
 | :--- | :--- | :--- |
+| **`brief`** | *(always available)* | Read Relie's live project state from SQLite mid-turn (goals, events, gates, claims, lessons, declined steps) |
+| **`codemap`** | *(always available)* | A repo's `CODEMAP.md` (key definitions + line numbers, built in-process with tree-sitter and refreshed before every agent) and rules for `ARCHITECTURE.md` (**Map** button on each linked folder) |
 | **`documents`** | *(always available)* | Read, unlock, split, and organize PDFs; convert Markdown/Typst/Office documents to PDF, Word, or HTML |
-| **`git`** | *(always available)* | Inspect status/diffs, switch branches, commit (with automatic secret-file blocking), push, and open PRs |
-| **`codemap`** | *(always available)* | A repo's `CODEMAP.md` (key definitions + line numbers, ranked like Aider's repo map, built in-process with tree-sitter and refreshed before every agent on that repo) and the rules for writing and keeping `ARCHITECTURE.md` current. **Map** button on each linked folder |
-| **`study`** | *(always available)* | Turn sources in `library/Learn/<Subject>/sources/` into FSRS study notes and flashcards |
 | **`google-drive`** | `@drive` | Upload files of any size to Google Drive using your own OAuth client (`workspace/secrets/google-oauth.json`) |
 | **`jira-api`** | `@jira-api` | Jira REST fallback for what the Rovo MCP lacks: pull Jira boards and issues into local Markdown, sync due dates to Priorities, and create, update, assign, delete, transition and comment on tickets and sub-tasks |
+| **`jobs`** | *(always available)* | Schedule recurring background jobs (plugin tools or autonomous agents) and file their outputs under projects |
+| **`learn`** | *(always available)* | Turn sources in `library/Learn/<Subject>/sources/` into FSRS study notes and spaced-repetition flashcards |
+| **`library`** | *(always available)* | Maintain per-folder LLM wikis (`README.md` index, `log.md` history, `wiki/` pages) inside `workspace/library/` |
+| **`music`** | *(always available)* | Control Apple Music on Windows (play, pause, skip, radio) |
+| **`projects`** | *(always available)* | File linked folders, library files/folders, and agent sessions under a Relie project |
 
 You can enable/disable plugins, configure plugin credentials, or install new plugins from a local folder or Git repository URL directly from the **Plugins** hub in the UI.
 
-### 6. Talking Agent & Voice (Server-Side STT/TTS + Kokoro-82M GPU)
-- **Server-Side Audio Pipeline:** Speech-to-Text (STT) and Text-to-Speech (TTS) execute in the Rust server (`server/`) rather than the WebView to keep desktop RAM usage low.
-- **Ordered TTS Fallback Chain:** Configure an ordered list of TTS providers in **Settings → Voice & Talking Agent** (for example `["kokoro", "gemini", "windows"]`). If a provider fails or hits a rate limit (e.g. HTTP 429), Relie automatically falls back to the next provider in the chain.
-- **Local Kokoro-82M GPU TTS (On-Demand):** To keep `relie.exe` lightweight, Kokoro-82M is not bundled in the installer. Click **Download Kokoro** in **Settings → Voice & Talking Agent** (or place the files manually) in `<workspace>/models/kokoro/` (default `Documents\Relie\models\kokoro\`):
-  - `kokoro-v1.0.onnx` (from [`thewh1teagle/kokoro-onnx` `model-files-v1.0`](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0))
-  - `voices-v1.0.bin` (from the same release)
-  - `onnxruntime.dll` (from `Microsoft.ML.OnnxRuntime.DirectML` `1.20.1` NuGet package, `runtimes/win-x64/native/onnxruntime.dll`)
-  - Kokoro selects the dedicated hardware GPU via DXGI and runs on ONNX Runtime (`CUDA` / `DirectML`) without falling back to CPU.
-- **Local Parakeet TDT 0.6B v3 GPU STT (On-Demand):** pick **STT provider → Parakeet TDT 0.6B (Local GPU)** and click **Download** in **Settings → Voice & Talking Agent** (~2.5 GB into `<workspace>/models/parakeet/`, resumable; it shares Kokoro's `onnxruntime.dll`). Files come from [`istupakov/parakeet-tdt-0.6b-v3-onnx`](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx): `encoder-model.onnx`, `encoder-model.onnx.data`, `decoder_joint-model.onnx`, `vocab.txt`.
-  - 25 European languages (English, Spanish…) are auto-detected, with punctuation. About 0.1–0.25 s per clip on an RTX 4050 and ~2.7 GB of VRAM. The encoder runs on DirectML and the small decoder runs on the CPU (`server/src/infra/parakeet.rs`).
-  - The encoder always gets a fixed 20 s window, because DirectML is only fast for the first input shape a session sees. Longer recordings are split at quiet points.
-  - **Auto** STT tries Parakeet first when it is downloaded, then Groq → Gemini → OpenAI → AGY. With **Parakeet** selected, a local failure falls back to the first configured API key, and the reply includes a `fallback` reason.
-- **One Tool List (`server/src/app/relie_tools.rs`):** every Relie tool is defined once. Agent sessions get the built-ins (sessions, focus, clock, audio ducking) over the `relie-backend` MCP and run plugin scripts through their shell, within their own links. The Talking Agent also gets the session, goal and approval actions plus one `plugin_<name>` tool per plugin tool (music, Jira, documents…), read fresh from the plugin folders, so a new plugin needs no code change. On `claude`/`agy` it reaches them over MCP (`/api/mcp/relie?audience=talk`); on the Gemini, Groq, OpenAI and Anthropic APIs, Relie runs native function calling itself (`server/src/infra/voice_llm.rs`, up to 4 tool rounds per turn).
+### 6. Talking Agent, Voice Routines & Desktop Overlay
+- **Unified Global Hotkey (`Ctrl+Alt+S`) & Dictation (`Ctrl+D`):**
+  - **Hold `Ctrl+Alt+S` (`>= 240 ms`)** anywhere in Windows for zero-focus-steal Push-to-Talk with the voice agent (also supports `Right Ctrl` in-page).
+  - **Quick-tap `Ctrl+Alt+S` (`< 240 ms`)** cancels mic capture and opens **Point & Ask** with live Windows screen context (`server/src/app/screen.rs`: foreground window, process name, cursor position/text, and visible child controls, with a privacy denylist for password managers and incognito/private windows).
+  - **Hold or tap `Ctrl+D`** inside text inputs (Omnibar, Goal chat, Point & Ask) to dictate directly.
+- **Floating Island & Walkthrough Overlay (`ui/app/island/page.tsx`, `ui/app/overlay/page.tsx`):**
+  - An always-on-top **Robot Face** floating island (bottom-right, excluded from screen capture via `WDA_EXCLUDEFROMCAPTURE`) shows voice state, pending tool approvals, and Point & Ask.
+  - A full-screen click-through **Walkthrough Overlay** (`server/src/app/guide.rs`) renders 3-stage fading guidance (`full lasso → ring hint → solo`) driven by `guide_show` / `guide_clear` MCP tools and `Keep` / `Skip` feedback.
+- **Low-Latency Voice Pipeline:**
+  - **Tier 0 Fast Reflex Router (`server/src/app/reflex.rs`):** `< 5 ms` zero-cost Rust fuzzy matcher (English & Spanish) for unambiguous commands (work clock, audio ducking, Apple Music, approvals, DND, guide feedback, routines, project focus) before falling back to the Talking Agent LLM.
+  - **Voice Routines (`server/src/app/routines.rs`):** Record recent voice/tool actions (`"save that as a routine: <name>"`) as deterministic macros in SQLite and replay them at `$0` LLM cost.
+  - **Bounded Conversation Memory (`server/src/app/talking_memory.rs`):** Rolling 8-turn window, auto-compacting summary, focus stack, and spoken aliases (`#1`, `#2`…) keep prompt size flat for fast follow-ups.
+  - **Warmup & Sentence Splitting (`ui/lib/voice.ts`):** `warmTalking()` pre-warms the voice pipeline and sentence-level TTS splitting (`splitSentences`) reduces time-to-first-audio.
+- **Server-Side Audio Pipeline & Fallback Chain:** Speech-to-Text (STT) and Text-to-Speech (TTS) execute in the Rust server (`server/`) rather than the WebView to keep desktop RAM usage low. Configure an ordered list of TTS providers in **Settings → Voice & Talking Agent** (e.g. `["kokoro", "gemini", "windows"]`); rate limits or failures automatically fall back to the next provider.
+- **Local Kokoro-82M GPU / INT8 TTS (`server/src/infra/kokoro.rs`, `kokoro_dml.rs`):**
+  - Click **Download Kokoro** in **Settings → Voice & Talking Agent** (or place files in `<workspace>/models/kokoro/`, default `Documents\Relie\models\kokoro/`): `kokoro-v1.0.onnx` (or `kokoro-v1.0.int8.onnx` ~88 MB for CPU), `voices-v1.0.bin`, and `onnxruntime.dll` (DirectML `1.20.1`).
+  - **DirectML Graph Rewrite (`kokoro_dml.rs`):** Automatically rewrites Kokoro's depthwise 1-D `ConvTranspose` nodes into equivalent 2-D ops (`kokoro-v1.0.dml-v1.onnx`) so DirectML runs cleanly on dedicated GPUs without CPU fallback.
+  - **Weighted Voice Blending:** Use any single voice ID or a weighted blend (e.g., `af_heart:0.65,af_bella:0.35`, or `ef_dora:0.7,af_heart:0.3` for ES/EN bilingual).
+- **Local Parakeet TDT 0.6B v3 GPU / INT8 STT (`server/src/infra/parakeet.rs`):**
+  - Pick **Parakeet TDT 0.6B (Local GPU)** in **Settings → Voice & Talking Agent** and download either **FP32** (~2.5 GB, DirectML encoder + CPU decoder) or **INT8** (`encoder-model.int8.onnx` 622 MB + `decoder_joint-model.int8.onnx` 17 MB for CPU).
+  - Auto-detects 25 European languages with punctuation (~0.1–0.25 s per clip on an RTX 4050) using a fixed 20 s encoder window (longer clips split at quiet points). **Auto** STT tries Parakeet first when installed, then Groq → Gemini → OpenAI → AGY.
+- **One Tool List (`server/src/app/relie_tools.rs`):** every Relie tool is defined once. Agent sessions get built-ins (sessions, focus, clock, audio ducking, screen context, walkthrough guide) over `relie-backend` MCP and run plugin scripts through their shell. The Talking Agent also gets session, goal, approval, and routine actions plus one `plugin_<name>` tool per plugin tool, read fresh from `plugins/`. On `claude`/`agy` it reaches them over MCP (`/api/mcp/relie?audience=talk`); on Gemini, Groq, OpenAI, and Anthropic APIs, Relie runs native function calling itself (`server/src/infra/voice_llm.rs`, up to 4 tool rounds per turn).
 
 ---
 
@@ -118,7 +131,7 @@ npm run build
 cd ..\desktop
 npx @tauri-apps/cli@2.12.3 build
 ```
-The compiled installer will be written to `target\release\bundle\nsis\Relie_0.1.0_x64-setup.exe`.
+The compiled installer will be written to `target\release\bundle\nsis\Relie_<version>_x64-setup.exe`.
 
 ---
 
@@ -136,7 +149,7 @@ relie/
 │       ├── app/         Use cases orchestrating domain + infra + SSE events
 │       └── api/         HTTP handlers (127.0.0.1) and Telegram long-polling bot
 ├── ui/                  Next.js + Tailwind CSS visual canvas & drawer panels
-├── plugins/               Built-in skill & tool plugins (documents, git, google-drive, jira-api, study)
+├── plugins/             Built-in skill & tool plugins (brief, codemap, documents, google-drive, jira-api, jobs, learn, library, music, projects)
 └── workspace.example/   Template copied to create a fresh user workspace on first run
 ```
 

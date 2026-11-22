@@ -56,6 +56,7 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                     // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
                     let ctx_json = relie_server::capture_screen_context().to_string();
                     let _ = w.show();
+                    enforce_topmost(&w, true);
                     let _ = w.set_focus();
                     let _ = w.eval(format!(
                         "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
@@ -79,6 +80,186 @@ fn exclude_from_capture(w: &WebviewWindow) {
     }
     #[cfg(not(windows))]
     let _ = w;
+}
+
+/// Ensures an overlay window has `WS_EX_TOPMOST` and sits above the foreground window (including
+/// focused or fullscreen third-party apps like Chrome) without stealing focus (`SWP_NOACTIVATE`).
+/// Returns `true` if `SetWindowPos` was called to re-assert topmost Z-order.
+fn enforce_topmost(w: &WebviewWindow, force: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos,
+            GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            WS_EX_TOPMOST,
+        };
+        let Ok(raw_hwnd) = w.hwnd() else { return false };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return false;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let has_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
+            let needs_reassert = force || !has_topmost || {
+                let fg = GetForegroundWindow();
+                if fg.is_invalid() || fg == hwnd {
+                    false
+                } else {
+                    let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+                    let mut steps = 0;
+                    let mut covered = false;
+                    while !cur.is_invalid() && steps < 128 {
+                        if cur == fg {
+                            covered = true;
+                            break;
+                        }
+                        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+                        steps += 1;
+                    }
+                    covered
+                }
+            };
+            if needs_reassert {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        if force {
+            let _ = w.set_always_on_top(true);
+        }
+        false
+    }
+}
+
+/// Re-asserts topmost ordering for both overlays, keeping `island` (Relie face) above `overlay`.
+fn sync_overlays_topmost(app: &AppHandle, force: bool) {
+    let overlay_reasserted = app
+        .get_webview_window("overlay")
+        .map(|w| enforce_topmost(&w, force))
+        .unwrap_or(false);
+    if let Some(w) = app.get_webview_window("island") {
+        enforce_topmost(&w, force || overlay_reasserted);
+    }
+}
+
+/// Monitors Windows foreground/move-size/restore events and periodic fullscreen transitions so
+/// Relie's overlays stay above Chrome and other focused or fullscreen third-party applications.
+fn spawn_topmost_monitor(app: AppHandle) {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage,
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, MSG,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER,
+        };
+
+        static TOPMOST_APP: OnceLock<AppHandle> = OnceLock::new();
+        static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+
+        let _ = TOPMOST_APP.set(app);
+
+        fn schedule_sync() {
+            if SYNC_PENDING.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if let Some(app) = TOPMOST_APP.get() {
+                let app_clone = app.clone();
+                if app
+                    .run_on_main_thread(move || {
+                        SYNC_PENDING.store(false, Ordering::Release);
+                        sync_overlays_topmost(&app_clone, false);
+                    })
+                    .is_err()
+                {
+                    SYNC_PENDING.store(false, Ordering::Release);
+                }
+            } else {
+                SYNC_PENDING.store(false, Ordering::Release);
+            }
+        }
+
+        unsafe extern "system" fn win_event_proc(
+            _hook: HWINEVENTHOOK,
+            _event: u32,
+            _hwnd: HWND,
+            _id_object: i32,
+            _id_child: i32,
+            _id_event_thread: u32,
+            _dwms_event_time: u32,
+        ) {
+            schedule_sync();
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("relie-topmost-monitor".into())
+            .spawn(|| unsafe {
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                let h_fg = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h_move = SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h_min = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let timer_id = SetTimer(None, 0, 1000, None);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_TIMER {
+                        schedule_sync();
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if timer_id != 0 {
+                    let _ = KillTimer(None, timer_id);
+                }
+                for hook in [h_fg, h_move, h_min] {
+                    if !hook.is_invalid() {
+                        let _ = UnhookWinEvent(hook);
+                    }
+                }
+            });
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 
@@ -137,6 +318,7 @@ fn show(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        sync_overlays_topmost(app, false);
     }
 }
 
@@ -158,6 +340,7 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
                         let _ = w.hide();
                     } else {
                         let _ = w.show();
+                        enforce_topmost(&w, true);
                     }
                 }
             }
@@ -241,6 +424,7 @@ fn main() {
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
+                .focused(false)
                 .inner_size(ISLAND_W, ISLAND_H)
                 .build()?;
             if let Ok(Some(mon)) = island_w.primary_monitor() {
@@ -276,6 +460,8 @@ fn main() {
             let overlay_w = overlay_builder.build()?;
             let _ = overlay_w.set_ignore_cursor_events(true);
             exclude_from_capture(&overlay_w);
+            sync_overlays_topmost(app.handle(), true);
+            spawn_topmost_monitor(app.handle().clone());
 
             tray(app.handle())?;
             // Another app may already own the combo: Relie still runs, and the in-page handler covers Ctrl+Alt+S
@@ -305,6 +491,10 @@ fn main() {
                         let visible = wv.is_visible().unwrap_or(true);
                         set_idle(&wv, minimized || !visible);
                     }
+                    sync_overlays_topmost(w.app_handle(), false);
+                }
+                WindowEvent::Focused(true) => {
+                    sync_overlays_topmost(w.app_handle(), false);
                 }
                 _ => {}
             }

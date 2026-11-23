@@ -1,5 +1,6 @@
 //! Use cases: what Relie does. Calls domain rules and infra adapters; knows nothing about HTTP or Telegram.
 pub mod approvals;
+pub mod autopilot;
 pub mod batches;
 pub mod clock;
 pub mod connections;
@@ -56,6 +57,8 @@ pub struct AppState {
     pub queues: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     /// JSON lines fanned out to every event listener (the UI's SSE stream).
     pub events: broadcast::Sender<String>,
+    /// Bounded SSE replay ring + id-tagged broadcast for `Last-Event-ID` reconnects.
+    pub sse: crate::infra::sse_ring::SseBus,
     /// MCP servers (Jira, Gmail, ...) claude agents may use; discovered at startup.
     pub mcp: Arc<RwLock<Vec<String>>>,
     /// The API's port and launch token (random per start; api/http/guard.rs).
@@ -69,7 +72,9 @@ pub struct AppState {
 
 /// Broadcasts an event to the UI. No listeners is fine.
 pub fn emit(s: &AppState, v: Value) {
-    let _ = s.events.send(v.to_string());
+    let line = v.to_string();
+    s.sse.publish(line.clone());
+    let _ = s.events.send(line);
 }
 
 /// Why a use case failed. The HTTP layer maps each kind to a status code; Telegram just shows the message.

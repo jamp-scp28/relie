@@ -1873,6 +1873,7 @@ mod tests {
             db: std::sync::Arc::new(std::sync::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
+            sse: Default::default(),
             mcp: Default::default(),
             port: 0,
             token: "t".into(),

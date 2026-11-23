@@ -33,6 +33,8 @@ interface OmnibarProps {
   onClose?: () => void;
   voiceLang?: string;
   sttProvider?: SttProvider;
+  /** Project the user is in (an open desk): the box opens with a visible p:Name tag, removable like any tag. */
+  defaultProject?: string | null;
 }
 
 let pendingOmnibarText: string | null = null;
@@ -62,14 +64,17 @@ export default function Omnibar({
   onClose,
   voiceLang = 'auto',
   sttProvider = 'auto',
+  defaultProject,
 }: OmnibarProps) {
   const [query, setQuery] = useState(() => {
+    const tag = defaultProject && /^[\p{L}\p{N}_-]+$/u.test(defaultProject) ? `p:${defaultProject} ` : '';
     if (pendingOmnibarText) {
-      const initial = `${pendingOmnibarText} `;
+      const text = pendingOmnibarText;
       pendingOmnibarText = null;
-      return initial;
+      // Text added from elsewhere (a file, a ref) keeps its own p: tag if it has one.
+      return TAG.test(text) ? `${text} ` : `${tag}${text} `;
     }
-    return '';
+    return tag;
   });
   const [projects, setProjects] = useState<string[]>([]);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
@@ -139,7 +144,16 @@ export default function Omnibar({
     const add = (e: Event) => {
       pendingOmnibarText = null;
       const text = (e as CustomEvent<string>).detail;
-      setQuery((q) => (q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `));
+      setQuery((q) => {
+        // A p: tag when the box already has one (e.g. the prefilled desk project) replaces it instead of doubling up.
+        const tag = text.match(TAG);
+        if (tag && TAG.test(q)) {
+          const rest = text.replace(TAG, '').trim();
+          const next = q.replace(TAG, (m) => m.replace(/:([\p{L}\p{N}_-]+)/u, `:${tag[1]}`));
+          return rest ? `${next.trimEnd()} ${rest} ` : next;
+        }
+        return q.trim() ? `${q.trimEnd()} ${text} ` : `${text} `;
+      });
       inputRef.current?.focus();
     };
     const focus = () => inputRef.current?.focus();

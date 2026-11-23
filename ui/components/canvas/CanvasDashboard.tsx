@@ -837,11 +837,6 @@ export default function CanvasDashboard() {
               <span className="flex items-center gap-1.5">
                 <Command className="w-3.5 h-3.5 text-sky-300" />
                 <span className="font-light tracking-[0.2em] text-white uppercase">RELIE OMNIBAR</span>
-                {focusedProject && (
-                  <span className="px-2 py-0.2 rounded-full bg-white/[0.08] border border-white/15 text-sky-200 text-[10px]">
-                    Scoped to p:{focusedProject}
-                  </span>
-                )}
               </span>
               <button
                 type="button"
@@ -856,11 +851,9 @@ export default function CanvasDashboard() {
               autoFocus
               onSubmitted={() => setOmnibarOpen(false)}
               onClose={() => setOmnibarOpen(false)}
-              onRun={(prompt) => {
-                const scopedPrompt =
-                  focusedProject && !/(?:^|\s)(?:p|project):/i.test(prompt) ? `p:${focusedProject} ${prompt}` : prompt;
-                return actions.create(scopedPrompt);
-              }}
+              // The open desk's project is prefilled as a visible p: tag; removing it sends unscoped.
+              defaultProject={focusedProject && focusedProject !== GENERAL ? focusedProject : null}
+              onRun={(prompt) => actions.create(prompt)}
               engine={engine}
               onEngineChange={changeEngine}
               model={engine === 'claude' ? claudeModel : agyModel}

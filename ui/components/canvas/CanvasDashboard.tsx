@@ -241,7 +241,7 @@ export default function CanvasDashboard() {
 
   const refreshHubs = useCallback(async () => {
     try {
-      const [plugins, mcps, stats, links, shortcuts, learn, routines, projects] = await Promise.all([
+      const [plugins, mcps, stats, links, shortcuts, learn, routines, memories, projects] = await Promise.all([
         fetch('/api/plugins').then((r) => r.json()).catch(() => ({ plugins: [] })),
         fetch('/api/mcps').then((r) => r.json()).catch(() => ({ servers: [] })),
         fetch('/api/stats').then((r) => r.json()),
@@ -249,6 +249,7 @@ export default function CanvasDashboard() {
         fetch('/api/shortcuts').then((r) => r.json()),
         fetch('/api/learn').then((r) => r.json()),
         fetch('/api/routines').then((r) => r.json()).catch(() => ({ routines: [] })),
+        fetch('/api/memories').then((r) => r.json()).catch(() => ({ memories: [] })),
         fetch('/api/projects')
           .then((r) => r.json())
           .catch(() => ({ projects: [], archived: [], meta: [], items: [], contexts: {}, activity: {}, deleted: [] })),
@@ -271,6 +272,7 @@ export default function CanvasDashboard() {
         launchpad: { count: shortcuts.shortcuts?.length ?? 0, rev },
         learn: { count: learn.subjects?.length ?? 0, rev },
         routines: { count: routines.routines?.length ?? 0, rev },
+        memories: { count: Array.isArray(memories) ? memories.length : memories.memories?.length ?? 0, rev },
         settings: { rev },
       });
     } catch (e) {

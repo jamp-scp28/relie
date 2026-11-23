@@ -86,7 +86,7 @@ pub fn set_permission_mode(c: &Connection, session: &str, mode: Option<&str>) ->
 }
 
 pub const SESSION_COLS: &str = "id, title, engine, status, created_at, updated_at, project,
-  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1), permission_mode, goal_id";
+  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1), permission_mode, goal_id, parent_id";
 
 pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -96,6 +96,7 @@ pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "last": r.get::<_, Option<String>>(7)?,
         "permissionMode": r.get::<_, Option<String>>(8)?,
         "goalId": r.get::<_, Option<i64>>(9)?,
+        "parentId": r.get::<_, Option<String>>(10)?,
     }))
 }
 

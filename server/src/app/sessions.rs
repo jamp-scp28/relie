@@ -664,7 +664,8 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
 ///   spawning a parallel one, unless `fresh` or another engine is asked for.
 /// - Otherwise a new session on the same project takes it over with what it needs: the step, the user's optional
 ///   instructions, the previous agent's last reply, its folders and services (the brief comes with the project).
-///   `[Review]` (kind review) continues the goal with a fresh chain budget.
+///   For non-goal sessions, this links `parent_id` back to the originating session so the UI can group the thread.
+///   `[Review]` (kind review) continues with a fresh chain budget.
 pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>, fresh: bool) -> Result<Value> {
     let taken =
         db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
@@ -723,9 +724,15 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     let gate = taken.kind == "gate";
     let goal = taken.goal.or(from_goal);
     let step = if review {
-        "The user reviewed this chain of work and chose to continue it. Check where it stands (the brief, last reply, git \
-         status) and do the next most important thing toward the goal's DONE WHEN."
-            .to_string()
+        if from_goal.is_some() {
+            "The user reviewed this chain of work and chose to continue it. Check where it stands (the brief, last reply, git \
+             status) and do the next most important thing toward the goal's DONE WHEN."
+                .to_string()
+        } else {
+            "The user reviewed this chain of work and chose to continue it. Check where it stands (last reply, git status) \
+             and do the next most important thing."
+                .to_string()
+        }
     } else {
         taken.text.clone()
     };
@@ -734,6 +741,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     let same_engine = engine.as_deref().is_none_or(|e| e == meta.engine);
 
     // Continue, don't spawn: the goal's live session on this repo already has the context and owns its edits.
+    // Non-goal sessions intentionally spawn a new session linked via `parent_id` so the UI can group the thread.
     if let (Some(g), false, true) = (goal, fresh, same_engine) {
         let target = db::live_goal_session(&s.db.lock().unwrap(), g, &meta.dirs).map_err(e500)?;
         if let Some(target) = target {
@@ -1488,6 +1496,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             let remaining: Vec<String> = s.queues.lock().unwrap().get(&id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
             emit(&s, json!({ "type": "queue", "session": id, "queue": remaining }));
             spawn_queued_turn(s.clone(), id.clone(), next_p);
+        } else if outcome.is_ok() {
+            super::autopilot::nudge();
         }
     });
     Ok(())
@@ -2008,5 +2018,37 @@ mod tests {
         let err = pick_project(&names, "Garden Plans", false).unwrap_err();
         assert!(err.contains("new_project: true"), "{err}");
         assert_eq!(pick_project(&names, "garden plans", true), Ok(ProjectPick::New("GardenPlans".into())));
+    }
+
+    #[tokio::test]
+    async fn approving_non_goal_step_spawns_child_linked_to_originator() {
+        let (s, ws) = test_app_state("approve-non-goal");
+        let pid = {
+            let c = s.db.lock().unwrap();
+            crate::infra::db::create_session(&c, "sess-nongoal", "Explore", "claude", Some("relie"), "now").unwrap();
+            let end = super::super::goals::TurnEnd {
+                steps: vec!["Check the logs".into()],
+                parked: vec![],
+                status: None,
+                lesson: None,
+            };
+            super::super::goals::save_steps(&c, "sess-nongoal", &end, &[], "now").unwrap();
+            c.query_row("SELECT id FROM proposals WHERE session_id = 'sess-nongoal'", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+
+        let out = approve_proposal(&s, pid, None, None, false).await.unwrap();
+        let child_id = out["session"]["id"].as_str().expect("spawned child session id").to_string();
+        assert_ne!(child_id, "sess-nongoal");
+        assert_eq!(out["session"]["parentId"], "sess-nongoal");
+        assert!(out["session"]["goalId"].is_null());
+
+        let count: i64 = s.db.lock().unwrap().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "should spawn a new child session linked to the originator");
+        let (goal_id, parent_id, depth) = crate::infra::db::session_lineage(&s.db.lock().unwrap(), &child_id).unwrap();
+        assert_eq!(goal_id, None);
+        assert_eq!(parent_id.as_deref(), Some("sess-nongoal"));
+        assert_eq!(depth, 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

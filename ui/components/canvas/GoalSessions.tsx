@@ -42,19 +42,19 @@ const MARK: Record<SessionMark, { label: string; dot: string; text: string; row:
 
 const ORDER: Record<SessionMark, number> = { finished: 0, failed: 0, running: 1, viewed: 2 };
 
-/** The goal's open sessions, newest news first; clicking one opens it (which marks it viewed). */
-export function GoalSessions({
-  goalId,
+/** Open sessions sorted newest news first; clicking one opens it (which marks it viewed). */
+export function SessionList({
   sessions,
+  label = 'Sessions',
   onOpen,
 }: {
-  goalId: number;
-  sessions: Record<string, Session>;
+  sessions: Session[];
+  label?: string;
   onOpen: (id: string) => void;
 }) {
   const unseen = useUnseen();
-  const list = Object.values(sessions)
-    .filter((s) => s.goalId === goalId && s.status !== 'closed')
+  const list = sessions
+    .filter((s) => s.status !== 'closed')
     .map((s) => ({ s, mark: sessionMark(s, unseen) }))
     .sort(
       (a, b) =>
@@ -64,7 +64,9 @@ export function GoalSessions({
 
   return (
     <div className="space-y-1">
-      <div className="text-[9.5px] font-mono uppercase tracking-wider text-white/55">Sessions ({list.length})</div>
+      <div className="text-[9.5px] font-mono uppercase tracking-wider text-white/55">
+        {label} ({list.length})
+      </div>
       {list.map(({ s, mark }) => {
         const m = MARK[mark];
         return (
@@ -89,4 +91,18 @@ export function GoalSessions({
       })}
     </div>
   );
+}
+
+/** The goal's open sessions, newest news first; clicking one opens it (which marks it viewed). */
+export function GoalSessions({
+  goalId,
+  sessions,
+  onOpen,
+}: {
+  goalId: number;
+  sessions: Record<string, Session>;
+  onOpen: (id: string) => void;
+}) {
+  const list = Object.values(sessions).filter((s) => s.goalId === goalId);
+  return <SessionList sessions={list} onOpen={onOpen} />;
 }

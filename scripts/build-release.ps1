@@ -140,6 +140,20 @@ function Write-Err {
     Write-Host "[ERROR] $Msg" -ForegroundColor Red
 }
 
+# Run a native probe without letting stderr trigger $ErrorActionPreference = 'Stop'
+function Test-NativeCommand {
+    param([scriptblock]$Command)
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        & $Command *> $null
+        return ($LASTEXITCODE -eq 0)
+    }
+    finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+
 # Resolve flags according to Path 1 / Path 2 or Custom
 $doBump    = $false
 $doCommit  = $false
@@ -479,8 +493,7 @@ if ($doPublish) {
         }
 
         # Tag creation
-        git rev-parse -q --verify "refs/tags/$tagName" > $null 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        if (-not (Test-NativeCommand { git rev-parse -q --verify "refs/tags/$tagName" })) {
             Write-Info "Creating git tag '$tagName'..."
             git tag -a "$tagName" -m "Relie $tagName"
             Write-Success "Tag $tagName created"
@@ -496,8 +509,7 @@ if ($doPublish) {
 
         # Check if GitHub release already exists
         Write-Info "Checking GitHub release '$tagName'..."
-        gh release view "$tagName" > $null 2>&1
-        if ($LASTEXITCODE -eq 0) {
+        if (Test-NativeCommand { gh release view "$tagName" }) {
             Write-Warn "Release '$tagName' already exists on GitHub. Uploading installer asset..."
             gh release upload "$tagName" "$installerPath" --clobber
             Write-Success "Uploaded $installerPath to existing release $tagName"

@@ -19,6 +19,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
 /// How often the autopilot looks for work.
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -192,13 +193,28 @@ pub async fn tick(s: &AppState) -> Result<Value> {
     Ok(out)
 }
 
-/// Runs `tick` every `EVERY` while Relie runs (the first one after a full interval, so startup settles first).
+static NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn notify() -> &'static Notify {
+    NOTIFY.get_or_init(Notify::new)
+}
+
+/// Wakes the autopilot loop to run a tick immediately (e.g. when a goal's autopilot is turned on or a session finishes).
+pub fn nudge() {
+    notify().notify_one();
+}
+
+/// Runs `tick` every `EVERY` (or when nudged) while Relie runs (the first timed tick after a full interval, so startup settles first).
 pub fn spawn(s: AppState) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let n = notify();
         loop {
-            every.tick().await;
+            tokio::select! {
+                _ = every.tick() => {}
+                _ = n.notified() => {}
+            }
             if let Err(e) = tick(&s).await {
                 eprintln!("[relie] autopilot: {}", e);
             }
@@ -294,6 +310,40 @@ mod tests {
                 "expected Pause containing {expected:?} for closed session {kind}"
             );
         }
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn defaults_off_persists_toggle_and_resumes_after_running_session() {
+        let (c, ws) = db();
+        let g = add_goal(&c, Some("relie"), "Toggle test", "autopilot persists", "", "now").unwrap();
+        let listed = db::list_goals(&c).unwrap();
+        let row = listed.iter().find(|v| v["id"] == g).unwrap();
+        assert_eq!(row["autopilot"], json!(false), "new goals must default to autopilot off");
+        assert!(autopilot_goals(&c).unwrap().is_empty());
+
+        create_session(&c, "s1", "t", "claude", Some("relie"), "now").unwrap();
+        set_lineage(&c, "s1", Some(g), None, 1).unwrap();
+        // Session is running when user toggles autopilot ON.
+        c.execute("UPDATE sessions SET status = 'running' WHERE id = 's1'", []).unwrap();
+        update_goal(&c, g, None, None, None, None, Some(true)).unwrap();
+        let listed = db::list_goals(&c).unwrap();
+        assert_eq!(listed.iter().find(|v| v["id"] == g).unwrap()["autopilot"], json!(true));
+        assert_eq!(autopilot_goals(&c).unwrap(), vec![(g, "open".to_string())]);
+        assert_eq!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Idle, "running session stays undisturbed");
+
+        // Session finishes and proposes next pending steps -> autopilot picks up the first step.
+        c.execute("UPDATE sessions SET status = 'idle' WHERE id = 's1'", []).unwrap();
+        let steps = vec!["[Next] Pick up after turn".to_string()];
+        replace_proposals_in_goal(&c, "s1", &steps, &[], Some(g), 5, "now").unwrap();
+        assert!(matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Run { session, .. } if session == "s1"));
+
+        // Toggling autopilot OFF ceases automatic execution and persists.
+        update_goal(&c, g, None, None, None, None, Some(false)).unwrap();
+        let listed = db::list_goals(&c).unwrap();
+        assert_eq!(listed.iter().find(|v| v["id"] == g).unwrap()["autopilot"], json!(false));
+        assert!(autopilot_goals(&c).unwrap().is_empty());
+
         let _ = std::fs::remove_dir_all(ws);
     }
 }

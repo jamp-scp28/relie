@@ -111,6 +111,9 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     }
     drop(c);
     changed(s);
+    if r["autopilot"].as_bool() == Some(true) {
+        super::autopilot::nudge();
+    }
     Ok(json!({ "ok": true }))
 }
 

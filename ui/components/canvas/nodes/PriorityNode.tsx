@@ -27,6 +27,7 @@ type Parked = { id: number; project: string | null; goal: number | null; session
 export type Goal = {
   id: number; project: string | null; title: string; status: string; doneWhen: string; nonGoals: string;
   sessions: number; liveSessions: number; depth: number; maxDepth: number; maxOpen: number; openProposals: number;
+  autopilot?: boolean;
   kind?: 'goal' | 'group'; reopenCount?: number; tasks?: number; parked?: number; gates?: number;
   closedAt?: string | null; lastEventAt?: string | null;
 };
@@ -191,6 +192,20 @@ export default function PriorityNode({ data }: { data: Data }) {
   const [showClosed, setShowClosed] = useState(false);
   const [reopening, setReopening] = useState<{ goal: number; reason: string } | null>(null);
   const [history, setHistory] = useState<{ goal: number; events: GoalEvent[] } | null>(null);
+  const [autopilotBusyGoalId, setAutopilotBusyGoalId] = useState<number | null>(null);
+  const toggleGoalAutopilot = (g: Goal) => {
+    const next = !g.autopilot;
+    setAutopilotBusyGoalId(g.id);
+    setGoals((prev) => prev.map((x) => (x.id === g.id ? { ...x, autopilot: next } : x)));
+    run(
+      call('PATCH', `/api/goals/${g.id}`, { autopilot: next })
+        .catch((e) => {
+          setGoals((prev) => prev.map((x) => (x.id === g.id ? { ...x, autopilot: !next } : x)));
+          throw e;
+        })
+        .finally(() => setAutopilotBusyGoalId(null))
+    );
+  };
   const reopenGoal = (id: number, reason: string) =>
     run(
       call('POST', `/api/goals/${id}/reopen`, { reason }).then(() => {
@@ -766,6 +781,11 @@ export default function PriorityNode({ data }: { data: Data }) {
                     <span className={`block text-xs font-bold leading-snug line-clamp-2 break-words ${has ? 'text-ink' : 'text-muted'}`}>{b.title}</span>
                     <span className="flex items-center gap-1.5 text-[10px] font-mono text-muted min-w-0 overflow-hidden">
                       {b.project && <span className="truncate min-w-0">{b.project}</span>}
+                      {b.goal?.autopilot && (
+                        <span className="px-1.5 rounded-md border text-[9px] font-mono uppercase bg-ok-soft text-emerald-700 border-ok-line shrink-0">
+                          AUTO
+                        </span>
+                      )}
                       {statusChips(b)}
                     </span>
                     {b.goal && chainBar(b.goal)}
@@ -925,6 +945,42 @@ export default function PriorityNode({ data }: { data: Data }) {
                       {b.steps.length}/{g.maxOpen} open
                     </span>
                   </div>
+                </div>
+              )}
+              {g && (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-card/80 border border-line/80 px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-ink">
+                      <span>Autopilot</span>
+                      <span
+                        className={`px-1.5 rounded-md border text-[9px] font-mono uppercase ${
+                          g.autopilot ? 'bg-ok-soft text-emerald-700 border-ok-line' : 'bg-paper text-faint border-line'
+                        }`}
+                      >
+                        {g.autopilot ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-muted leading-snug">
+                      {g.autopilot ? 'Runs next pending steps automatically.' : 'Manual mode — steps wait for your tap.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(g.autopilot)}
+                    aria-label={`Toggle Autopilot for Goal #${g.id}`}
+                    disabled={autopilotBusyGoalId === g.id}
+                    onClick={() => toggleGoalAutopilot(g)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition cursor-pointer disabled:opacity-50 ${
+                      g.autopilot ? 'bg-emerald-500 border-emerald-600' : 'bg-paper border-line hover:border-azure-line'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
+                        g.autopilot ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                      }`}
+                    />
+                  </button>
                 </div>
               )}
               <div className="flex items-center gap-1.5 pt-0.5">

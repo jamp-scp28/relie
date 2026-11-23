@@ -66,7 +66,7 @@ import { useModels } from '../../lib/models';
 import { askNotifyPermission } from '@/lib/notify';
 import { useUnseen, markSeen } from '@/lib/unseen';
 import { extractReplyOptions, replyNeedsInput, type ReplyOption } from '@/lib/goalReply';
-import { GoalSessions, unseenByGoal } from './GoalSessions';
+import { GoalSessions, SessionList, unseenByGoal } from './GoalSessions';
 import dynamic from 'next/dynamic';
 import type { CosmicBody } from './CosmicStage';
 
@@ -134,6 +134,7 @@ type Goal = {
   maxDepth: number;
   maxOpen: number;
   openProposals: number;
+  autopilot?: boolean;
   kind?: 'goal' | 'group';
   reopenCount?: number;
   tasks?: number;
@@ -191,6 +192,8 @@ export type RadarTarget = {
   diffStat?: string;
   meter: ('f' | 'r' | 'x' | '.')[];
   sessionId?: string;
+  // Open sessions in a non-goal thread, grouped by their originator session.
+  threadSessionIds?: string[];
   // Last activity (ms since epoch), so the Unsorted list can show the latest first.
   at?: number;
   proposalId?: number;
@@ -208,7 +211,8 @@ const onRing = (t: RadarTarget, unseen: Record<string, unknown>) =>
   t.ring === 'run' ||
   t.ring === 'now' ||
   !!t.projectChat ||
-  (t.sessionId != null && t.sessionId in unseen);
+  (t.sessionId != null && t.sessionId in unseen) ||
+  (t.threadSessionIds?.some((id) => id in unseen) ?? false);
 
 type Props = {
   version: number;
@@ -900,9 +904,11 @@ export default function CockpitRadarView({
       }
     }
 
-    // 2. Sessions with errors -> Inner Ring ('now' / 'drift')
+    // 2. Sessions with errors (closed-goal orphans only; non-goal sessions group by originator in 6b) -> Inner Ring ('now' / 'drift')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'error') continue;
+      // Non-goal sessions are grouped by originator in 6b.
+      if (s.goalId == null) continue;
       // A goal's failed chat shows inside its goal card (GoalSessions), not as a separate ring blip.
       // A closed goal has no card, so its chats fall through instead of vanishing.
       if (hasKnownOpenGoal(s.goalId)) continue;
@@ -972,7 +978,7 @@ export default function CockpitRadarView({
       const openGoal = openGoalOf(p.goal);
       const chat = openGoal == null && p.session ? sessions[p.session] : undefined;
       // (While the chat is running a new turn its old steps wait; they come back on the chat when it's idle.)
-      if (chat && chat.goalId == null && (chat.status === 'idle' || chat.status === 'running')) {
+      if (chat && chat.goalId == null && chat.status !== 'closed') {
         chatProposals.set(chat.id, [...(chatProposals.get(chat.id) ?? []), p]);
         continue;
       }
@@ -1266,11 +1272,12 @@ export default function CockpitRadarView({
       });
     }
 
-    // 6. Running Agent Sessions -> Middle Ring ('run' / 'running')
+    // 6. Running Agent Sessions (goal orphans only; non-goal sessions group by originator in 6b) -> Middle Ring ('run' / 'running')
     for (const s of Object.values(sessions)) {
       if (s.status !== 'running') continue;
+      if (s.goalId == null) continue;
       // A goal's running chat shows under its goal once the goal is loaded (or represented by open proposals).
-      if (s.goalId != null && (hasKnownOpenGoal(s.goalId) || proposalsByGroup.has(`goal-${s.goalId}`))) continue;
+      if (hasKnownOpenGoal(s.goalId) || proposalsByGroup.has(`goal-${s.goalId}`)) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const proj = matchSector(s.project, s.title);
@@ -1320,65 +1327,135 @@ export default function CockpitRadarView({
       });
     }
 
-    // 6b. Idle chats without a goal (e.g. started from the omnibar with only a project).
-    // Sessions tied to a goal (open or closed) belong to that goal's lifecycle, never Unsorted.
-    // Freshly finished chats stay on the NOW ring with an unseen indicator until opened;
-    // once viewed, a chat filed under a (non-archived) project stays in that project's sector on the outer
-    // ring until it's closed; only chats with no project retire into Unsorted.
+    // 6b. Non-goal chats grouped by their originator session (walking parentId up to the root).
+    // Approving a next step on a non-goal session spawns a child session with parentId pointing back;
+    // grouping by originator keeps the whole thread under one item in the UI instead of scattering new rows.
+    const nonGoalOrigin = (s: Session): string => {
+      let cur: Session = s;
+      const seen = new Set<string>([cur.id]);
+      while (cur.parentId && !seen.has(cur.parentId)) {
+        const parent = sessions[cur.parentId];
+        if (!parent) return cur.parentId;
+        if (parent.goalId != null) break;
+        seen.add(parent.id);
+        cur = parent;
+      }
+      return cur.id;
+    };
+
+    const nonGoalThreads = new Map<string, Session[]>();
     for (const s of Object.values(sessions)) {
-      if (s.status !== 'idle') continue;
-      if (s.goalId != null) continue;
-      const targetId = `idle-${s.id}`;
+      if (s.status === 'closed' || s.goalId != null) continue;
+      const key = nonGoalOrigin(s);
+      const list = nonGoalThreads.get(key) ?? [];
+      list.push(s);
+      nonGoalThreads.set(key, list);
+    }
+
+    for (const [originKey, thread] of nonGoalThreads.entries()) {
+      const targetId = `chat-${originKey}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
-      const proj = matchSector(s.project, s.title);
-      const recentLogs = logs[s.id]?.slice(-4) ?? [];
-      const isUnseen = s.id in unseen;
-      const steps = chatProposals.get(s.id) ?? [];
+      const byCreated = [...thread].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const head = sessions[originKey] ?? byCreated[0];
+      const byUpdated = [...thread].sort((a, b) =>
+        (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
+      );
+      const active =
+        byUpdated.find((s) => s.status === 'running') ??
+        byUpdated.find((s) => s.status === 'error') ??
+        byUpdated.find((s) => s.id in unseen) ??
+        byUpdated[0];
+      const steps = byUpdated.flatMap((s) => chatProposals.get(s.id) ?? []);
+      const anyRunning = thread.some((s) => s.status === 'running');
+      const anyError = thread.some((s) => s.status === 'error');
+      const anyUnseen = thread.some((s) => s.id in unseen);
+      const proj = matchSector(head.project ?? active.project, head.title || active.title);
+      const rawProj = head.project ?? active.project;
+      const recentLogs = logs[active.id]?.slice(anyRunning ? -5 : -4) ?? [];
+      const maxAt = thread.reduce((m, s) => Math.max(m, Date.parse(s.updatedAt) || 0), 0);
+      const threadTag = thread.length > 1 ? ` · ${thread.length} IN THREAD` : '';
+
       out.push({
         id: targetId,
-        title: s.title || 'Agent chat',
+        title: head.title || active.title || (anyRunning ? 'Active Agent' : 'Agent chat'),
         project: proj,
-        projectChat:
-          !!s.project && s.project.toLowerCase() !== 'general' && !archivedSet.has(s.project.toLowerCase()),
-        ring: isUnseen || steps.length > 0 ? 'now' : 'idle',
-        kind: isUnseen ? 'running' : steps.length > 0 ? 'steps' : 'idle',
-        signal: isUnseen
-          ? `CHAT · JUST FINISHED · ${s.engine.toUpperCase()}`
-          : steps.length > 0
-            ? `CHAT · ${steps.length} NEXT STEP${steps.length > 1 ? 'S' : ''} READY`
-            : `CHAT · IDLE · ${s.engine.toUpperCase()}`,
+        projectChat: !!rawProj && rawProj.toLowerCase() !== 'general' && !archivedSet.has(rawProj.toLowerCase()),
+        ring: anyRunning ? 'run' : anyError || anyUnseen || steps.length > 0 ? 'now' : 'idle',
+        kind: anyRunning ? 'running' : anyError ? 'drift' : anyUnseen ? 'running' : steps.length > 0 ? 'steps' : 'idle',
+        signal: anyRunning
+          ? `WORKING · ${active.engine.toUpperCase()}${threadTag}`
+          : anyError
+            ? `DRIFT · SESSION ERROR${threadTag}`
+            : anyUnseen
+              ? `CHAT · JUST FINISHED · ${active.engine.toUpperCase()}${threadTag}`
+              : steps.length > 0
+                ? `CHAT · ${steps.length} NEXT STEP${steps.length > 1 ? 'S' : ''} READY${threadTag}`
+                : `CHAT · IDLE · ${active.engine.toUpperCase()}${threadTag}`,
         proposalId: steps[0]?.id,
         proposalsList: steps.length > 0 ? steps : undefined,
-        diagnosis: plain(s.last || recentLogs.at(-1) || 'Turn finished; waiting for your next message.'),
-        goalTitle: `Chat in ${proj}`,
-        doneWhen: 'Read the reply, then continue or close the chat',
-        meter: ['f', 'f', 'f', 'f', 'f'],
-        sessionId: s.id,
-        at: Date.parse(s.updatedAt) || undefined,
-        evidence: recentLogs.length > 0 ? recentLogs : [s.last || 'No output yet'],
-        chips: [
-          {
-            label: 'Open the chat transcript',
-            source: 'inspect',
-            action: () => {
-              markSeen(s.id);
-              onOpenSession(s.id);
-            },
-          },
-          {
-            label: 'Close this chat',
-            source: 'control',
-            action: async () => {
-              setBusyAction(true);
-              try {
-                await actions.close(s.id);
-                markHandled(targetId, `Closed ${s.title || 'chat'}`);
-              } finally {
-                setBusyAction(false);
-              }
-            },
-          },
-        ],
+        diagnosis: plain(
+          anyRunning
+            ? recentLogs.at(-1) || active.last || 'Agent is actively executing tools in this turn.'
+            : anyError
+              ? active.last || recentLogs.at(-1) || 'Turn halted with an error.'
+              : active.last || recentLogs.at(-1) || 'Turn finished; waiting for your next message.'
+        ),
+        goalTitle: thread.length > 1 ? `Thread in ${proj} (${thread.length})` : `Chat in ${proj}`,
+        doneWhen: anyRunning ? 'Current autonomous turn finishes' : 'Read the reply, then continue or close the chat',
+        meter: anyRunning ? ['f', 'f', 'f', 'f', '.'] : anyError ? ['f', 'f', 'r', 'x', 'x'] : ['f', 'f', 'f', 'f', 'f'],
+        sessionId: active.id,
+        threadSessionIds: thread.map((s) => s.id),
+        at: maxAt || undefined,
+        evidence:
+          recentLogs.length > 0
+            ? recentLogs
+            : [active.last || (anyRunning ? 'Agent turn in progress…' : 'No output yet')],
+        chips: anyRunning
+          ? [
+              {
+                label: 'Open live session transcript modal',
+                source: 'live stream',
+                action: () => onOpenSession(active.id),
+              },
+              {
+                label: 'Stop current turn immediately',
+                source: 'control',
+                action: async () => {
+                  setBusyAction(true);
+                  try {
+                    await actions.stop(active.id);
+                    showToast(`Stopped ${active.title}`);
+                  } finally {
+                    setBusyAction(false);
+                  }
+                },
+              },
+            ]
+          : [
+              {
+                label: 'Open the chat transcript',
+                source: 'inspect',
+                action: () => {
+                  markSeen(active.id);
+                  onOpenSession(active.id);
+                },
+              },
+              {
+                label: 'Close this chat',
+                source: 'control',
+                action: async () => {
+                  setBusyAction(true);
+                  try {
+                    await actions.close(active.id);
+                    if (thread.length <= 1) {
+                      markHandled(targetId, `Closed ${active.title || 'chat'}`);
+                    }
+                  } finally {
+                    setBusyAction(false);
+                  }
+                },
+              },
+            ],
       });
     }
 
@@ -1713,9 +1790,13 @@ export default function CockpitRadarView({
       const own: Session[] =
         target.goalId != null
           ? Object.values(sessions).filter((s) => s.goalId === target.goalId && s.status !== 'closed')
-          : target.sessionId && sessions[target.sessionId]
-            ? [sessions[target.sessionId]]
-            : [];
+          : target.threadSessionIds?.length
+            ? target.threadSessionIds
+                .map((id) => sessions[id])
+                .filter((s): s is Session => !!s && s.status !== 'closed')
+            : target.sessionId && sessions[target.sessionId]
+              ? [sessions[target.sessionId]]
+              : [];
       const score = (s: Session) =>
         s.status === 'running' ? 3 : s.id in unseen ? 2 : s.status === 'error' ? 1 : 0;
       const moons = [...own]
@@ -1740,9 +1821,7 @@ export default function CockpitRadarView({
       const unseenCount =
         target.goalId != null
           ? (goalUnseen[target.goalId] ?? 0)
-          : target.sessionId && target.sessionId in unseen
-            ? 1
-            : 0;
+          : own.filter((s) => s.status !== 'running' && s.id in unseen).length;
       const projectText = (target.project || target.goalObj?.project || '').trim();
       // When its newest unseen chat finished: drives the "✓ 3m" tag and which goal is marked new.
       const doneAt = own.reduce<number | null>((t, s) => {
@@ -1885,6 +1964,27 @@ export default function CockpitRadarView({
       }
     },
     [goalDialog, fetchRadarData, onRefreshProjects, showToast]
+  );
+
+  const [autopilotBusyGoalId, setAutopilotBusyGoalId] = useState<number | null>(null);
+
+  const toggleGoalAutopilot = useCallback(
+    async (g: Goal) => {
+      const next = !g.autopilot;
+      setAutopilotBusyGoalId(g.id);
+      setGoals((prev) => prev.map((x) => (x.id === g.id ? { ...x, autopilot: next } : x)));
+      try {
+        await apiCall('PATCH', `/api/goals/${g.id}`, { autopilot: next });
+        fetchRadarData();
+        showToast(`Autopilot ${next ? 'ON' : 'OFF'} for Goal #${g.id}`);
+      } catch (e) {
+        setGoals((prev) => prev.map((x) => (x.id === g.id ? { ...x, autopilot: !next } : x)));
+        showToast(e instanceof Error ? e.message : String(e));
+      } finally {
+        setAutopilotBusyGoalId(null);
+      }
+    },
+    [fetchRadarData, showToast]
   );
 
   // Send direct steer text to current target
@@ -2608,6 +2708,11 @@ export default function CockpitRadarView({
                         </span>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {g?.autopilot && (
+                            <span className="px-1.5 py-0.2 rounded border text-[8.5px] font-mono uppercase bg-emerald-500/20 border-emerald-400/40 text-emerald-200">
+                              AUTO
+                            </span>
+                          )}
                           {gStatus ? (
                             <span
                               className={`px-1.5 py-0.2 rounded border text-[8.5px] font-mono uppercase ${gStatus.cls}`}
@@ -3637,6 +3742,48 @@ export default function CockpitRadarView({
                             </span>
                           </div>
 
+                          {/* Autopilot Toggle Switch */}
+                          <div className="flex items-center justify-between gap-2 rounded-xl bg-black/25 border border-white/10 px-2.5 py-1.5">
+                            <div className="min-w-0">
+                              <div className="text-[10.5px] font-semibold text-white flex items-center gap-1.5">
+                                <span>Autopilot</span>
+                                <span
+                                  className={`text-[9px] font-mono uppercase px-1.5 py-0.2 rounded border ${
+                                    g.autopilot
+                                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                                      : 'bg-white/[0.05] border-white/10 text-white/50'
+                                  }`}
+                                >
+                                  {g.autopilot ? 'ON' : 'OFF'}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-white/55 leading-snug">
+                                {g.autopilot
+                                  ? 'Automatically runs next pending steps until a gate, review, or question.'
+                                  : 'Manual mode — steps wait for your approval.'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={Boolean(g.autopilot)}
+                              aria-label={`Toggle Autopilot for Goal #${g.id}`}
+                              disabled={autopilotBusyGoalId === g.id}
+                              onClick={() => toggleGoalAutopilot(g)}
+                              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition cursor-pointer disabled:opacity-50 ${
+                                g.autopilot
+                                  ? 'bg-emerald-500/80 border-emerald-400'
+                                  : 'bg-white/10 border-white/20 hover:border-white/35'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
+                                  g.autopilot ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                                }`}
+                              />
+                            </button>
+                          </div>
+
                           {/* Goal Action Bar: New Chat + Close Goal */}
                           <div className="flex items-center gap-1.5 pt-1">
                             <button
@@ -3828,6 +3975,15 @@ export default function CockpitRadarView({
 
                       {sess && (
                         <div className="space-y-2 pt-0.5">
+                          {currentTarget.threadSessionIds && currentTarget.threadSessionIds.length > 1 && (
+                            <SessionList
+                              sessions={currentTarget.threadSessionIds
+                                .map((id) => sessions[id])
+                                .filter((s): s is Session => !!s)}
+                              label="Thread sessions"
+                              onOpen={onOpenSession}
+                            />
+                          )}
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <button
                               type="button"
@@ -3865,7 +4021,9 @@ export default function CockpitRadarView({
                                   setBusyAction(true);
                                   try {
                                     await actions.close(sess.id);
-                                    markHandled(currentTarget.id, `Closed ${sess.title || 'chat'}`);
+                                    if (!currentTarget.threadSessionIds || currentTarget.threadSessionIds.length <= 1) {
+                                      markHandled(currentTarget.id, `Closed ${sess.title || 'chat'}`);
+                                    }
                                   } finally {
                                     setBusyAction(false);
                                   }

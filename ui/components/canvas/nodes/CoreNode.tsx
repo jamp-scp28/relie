@@ -15,6 +15,7 @@ export const HUBS = [
   { id: 'history', label: 'History', icon: History },
   { id: 'learn', label: 'Learn', icon: GraduationCap },
   { id: 'routines', label: 'Routines', icon: Zap },
+  { id: 'memories', label: 'Memories', icon: Brain },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

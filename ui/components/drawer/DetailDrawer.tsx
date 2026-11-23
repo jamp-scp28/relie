@@ -17,6 +17,7 @@ import LinksPanel from './panels/LinksPanel';
 import LaunchpadPanel from './panels/LaunchpadPanel';
 import LearnPanel from './panels/LearnPanel';
 import RoutinesPanel from './panels/RoutinesPanel';
+import MemoriesPanel from './panels/MemoriesPanel';
 import SettingsPanel from './panels/SettingsPanel';
 import type { Approval } from './AgentQuestion';
 
@@ -235,6 +236,7 @@ export default function DetailDrawer({
               {id === 'history' && <HistoryPanel version={data.rev} onOpen={onOpenSession} />}
               {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
               {id === 'routines' && <RoutinesPanel version={data.rev} onAsk={ask} />}
+              {id === 'memories' && <MemoriesPanel version={data.rev} onAsk={ask} />}
               {id === 'settings' && <SettingsPanel version={data.rev} />}
               {id === 'core-brain' && (
                 <div className="space-y-4">

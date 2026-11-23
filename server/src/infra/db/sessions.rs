@@ -178,6 +178,22 @@ pub fn set_project_tools(c: &Connection, name: &str, tools: &[String], now: &str
     Ok(())
 }
 
+/// Renames a project across `projects` and every referencing table (`sessions`, `project_items`, `goals`, `tasks`, `jobs`, `parked`, `declined`).
+pub fn rename_project(c: &Connection, old_name: &str, new_name: &str, now: &str) -> rusqlite::Result<()> {
+    c.execute("UPDATE projects SET name = ?2, updated_at = ?3 WHERE name = ?1 COLLATE NOCASE", params![old_name, new_name, now])?;
+    c.execute("UPDATE sessions SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("UPDATE OR IGNORE project_items SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("DELETE FROM project_items WHERE project = ?1 COLLATE NOCASE AND project != ?2", params![old_name, new_name])?;
+    c.execute("UPDATE OR IGNORE project_items SET ref = ?2 WHERE kind = 'project' AND ref = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("DELETE FROM project_items WHERE kind = 'project' AND ref = ?1 COLLATE NOCASE AND ref != ?2", params![old_name, new_name])?;
+    c.execute("UPDATE goals SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("UPDATE tasks SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("UPDATE jobs SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("UPDATE parked SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    c.execute("UPDATE declined SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
+    Ok(())
+}
+
 /// Every link / library item filed under a project, as {kind, ref, project}.
 pub fn list_project_items(c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut st = c.prepare("SELECT kind, ref, project FROM project_items ORDER BY project, kind, ref")?;

@@ -4,11 +4,13 @@ import React, { useMemo, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  Check,
   ChevronDown,
   ChevronRight,
   FileText,
   FolderKanban,
   Link2,
+  Pencil,
   Plus,
   Search,
   Wrench,
@@ -17,6 +19,7 @@ import {
 import {
   CategoryBadge,
   PROJECT_CATEGORIES,
+  renameProject,
   serviceAlias,
   tagItem,
   updateProject,
@@ -44,6 +47,9 @@ export default function ProjectsPanel({
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [newName, setNewName] = useState('');
   const [newCategory, setNewCategory] = useState('');
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Build unified list of all known projects (active + archived + any in meta or items)
@@ -137,6 +143,24 @@ export default function ProjectsPanel({
   const saveProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) => {
     setError(null);
     updateProject(name, patch).catch((e) => setError(e.message));
+  };
+
+  const commitRename = async (oldName: string) => {
+    const clean = renameDraft.trim().replace(/^p:/i, '');
+    if (!clean || clean === oldName) {
+      setRenaming(null);
+      return;
+    }
+    setError(null);
+    setRenamingBusy(true);
+    try {
+      await renameProject(oldName, clean);
+      setRenaming(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to rename project');
+    } finally {
+      setRenamingBusy(false);
+    }
   };
 
   const handleCreate = (e: React.FormEvent) => {
@@ -324,13 +348,70 @@ export default function ProjectsPanel({
                       <li key={p.name} className="p-3 space-y-2 hover:bg-paper/40 transition">
                         {/* Name keeps its full width; the actions wrap below it on narrow drawers instead of squeezing it. */}
                         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-                          <div className="flex items-center gap-2 min-w-0 max-w-full flex-[1_1_auto]">
-                            <span
-                              title={p.name}
-                              className={`text-sm font-bold truncate ${p.archived ? 'text-muted line-through' : 'text-ink'}`}
-                            >
-                              {p.name}
-                            </span>
+                          <div className="flex items-center gap-1.5 min-w-0 max-w-full flex-[1_1_auto]">
+                            {renaming === p.name ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  void commitRename(p.name);
+                                }}
+                                className="flex items-center gap-1 min-w-0"
+                              >
+                                <input
+                                  type="text"
+                                  value={renameDraft}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') {
+                                      setRenaming(null);
+                                    }
+                                  }}
+                                  disabled={renamingBusy}
+                                  autoFocus
+                                  aria-label={`Rename ${p.name}`}
+                                  className="px-2 py-0.5 text-xs font-bold rounded-md bg-paper border border-azure-line text-ink focus:outline-none w-36"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={renamingBusy || !renameDraft.trim()}
+                                  title="Save new name"
+                                  className="cursor-pointer p-1 rounded bg-azure-soft text-azure border border-azure-line hover:bg-azure hover:text-white disabled:opacity-40 transition"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRenaming(null)}
+                                  disabled={renamingBusy}
+                                  title="Cancel rename"
+                                  className="cursor-pointer p-1 rounded bg-paper text-muted border border-line hover:text-ink transition"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </form>
+                            ) : (
+                              <>
+                                <span
+                                  title={p.name}
+                                  className={`text-sm font-bold truncate ${p.archived ? 'text-muted line-through' : 'text-ink'}`}
+                                >
+                                  {p.name}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setError(null);
+                                    setRenaming(p.name);
+                                    setRenameDraft(p.name);
+                                  }}
+                                  title={`Rename ${p.name}`}
+                                  aria-label={`Rename ${p.name}`}
+                                  className="cursor-pointer p-0.5 rounded text-muted hover:text-ink hover:bg-paper transition shrink-0"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
                             {p.archived && (
                               <span className="text-[9px] font-mono uppercase px-1.5 py-0.2 rounded bg-paper border border-line text-muted shrink-0">
                                 Archived

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Crosshair, Eye, Loader2, Mic, Send, Sparkles, X } from 'lucide-react';
+import { BellOff, Check, Crosshair, Eye, Loader2, Mic, Moon, Send, Sparkles, X } from 'lucide-react';
 import RobotFace, { type FaceMode } from '@/components/bars/RobotFace';
 import {
   speakText,
@@ -48,6 +48,8 @@ type ScreenContext = {
 export default function IslandPage() {
   const [phase, setPhase] = useState<VoicePhase>('idle');
   const [speaking, setSpeaking] = useState(false);
+  const [dndOn, setDndOn] = useState(false);
+  const [missed, setMissed] = useState(0);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [guide, setGuide] = useState<ActiveGuide | null>(null);
   const [pointAskOpen, setPointAskOpen] = useState(false);
@@ -109,6 +111,39 @@ export default function IslandPage() {
     }
   }, []);
 
+  const refreshVoiceStatus = useCallback(async () => {
+    try {
+      const r = await fetch('/api/voice/status');
+      if (r.ok) {
+        const d = await r.json();
+        setDndOn(!!d?.dnd);
+        setMissed(typeof d?.missed === 'number' ? d.missed : 0);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleDnd = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = !dndOn;
+    setDndOn(next);
+    try {
+      const res = await fetch('/api/voice/dnd', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on: next }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as { dnd: boolean; missed: number };
+        setDndOn(d.dnd);
+        setMissed(d.missed);
+      }
+    } catch {
+      setDndOn(!next);
+    }
+  };
+
   const openPointAsk = useCallback(async (preCaptured?: ScreenContext | null) => {
     setPointAskOpen(true);
     setPhase('point_ask');
@@ -134,6 +169,7 @@ export default function IslandPage() {
     document.body.style.background = 'transparent';
     refreshApprovals();
     refreshGuide();
+    refreshVoiceStatus();
     fetch('/api/settings')
       .then((r) => (r.ok ? r.json() : null))
       .then((s) => {
@@ -160,6 +196,8 @@ export default function IslandPage() {
           refreshApprovals();
         } else if (msg.type === 'guide') {
           setGuide(msg.guide ?? null);
+        } else if (msg.type === 'talking' || msg.type === 'speak' || msg.type === 'settings') {
+          refreshVoiceStatus();
         }
       } catch {
         // ignore malformed event
@@ -176,7 +214,7 @@ export default function IslandPage() {
       es.close();
       window.removeEventListener('relie:point-ask', onPointAsk);
     };
-  }, [openPointAsk, refreshApprovals, refreshGuide]);
+  }, [openPointAsk, refreshApprovals, refreshGuide, refreshVoiceStatus]);
 
   const answerApproval = async (id: string, allow: boolean) => {
     try {
@@ -548,7 +586,9 @@ export default function IslandPage() {
           onClick={() => (pointAskOpen ? setPointAskOpen(false) : void openPointAsk(null))}
           title="Relie · Click or tap Ctrl+Alt+S for Point & Ask, hold Ctrl+Alt+S to talk, drag border to move"
           aria-label="Relie overlay"
-          className="block rounded-full cursor-pointer select-none focus:outline-none drop-shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition-transform hover:scale-105"
+          className={`block rounded-full cursor-pointer select-none focus:outline-none drop-shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition hover:scale-105 ${
+            dndOn ? 'opacity-70' : ''
+          }`}
         >
           <RobotFace mode={faceMode} size={56} />
         </button>
@@ -579,6 +619,25 @@ export default function IslandPage() {
           className="absolute -top-1 -left-1 z-10 inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-900/90 hover:bg-cyan-600 border border-white/20 text-cyan-300 hover:text-white shadow-md transition opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer"
         >
           <Crosshair className="w-3 h-3" />
+        </button>
+        <button
+          type="button"
+          onClick={toggleDnd}
+          title={dndOn ? `Do not disturb is on${missed ? ` · ${missed} held back` : ''}. Click to hear what you missed.` : 'Do not disturb'}
+          aria-label={dndOn ? 'Turn off do not disturb' : 'Turn on do not disturb'}
+          aria-pressed={dndOn}
+          className={`absolute -bottom-1 -left-1 z-10 inline-flex items-center justify-center w-5 h-5 rounded-full border shadow-md transition cursor-pointer ${
+            dndOn
+              ? 'bg-violet-600 border-violet-700 text-white'
+              : 'bg-slate-900/90 hover:bg-violet-600 border-white/20 text-slate-300 hover:text-white opacity-0 group-hover:opacity-100 focus:opacity-100'
+          }`}
+        >
+          {dndOn ? <BellOff className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
+          {dndOn && missed > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-red-600 text-white text-[9px] font-bold leading-[14px] text-center">
+              {missed > 9 ? '9+' : missed}
+            </span>
+          )}
         </button>
       </div>
     </div>

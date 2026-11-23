@@ -118,6 +118,7 @@ fn api() -> Router<AppState> {
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))
         .route("/projects", get(agents::projects).post(agents::update_project))
+        .route("/projects/{name}/rename", post(agents::rename_project))
         .route("/projects/{name}/context", post(agents::update_project_context))
         .route("/projects/tag", post(agents::tag_project))
 

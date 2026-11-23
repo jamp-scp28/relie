@@ -420,6 +420,25 @@ mod tests {
         let items = project_items_of(&c, "Redhuellas").unwrap();
         assert!(items.iter().any(|(k, r)| k == "project" && r == "BetaProj"));
 
+        // renaming a project updates all referencing tables
+        let t_ren = add_task(&c, "Task under BetaProj", None, None, 2, Some("BetaProj"), "now").unwrap();
+        let g_ren = add_goal(&c, Some("BetaProj"), "Goal", "", "", "now").unwrap();
+        add_parked(&c, Some("BetaProj"), Some(g_ren), "s1", "Parked idea", "now").unwrap();
+        c.execute("INSERT INTO declined (project, text, created_at) VALUES ('BetaProj', 'Nope', 'now')", []).unwrap();
+        rename_project(&c, "BetaProj", "GammaProj", "later").unwrap();
+        assert!(list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
+        assert!(!list_projects(&c).unwrap().iter().any(|p| p == "BetaProj"));
+        let items_after = project_items_of(&c, "Redhuellas").unwrap();
+        assert!(items_after.iter().any(|(k, r)| k == "project" && r == "GammaProj"));
+        let task_proj: String = c.query_row("SELECT project FROM tasks WHERE id = ?1", [t_ren], |r| r.get(0)).unwrap();
+        assert_eq!(task_proj, "GammaProj");
+        let goal_proj: String = c.query_row("SELECT project FROM goals WHERE id = ?1", [g_ren], |r| r.get(0)).unwrap();
+        assert_eq!(goal_proj, "GammaProj");
+        let parked_proj: String = c.query_row("SELECT project FROM parked WHERE goal_id = ?1", [g_ren], |r| r.get(0)).unwrap();
+        assert_eq!(parked_proj, "GammaProj");
+        let dec_proj: String = c.query_row("SELECT project FROM declined WHERE text = 'Nope'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dec_proj, "GammaProj");
+
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

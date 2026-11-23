@@ -406,6 +406,8 @@ export default function CanvasDashboard() {
         if (msg.type === 'settings') loadSettings();
         if (msg.type === 'models') reloadModels();
         refreshHubs();
+      } else if (msg.type === 'sessions') {
+        loadSessions();
       } else if (msg.type === 'tasks' || msg.type === 'proposals' || msg.type === 'goals') {
         setTasksVersion((v) => v + 1);
       } else if (msg.type === 'approvals') {

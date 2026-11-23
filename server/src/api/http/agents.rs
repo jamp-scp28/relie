@@ -53,6 +53,16 @@ pub async fn update_project(State(s): State<AppState>, Json(r): Json<ProjectUpda
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectReq {
+    pub new_name: String,
+}
+
+pub async fn rename_project(State(s): State<AppState>, Path(name): Path<String>, Json(r): Json<RenameProjectReq>) -> Answer {
+    sessions::rename_project(&s, &name, &r.new_name).map(Json)
+}
+
+#[derive(Deserialize)]
 pub struct TagReq {
     kind: String,
     #[serde(rename = "ref")]

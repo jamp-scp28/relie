@@ -66,6 +66,9 @@ export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string)
 export const updateProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) =>
   postJson('/api/projects', { name, ...patch });
 
+export const renameProject = (name: string, newName: string) =>
+  postJson(`/api/projects/${encodeURIComponent(name)}/rename`, { newName });
+
 export const updateProjectContext = (
   name: string,
   patch: { toggleIndex?: number; addStep?: string; raw?: string }

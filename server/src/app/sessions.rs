@@ -226,6 +226,55 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
     projects(s)
 }
 
+/// Renames an existing project across all DB tables and its Living Context (`workspace/next/<Project>.md`).
+pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Value> {
+    let old_name = old_name.trim().trim_start_matches("p:");
+    let new_name = new_name.trim().trim_start_matches("p:");
+    let valid = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    if !valid(old_name) || !valid(new_name) {
+        return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
+    }
+    if old_name.eq_ignore_ascii_case("general") || new_name.eq_ignore_ascii_case("general") {
+        return Err(Error::Bad("General cannot be renamed".into()));
+    }
+    if old_name == new_name {
+        return projects(s);
+    }
+    let case_only = old_name.eq_ignore_ascii_case(new_name);
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        if !case_only {
+            let existing = db::list_projects(&c).map_err(e500)?;
+            if existing.iter().any(|p| p.eq_ignore_ascii_case(new_name)) || handoff_path(&s.ws, new_name).is_some() {
+                return Err(Error::Conflict(format!("Project '{new_name}' already exists")));
+            }
+        }
+        c.execute_batch("BEGIN IMMEDIATE").map_err(e500)?;
+        if let Err(e) = db::rename_project(&c, old_name, new_name, &now) {
+            let _ = c.execute_batch("ROLLBACK");
+            return Err(e500(e));
+        }
+        c.execute_batch("COMMIT").map_err(e500)?;
+    }
+    if let Some(old_handoff) = handoff_path(&s.ws, old_name) {
+        let new_handoff = s.ws.join("next").join(format!("{new_name}.md"));
+        if old_handoff != new_handoff {
+            if !case_only && new_handoff.exists() {
+                return Err(Error::Conflict(format!("Living context {} already exists", new_handoff.display())));
+            }
+            std::fs::rename(&old_handoff, &new_handoff).map_err(e500)?;
+        }
+    }
+    emit(s, json!({ "type": "projects" }));
+    emit(s, json!({ "type": "sessions" }));
+    emit(s, json!({ "type": "tasks" }));
+    emit(s, json!({ "type": "goals" }));
+    emit(s, json!({ "type": "jobs" }));
+    emit(s, json!({ "type": "approvals", "approvals": crate::app::approvals::list(s) }));
+    projects(s)
+}
+
 /// Files a linked folder (kind "link", ref = its name), a library file/folder (kind "library", ref = its path),
 /// another project as reference (kind "project", ref = target project name), or a session (kind "session", ref = its id)
 /// under `project`; an empty project takes it out.

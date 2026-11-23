@@ -3958,6 +3958,8 @@ export default function CockpitRadarView({
                             goalId: currentTarget.goalId ?? steps[0]?.goal ?? null,
                             tasks: steps.map((p) => {
                               const parsed = parseStepCategory(plain(p.text));
+                              const sourceSess = p.session ? sessions[p.session] : undefined;
+                              const sourceText = sourceSess?.last ? plain(sourceSess.last) : '';
                               return {
                                 proposalId: p.id,
                                 title: parsed.cleanText,
@@ -3968,6 +3970,13 @@ export default function CockpitRadarView({
                                   proposalEngines[p.id] ??
                                   (p.engine === 'agy' ? 'agy' : engine),
                                 skip: false,
+                                label: parsed.label || undefined,
+                                proposedBy: sourceSess?.title || p.session || 'Agent',
+                                sourceContext: sourceText
+                                  ? `${sourceText.slice(0, 800)}${sourceText.length > 800 ? '…' : ''}`
+                                  : undefined,
+                                project: p.project,
+                                goalTitle: p.goalTitle,
                               };
                             }),
                           });

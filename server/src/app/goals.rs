@@ -343,17 +343,20 @@ fn place_steps(
     }
     Ok(saved.len())
 }
+/// True when a step is tagged with a wave prefix (`[Wave 1]`, `[W2]`, ...), e.g. from `/batch-plan`.
+pub(crate) fn is_wave_step(step: &str) -> bool {
+    let t = step.trim_start();
+    if let (Some(rest), Some(end)) = (t.strip_prefix('['), t.find(']')) {
+        let tag = rest[..end.saturating_sub(1)].trim().to_ascii_lowercase();
+        let num = tag.strip_prefix("wave").map(str::trim).or_else(|| tag.strip_prefix('w'));
+        return num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    }
+    false
+}
+
 /// True when the agent emitted wave-tagged steps (`[Wave 1]`, `[W2]`, ...), e.g. via `/batch-plan`.
 fn is_wave_plan(steps: &[String]) -> bool {
-    steps.iter().any(|s| {
-        let t = s.trim_start();
-        if let (Some(rest), Some(end)) = (t.strip_prefix('['), t.find(']')) {
-            let tag = rest[..end.saturating_sub(1)].trim().to_ascii_lowercase();
-            let num = tag.strip_prefix("wave").map(str::trim).or_else(|| tag.strip_prefix('w'));
-            return num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        }
-        false
-    })
+    steps.iter().any(|s| is_wave_step(s))
 }
 
 /// "[Next] Do x" → "Do x".

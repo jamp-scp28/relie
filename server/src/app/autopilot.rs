@@ -63,6 +63,16 @@ pub fn plan_goal(c: &Connection, goal: i64, status: &str, live: &dyn Fn(&str) ->
     if sessions.iter().any(|(sid, st)| st == "running" || live(sid)) {
         return Ok(Plan::Idle);
     }
+    let batch_running: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM batches WHERE goal_id = ?1 AND status = 'running')",
+            [goal],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if batch_running {
+        return Ok(Plan::Idle);
+    }
     let proposals: Vec<(i64, String, String, String)> = {
         let mut st = c.prepare(
             "SELECT p.id, p.session_id, p.text, p.kind FROM proposals p JOIN sessions s ON s.id = p.session_id
@@ -80,6 +90,9 @@ pub fn plan_goal(c: &Connection, goal: i64, status: &str, live: &dyn Fn(&str) ->
     }
     if proposals.iter().any(|p| p.3 == "review") {
         return Ok(Plan::Pause("the chain reached its step budget; review it to continue".into()));
+    }
+    if proposals.iter().any(|p| p.3 == "step" && super::goals::is_wave_step(&p.2)) {
+        return Ok(Plan::Pause("wave plan ready — review and click Run All in Parallel".into()));
     }
     Ok(match proposals.into_iter().find(|p| p.3 == "step") {
         Some((proposal, session, text, _)) => Plan::Run { proposal, session, text },
@@ -343,6 +356,32 @@ mod tests {
         let listed = db::list_goals(&c).unwrap();
         assert_eq!(listed.iter().find(|v| v["id"] == g).unwrap()["autopilot"], json!(false));
         assert!(autopilot_goals(&c).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn pauses_on_wave_plan_steps_and_active_batches() {
+        let (c, ws) = db();
+        let g = goal_with_steps(&c, &["[Wave 1] Task A", "[W2] Task B"]);
+        assert!(
+            matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Pause(r) if r.contains("Run All in Parallel")),
+            "wave-tagged proposals must pause autopilot for parallel batch launch"
+        );
+
+        // Once wave proposals are replaced by a normal follow-up step, autopilot resumes.
+        let follow_up = vec!["[Next] Verify merged batch".to_string()];
+        replace_proposals_in_goal(&c, "s1", &follow_up, &[], Some(g), 5, "now").unwrap();
+        assert!(matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Run { session, .. } if session == "s1"));
+
+        // While a parallel batch is running for the goal, autopilot stays idle.
+        c.execute(
+            "INSERT INTO batches (goal_id, source_session_id, title, project, repo_root, base_branch, integration_branch, status, max_concurrency, created_at, updated_at)
+             VALUES (?1, 's1', 'Batch #1', 'relie', '', 'main', 'relie/b1', 'running', 3, 'now', 'now')",
+            [g],
+        )
+        .unwrap();
+        assert_eq!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Idle);
 
         let _ = std::fs::remove_dir_all(ws);
     }

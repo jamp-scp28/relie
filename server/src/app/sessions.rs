@@ -932,6 +932,7 @@ pub fn stop(s: &AppState, id: &str) {
 /// Terminate: cancel any running turn and archive the session (moves to History).
 pub fn close(s: &AppState, id: &str) {
     signal_stop(s, id, crate::app::StopReason::UserStop);
+    crate::app::surfaces::drop_owner(s, id);
     let mut q = s.queues.lock().unwrap();
     if let Some(list) = q.get_mut(id) {
         list.clear();

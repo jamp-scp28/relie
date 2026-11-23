@@ -157,6 +157,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Redhuellas)
     add_column(&c, "tasks", "archived", "INTEGER NOT NULL DEFAULT 0")?; // whether task is archived alongside project
     add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / plugin mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
+    add_column(&c, "projects", "deleted", "INTEGER NOT NULL DEFAULT 0")?; // soft-delete: hides project while keeping files/history for relinking
     add_column(&c, "goals", "kind", "TEXT NOT NULL DEFAULT 'goal'")?; // goal | group (a bucket for loose things)
     add_column(&c, "goals", "autopilot", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&c, "goals", "reopen_count", "INTEGER NOT NULL DEFAULT 0")?; // times it came back after done
@@ -438,6 +439,23 @@ mod tests {
         assert_eq!(parked_proj, "GammaProj");
         let dec_proj: String = c.query_row("SELECT project FROM declined WHERE text = 'Nope'", [], |r| r.get(0)).unwrap();
         assert_eq!(dec_proj, "GammaProj");
+
+        // soft-deleting a project hides it while keeping items/tasks/goals for relinking on re-add
+        tag_project_item(&c, "library", "gamma/doc.md", Some("GammaProj")).unwrap();
+        delete_project(&c, "GammaProj", "del-now").unwrap();
+        assert!(!list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
+        assert!(!list_project_meta(&c).unwrap().iter().any(|m| m["name"] == "GammaProj"));
+        assert_eq!(project_items_of(&c, "GammaProj").unwrap().len(), 1);
+        set_project_meta(&c, "GammaProj", Some("Research"), Some(false), "readd-now").unwrap();
+        assert!(list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
+        assert_eq!(project_items_of(&c, "GammaProj").unwrap().len(), 1);
+
+        // renaming a project that only existed in sessions/items creates its projects row, and can target a previously deleted name
+        delete_project(&c, "GammaProj", "del-again").unwrap();
+        create_session(&c, "s-only", "Session only", "claude", Some("SessionOnly"), "now").unwrap();
+        rename_project(&c, "SessionOnly", "GammaProj", "ren-now").unwrap();
+        assert!(list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
+        assert!(!list_projects(&c).unwrap().iter().any(|p| p == "SessionOnly"));
 
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);

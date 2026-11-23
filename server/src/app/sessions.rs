@@ -72,25 +72,48 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
 /// `items`, every link / library item filed under a project. Names: only ones a p: tag can carry (no spaces),
 /// case-insensitively unique.
 pub fn projects(s: &AppState) -> Result<Value> {
-    let (mut names, items, meta_rows, mut db_activity) = {
+    let (mut names, items, meta_rows, deleted_names, mut db_activity) = {
         let c = s.db.lock().unwrap();
         let v = db::list_projects(&c).map_err(e500)?;
         let items = db::list_project_items(&c).map_err(e500)?;
         let meta = db::list_project_meta(&c).map_err(e500)?;
+        let deleted = db::list_deleted_projects(&c).map_err(e500)?;
         let act = db::project_activity(&c).unwrap_or_default();
-        (v, items, meta, act)
+        (v, items, meta, deleted, act)
+    };
+    let is_deleted = |name: &str| deleted_names.iter().any(|d| d.eq_ignore_ascii_case(name));
+    let is_tagged_library = |dir_name: &str| {
+        items.iter().any(|it| {
+            it["kind"].as_str() == Some("library")
+                && it["ref"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(dir_name))
+        })
     };
     if let Ok(dir) = std::fs::read_dir(s.ws.join("library")) {
-        names.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "Learn"));
+        names.extend(
+            dir.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != "Learn" && !is_deleted(n) && !is_tagged_library(n)),
+        );
     }
     if let Ok(dir) = std::fs::read_dir(s.ws.join("next")) {
         for entry in dir.flatten() {
             let path = entry.path();
             if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
                 if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
-                    names.push(stem);
+                    if !is_deleted(&stem) {
+                        names.push(stem);
+                    }
                 }
             }
+        }
+    }
+    for n in &mut names {
+        if let Some(mn) = meta_rows
+            .iter()
+            .find_map(|m| m["name"].as_str().filter(|mn| mn.eq_ignore_ascii_case(n)))
+        {
+            *n = mn.to_string();
         }
     }
     names.retain(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
@@ -242,11 +265,31 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
     }
     let case_only = old_name.eq_ignore_ascii_case(new_name);
     let now = chrono::Utc::now().to_rfc3339();
+    let find_library_dir = |target: &str| -> Option<String> {
+        std::fs::read_dir(s.ws.join("library")).ok().and_then(|dir| {
+            dir.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .find(|n| n != "Learn" && n.eq_ignore_ascii_case(target))
+        })
+    };
     {
         let c = s.db.lock().unwrap();
+        let items = db::list_project_items(&c).map_err(e500)?;
+        let is_tagged_library = |dir_name: &str| {
+            items.iter().any(|it| {
+                it["kind"].as_str() == Some("library")
+                    && it["ref"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(dir_name))
+            })
+        };
         if !case_only {
             let existing = db::list_projects(&c).map_err(e500)?;
-            if existing.iter().any(|p| p.eq_ignore_ascii_case(new_name)) || handoff_path(&s.ws, new_name).is_some() {
+            let deleted = db::list_deleted_projects(&c).map_err(e500)?;
+            let new_is_deleted = deleted.iter().any(|d| d.eq_ignore_ascii_case(new_name));
+            let lib_conflict = !new_is_deleted
+                && find_library_dir(new_name).is_some_and(|d| !is_tagged_library(&d));
+            let handoff_conflict = !new_is_deleted && handoff_path(&s.ws, new_name).is_some();
+            if existing.iter().any(|p| p.eq_ignore_ascii_case(new_name)) || lib_conflict || handoff_conflict {
                 return Err(Error::Conflict(format!("Project '{new_name}' already exists")));
             }
         }
@@ -255,14 +298,21 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
             let _ = c.execute_batch("ROLLBACK");
             return Err(e500(e));
         }
+        if !case_only {
+            if let Some(lib_dir) = find_library_dir(old_name) {
+                if !is_tagged_library(&lib_dir) {
+                    if let Err(e) = db::tag_project_item(&c, "library", &lib_dir, Some(new_name)) {
+                        let _ = c.execute_batch("ROLLBACK");
+                        return Err(e500(e));
+                    }
+                }
+            }
+        }
         c.execute_batch("COMMIT").map_err(e500)?;
     }
     if let Some(old_handoff) = handoff_path(&s.ws, old_name) {
         let new_handoff = s.ws.join("next").join(format!("{new_name}.md"));
-        if old_handoff != new_handoff {
-            if !case_only && new_handoff.exists() {
-                return Err(Error::Conflict(format!("Living context {} already exists", new_handoff.display())));
-            }
+        if old_handoff != new_handoff && (case_only || !new_handoff.exists()) {
             std::fs::rename(&old_handoff, &new_handoff).map_err(e500)?;
         }
     }
@@ -271,6 +321,27 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
     emit(s, json!({ "type": "tasks" }));
     emit(s, json!({ "type": "goals" }));
     emit(s, json!({ "type": "jobs" }));
+    emit(s, json!({ "type": "approvals", "approvals": crate::app::approvals::list(s) }));
+    projects(s)
+}
+
+/// Soft-deletes a project from the Projects list while keeping all files, library folders, sessions, goals, and items intact so re-adding the same name relinks everything.
+pub fn delete_project(s: &AppState, name: &str) -> Result<Value> {
+    let name = name.trim().trim_start_matches("p:");
+    if name.is_empty() {
+        return Err(Error::Bad("Project name is required".into()));
+    }
+    if name.eq_ignore_ascii_case("general") {
+        return Err(Error::Bad("General cannot be deleted".into()));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        db::delete_project(&c, name, &now).map_err(e500)?;
+    }
+    emit(s, json!({ "type": "projects" }));
+    emit(s, json!({ "type": "tasks" }));
+    emit(s, json!({ "type": "goals" }));
     emit(s, json!({ "type": "approvals", "approvals": crate::app::approvals::list(s) }));
     projects(s)
 }

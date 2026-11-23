@@ -13,12 +13,14 @@ import {
   Pencil,
   Plus,
   Search,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
 import {
   CategoryBadge,
   PROJECT_CATEGORIES,
+  deleteProject,
   renameProject,
   serviceAlias,
   tagItem,
@@ -51,6 +53,8 @@ export default function ProjectsPanel({
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Build unified list of all known projects (active + archived + any in meta or items)
@@ -144,6 +148,19 @@ export default function ProjectsPanel({
   const saveProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) => {
     setError(null);
     updateProject(name, patch).catch((e) => setError(e.message));
+  };
+
+  const commitDelete = async (name: string) => {
+    setError(null);
+    setDeletingBusy(true);
+    try {
+      await deleteProject(name);
+      setConfirmDelete(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete project');
+    } finally {
+      setDeletingBusy(false);
+    }
   };
 
   const commitRename = async (oldName: string) => {
@@ -474,6 +491,38 @@ export default function ProjectsPanel({
                                 </>
                               )}
                             </button>
+                            {confirmDelete === p.name ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingBusy}
+                                  onClick={() => void commitDelete(p.name)}
+                                  title="Confirm delete (files, library folders, and history are kept; re-adding the same name relinks them)"
+                                  className="cursor-pointer px-2 py-0.5 rounded-lg bg-red-600 text-white text-[10px] font-semibold hover:bg-red-700 disabled:opacity-40 transition"
+                                >
+                                  Delete?
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={deletingBusy}
+                                  onClick={() => setConfirmDelete(null)}
+                                  title="Cancel delete"
+                                  className="cursor-pointer p-1 rounded-lg bg-paper text-muted border border-line hover:text-ink transition"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDelete(p.name)}
+                                title={`Delete ${p.name} (keeps files, library folders, and history — re-adding the same name relinks everything)`}
+                                aria-label={`Delete ${p.name}`}
+                                className="cursor-pointer p-1 rounded-lg bg-paper text-muted border border-line hover:text-red-700 hover:border-red-300 transition"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
                             {p.archived && (
                               <select
                                 value=""

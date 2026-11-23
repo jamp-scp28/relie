@@ -58,6 +58,8 @@ export default function IslandPage() {
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const lastSizeRef = useRef<string>('');
   const pttStopRef = useRef<(() => Promise<Float32Array>) | null>(null);
   const voiceCfgRef = useRef<{
     sttProvider?: SttProvider;
@@ -416,6 +418,8 @@ export default function IslandPage() {
   };
 
   const topApproval = approvals[0];
+  const showGuide = !!(guide && (guide.level < 2 || guide.force));
+  const expanded = !!(topApproval || showGuide || pointAskOpen);
   const isSpeaking = speaking || phase === 'speaking';
   const faceMode: FaceMode =
     phase === 'listening' || dictation.voice === 'recording'
@@ -432,8 +436,31 @@ export default function IslandPage() {
                 ? 'listening'
                 : 'idle';
 
+  useEffect(() => {
+    const updateSize = () => {
+      const w = expanded ? 280 : 84;
+      const measuredH = contentRef.current
+        ? Math.ceil(contentRef.current.getBoundingClientRect().height)
+        : 80;
+      const h = expanded ? Math.min(440, Math.max(80, measuredH)) : 80;
+      const key = `${w}x${h}`;
+      if (lastSizeRef.current !== key) {
+        lastSizeRef.current = key;
+        document.title = `Relie Island|${key}`;
+      }
+    };
+
+    updateSize();
+    const el = contentRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => updateSize());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expanded, topApproval, showGuide, pointAskOpen, answer, question]);
+
   return (
-    <div className="w-screen h-screen bg-transparent px-2 pt-2 pb-1 select-none text-slate-100 font-sans flex flex-col items-end justify-end gap-2 overflow-hidden">
+    <div className="w-screen h-screen bg-transparent select-none text-slate-100 font-sans flex flex-col items-end justify-end overflow-hidden">
+      <div ref={contentRef} className="w-full flex flex-col items-end gap-2 px-2 pt-2 pb-1">
 
       {/* Inline Ask-First Approval Card */}
       {topApproval && (
@@ -468,7 +495,7 @@ export default function IslandPage() {
       )}
 
       {/* Walkthrough Fading Guidance Keep / Skip Card */}
-      {guide && (guide.level < 2 || guide.force) && (
+      {showGuide && guide && (
         <div className="w-full mt-1.5 p-2 rounded-xl bg-slate-950/95 border border-sky-400/35 shadow-[0_6px_18px_rgba(0,0,0,0.4)]">
           <div className="text-[11px] font-semibold text-sky-300 flex items-center justify-between">
             <span className="flex items-center gap-1">
@@ -639,6 +666,7 @@ export default function IslandPage() {
             </span>
           )}
         </button>
+      </div>
       </div>
     </div>
   );

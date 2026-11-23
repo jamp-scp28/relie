@@ -101,16 +101,26 @@ pub fn session_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 pub fn list_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare(
-        "SELECT project FROM sessions WHERE project IS NOT NULL AND project != ''
-         UNION SELECT project FROM project_items
-         UNION SELECT name FROM projects ORDER BY 1",
+        "SELECT name FROM (
+           SELECT project AS name FROM sessions WHERE project IS NOT NULL AND project != ''
+           UNION SELECT project AS name FROM project_items
+           UNION SELECT name FROM projects WHERE deleted = 0
+         )
+         WHERE name COLLATE NOCASE NOT IN (SELECT name FROM projects WHERE deleted != 0)
+         ORDER BY 1",
     )?;
     let rows = st.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
 }
 
+pub fn list_deleted_projects(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT name FROM projects WHERE deleted != 0 ORDER BY name COLLATE NOCASE")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
 pub fn list_project_meta(c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut st = c.prepare("SELECT name, category, archived != 0, tools, updated_at FROM projects ORDER BY name COLLATE NOCASE")?;
+    let mut st = c.prepare("SELECT name, category, archived != 0, tools, updated_at FROM projects WHERE deleted = 0 ORDER BY name COLLATE NOCASE")?;
     let rows = st.query_map([], |r| {
         let tools: Value = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!([]));
         Ok(json!({
@@ -150,15 +160,27 @@ pub fn project_activity(c: &Connection) -> rusqlite::Result<std::collections::Ha
 }
 
 pub fn set_project_meta(c: &Connection, name: &str, category: Option<&str>, archived: Option<bool>, now: &str) -> rusqlite::Result<()> {
-    let existing: Option<(String, bool)> = c
-        .query_row("SELECT category, archived != 0 FROM projects WHERE name = ?1 COLLATE NOCASE", [name], |r| Ok((r.get(0)?, r.get(1)?)))
+    let existing: Option<(String, bool, bool)> = c
+        .query_row("SELECT category, archived != 0, deleted != 0 FROM projects WHERE name = ?1 COLLATE NOCASE", [name], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .ok();
     let cat = category.map(str::to_string).unwrap_or_else(|| existing.as_ref().map(|e| e.0.clone()).unwrap_or_default());
-    let arch = archived.unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.1));
+    let arch = archived.unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.1 && !e.2));
     c.execute(
-        "INSERT INTO projects (name, category, archived, updated_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(name) DO UPDATE SET category = excluded.category, archived = excluded.archived, updated_at = excluded.updated_at",
+        "INSERT INTO projects (name, category, archived, deleted, updated_at) VALUES (?1, ?2, ?3, 0, ?4)
+         ON CONFLICT(name) DO UPDATE SET category = excluded.category, archived = excluded.archived, deleted = 0, updated_at = excluded.updated_at",
         params![name, cat, i32::from(arch), now],
+    )?;
+    Ok(())
+}
+
+/// Soft-deletes a project from the active/archived list while preserving all files, sessions, goals, and items for relinking.
+pub fn delete_project(c: &Connection, name: &str, now: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO projects (name, deleted, updated_at) VALUES (?1, 1, ?2)
+         ON CONFLICT(name) DO UPDATE SET deleted = 1, updated_at = excluded.updated_at",
+        params![name, now],
     )?;
     Ok(())
 }
@@ -180,7 +202,16 @@ pub fn set_project_tools(c: &Connection, name: &str, tools: &[String], now: &str
 
 /// Renames a project across `projects` and every referencing table (`sessions`, `project_items`, `goals`, `tasks`, `jobs`, `parked`, `declined`).
 pub fn rename_project(c: &Connection, old_name: &str, new_name: &str, now: &str) -> rusqlite::Result<()> {
-    c.execute("UPDATE projects SET name = ?2, updated_at = ?3 WHERE name = ?1 COLLATE NOCASE", params![old_name, new_name, now])?;
+    if !old_name.eq_ignore_ascii_case(new_name) {
+        c.execute("DELETE FROM projects WHERE name = ?1 COLLATE NOCASE AND deleted != 0", [new_name])?;
+    }
+    let updated = c.execute(
+        "UPDATE projects SET name = ?2, deleted = 0, updated_at = ?3 WHERE name = ?1 COLLATE NOCASE",
+        params![old_name, new_name, now],
+    )?;
+    if updated == 0 {
+        c.execute("INSERT OR IGNORE INTO projects (name, deleted, updated_at) VALUES (?1, 0, ?2)", params![new_name, now])?;
+    }
     c.execute("UPDATE sessions SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
     c.execute("UPDATE OR IGNORE project_items SET project = ?2 WHERE project = ?1 COLLATE NOCASE", params![old_name, new_name])?;
     c.execute("DELETE FROM project_items WHERE project = ?1 COLLATE NOCASE AND project != ?2", params![old_name, new_name])?;

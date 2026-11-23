@@ -69,6 +69,12 @@ export const updateProject = (name: string, patch: { category?: string; archived
 export const renameProject = (name: string, newName: string) =>
   postJson(`/api/projects/${encodeURIComponent(name)}/rename`, { newName });
 
+export const deleteProject = async (name: string) => {
+  const res = await fetch(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+  return res.json();
+};
+
 export const updateProjectContext = (
   name: string,
   patch: { toggleIndex?: number; addStep?: string; raw?: string }

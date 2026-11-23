@@ -62,6 +62,10 @@ pub async fn rename_project(State(s): State<AppState>, Path(name): Path<String>,
     sessions::rename_project(&s, &name, &r.new_name).map(Json)
 }
 
+pub async fn delete_project(State(s): State<AppState>, Path(name): Path<String>) -> Answer {
+    sessions::delete_project(&s, &name).map(Json)
+}
+
 #[derive(Deserialize)]
 pub struct TagReq {
     kind: String,

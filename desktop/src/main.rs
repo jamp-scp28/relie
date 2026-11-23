@@ -145,6 +145,36 @@ fn enforce_topmost(w: &WebviewWindow, force: bool) -> bool {
     }
 }
 
+/// Resizes the floating `island` window while preserving its bottom-right anchor so the robot face
+/// stays in place and doesn't leave an invisible click-blocking area when collapsed.
+fn resize_island_anchored(w: &WebviewWindow, width: f64, height: f64) {
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let new_phys_w = (width * scale).round().max(1.0) as i32;
+    let new_phys_h = (height * scale).round().max(1.0) as i32;
+    if let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) {
+        let old_w = size.width as i32;
+        let old_h = size.height as i32;
+        if old_w == new_phys_w && old_h == new_phys_h {
+            return;
+        }
+        let mut new_x = pos.x + old_w - new_phys_w;
+        let mut new_y = pos.y + old_h - new_phys_h;
+        if let Ok(Some(mon)) = w.current_monitor() {
+            let wa = mon.work_area();
+            let min_x = wa.position.x;
+            let min_y = wa.position.y;
+            let max_x = wa.position.x + wa.size.width as i32 - new_phys_w;
+            let max_y = wa.position.y + wa.size.height as i32 - new_phys_h;
+            new_x = new_x.clamp(min_x, max_x.max(min_x));
+            new_y = new_y.clamp(min_y, max_y.max(min_y));
+        }
+        let _ = w.set_position(tauri::PhysicalPosition::new(new_x, new_y));
+        let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    } else {
+        let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    }
+}
+
 /// Re-asserts topmost ordering for both overlays, keeping `island` (Relie face) above `overlay`.
 fn sync_overlays_topmost(app: &AppHandle, force: bool) {
     let overlay_reasserted = app
@@ -412,8 +442,8 @@ fn main() {
 
             // Floating Robot Face overlay (bottom-right, always-on-top, excluded from capture)
             let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
-            const ISLAND_W: f64 = 280.0;
-            const ISLAND_H: f64 = 340.0;
+            const ISLAND_W: f64 = 84.0;
+            const ISLAND_H: f64 = 80.0;
             let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
                 .title("Relie Island")
                 .additional_browser_args(BROWSER_ARGS)
@@ -426,6 +456,14 @@ fn main() {
                 .resizable(false)
                 .focused(false)
                 .inner_size(ISLAND_W, ISLAND_H)
+                .on_document_title_changed(|window, title| {
+                    let Some(dims) = title.strip_prefix("Relie Island|") else { return; };
+                    let Some((ws, hs)) = dims.split_once('x') else { return; };
+                    let (Ok(w), Ok(h)) = (ws.parse::<f64>(), hs.parse::<f64>()) else { return; };
+                    let w = w.clamp(72.0, 360.0);
+                    let h = h.clamp(72.0, 520.0);
+                    resize_island_anchored(&window, w, h);
+                })
                 .build()?;
             if let Ok(Some(mon)) = island_w.primary_monitor() {
                 let scale = mon.scale_factor();

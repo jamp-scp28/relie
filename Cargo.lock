@@ -3382,7 +3382,9 @@ version = "0.3.39"
 dependencies = [
  "async-channel 2.5.0",
  "gpui",
+ "image",
  "raw-window-handle",
+ "resvg",
  "serde",
  "serde_json",
  "windows 0.62.2",

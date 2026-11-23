@@ -73,7 +73,7 @@ pub fn list(s: &AppState) -> Result<Value> {
 pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
     let name = r.name.trim();
     if !valid_name(name) {
-        return Err(Error::Bad("Job name: 1-60 letters, digits, - or _ (e.g. agil-jira-open)".into()));
+        return Err(Error::Bad("Job name: 1-60 letters, digits, - or _ (e.g. jira-app-open)".into()));
     }
     let project = r.project.as_deref().map(|p| p.trim().trim_start_matches("p:")).filter(|p| !p.is_empty());
     if project.is_some_and(|p| !valid_name(p)) {

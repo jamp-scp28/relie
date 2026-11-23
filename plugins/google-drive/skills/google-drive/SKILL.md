@@ -8,11 +8,11 @@ Upload **only** through this tool, from the workspace root. Never base64-encode 
 
 | User says | Command |
 |---|---|
-| "upload the file "2026-2/big-data/3/slides.pptx" in @school to Courses/2026-2/Big-Data/3" | `upload "2026-2/big-data/3/slides.pptx" "Courses/2026-2/Big-Data/3" school` |
-| "upload library/Unad/report.pdf to my Drive" (workspace file) | `upload "library/Unad/report.pdf" ""` (My Drive root) |
+| "upload the file "reports/q1/slides.pptx" in @docs to Reports/Q1" | `upload "reports/q1/slides.pptx" "Reports/Q1" docs` |
+| "upload library/Reports/report.pdf to my Drive" (workspace file) | `upload "library/Reports/report.pdf" ""` (My Drive root) |
 | "is Drive connected?" | `status` |
 
-- `<path>` is relative to the linked folder named by `link` (`@school` → `school`), or to the workspace when no link.
+- `<path>` is relative to the linked folder named by `link` (`@docs` → `docs`), or to the workspace when no link.
 - Folder names match existing ones regardless of case (`Courses` reuses `COURSES`); missing ones are created.
 - Files go up as-is (a .pptx stays a .pptx).
 - If Drive isn't signed in, the Google sign-in page opens on the user's screen: tell them **"Please sign in to Google in the browser tab that just opened"** and wait. Never ask for their password.

@@ -79,7 +79,8 @@ pub fn read_plugin(dir: &Path, private: bool) -> Plugin {
         gate = gate.or_else(|| mention(&md));
         let name = s.file_name().unwrap().to_string_lossy().to_string();
         let description = field(&md, "Description").or_else(|| frontmatter(&md, "description")).unwrap_or_else(|| "Operational skill".into());
-        skills.push(Skill { name, description, file });
+        let contexts = crate::domain::plugins::contexts(&md);
+        skills.push(Skill { name, description, file, contexts });
     }
     let tools = sorted(&dir.join("tools"))
         .into_iter()
@@ -123,7 +124,7 @@ pub fn read_plugin(dir: &Path, private: bool) -> Plugin {
 pub fn claude_skills(home: &Path) -> Plugin {
     let claude = home.join(".claude");
     let mut dirs = vec![claude.clone()];
-    dirs.extend(sorted(&claude.join("skills"))); // folder plugins like ~/.claude/skills/unad/skills/*
+    dirs.extend(sorted(&claude.join("skills"))); // folder plugins like ~/.claude/skills/<pack>/skills/*
     let installed: serde_json::Value = std::fs::read_to_string(claude.join("plugins/installed_plugins.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -421,7 +422,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let c = home.join(".claude");
         let plug = home.join("cache/fd/1.0");
-        for d in [c.join("skills/mine"), c.join("skills/unad/skills/plan"), plug.join("skills/frontend"), home.join("proj/skills/sec")] {
+        for d in [c.join("skills/mine"), c.join("skills/pack/skills/plan"), plug.join("skills/frontend"), home.join("proj/skills/sec")] {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("SKILL.md"), "---
 name: x

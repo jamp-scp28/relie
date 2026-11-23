@@ -379,6 +379,6 @@ mod tests {
         assert_eq!(try_eval_voice("9:00 AM - 5:00 PM"), None);
         assert_eq!(try_eval_voice("clock in"), None);
         assert_eq!(try_eval_voice("42"), None);
-        assert_eq!(try_eval_voice("what is the weather in Bogota"), None);
+        assert_eq!(try_eval_voice("what is the weather in Seattle"), None);
     }
 }

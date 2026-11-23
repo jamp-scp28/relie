@@ -801,8 +801,8 @@ mod tests {
 
     #[test]
     fn extracts_project_tags() {
-        let (proj, clean) = extract_project("P:Redhuellas build the landing page");
-        assert_eq!(proj.as_deref(), Some("Redhuellas"));
+        let (proj, clean) = extract_project("P:Frontend build the landing page");
+        assert_eq!(proj.as_deref(), Some("Frontend"));
         assert_eq!(clean, "build the landing page");
 
         let (proj, clean) = extract_project("fix bug in auth p:backend-core");
@@ -890,7 +890,7 @@ mod tests {
 const RESERVED: [&str; 3] = ["compact", "remind", "recordar"];
 
 /// The `/name` words in a message that ask for a skill, in order, without repeats:
-/// "fix it /ponytail then /unad:plan." → ["ponytail", "unad:plan"]. Paths like /api/x or C:/x don't count.
+/// "fix it /lint then /docs:plan." → ["lint", "docs:plan"]. Paths like /api/x or C:/x don't count.
 pub fn skill_refs(msg: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in msg.split_whitespace() {
@@ -958,7 +958,7 @@ mod skill_tests {
 
     #[test]
     fn finds_slash_words_not_paths() {
-        assert_eq!(skill_refs("/ponytail fix it, then /unad:plan. and /ponytail again"), ["ponytail", "unad:plan"]);
+        assert_eq!(skill_refs("/lint fix it, then /docs:plan. and /lint again"), ["lint", "docs:plan"]);
         assert!(skill_refs("see /api/sessions and C:/Users and a/b").is_empty());
         assert!(skill_refs("/compact").is_empty());
         assert!(skill_refs("/remind tomorrow").is_empty());

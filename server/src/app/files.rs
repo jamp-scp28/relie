@@ -88,7 +88,7 @@ pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBu
         }
     }
 
-    // 6. Relative to user's home / profile folder (e.g. ~ / C:\Users\jorge)
+    // 6. Relative to user's home / profile folder (e.g. ~ / %USERPROFILE%)
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
         let hp = home.join(p);
         if hp.exists() {
@@ -132,7 +132,7 @@ pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
     if links.iter().any(|l| under(l).is_some()) {
         return true;
     }
-    // Parent of workspace (e.g. C:\Users\jorge\source covering all user repositories and projects)
+    // Parent of workspace (covering all user repositories and projects)
     if let Some(parent) = ws.parent() {
         if under(parent).is_some() {
             return true;
@@ -215,7 +215,7 @@ pub fn link_path(s: &AppState, name: &str, rel: &str) -> Result<PathBuf> {
     inside_link(&links::root(s, name)?, rel).map_err(Error::Bad)
 }
 
-/// Converts a document next to its source: Tarea3.typ → Tarea3.docx (to: docx, odt, md or html).
+/// Converts a document next to its source: Report.typ → Report.docx (to: docx, odt, md or html).
 pub async fn convert(s: &AppState, link: Option<&str>, path: &str, to: Option<&str>, overwrite: bool) -> Result<Value> {
     let src = local_file(s, link, path)?;
     pandoc::convert(&src, to.unwrap_or("docx"), overwrite).await

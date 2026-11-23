@@ -55,7 +55,7 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
     Ok(json!({ "id": id }))
 }
 
-/// POST /goals with kind "group": a bucket for loose things in a project (e.g. "UNAD deadlines").
+/// POST /goals with kind "group": a bucket for loose things in a project (e.g. "Q1 deadlines").
 pub fn create_group(s: &AppState, project: Option<&str>, title: &str) -> Result<Value> {
     if title.trim().is_empty() {
         return Err(Error::Bad("A group needs a name".into()));
@@ -594,14 +594,14 @@ mod claim_tests {
         db::create_session(&c, "s1", "Relie session", "claude", Some("relie"), "now").unwrap();
         db::set_claims(&c, "s1", &root, &["file.rs".into()], "now").unwrap();
 
-        // 2. Session s2 in project Unad also runs and sees file.rs dirty
-        db::create_session(&c, "s2", "Unad session", "claude", Some("Unad"), "now").unwrap();
+        // 2. Session s2 in project Notes also runs and sees file.rs dirty
+        db::create_session(&c, "s2", "Notes session", "claude", Some("Notes"), "now").unwrap();
         std::fs::write(repo.join("file.rs"), "modified").unwrap();
 
         let found = vec![(root.clone(), vec!["file.rs".to_string()], vec!["file.rs".to_string()])];
         save_claims(&c, "s2", found, "now");
 
-        // s2 must NOT have claimed file.rs (both because relie is not in Unad and s1 holds the active claim)
+        // s2 must NOT have claimed file.rs (both because relie is not in Notes and s1 holds the active claim)
         assert!(db::claimed_paths(&c, "s2", &root).unwrap().is_empty(), "s2 must not steal claim on foreign/active file");
 
         drop(c);

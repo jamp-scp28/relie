@@ -24,7 +24,7 @@ Use this skill when the user invokes `/batch-plan` or asks to break down a large
 
 4. **Output format (so the user knows exactly what they are approving):**
    - Start your reply prose with:
-     - **Target Repository:** the exact repo name (e.g. `relie`, `Emagnas`) so the user and batch runner know which repository will be branched.
+     - **Target Repository:** the exact repo name (e.g. `relie`, `my-app`) so the user and batch runner know which repository will be branched.
      - **What You Are Approving (Expected Result):** 2–3 plain-English bullets summarizing what will exist/work when all waves finish, what stays isolated on `relie/goal-*` until they approve the final merge gate, and how it will be verified.
    - Present a **Wave-by-Wave Plan** table with columns: `Wave | Task | Owned Files | Expected Outcome | Verification`.
    - Close with a `<next-steps>` block containing **2–8** items (ignore the default 1–2 step limit since the user explicitly requested a parallel batch plan).

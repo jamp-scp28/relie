@@ -112,7 +112,7 @@ an installer.
 - **Before installing, show what the pack can do**: its tools (exact commands), its gate, any executables. A pack
   runs code on the user's PC with the user's rights; the dialog says so plainly.
 - **Packs with programs** ship them prebuilt (`tools/<name>.exe` + the `.ps1` that calls it). `cargo run` in a tool
-  (what the UNAD sidecar does today) is for the author's own machine only.
+  (what a local private sidecar does today) is for the author's own machine only.
 - **Pack API** for sidecars, documented and versioned: `GET /links`, `POST /tasks` (with `source`),
   `POST /library/upload`, events, at `127.0.0.1:<port>/api/...`.
   Calls carry the launch token (see Security).

@@ -252,7 +252,7 @@ pub async fn find_child(http: &reqwest::Client, token: &str, parent: &str, name:
     }
 }
 
-/// "Courses/2026-2/Big-Data/3" → its folder id, creating the folders that are missing. "" = My Drive.
+/// "Reports/Q1" → its folder id, creating the folders that are missing. "" = My Drive.
 pub async fn folder_path(http: &reqwest::Client, token: &str, path: &str) -> Result<String> {
     let mut id = "root".to_string();
     for part in path.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()) {
@@ -285,7 +285,7 @@ pub fn mime(path: &Path) -> &'static str {
 
 /// Uploads as-is (no conversion to Google Docs/Slides). A file with the same name in that folder gets a new
 /// version instead of a duplicate, so its link stays the same.
-/// `folder`: a Drive folder path from My Drive, e.g. "Courses/2026-2/Big-Data/3"; missing folders are created.
+/// `folder`: a Drive folder path from My Drive, e.g. "Reports/Q1"; missing folders are created.
 pub async fn upload(ws: &Path, file: &Path, folder_path_str: &str) -> Result<Value> {
     let name = file.file_name().unwrap().to_string_lossy().to_string();
     let token = access(ws, true).await?;

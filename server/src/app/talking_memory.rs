@@ -403,7 +403,7 @@ mod tests {
     fn events_set_focus_and_aliases_are_stable() {
         let mut m = Memory::default();
         m.push(Role::Event, "Audio fix finished", Some(("sess-1", "audio fix")), t0());
-        m.push(Role::Event, "Promo needs approval", Some(("sess-2", "RedHuellas promo")), t0());
+        m.push(Role::Event, "Promo needs approval", Some(("sess-2", "Website promo")), t0());
         assert_eq!(m.alias("sess-1"), 1);
         assert_eq!(m.alias("sess-2"), 2);
         assert_eq!(m.resolve("#2"), "sess-2");
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(m.resolve("sess-9"), "sess-9");
         assert_eq!(m.resolve("#7"), "#7");
         let block = m.context_block(t0());
-        assert!(block.contains("focus (\"it\"/\"that one\" = first): #2 sess-2 \"RedHuellas promo\"; #1 sess-1"), "{block}");
+        assert!(block.contains("focus (\"it\"/\"that one\" = first): #2 sess-2 \"Website promo\"; #1 sess-1"), "{block}");
         assert!(block.contains("- event: Audio fix finished [#1 sess-1]"));
         // Mentioning #1 again brings it back to the front without changing its number.
         m.push(Role::Event, "Audio fix pushed", Some(("sess-1", "")), t0());

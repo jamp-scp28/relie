@@ -159,7 +159,7 @@ export default function HomeNode({ data }: { data: HomeNodeData }) {
             value={name}
             onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => e.key === 'Escape' && setAdding(false)}
-            placeholder="Project name (e.g. Redhuellas)"
+            placeholder="Project name (e.g. Website)"
             className="w-full bg-card border border-line rounded-lg px-2 py-1 text-xs text-ink font-mono focus:outline-none focus:border-azure"
           />
           <input

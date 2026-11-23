@@ -1136,7 +1136,7 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].len() <= MAX_PHONEME_TOKENS);
 
-        let es = spanish_to_phonemes("Hola Jorge, ¿cómo estás hoy? Niño, perro, queso.");
+        let es = spanish_to_phonemes("Hola mundo, ¿cómo estás hoy? Niño, perro, queso.");
         assert!(es.contains('ɲ'));
         assert!(es.contains('r'));
         assert!(!phonemes_to_token_chunks(&es).is_empty());
@@ -1247,7 +1247,10 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_synthesizes_wav_from_workspace_models() {
-        let ws = Path::new(r"C:\Users\jorge\source\relie-workspace");
+        let Ok(ws_dir) = std::env::var("RELIE_WORKSPACE") else {
+            return;
+        };
+        let ws = Path::new(&ws_dir);
         if !is_installed(ws) {
             return;
         }

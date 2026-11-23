@@ -681,7 +681,10 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn parakeet_live_transcribes_workspace_clips() {
-        let ws_dir = std::env::var("PARAKEET_WS").unwrap_or_else(|_| r"C:\Users\jorge\source\relie-workspace".into());
+        let Ok(ws_dir) = std::env::var("PARAKEET_WS").or_else(|_| std::env::var("RELIE_WORKSPACE")) else {
+            eprintln!("Set PARAKEET_WS or RELIE_WORKSPACE; skipping");
+            return;
+        };
         let ws = Path::new(&ws_dir);
         if !is_installed(ws) {
             eprintln!("Parakeet not installed; skipping");

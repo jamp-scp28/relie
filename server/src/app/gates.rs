@@ -662,17 +662,17 @@ mod tests {
         let root = repo.display().to_string();
         db::add_link(&c, "relie", &root, "now").unwrap();
 
-        // Goal and session belong to project Unad (not relie)
-        let g = db::add_goal(&c, Some("Unad"), "Unad homework task", "", "", "2026-01-01T00:00:00Z").unwrap();
-        db::create_session(&c, "s_unad", "unad session", "claude", Some("Unad"), "now").unwrap();
-        db::set_lineage(&c, "s_unad", Some(g), None, 0).unwrap();
-        // Even if s_unad somehow had relie_repo in dirs:
-        db::set_dirs(&c, "s_unad", &[root.clone()]).unwrap();
+        // Goal and session belong to project Notes (not relie)
+        let g = db::add_goal(&c, Some("Notes"), "Notes organization task", "", "", "2026-01-01T00:00:00Z").unwrap();
+        db::create_session(&c, "s_notes", "notes session", "claude", Some("Notes"), "now").unwrap();
+        db::set_lineage(&c, "s_notes", Some(g), None, 0).unwrap();
+        // Even if s_notes somehow had relie_repo in dirs:
+        db::set_dirs(&c, "s_notes", &[root.clone()]).unwrap();
 
-        let (goal_id, asks) = gather(&c, &ws, "s_unad").unwrap();
+        let (goal_id, asks) = gather(&c, &ws, "s_notes").unwrap();
         assert_eq!(goal_id, g);
-        // relie does not belong to project Unad, so asks must be empty!
-        assert!(asks.is_empty(), "foreign repo 'relie' must not be gate-checked for project 'Unad'");
+        // relie does not belong to project Notes, so asks must be empty!
+        assert!(asks.is_empty(), "foreign repo 'relie' must not be gate-checked for project 'Notes'");
 
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);

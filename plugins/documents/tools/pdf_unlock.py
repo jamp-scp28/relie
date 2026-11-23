@@ -1,4 +1,4 @@
-"""Removes the password from PDFs you can open (bank statements locked with the cédula, etc.).
+"""Removes the password from PDFs you can open (bank statements locked with a national ID, etc.).
 
 Usage (from the workspace root):  pdf_unlock.py <file.pdf | folder> <password>
 

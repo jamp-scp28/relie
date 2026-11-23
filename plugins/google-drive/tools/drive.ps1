@@ -1,8 +1,8 @@
 # Google Drive uploads for agents. Relie only allows it in tasks where the user mentioned @drive.
 # Talks to the local Relie server, which holds the Google sign-in: this script never sees a token.
 # Usage: drive.ps1 upload <path> <drive folder> [link]
-#          e.g. upload "2026-2/big-data/3/slides.pptx" "Courses/2026-2/Big-Data/3" school
-#          <path> is inside the linked folder [link] (@school -> school), or the workspace when no link is given.
+#          e.g. upload "reports/q1/slides.pptx" "Reports/Q1" docs
+#          <path> is inside the linked folder [link] (@docs -> docs), or the workspace when no link is given.
 #        drive.ps1 status    is Drive set up / signed in?
 #        drive.ps1 login     open the Google sign-in page now (the user signs in)
 # An upload opens the sign-in page by itself when needed, then carries on. Prints JSON.
@@ -36,7 +36,7 @@ try {
     'status' { Call 'Get' 'status' $null 30 }
     'login' { Call 'Post' 'login' $null 330 }
     'upload' {
-      if (-not $Path) { throw 'upload needs the file, e.g.: upload "2026-2/big-data/3/x.pptx" "Courses/2026-2/Big-Data/3" school' }
+      if (-not $Path) { throw 'upload needs the file, e.g.: upload "reports/q1/x.pptx" "Reports/Q1" docs' }
       $body = @{ path = $Path; folder = $Folder }
       if ($Link) { $body.link = $Link.TrimStart('@') }
       # a sign-in wait can take 5 minutes, a big file a few more

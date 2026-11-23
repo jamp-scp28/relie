@@ -48,7 +48,7 @@ try {
       Call 'Get' '/jobs' | ConvertTo-Json -Depth 5 -Compress
     }
     { $_ -in 'add', 'create' } {
-      if (-not $Name) { throw "Job name required: -Name <name> (e.g. jira-agil-open)" }
+      if (-not $Name) { throw "Job name required: -Name <name> (e.g. jira-app-open)" }
       $body = @{
         name = $Name
         everyMin = $EveryMin

@@ -2,16 +2,16 @@
 import assert from 'node:assert/strict';
 import { extractReplyOptions, replyNeedsInput } from './goalReply.ts';
 
-const jorgesSpaceReply = `"something something fun" is open-ended — what kind of fun would you like to build or do?
+const creativeReply = `"something something fun" is open-ended — what kind of fun would you like to build or do?
 - [1] Interactive life-dashboard or visualizer (HTML/JS) for your move/finances
-- [2] A fun mini-game or creative coding experiment in JorgesSpace
-- [3] Brainstorm & plan a fun weekend/reward activity for after the Tunja move`;
+- [2] A fun mini-game or creative coding experiment in Sandbox
+- [3] Brainstorm & plan a fun weekend/reward activity`;
 
-assert.equal(replyNeedsInput(jorgesSpaceReply), true);
-assert.deepEqual(extractReplyOptions(jorgesSpaceReply), [
+assert.equal(replyNeedsInput(creativeReply), true);
+assert.deepEqual(extractReplyOptions(creativeReply), [
   { key: '1', label: 'Interactive life-dashboard or visualizer (HTML/JS) for your move/finances' },
-  { key: '2', label: 'A fun mini-game or creative coding experiment in JorgesSpace' },
-  { key: '3', label: 'Brainstorm & plan a fun weekend/reward activity for after the Tunja move' },
+  { key: '2', label: 'A fun mini-game or creative coding experiment in Sandbox' },
+  { key: '3', label: 'Brainstorm & plan a fun weekend/reward activity' },
 ]);
 
 assert.equal(replyNeedsInput('Which database do you prefer for this service?'), true);

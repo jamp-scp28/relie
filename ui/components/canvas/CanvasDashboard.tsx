@@ -1077,7 +1077,7 @@ export default function CanvasDashboard() {
                         autoFocus
                         value={newProjName}
                         onChange={(e) => setNewProjName(e.target.value)}
-                        placeholder="Project name (e.g. RedHuellas)"
+                        placeholder="Project name (e.g. Website)"
                         className="bg-paper/80 border border-line rounded-xl px-2.5 py-1 text-xs text-ink font-mono focus:outline-none focus:border-azure"
                       />
                       <input

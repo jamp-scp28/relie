@@ -1,7 +1,7 @@
 # Document conversion for agents (pandoc on this PC; Typst goes through Typst's own HTML export first).
 # Usage: convert.ps1 <path> [docx|odt|md|html] [link] [-Overwrite]
-#          e.g. "2026-2/big-data/3/report.typ" docx school   ->  2026-2/big-data/3/report.docx
-#          <path> is inside the linked folder [link] (@school -> school), or the workspace when no link is given.
+#          e.g. "reports/q1/summary.typ" docx docs   ->  reports/q1/summary.docx
+#          <path> is inside the linked folder [link] (@docs -> docs), or the workspace when no link is given.
 # The result is saved next to the source. An existing file with that name is only replaced with -Overwrite. Prints JSON.
 param(
   [Parameter(Mandatory)][string]$Path,

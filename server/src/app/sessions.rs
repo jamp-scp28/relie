@@ -351,7 +351,7 @@ pub enum ProjectPick {
 }
 
 /// Resolves a project name from voice (or any free-text source) against the existing projects, so a misspelled
-/// or mis-transcribed name ("jorgespace", "trip tulum") lands on the project the user meant instead of silently
+/// or mis-transcribed name ("myworkspce", "trip paris") lands on the project the user meant instead of silently
 /// creating a new one. A name that matches nothing only becomes a new project with `allow_new` (the user said
 /// "create a new project ..."); otherwise the error lists the projects so the assistant can ask which one.
 pub fn resolve_project(s: &AppState, raw: &str, allow_new: bool) -> std::result::Result<ProjectPick, String> {
@@ -382,7 +382,7 @@ fn pick_project(names: &[String], raw: &str, allow_new: bool) -> std::result::Re
         .map(|n| {
             let c = compact(n);
             let mut score = super::reflex::similarity(&want, &c);
-            // "relie app" vs "Relie", "tulum" vs "TripTulum": a long-enough containment is a strong hint.
+            // "relie app" vs "Relie", "paris" vs "TripParis": a long-enough containment is a strong hint.
             if want.len() >= 4 && c.len() >= 4 && (c.contains(&want) || want.contains(&c)) {
                 score = score.max(0.8);
             }
@@ -401,7 +401,7 @@ fn pick_project(names: &[String], raw: &str, allow_new: bool) -> std::result::Re
         }
     }
     if allow_new {
-        // "mom taxes" -> "MomTaxes": project names are letters, digits, - or _.
+        // "tax prep" -> "TaxPrep": project names are letters, digits, - or _.
         let name: String = raw
             .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
             .filter(|w| !w.is_empty())
@@ -1036,7 +1036,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
                 // Must be explicitly @relie if outside the relie project
                 continue;
             }
-            // If the session has an assigned project (e.g. Unad), folders outside that project require explicit @mentions.
+            // If the session has an assigned project (e.g. Website), folders outside that project require explicit @mentions.
             if meta.project.is_some() && !meta.project.as_deref().unwrap_or("").eq_ignore_ascii_case(name) {
                 continue;
             }
@@ -1888,16 +1888,16 @@ mod tests {
 
     #[test]
     fn pick_project_snaps_misspellings_and_gates_new() {
-        let names: Vec<String> = ["JorgesSpace", "TripTulum", "MomTaxes", "Relie", "RedHuellas", "General"].iter().map(|x| x.to_string()).collect();
+        let names: Vec<String> = ["MyWorkspace", "TripParis", "TaxPrep", "Relie", "Frontend", "General"].iter().map(|x| x.to_string()).collect();
         let ex = |n: &str| Ok(ProjectPick::Existing(n.to_string()));
-        assert_eq!(pick_project(&names, "jorgesspace", false), ex("JorgesSpace"));
-        assert_eq!(pick_project(&names, "Jorgespace", false), ex("JorgesSpace"));
-        assert_eq!(pick_project(&names, "jorge space", false), ex("JorgesSpace"));
-        assert_eq!(pick_project(&names, "trip tulum", false), ex("TripTulum"));
-        assert_eq!(pick_project(&names, "p:mom taxes", false), ex("MomTaxes"));
+        assert_eq!(pick_project(&names, "myworkspace", false), ex("MyWorkspace"));
+        assert_eq!(pick_project(&names, "MyWorkspce", false), ex("MyWorkspace"));
+        assert_eq!(pick_project(&names, "my workspace", false), ex("MyWorkspace"));
+        assert_eq!(pick_project(&names, "trip paris", false), ex("TripParis"));
+        assert_eq!(pick_project(&names, "p:tax prep", false), ex("TaxPrep"));
         assert_eq!(pick_project(&names, "Riley", false), Err(pick_project(&names, "Riley", false).unwrap_err()));
         // A near-duplicate never becomes a new project, even when asked.
-        assert_eq!(pick_project(&names, "Jorgespace", true), ex("JorgesSpace"));
+        assert_eq!(pick_project(&names, "MyWorkspce", true), ex("MyWorkspace"));
         // Unknown name: an error for the model unless the user asked for a new project.
         let err = pick_project(&names, "Garden Plans", false).unwrap_err();
         assert!(err.contains("new_project: true"), "{err}");

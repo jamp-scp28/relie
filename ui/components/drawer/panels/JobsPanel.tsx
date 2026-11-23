@@ -73,7 +73,7 @@ export default function JobsPanel({
   const [project, setProject] = useState('');
   const [kind, setKind] = useState<'tool' | 'agent'>('tool');
   const [tool, setTool] = useState(tools[0]?.name || 'jira-api.ps1');
-  const [argsStr, setArgsStr] = useState('pull -Project AGIL');
+  const [argsStr, setArgsStr] = useState('pull -Project APP');
   const [prompt, setPrompt] = useState('');
   const [everyMin, setEveryMin] = useState(10);
   const [creating, setCreating] = useState(false);
@@ -222,7 +222,7 @@ export default function JobsPanel({
               <label className="text-[10px] font-mono text-faint mb-1 block">Job Name</label>
               <input
                 type="text"
-                placeholder="e.g. jira-agil-open"
+                placeholder="e.g. jira-app-open"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -233,7 +233,7 @@ export default function JobsPanel({
               <label className="text-[10px] font-mono text-faint mb-1 block">Project (Optional)</label>
               <input
                 type="text"
-                placeholder="e.g. AGIL"
+                placeholder="e.g. APP"
                 value={project}
                 onChange={(e) => setProject(e.target.value)}
                 className={input}
@@ -262,7 +262,7 @@ export default function JobsPanel({
                 <label className="text-[10px] font-mono text-faint mb-1 block">Arguments</label>
                 <input
                   type="text"
-                  placeholder="e.g. pull -Project AGIL"
+                  placeholder="e.g. pull -Project APP"
                   value={argsStr}
                   onChange={(e) => setArgsStr(e.target.value)}
                   className={input}
@@ -321,7 +321,7 @@ export default function JobsPanel({
           <p className="text-[11px] text-muted max-w-xs mx-auto">
             You can create a job above or ask an agent: <br />
             <span className="font-mono text-ink text-[10px]">
-              "hey agent, schedule a background job to pull @jira-api tickets for project AGIL every 5 min"
+              "hey agent, schedule a background job to pull @jira-api tickets for project APP every 5 min"
             </span>
           </p>
         </div>

@@ -8,13 +8,13 @@ Convert **only** through this tool, from the workspace root:
 
 | User says | Command |
 |---|---|
-| "convert the file "2026-2/big-data/3/report.typ" in @school to docx" | `"2026-2/big-data/3/report.typ" docx school` |
-| "pass library/Unad/notes.md to Word" (workspace file) | `"library/Unad/notes.md" docx` |
+| "convert the file "reports/q1/summary.typ" in @docs to docx" | `"reports/q1/summary.typ" docx docs` |
+| "pass library/Notes/notes.md to Word" (workspace file) | `"library/Notes/notes.md" docx` |
 
 - The result is saved next to the source with the new extension (`report.docx`).
 - If that file already exists the tool refuses: ask the user before re-running with `-Overwrite` (it may be their own edited copy).
 - For Typst, the page layout (header/footer images, margins, page breaks) doesn't carry into Word; say so if `notes` mention it.
-- In a folder with a Typst template, headings only become Word headings if the folder's `apa-template.typ` has the HTML-aware heading rules (`target() == "html"`, as in the unad:apa skill's template). If the converted document has no headings, tell the user that template copy is older.
+- In a folder with a Typst template, headings only become Word headings if the folder's `apa-template.typ` has the HTML-aware heading rules (`target() == "html"`). If the converted document has no headings, tell the user that template copy is older.
 - PDF can't be converted with this tool.
 
 To send the result to Google Drive afterwards, use the google-drive skill (needs @drive).

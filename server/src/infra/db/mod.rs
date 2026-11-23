@@ -160,7 +160,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     // Columns that arrived after their table did.
     add_column(&c, "sessions", "dirs", "TEXT NOT NULL DEFAULT '[]'")?; // linked folder paths (JSON)
     add_column(&c, "sessions", "mcp", "TEXT NOT NULL DEFAULT '[]'")?; // MCP servers given via @mention (JSON)
-    add_column(&c, "sessions", "project", "TEXT")?; // project tag (e.g. Redhuellas)
+    add_column(&c, "sessions", "project", "TEXT")?; // project tag (e.g. Frontend)
     add_column(&c, "sessions", "permission_mode", "TEXT")?; // permission mode: acceptEdits | bypassPermissions
     add_column(&c, "sessions", "goal_id", "INTEGER")?; // the goal it works toward (goals.id)
     add_column(&c, "sessions", "parent_id", "TEXT")?; // the session whose approved next step started it
@@ -172,7 +172,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
 
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
     add_column(&c, "tasks", "source", "TEXT")?;
-    add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Redhuellas)
+    add_column(&c, "tasks", "project", "TEXT")?; // project cubicle (e.g. Frontend)
     add_column(&c, "tasks", "archived", "INTEGER NOT NULL DEFAULT 0")?; // whether task is archived alongside project
     add_column(&c, "projects", "tools", "TEXT NOT NULL DEFAULT '[]'")?; // services (MCP / plugin mentions) its tasks get without an @mention // where an imported task came from (e.g. a course activity URL); re-imports update it
     add_column(&c, "projects", "deleted", "INTEGER NOT NULL DEFAULT 0")?; // soft-delete: hides project while keeping files/history for relinking
@@ -247,8 +247,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let c = open(&ws).unwrap();
         c.execute_batch(
-            "INSERT INTO tasks (title, created_at, source) VALUES ('Big Data Tarea 4', 'n', 'https://campus/1');
-             INSERT INTO tasks (title, created_at, project) VALUES ('Fix bug', 'n', 'Redhuellas');
+            "INSERT INTO tasks (title, created_at, source) VALUES ('Draft Q1 report', 'n', 'https://campus/1');
+             INSERT INTO tasks (title, created_at, project) VALUES ('Fix bug', 'n', 'Frontend');
              INSERT INTO tasks (title, created_at, done_at) VALUES ('Old done', 'n', 'n');
              INSERT INTO tasks (title, created_at, archived) VALUES ('Archived', 'n', 1);
              INSERT INTO proposals (session_id, text, created_at) VALUES ('s', 'step', 'n');
@@ -269,7 +269,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             titles,
-            vec![("Big Data Tarea 4".into(), None, "Loose".into()), ("Fix bug".into(), Some("Redhuellas".into()), "Loose".into())]
+            vec![("Draft Q1 report".into(), None, "Loose".into()), ("Fix bug".into(), Some("Frontend".into()), "Loose".into())]
         );
         let left: (i64, i64, i64) = c
             .query_row("SELECT (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM proposals), (SELECT COUNT(*) FROM declined)", [], |r| {
@@ -284,7 +284,7 @@ mod tests {
         let c = open(&ws).unwrap();
         assert_eq!(declined_since(&c, "relie", "").unwrap(), vec!["again".to_string()]);
         // new tasks land in their Loose group too
-        let t = add_task(&c, "New", None, None, 2, Some("Redhuellas"), "n").unwrap();
+        let t = add_task(&c, "New", None, None, 2, Some("Frontend"), "n").unwrap();
         let g: String = c.query_row("SELECT g.title FROM tasks t JOIN goals g ON g.id = t.goal_id WHERE t.id = ?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(g, "Loose");
         drop(c);
@@ -295,12 +295,12 @@ mod tests {
     fn index_and_search_roundtrip() {
         let ws = std::env::temp_dir().join(format!("relie-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
-        std::fs::create_dir_all(ws.join("library/courses/big-data")).unwrap();
+        std::fs::create_dir_all(ws.join("library/guides/rust")).unwrap();
         // extracted while the PDF sat in downloads/: the text is adopted next to the filed PDF
         std::fs::create_dir_all(ws.join("downloads/.text")).unwrap();
-        std::fs::write(ws.join("library/courses/big-data/guia.pdf"), b"%PDF").unwrap();
-        std::fs::write(ws.join("downloads/.text/guia.txt"), "--- PAGE 1 of 17 ---\nApache Kafka streaming").unwrap();
-        std::fs::write(ws.join("library/courses/big-data/guia.md"), "# Guia\nDeadline friday").unwrap();
+        std::fs::write(ws.join("library/guides/rust/guide.pdf"), b"%PDF").unwrap();
+        std::fs::write(ws.join("downloads/.text/guide.txt"), "--- PAGE 1 of 17 ---\nApache Kafka streaming").unwrap();
+        std::fs::write(ws.join("library/guides/rust/guide.md"), "# Guide\nDeadline friday").unwrap();
         // a standalone note is a document of its own, searchable by its content; hidden files are skipped
         std::fs::create_dir_all(ws.join("library/taxes")).unwrap();
         std::fs::write(ws.join("library/taxes/bank.md"), "Bank withholding certificate").unwrap();
@@ -309,53 +309,53 @@ mod tests {
         let mut c = open(&ws).unwrap();
         assert_eq!(rescan_library(&mut c, &ws).unwrap(), 2);
         let docs = list_documents(&c).unwrap();
-        let guia = docs.iter().find(|d| d["name"] == "guia.pdf").unwrap();
-        assert_eq!(guia["category"], "courses/big-data");
-        assert_eq!(guia["pages"], 17);
-        assert!(ws.join("library/courses/big-data/.text/guia.txt").exists() && !ws.join("downloads/.text/guia.txt").exists());
-        assert_eq!(guia["summary"], "# Guia\nDeadline friday");
-        assert!(docs.iter().any(|d| d["path"] == "taxes/bank.md") && !docs.iter().any(|d| d["name"] == "guia.md"));
+        let guide = docs.iter().find(|d| d["name"] == "guide.pdf").unwrap();
+        assert_eq!(guide["category"], "guides/rust");
+        assert_eq!(guide["pages"], 17);
+        assert!(ws.join("library/guides/rust/.text/guide.txt").exists() && !ws.join("downloads/.text/guide.txt").exists());
+        assert_eq!(guide["summary"], "# Guide\nDeadline friday");
+        assert!(docs.iter().any(|d| d["path"] == "taxes/bank.md") && !docs.iter().any(|d| d["name"] == "guide.md"));
         assert_eq!(search(&c, "kafka").unwrap().len(), 1);
         assert_eq!(search(&c, "deadline").unwrap().len(), 1);
         assert_eq!(search(&c, "withholding").unwrap().len(), 1);
         assert_eq!(search(&c, "\"broken (syntax").unwrap().len(), 0);
 
         // a finishing turn can't reopen a closed session, but a new order can
-        create_session(&c, "s1", "t", "agy", Some("Redhuellas"), "2026-01-02").unwrap();
+        create_session(&c, "s1", "t", "agy", Some("Frontend"), "2026-01-02").unwrap();
         set_status(&c, "s1", "closed", "n").unwrap();
         set_status(&c, "s1", "idle", "n").unwrap();
         assert_eq!(get_session(&c, "s1").unwrap().unwrap()["status"], "closed");
         set_status(&c, "s1", "running", "n").unwrap();
         add_turn(&c, "s1", "agent", "hi", "n").unwrap();
         let s1 = get_session(&c, "s1").unwrap().unwrap();
-        assert_eq!((s1["status"].as_str(), s1["last"].as_str(), s1["project"].as_str()), (Some("running"), Some("hi"), Some("Redhuellas")));
-        assert_eq!(list_projects(&c).unwrap(), vec!["Redhuellas"]);
+        assert_eq!((s1["status"].as_str(), s1["last"].as_str(), s1["project"].as_str()), (Some("running"), Some("hi"), Some("Frontend")));
+        assert_eq!(list_projects(&c).unwrap(), vec!["Frontend"]);
         assert_eq!(counts(&c).unwrap(), (1, 0, 2));
 
         // links and library items filed under projects; a moved file keeps its tag
-        tag_project_item(&c, "link", "web", Some("Redhuellas")).unwrap();
+        tag_project_item(&c, "link", "web", Some("Frontend")).unwrap();
         tag_project_item(&c, "library", "taxes/bank.md", Some("Taxes")).unwrap();
-        tag_project_item(&c, "library", "taxes/bank.md", Some("Redhuellas")).unwrap();
+        tag_project_item(&c, "library", "taxes/bank.md", Some("Frontend")).unwrap();
         move_project_item(&c, "library", "taxes/bank.md", "taxes/bank-2025.md").unwrap();
-        assert_eq!(list_projects(&c).unwrap(), vec!["Redhuellas"]);
+        assert_eq!(list_projects(&c).unwrap(), vec!["Frontend"]);
         assert_eq!(
-            project_items_of(&c, "redhuellas").unwrap(),
+            project_items_of(&c, "frontend").unwrap(),
             vec![("library".into(), "taxes/bank-2025.md".into()), ("link".into(), "web".into())]
         );
         tag_project_item(&c, "link", "web", None).unwrap();
         assert_eq!(list_project_items(&c).unwrap().len(), 1);
-        set_project_meta(&c, "Redhuellas", Some("Software Development"), Some(true), "now").unwrap();
+        set_project_meta(&c, "Frontend", Some("Software Development"), Some(true), "now").unwrap();
         let pmeta = list_project_meta(&c).unwrap();
         assert_eq!(pmeta[0]["category"], "Software Development");
         assert_eq!(pmeta[0]["archived"], true);
-        set_project_meta(&c, "redhuellas", None, Some(false), "later").unwrap();
+        set_project_meta(&c, "frontend", None, Some(false), "later").unwrap();
         let pmeta2 = list_project_meta(&c).unwrap();
         assert_eq!((pmeta2[0]["category"].as_str(), pmeta2[0]["archived"].as_bool()), (Some("Software Development"), Some(false)));
         // tools: many projects may carry the same one; meta updates leave them alone
-        set_project_tools(&c, "Redhuellas", &["jira".into()], "now").unwrap();
+        set_project_tools(&c, "Frontend", &["jira".into()], "now").unwrap();
         set_project_tools(&c, "Taxes", &["jira".into(), "drive".into()], "now").unwrap();
-        set_project_meta(&c, "redhuellas", Some("Software Development"), None, "later").unwrap();
-        assert_eq!(project_tools(&c, "redhuellas").unwrap(), vec!["jira".to_string()]);
+        set_project_meta(&c, "frontend", Some("Software Development"), None, "later").unwrap();
+        assert_eq!(project_tools(&c, "frontend").unwrap(), vec!["jira".to_string()]);
         assert_eq!(project_tools(&c, "Taxes").unwrap(), vec!["jira".to_string(), "drive".into()]);
         assert_eq!(list_project_meta(&c).unwrap()[0]["tools"], json!(["jira"]));
         assert!(project_tools(&c, "nope").unwrap().is_empty());
@@ -420,21 +420,21 @@ mod tests {
         assert!(delete_link(&c, "repo").unwrap());
 
         // project tasks archiving and reopening
-        let t_proj = add_task(&c, "Fix bug in Redhuellas", None, None, 1, Some("Redhuellas"), "now").unwrap();
+        let t_proj = add_task(&c, "Fix bug in Frontend", None, None, 1, Some("Frontend"), "now").unwrap();
         assert_eq!(list_tasks(&c, false).unwrap().len(), 1);
-        set_project_tasks_archived(&c, "Redhuellas", true).unwrap();
+        set_project_tasks_archived(&c, "Frontend", true).unwrap();
         assert_eq!(list_tasks(&c, false).unwrap().len(), 0);
         assert_eq!(list_tasks(&c, true).unwrap().len(), 1);
         assert_eq!(list_tasks(&c, true).unwrap()[0]["archived"], true);
-        set_project_tasks_archived(&c, "Redhuellas", false).unwrap();
+        set_project_tasks_archived(&c, "Frontend", false).unwrap();
         assert_eq!(list_tasks(&c, false).unwrap().len(), 1);
         assert_eq!(list_tasks(&c, false).unwrap()[0]["archived"], false);
         assert!(delete_task(&c, t_proj).unwrap());
 
         // linking a project to another project
         set_project_meta(&c, "BetaProj", None, Some(true), "now").unwrap();
-        tag_project_item(&c, "project", "BetaProj", Some("Redhuellas")).unwrap();
-        let items = project_items_of(&c, "Redhuellas").unwrap();
+        tag_project_item(&c, "project", "BetaProj", Some("Frontend")).unwrap();
+        let items = project_items_of(&c, "Frontend").unwrap();
         assert!(items.iter().any(|(k, r)| k == "project" && r == "BetaProj"));
 
         // renaming a project updates all referencing tables
@@ -445,7 +445,7 @@ mod tests {
         rename_project(&c, "BetaProj", "GammaProj", "later").unwrap();
         assert!(list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
         assert!(!list_projects(&c).unwrap().iter().any(|p| p == "BetaProj"));
-        let items_after = project_items_of(&c, "Redhuellas").unwrap();
+        let items_after = project_items_of(&c, "Frontend").unwrap();
         assert!(items_after.iter().any(|(k, r)| k == "project" && r == "GammaProj"));
         let task_proj: String = c.query_row("SELECT project FROM tasks WHERE id = ?1", [t_ren], |r| r.get(0)).unwrap();
         assert_eq!(task_proj, "GammaProj");

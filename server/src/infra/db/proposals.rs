@@ -268,7 +268,7 @@ mod tests {
             [now],
         ).unwrap();
         c.execute(
-            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s2', 'Unad Ses', 'idle', 'claude', 'Unad', ?1, ?1)",
+            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s2', 'Notes Ses', 'idle', 'claude', 'Notes', ?1, ?1)",
             [now],
         ).unwrap();
 

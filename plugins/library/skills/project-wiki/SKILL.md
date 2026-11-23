@@ -9,7 +9,7 @@ library/<Project>/
   wiki/<topic>.md  pages you synthesize (summaries, facts across documents, answers worth keeping)
   <sources...>     PDFs, statements, notes, images: the raw material. Read them; don't rewrite them.
 ```
-Subfolders are fine (e.g. `library/courses/big-data/`); the wiki belongs to the top-level folder. Hidden `.text/` folders hold PDFs' extracted text: never index them.
+Subfolders are fine (e.g. `library/guides/rust/`); the wiki belongs to the top-level folder. Hidden `.text/` folders hold PDFs' extracted text: never index them.
 
 ## README.md format
 Keep the user's own wording at the top; you own the sections below it. Keep it short, an agent should read it in one go.

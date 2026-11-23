@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { suggest, applySuggestion, type Sources } from './suggest.ts';
 
 const src: Sources = {
-  projects: ['Redhuellas', 'Taxes'],
+  projects: ['Frontend', 'Taxes'],
   links: ['web', 'school'],
   services: ['jira', 'drive'],
   files: ['taxes/bank 2025.pdf', 'notes/web.md'],
@@ -13,7 +13,7 @@ const src: Sources = {
 };
 const labels = (q: string) => suggest(q, src).items.map((i) => i.label);
 
-assert.deepEqual(labels('fix it p:red'), ['Redhuellas']);
+assert.deepEqual(labels('fix it p:fro'), ['Frontend']);
 assert.deepEqual(labels('@we'), ['@web', 'notes/web.md']);
 assert.deepEqual(labels('@'), ['@web', '@school', '@jira', '@drive']); // no file dump on a bare @
 assert.deepEqual(labels('read @bank'), ['taxes/bank 2025.pdf']);

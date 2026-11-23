@@ -24,14 +24,14 @@ Use `jobs.ps1`:
 ### 1. Scheduling Recurring Jira Pulls for a Project
 When the user asks to periodically fetch Jira tickets (e.g. open tickets, unassigned tickets, or sprint items):
 ```powershell
-# Example: Pull tickets for project AGIL every 5 minutes and file under project AGIL
-jobs.ps1 add -Name jira-agil-open -EveryMin 5 -Project AGIL -Tool jira-api.ps1 -Args @("pull", "-Project", "AGIL") -Approved
-jobs.ps1 run -Name jira-agil-open
+# Example: Pull tickets for project APP every 5 minutes and file under project APP
+jobs.ps1 add -Name jira-app-open -EveryMin 5 -Project APP -Tool jira-api.ps1 -Args @("pull", "-Project", "APP") -Approved
+jobs.ps1 run -Name jira-app-open
 ```
 Or with custom JQL (e.g. only open tickets without work):
 ```powershell
-jobs.ps1 add -Name jira-agil-todo -EveryMin 10 -Project AGIL -Tool jira-api.ps1 -Args @("pull", "-Project", "AGIL", "-Jql", "project = 'AGIL' AND status in ('To Do', 'Open') AND assignee is EMPTY ORDER BY created DESC") -Approved
-jobs.ps1 run -Name jira-agil-todo
+jobs.ps1 add -Name jira-app-todo -EveryMin 10 -Project APP -Tool jira-api.ps1 -Args @("pull", "-Project", "APP", "-Jql", "project = 'APP' AND status in ('To Do', 'Open') AND assignee is EMPTY ORDER BY created DESC") -Approved
+jobs.ps1 run -Name jira-app-todo
 ```
 
 ### 2. How the Output is Filed and Discovered
@@ -43,8 +43,8 @@ The job automatically writes:
 ### 3. Referencing and Batch-Processing Pulled Tickets
 Once tickets are pulled:
 1. The user and agents can reference them anytime:
-   - "What new tickets arrived in @AGIL?"
-   - Read `library/AGIL/jira-agil-open/README.md` or `library/AGIL/jira-agil-open/issues/`.
+   - "What new tickets arrived in @APP?"
+   - Read `library/APP/jira-app-open/README.md` or `library/APP/jira-app-open/issues/`.
 2. When the user says *"hey agent, for all those Jira tickets, do X, Y, Z"*:
    - List the files in `library/<Project>/<job-name>/issues/`
    - Read each ticket file to extract summary, requirements, and comments.

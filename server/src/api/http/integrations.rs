@@ -41,7 +41,7 @@ pub struct UploadReq {
     /// Relative to the linked folder, or to the workspace when there's no `link`.
     path: String,
     link: Option<String>,
-    /// Drive folder path from My Drive, e.g. "Courses/2026-2/Big-Data/3". Missing folders are created.
+    /// Drive folder path from My Drive, e.g. "Reports/Q1". Missing folders are created.
     #[serde(default)]
     folder: String,
 }

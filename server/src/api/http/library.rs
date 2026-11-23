@@ -65,7 +65,7 @@ pub struct UploadQ {
     name: String,
 }
 
-/// POST /library/upload?dir=courses/big-data&name=guide.pdf with the file as the raw body.
+/// POST /library/upload?dir=guides/rust&name=guide.pdf with the file as the raw body.
 pub async fn upload(State(s): State<AppState>, Query(q): Query<UploadQ>, body: Bytes) -> Answer {
     library::upload(&s, &q.dir, &q.name, &body).map(Json)
 }
@@ -204,7 +204,7 @@ async fn serve(file: PathBuf, as_html: bool) -> Result<Response, Error> {
     })
 }
 
-/// GET /library/file?path=courses/big-data/guide.pdf[&as=html]
+/// GET /library/file?path=guides/rust/guide.pdf[&as=html]
 pub async fn library_file(State(s): State<AppState>, Query(q): Query<FileQ>) -> Result<Response, Error> {
     serve(files::library_path(&s, &q.path)?, q.as_.as_deref() == Some("html")).await
 }
@@ -220,7 +220,7 @@ pub async fn any_file(State(s): State<AppState>, Query(q): Query<FileQ>) -> Resu
     serve(file, q.as_.as_deref() == Some("html")).await
 }
 
-/// GET /links/{name}/file?path=2026-2/big-data/3/task.md[&as=html]
+/// GET /links/{name}/file?path=docs/notes/task.md[&as=html]
 pub async fn link_file(State(s): State<AppState>, Path(name): Path<String>, Query(q): Query<FileQ>) -> Result<Response, Error> {
     serve(files::link_path(&s, &name, &q.path)?, q.as_.as_deref() == Some("html")).await
 }

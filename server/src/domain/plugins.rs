@@ -12,6 +12,10 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub file: PathBuf,
+    /// Optional context/project keywords (`**Contexts:**` or frontmatter `contexts:` / `projects:`)
+    /// that restrict when this skill is listed in an agent's briefing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -155,6 +159,20 @@ pub fn mention(md: &str) -> Option<String> {
     field(md, "Mention").map(|m| m.trim_start_matches('@').to_ascii_lowercase())
 }
 
+/// Optional context keywords from `**Contexts:**` / `**Projects:**` or YAML frontmatter `contexts:` / `projects:`.
+pub fn contexts(md: &str) -> Vec<String> {
+    let raw = field(md, "Contexts")
+        .or_else(|| field(md, "Projects"))
+        .or_else(|| frontmatter(md, "contexts"))
+        .or_else(|| frontmatter(md, "projects"));
+    let Some(raw) = raw else { return Vec::new() };
+    raw.trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// A tool's description: its first comment line (# ... in PowerShell, the docstring's first line in Python).
 pub fn tool_description(text: &str) -> String {
     text.lines()
@@ -233,5 +251,9 @@ mod tests {
         assert!(!open_for(&p, &[]) && open_for(&p, &["campus".into()]));
         p.mention = Some("drive".into());
         assert!(open_for(&p, &["claude_ai_Google_Drive".into()]) && !open_for(&p, &["jira".into()]));
+
+        assert_eq!(contexts("# Skill\n**Contexts:** Alpha, Beta\n"), vec!["alpha", "beta"]);
+        assert_eq!(contexts("---\nname: s\ncontexts: [\"finance\", stocks]\n---\n"), vec!["finance", "stocks"]);
+        assert!(contexts("# Skill\n**Description:** General\n").is_empty());
     }
 }

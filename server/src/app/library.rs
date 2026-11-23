@@ -70,7 +70,7 @@ pub fn reindex(s: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Moves/renames a document; both paths relative to library/ (e.g. "courses/big-data/guide.pdf"); the extension stays.
+/// Moves/renames a document; both paths relative to library/ (e.g. "guides/rust/guide.pdf"); the extension stays.
 /// A PDF carries its summary .md and its extracted text along.
 pub fn move_doc(s: &AppState, from_rel: &str, to_rel: &str) -> Result<Value> {
     let lib = s.ws.join("library");
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn refuses_paths_outside_library() {
         let lib = Path::new("C:/ws/library");
-        assert!(inside(lib, "courses/big-data/x.pdf").is_ok());
+        assert!(inside(lib, "guides/rust/x.pdf").is_ok());
 
         // project index gaps: README.md/log.md/hidden exempt; indexed by sub-path or by name
         let ws = std::env::temp_dir().join(format!("relie-gaps-{}", std::process::id()));

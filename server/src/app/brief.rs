@@ -273,7 +273,7 @@ mod tests {
         db::set_lineage(&c, "s", Some(g), None, 0).unwrap();
         db::auto_status(&c, g, "working", Some("s"), &now).unwrap();
         c.execute("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s', '[Gate] Push relie: 2 commit(s) ahead of origin/main.', ?1, ?2, 'gate')", rusqlite::params![now, g]).unwrap();
-        db::add_task(&c, "Big Data · Tarea 4", Some("2026-11-20"), Some("23:55"), 1, Some("relie"), &now).unwrap();
+        db::add_task(&c, "Q1 · Draft report", Some("2026-11-20"), Some("23:55"), 1, Some("relie"), &now).unwrap();
         db::add_event(&c, g, "lesson", None, "lesson: zd tickets need the customer", &now).unwrap();
         db::add_declined(&c, "relie", "Add telemetry", &now).unwrap();
         db::create_session(&c, "loose", "Fix the PDF extractor", "claude", Some("relie"), &now).unwrap();
@@ -284,7 +284,7 @@ mod tests {
         assert!(text.contains("status open→working"), "{text}");
         assert!(text.contains("gates: Push relie: 2 commit(s)"), "{text}");
         assert!(text.contains("group #") && text.contains("Loose: 0 step(s), 1 task(s)"), "{text}");
-        assert!(text.contains("task: Big Data · Tarea 4 (due 2026-11-20 23:55)"), "{text}");
+        assert!(text.contains("task: Q1 · Draft report (due 2026-11-20 23:55)"), "{text}");
         assert!(text.contains("Fix the PDF extractor") && !text.contains("Build it"), "chats with a goal show under it: {text}");
         assert!(text.contains("lessons: zd tickets need the customer"), "{text}");
         assert!(text.contains("declined (30d): 1") && !text.contains("Add telemetry"), "{text}");

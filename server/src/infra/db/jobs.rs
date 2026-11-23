@@ -145,14 +145,14 @@ mod tests {
 
         let c = open(&ws).unwrap();
         let new_j = NewJob {
-            name: "jira-agil",
-            project: Some("AGIL"),
+            name: "jira-app",
+            project: Some("APP"),
             kind: "tool",
             tool: Some("jira-api.ps1"),
-            args: &["pull".into(), "-Project".into(), "AGIL".into()],
+            args: &["pull".into(), "-Project".into(), "APP".into()],
             prompt: None,
             every_min: 5,
-            out_dir: Some("AGIL/jira-agil"),
+            out_dir: Some("APP/jira-app"),
             approved: true,
             created_by: "user",
         };
@@ -161,11 +161,11 @@ mod tests {
 
         let list = list_jobs(&c).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["name"], "jira-agil");
-        assert_eq!(list[0]["project"], "AGIL");
+        assert_eq!(list[0]["name"], "jira-app");
+        assert_eq!(list[0]["project"], "APP");
         assert_eq!(list[0]["everyMin"], 5);
 
-        let j = get_job(&c, "jira-agil").unwrap().unwrap();
+        let j = get_job(&c, "jira-app").unwrap().unwrap();
         assert_eq!(j["id"], id);
 
         let due = due_jobs(&c, 1050).unwrap();
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(j_running["lastStatus"], "running");
 
         finish_job(&c, id, "ok", "Synced 12 tickets", None).unwrap();
-        let j_done = get_job(&c, "jira-agil").unwrap().unwrap();
+        let j_done = get_job(&c, "jira-app").unwrap().unwrap();
         assert_eq!(j_done["lastStatus"], "ok");
         assert_eq!(j_done["lastOutput"], "Synced 12 tickets");
 
@@ -185,7 +185,7 @@ mod tests {
         assert!(due_disabled.is_empty());
 
         assert!(delete_job(&c, id).unwrap());
-        assert!(get_job(&c, "jira-agil").unwrap().is_none());
+        assert!(get_job(&c, "jira-app").unwrap().is_none());
     }
 }
 

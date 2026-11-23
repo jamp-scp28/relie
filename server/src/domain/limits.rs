@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn limit_errors_are_recognized() {
-        assert_eq!(limit_error("claude", "Internal error: You've hit your 5-hour limit · resets 1:30pm (America/Bogota): {\"errorKind\":\"rate_limit\"}"), Some("5h"));
+        assert_eq!(limit_error("claude", "Internal error: You've hit your 5-hour limit · resets 1:30pm (America/New_York): {\"errorKind\":\"rate_limit\"}"), Some("5h"));
         assert_eq!(limit_error("claude", "You've hit your weekly limit · resets Mon"), Some("weekly"));
         assert_eq!(limit_error("claude", "Stopped: the agent had no ACP activity for 10 min"), None);
         assert_eq!(limit_error("agy", "AI credits balance is too low"), Some("credits"));

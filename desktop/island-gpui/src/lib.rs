@@ -23,7 +23,7 @@ pub use face::FaceMode;
 
 use async_channel::{Receiver, Sender};
 use cards::KeyAction;
-use face::FaceAnim;
+use face::{FaceAnim, FaceRaster};
 use gpui::{
     canvas, div, point, prelude::*, px, size, App, Application, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
@@ -304,6 +304,7 @@ pub struct IslandView {
     events: Sender<IslandEvent>,
     hwnd: Option<win32::Hwnd>,
     face: FaceAnim,
+    face_raster: FaceRaster,
     focus: FocusHandle,
     caret_on: bool,
     wants_focus: bool,
@@ -367,6 +368,7 @@ impl IslandView {
             events,
             hwnd,
             face: FaceAnim::new(Instant::now()),
+            face_raster: FaceRaster::default(),
             focus: cx.focus_handle(),
             caret_on: true,
             wants_focus: false,
@@ -381,7 +383,7 @@ impl IslandView {
         if self.model.point_ask.is_some() {
             return Duration::from_millis(530);
         }
-        let mut wake = self.face.next_blink();
+        let mut wake = self.face.next_wake(now);
         if let Some((_, until)) = self.model.flash {
             if until > now {
                 wake = wake.min(until);
@@ -588,7 +590,7 @@ impl Render for IslandView {
                     .p(px(6.0))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::face_clicked))
-                    .child(face::render_face(&self.face, mode, FACE_SIZE))
+                    .child(face::render_face(&self.face, mode, FACE_SIZE, &mut self.face_raster, window))
                     .child(cards::dnd_badge(self.model.dnd, self.model.missed, cx)),
             )
     }

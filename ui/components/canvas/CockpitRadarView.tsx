@@ -1687,6 +1687,19 @@ export default function CockpitRadarView({
     [allTargets, orbitFilter, unseen]
   );
 
+  const { waveGoalIds, waveSessionIds } = useMemo(() => {
+    const goalIds = new Set<number>();
+    const sessionIds = new Set<string>();
+    for (const b of batches) {
+      if (b.status === 'cancelled') continue;
+      if (b.goalId != null) goalIds.add(b.goalId);
+      for (const t of b.tasks) {
+        if (t.sessionId) sessionIds.add(t.sessionId);
+      }
+    }
+    return { waveGoalIds: goalIds, waveSessionIds: sessionIds };
+  }, [batches]);
+
   // The same layout as 3D planets: same angles / orbits, with each goal's sessions as moons.
   const cosmicBodies = useMemo<CosmicBody[]>(() => {
     const placed = new Map(positionedTargets.map((p) => [p.target.id, p]));
@@ -1712,7 +1725,12 @@ export default function CockpitRadarView({
           running: s.status === 'running',
           error: s.status === 'error',
           unseen: s.id in unseen,
+          wave: waveSessionIds.has(s.id),
         }));
+      const isWave =
+        (target.goalId != null && waveGoalIds.has(target.goalId)) ||
+        (target.sessionId != null && waveSessionIds.has(target.sessionId)) ||
+        own.some((s) => waveSessionIds.has(s.id));
       const running =
         moons.some((m) => m.running) ||
         (target.goalId != null && (goalRunning[target.goalId] ?? 0) > 0) ||
@@ -1745,9 +1763,10 @@ export default function CockpitRadarView({
         locked: currentTarget?.id === target.id,
         queueRank,
         moons,
+        wave: isWave,
       };
     });
-  }, [opsRingTargets, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id]);
+  }, [opsRingTargets, positionedTargets, sessions, unseen, goalRunning, goalUnseen, currentTarget?.id, waveGoalIds, waveSessionIds]);
 
   // ---- Radar camera (zoom + pan) ----------------------------------------------------------
   const clampView = useCallback((v: { cx: number; cy: number; z: number }) => {
@@ -2609,7 +2628,11 @@ export default function CockpitRadarView({
                           {item.id === `goal-${item.goalId}` && (goalUnseen[item.goalId ?? -1] ?? 0) > 0 && (
                             <span
                               title="Chats in this goal finished since you last opened them"
-                              className="px-1.5 py-0.2 rounded-full bg-emerald-400 text-[#04070D] font-mono text-[9px] font-bold animate-pulse shadow-[0_0_10px_rgba(52,211,153,0.8)]"
+                              className={`px-1.5 py-0.2 rounded-full text-[#04070D] font-mono text-[9px] font-bold animate-pulse ${
+                                item.goalId != null && waveGoalIds.has(item.goalId)
+                                  ? 'bg-purple-400 shadow-[0_0_10px_rgba(192,132,252,0.85)]'
+                                  : 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]'
+                              }`}
                             >
                               {goalUnseen[item.goalId ?? -1]} new
                             </span>
@@ -2636,7 +2659,9 @@ export default function CockpitRadarView({
                                   idx < chainDone
                                     ? chainDone >= chainMax
                                       ? 'bg-amber-400'
-                                      : 'bg-sky-400'
+                                      : waveGoalIds.has(g.id)
+                                        ? 'bg-rose-500'
+                                        : 'bg-sky-400'
                                     : 'bg-white/12'
                                 }`}
                               />
@@ -2647,8 +2672,16 @@ export default function CockpitRadarView({
                               chain {chainDone}/{chainMax} · {g.sessions} sess
                             </span>
                             {g.liveSessions > 0 && (
-                              <span className="text-sky-300 inline-flex items-center gap-1">
-                                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
+                              <span
+                                className={`inline-flex items-center gap-1 ${
+                                  waveGoalIds.has(g.id) ? 'text-rose-300' : 'text-sky-300'
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full animate-ping ${
+                                    waveGoalIds.has(g.id) ? 'bg-rose-500' : 'bg-sky-400'
+                                  }`}
+                                />
                                 {g.liveSessions} live
                               </span>
                             )}

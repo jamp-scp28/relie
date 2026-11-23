@@ -24,6 +24,8 @@ import {
   RUN_BLUE,
   SCOPE_R,
   STATUS_COLOR,
+  WAVE_DONE,
+  WAVE_RUN,
   ago,
   focusHubRadius,
   layoutZones,
@@ -31,6 +33,7 @@ import {
   placeSessions,
   placeSideHubBox,
   splitSideHubGoals,
+  statusColor,
   statusOf,
   zoneTint,
   type PlacedSession,
@@ -1245,7 +1248,17 @@ function LightColumn({ color, height = BEAM_HEIGHT, base = BEAM_BASE }: { color:
 
 function SessionLink3D({ session, held }: { session: PlacedSession; held: boolean }) {
   const { moon, goalX, goalZ, cx, cz, x, z } = session;
-  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#7DD3FC';
+  const color = moon.running
+    ? moon.wave
+      ? WAVE_RUN
+      : RUN_BLUE
+    : moon.error
+      ? STATUS_COLOR.error
+      : moon.unseen
+        ? moon.wave
+          ? WAVE_DONE
+          : DONE_GREEN
+        : '#7DD3FC';
   const c = useMemo(() => bright(color, held ? 2.0 : moon.running || moon.unseen ? 1.5 : 1.05), [color, held, moon.running, moon.unseen]);
 
   const dots = useMemo(() => {
@@ -1299,9 +1312,30 @@ function SessionNode3D({
     }
   });
 
-  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#7DD3FC';
+  const color = moon.running
+    ? moon.wave
+      ? WAVE_RUN
+      : RUN_BLUE
+    : moon.error
+      ? STATUS_COLOR.error
+      : moon.unseen
+        ? moon.wave
+          ? WAVE_DONE
+          : DONE_GREEN
+        : '#7DD3FC';
   const ringC = useMemo(() => bright(color, held ? 2.1 : moon.running || moon.unseen ? 1.7 : 1.15), [color, held, moon.running, moon.unseen]);
-  const coreC = useMemo(() => bright(moon.running ? '#E0F2FE' : moon.error ? '#FECACA' : moon.unseen ? '#A7F3D0' : '#FDE68A', 1.6), [moon.running, moon.error, moon.unseen]);
+  const coreHex = moon.running
+    ? moon.wave
+      ? '#FFE4E6'
+      : '#E0F2FE'
+    : moon.error
+      ? '#FECACA'
+      : moon.unseen
+        ? moon.wave
+          ? '#F3E8FF'
+          : '#A7F3D0'
+        : '#FDE68A';
+  const coreC = useMemo(() => bright(coreHex, 1.6), [coreHex]);
 
   return (
     <group ref={ref} position={[x, 0.016, z]}>
@@ -1376,7 +1410,9 @@ const GoalMarker = memo(function GoalMarker({
   const ctx = useContext(LabelCtx);
   const hover = inFocus && hovered;
   const status = statusOf(body);
-  const color = STATUS_COLOR[status];
+  const color = statusColor(status, body.wave);
+  const runColor = body.wave ? WAVE_RUN : RUN_BLUE;
+  const doneColor = body.wave ? WAVE_DONE : DONE_GREEN;
   const s = status === 'now' ? 0.055 : status === 'open' ? 0.045 : 0.05;
   const hot = hover || body.locked;
   const glow = useMemo(() => bright(color, status === 'open' ? 1.15 : 1.8), [color, status]);
@@ -1392,11 +1428,11 @@ const GoalMarker = memo(function GoalMarker({
           pulse={status === 'now' ? 2.2 : 0}
         />
       )}
-      {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.6} base={BEAM_BASE} />}
-      {!dim && body.running && <LightColumn color={RUN_BLUE} />}
+      {!dim && body.running && <Ripple color={runColor} period={2.2} max={2.6} base={BEAM_BASE} />}
+      {!dim && body.running && <LightColumn color={runColor} />}
       {!dim && status === 'now' && <Target color={NEED_AMBER} base={s} />}
       {!dim && status === 'now' && <Ripple color={NEED_AMBER} period={2.6} max={3.4} base={s * 1.6} delay={body.running ? 1.1 : 0} />}
-      {!dim && status === 'done' && <Ripple color={DONE_GREEN} period={2.6} max={2.4} base={s * 1.5} />}
+      {!dim && status === 'done' && <Ripple color={doneColor} period={2.6} max={2.4} base={s * 1.5} />}
 
       <mesh scale={hot ? 1.35 : 1} raycast={noRaycast}>
         <sphereGeometry args={[s, 24, 24]} />
@@ -1977,7 +2013,7 @@ export default function OpsStage({
         <svg className="pointer-events-none absolute inset-0 z-10 h-full w-full overflow-visible">
           {focusedZone.bodies.map((b) => {
             const status = statusOf(b);
-            const stroke = STATUS_COLOR[status];
+            const stroke = statusColor(status, b.wave);
             const hot = hoverId === b.id || b.locked;
             return (
               <g
@@ -2029,11 +2065,15 @@ export default function OpsStage({
                 const hot = hoverId === b.id || b.locked;
                 const tone =
                   status === 'done'
-                    ? 'border-emerald-400/40 bg-black/75 text-emerald-100/95'
+                    ? b.wave
+                      ? 'border-purple-400/50 bg-black/75 text-purple-100/95'
+                      : 'border-emerald-400/40 bg-black/75 text-emerald-100/95'
                     : status === 'now'
                       ? 'border-orange-300/50 bg-black/75 text-orange-50'
                       : status === 'run'
-                        ? 'border-sky-400/45 bg-black/75 text-sky-50'
+                        ? b.wave
+                          ? 'border-rose-500/55 bg-black/75 text-rose-50'
+                          : 'border-sky-400/45 bg-black/75 text-sky-50'
                         : 'border-white/15 bg-black/70 text-white/75';
                 return (
                   <button
@@ -2058,11 +2098,17 @@ export default function OpsStage({
                     }`}
                   >
                     {status === 'done' ? (
-                      <span className="font-mono text-emerald-300">✓</span>
+                      <span className={`font-mono ${b.wave ? 'text-purple-300' : 'text-emerald-300'}`}>✓</span>
                     ) : status === 'now' ? (
                       <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-orange-400" />
                     ) : status === 'run' ? (
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.9)]" />
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          b.wave
+                            ? 'bg-rose-500 shadow-[0_0_5px_rgba(244,63,94,0.95)]'
+                            : 'bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.9)]'
+                        }`}
+                      />
                     ) : (
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/40" />
                     )}

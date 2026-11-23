@@ -29,6 +29,8 @@ export type CosmicMoon = {
   running: boolean;
   error: boolean;
   unseen: boolean;
+  /** True when this session belongs to a parallel wave/batch task. */
+  wave?: boolean;
 };
 
 export type CosmicBody = {
@@ -52,6 +54,8 @@ export type CosmicBody = {
   moons: CosmicMoon[];
   /** When its newest unseen chat finished (ms epoch), so the tags can say how long ago and rank the newest. */
   doneAt?: number | null;
+  /** True when this goal/node represents a parallel wave/batch run. */
+  wave?: boolean;
 };
 
 type Props = {

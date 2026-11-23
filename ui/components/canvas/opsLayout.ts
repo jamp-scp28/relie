@@ -9,8 +9,18 @@ import type { CosmicBody, CosmicMoon, CosmicRing } from './CosmicStage';
 export const RUN_BLUE = '#38BDF8';
 export const NEED_AMBER = '#FB923C';
 export const DONE_GREEN = '#34D399';
+export const WAVE_RUN = '#F43F5E';
+export const WAVE_DONE = '#C084FC';
 export const STATUS_COLOR = { run: RUN_BLUE, now: NEED_AMBER, done: DONE_GREEN, open: '#94A3B8', error: '#F87171' } as const;
 export type Status = keyof typeof STATUS_COLOR;
+
+export function statusColor(status: Status, isWave?: boolean): string {
+  if (isWave) {
+    if (status === 'run') return WAVE_RUN;
+    if (status === 'done') return WAVE_DONE;
+  }
+  return STATUS_COLOR[status];
+}
 
 export function statusOf(b: CosmicBody): Status {
   if (b.ring === 'now') return 'now';
@@ -115,15 +125,14 @@ export function placeBodies(zone: Zone): Map<string, [number, number, number]> {
 }
 
 export function zoneTint(z: Zone): string {
-  return z.needs > 0
-    ? NEED_AMBER
-    : z.working > 0
-      ? RUN_BLUE
-      : z.done > 0
-        ? DONE_GREEN
-        : z.bodies.length > 0
-          ? '#93C5FD'
-          : '#64748B';
+  if (z.needs > 0) return NEED_AMBER;
+  if (z.working > 0) {
+    return z.bodies.some((b) => statusOf(b) === 'run' && b.wave) ? WAVE_RUN : RUN_BLUE;
+  }
+  if (z.done > 0) {
+    return z.bodies.some((b) => statusOf(b) === 'done' && b.wave) ? WAVE_DONE : DONE_GREEN;
+  }
+  return z.bodies.length > 0 ? '#93C5FD' : '#64748B';
 }
 
 export type PlacedSession = {

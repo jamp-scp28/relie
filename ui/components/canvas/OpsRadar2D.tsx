@@ -23,6 +23,8 @@ import {
   RUN_BLUE,
   SCOPE_R,
   STATUS_COLOR,
+  WAVE_DONE,
+  WAVE_RUN,
   ago,
   focusHubRadius,
   layoutZones,
@@ -30,6 +32,7 @@ import {
   placeSessions,
   placeSideHubBox,
   splitSideHubGoals,
+  statusColor,
   statusOf,
   zoneTint,
   type PlacedSession,
@@ -67,7 +70,7 @@ function lighten(hex: string, k: number): string {
 }
 
 const SLATE = '#64748B';
-const GLOW_COLORS = Array.from(new Set([...Object.values(STATUS_COLOR), SLATE, '#E0F2FE']));
+const GLOW_COLORS = Array.from(new Set([...Object.values(STATUS_COLOR), WAVE_RUN, WAVE_DONE, SLATE, '#E0F2FE']));
 const glowId = (hex: string) => `ops2d-glow-${hex.slice(1).toLowerCase()}`;
 
 /** Animations scale/rotate around the element's own center (circles drawn at the local origin). */
@@ -232,9 +235,29 @@ function SessionNode2D({
   onHover: (m: CosmicMoon | null) => void;
 }) {
   const { moon, goalX, goalZ, cx, cz, x, z } = session;
-  const color = moon.running ? RUN_BLUE : moon.error ? STATUS_COLOR.error : moon.unseen ? DONE_GREEN : '#7DD3FC';
+  const color = moon.running
+    ? moon.wave
+      ? WAVE_RUN
+      : RUN_BLUE
+    : moon.error
+      ? STATUS_COLOR.error
+      : moon.unseen
+        ? moon.wave
+          ? WAVE_DONE
+          : DONE_GREEN
+        : '#7DD3FC';
   const ringC = lighten(color, held ? 2.0 : moon.running || moon.unseen ? 1.6 : 1.15);
-  const coreC = moon.running ? '#E0F2FE' : moon.error ? '#FECACA' : moon.unseen ? '#A7F3D0' : '#FDE68A';
+  const coreC = moon.running
+    ? moon.wave
+      ? '#FFE4E6'
+      : '#E0F2FE'
+    : moon.error
+      ? '#FECACA'
+      : moon.unseen
+        ? moon.wave
+          ? '#F3E8FF'
+          : '#A7F3D0'
+        : '#FDE68A';
 
   return (
     <g>
@@ -314,7 +337,9 @@ function GoalMarker({
   setHoverId: (id: string | null) => void;
 }) {
   const status = statusOf(body);
-  const color = STATUS_COLOR[status];
+  const color = statusColor(status, body.wave);
+  const runColor = body.wave ? WAVE_RUN : RUN_BLUE;
+  const doneColor = body.wave ? WAVE_DONE : DONE_GREEN;
   const s = status === 'now' ? 0.055 : status === 'open' ? 0.045 : 0.05;
   const hot = hover || body.locked;
   const glow = lighten(color, status === 'open' ? 1.15 : 1.8);
@@ -330,7 +355,7 @@ function GoalMarker({
           pulse={status === 'now' ? 2.2 : 0}
         />
       )}
-      {!dim && body.running && <Ripple color={RUN_BLUE} period={2.2} max={2.6} base={BEAM_BASE} />}
+      {!dim && body.running && <Ripple color={runColor} period={2.2} max={2.6} base={BEAM_BASE} />}
       {!dim && status === 'now' && (
         <g pointerEvents="none" stroke={lighten(NEED_AMBER, 1.6)} fill="none">
           {[2.6, 3.6, 4.8].map((m, i) => (
@@ -341,13 +366,13 @@ function GoalMarker({
       {!dim && status === 'now' && (
         <Ripple color={NEED_AMBER} period={2.6} max={3.4} base={s * 1.6} delay={body.running ? 1.1 : 0} />
       )}
-      {!dim && status === 'done' && <Ripple color={DONE_GREEN} period={2.6} max={2.4} base={s * 1.5} />}
+      {!dim && status === 'done' && <Ripple color={doneColor} period={2.6} max={2.4} base={s * 1.5} />}
 
       <g pointerEvents="none" style={{ transform: `scale(${hot ? 1.35 : 1})`, transition: 'transform 180ms ease-out' }}>
         <circle r={s} fill={glow} opacity={fade} />
         <circle r={s * 1.8} fill="none" stroke={glow} strokeWidth={s * 0.2} strokeOpacity={0.75 * fade} />
       </g>
-      {!dim && body.running && <Beam color={RUN_BLUE} />}
+      {!dim && body.running && <Beam color={runColor} />}
       {body.locked && (
         <rect
           x={-s * 2.32}
@@ -1053,7 +1078,7 @@ export default function OpsRadar2D({
         <svg className="pointer-events-none absolute inset-0 z-10 h-full w-full overflow-visible">
           {focusedZone.bodies.map((b) => {
             const status = statusOf(b);
-            const stroke = STATUS_COLOR[status];
+            const stroke = statusColor(status, b.wave);
             const hot = hoverId === b.id || b.locked;
             return (
               <g
@@ -1105,11 +1130,15 @@ export default function OpsRadar2D({
                 const hot = hoverId === b.id || b.locked;
                 const tone =
                   status === 'done'
-                    ? 'border-emerald-400/40 bg-black/75 text-emerald-100/95'
+                    ? b.wave
+                      ? 'border-purple-400/50 bg-black/75 text-purple-100/95'
+                      : 'border-emerald-400/40 bg-black/75 text-emerald-100/95'
                     : status === 'now'
                       ? 'border-orange-300/50 bg-black/75 text-orange-50'
                       : status === 'run'
-                        ? 'border-sky-400/45 bg-black/75 text-sky-50'
+                        ? b.wave
+                          ? 'border-rose-500/55 bg-black/75 text-rose-50'
+                          : 'border-sky-400/45 bg-black/75 text-sky-50'
                         : 'border-white/15 bg-black/70 text-white/75';
                 return (
                   <button
@@ -1134,11 +1163,15 @@ export default function OpsRadar2D({
                     }`}
                   >
                     {status === 'done' ? (
-                      <span className="font-mono text-emerald-300">✓</span>
+                      <span className={`font-mono ${b.wave ? 'text-purple-300' : 'text-emerald-300'}`}>✓</span>
                     ) : status === 'now' ? (
                       <span className="h-1.5 w-1.5 shrink-0 rotate-45 bg-orange-400" />
                     ) : status === 'run' ? (
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse motion-reduce:animate-none" />
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full animate-pulse motion-reduce:animate-none ${
+                          b.wave ? 'bg-rose-500' : 'bg-sky-400'
+                        }`}
+                      />
                     ) : (
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/40" />
                     )}

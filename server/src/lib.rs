@@ -82,6 +82,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     app::talking::start(state.clone());
     app::voice::warm_local_stt(&state);
     app::voice::warm_local_tts(&state);
+    app::voice::start_gpu_model_unloader();
     api::telegram::start(state.clone());
 
     let plugins: Vec<String> = infra::plugins::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();

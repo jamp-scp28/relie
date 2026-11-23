@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
 const MODEL_FILE: &str = "kokoro-v1.0.onnx";
@@ -167,6 +168,8 @@ struct KokoroEngine {
     gpu_name: String,
     ep_name: &'static str,
     variant: ModelVariant,
+    /// Last load, warm or synthesis; [`unload_if_idle`] frees a GPU engine that sat unused.
+    last_used: Instant,
 }
 
 pub fn is_variant_installed(ws: &Path, variant: ModelVariant) -> bool {
@@ -584,8 +587,9 @@ pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Enviro
 
 fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
     {
-        let guard = engine_lock().lock().unwrap();
-        if guard.as_ref().is_some_and(|e| e.variant == variant) {
+        let mut guard = engine_lock().lock().unwrap();
+        if let Some(e) = guard.as_mut().filter(|e| e.variant == variant) {
+            e.last_used = Instant::now();
             return Ok(());
         }
     }
@@ -621,9 +625,23 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
         gpu_name,
         ep_name,
         variant,
+        last_used: Instant::now(),
     });
     set_last_error(None);
     Ok(())
+}
+
+/// Drops the engine when it runs on a GPU (DirectML/CUDA) and nothing used it for `idle`. An open GPU
+/// session pins its model in VRAM and keeps a laptop's discrete GPU powered on, so an idle Relie kept the
+/// dGPU awake and the fans up. The next [`warm`] or synthesis reloads it. CPU engines stay loaded (RAM
+/// only, no GPU wake), and a busy engine (lock held by a synthesis) is left alone.
+pub fn unload_if_idle(idle: Duration) -> bool {
+    let Ok(mut guard) = engine_lock().try_lock() else { return false };
+    let stale = guard.as_ref().is_some_and(|e| e.ep_name != "CPU" && e.last_used.elapsed() >= idle);
+    if stale {
+        *guard = None;
+    }
+    stale
 }
 
 /// Kokoro v1.0 IPA character -> token ID table (matches `config.json` vocab).
@@ -1073,6 +1091,7 @@ pub async fn synthesize_kokoro_tts(
         let speed = rate.clamp(0.5, 2.0);
         let mut guard = engine_lock().lock().unwrap();
         let engine = guard.as_mut().ok_or_else(|| "Kokoro engine not loaded".to_string())?;
+        engine.last_used = Instant::now();
         let chunk_styles = build_chunk_styles(&engine.voices, &parsed_voice, &chunks)?;
 
         let mut all_samples: Vec<f32> = Vec::new();
@@ -1119,6 +1138,14 @@ pub async fn synthesize_kokoro_tts(
         set_last_error(Some(e.clone()));
         e
     })
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_engine_loaded_for_test(ws: &Path) {
+    let v = resolve_variant(ws, None);
+    ensure_engine_loaded(ws, v).unwrap();
+    let ep = engine_lock().lock().unwrap().as_ref().map(|e| e.ep_name);
+    println!("kokoro {} on {ep:?}", v.as_str());
 }
 
 #[cfg(test)]

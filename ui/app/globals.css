@@ -1096,6 +1096,23 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
     #02040a;
 }
 .ops2d-paused * { animation-play-state: paused !important; }
+/* MotionGovernor (components/MotionGovernor.tsx): no CSS motion while the window sits in the background, and none
+   under a full-screen blurred modal (each frame beneath would re-blur the whole screen). */
+html[data-motion='paused'] *,
+html[data-motion='paused'] *::before,
+html[data-motion='paused'] *::after,
+html[data-modal='open'] *:not([data-motion-keep], [data-motion-keep] *),
+html[data-modal='open'] *:not([data-motion-keep], [data-motion-keep] *)::before,
+html[data-modal='open'] *:not([data-motion-keep], [data-motion-keep] *)::after {
+  animation-play-state: paused !important;
+}
+/* A full-screen backdrop blur re-blurs the whole screen on every frame anything in or under the modal moves (one
+   spinner was enough): ~60% of a laptop iGPU in an A/B, 1.8% with a solid scrim and the motion beneath paused. */
+html[data-modal='open'] [data-motion-keep] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: rgba(2, 4, 10, 0.72) !important;
+}
 /* One screen pixel whatever the zoom: --upx is world units per pixel, set by the camera. */
 .ops2d-hair { stroke-width: calc(var(--upx, 0.01) * 1px); }
 @keyframes ops2d-spin { to { transform: rotate(360deg); } }

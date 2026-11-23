@@ -137,7 +137,11 @@ pub struct VoiceDuckReq {
     factor: Option<f32>,
 }
 
-pub async fn voice_duck(Json(r): Json<VoiceDuckReq>) -> Answer {
+pub async fn voice_duck(State(s): State<AppState>, Json(r): Json<VoiceDuckReq>) -> Answer {
+    // Ducking starts a voice turn (mic open or reply playing): reload any voice model the idle unloader freed.
+    if r.active {
+        voice::warm_local_models(&s);
+    }
     crate::infra::audio_duck::set_ducked(r.active, r.factor)
         .await
         .map(|()| Json(serde_json::json!({ "ok": true })))
@@ -200,6 +204,7 @@ pub async fn voice_parakeet_install(State(s): State<AppState>, Query(q): Query<L
 /// POST /voice/warm when push-to-talk starts: the talking engine boots while the user is still speaking.
 pub async fn voice_warm(State(s): State<AppState>) -> Answer {
     talking::warm(&s);
+    voice::warm_local_models(&s);
     Ok(Json(json!({ "ok": true })))
 }
 

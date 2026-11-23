@@ -236,6 +236,7 @@ type Props = {
   onOpenOmnibarModal?: (prefill?: string) => void;
   onOpenBrainModal?: () => void;
   onToggleNotesModal?: () => void;
+  onSectorChange?: (sector: string | null) => void;
 };
 
 // Calm, deterministic starfield: few dim white/cool stars so the radar markers stay the brightest
@@ -310,6 +311,7 @@ export default function CockpitRadarView({
   onOpenOmnibarModal,
   onOpenBrainModal,
   onToggleNotesModal,
+  onSectorChange,
 }: Props) {
   const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -373,6 +375,9 @@ export default function CockpitRadarView({
     null,
     (v): v is string | null => v === null || typeof v === 'string'
   );
+  useEffect(() => {
+    onSectorChange?.(sectorFilter);
+  }, [sectorFilter, onSectorChange]);
   // 3D universe (planets, moons, starfield) or the classic flat 2D radar.
   // Default to the lightweight 2D radar; users can switch to 3D ops via the bottom-left toggle.
   const [universe, setUniverse] = usePersistedState<boolean>(
@@ -609,20 +614,19 @@ export default function CockpitRadarView({
     return Array.from(map.values());
   }, [allProjectsList, archivedSet, goals, proposals, tasks, sessions]);
 
+  // Map a raw project name to its canonical active sector, or 'General' when unscoped/archived
+  // (never guess from title substrings or fall back to activeSectors[0], which would move unscoped items whenever sector order changes).
   const matchSector = useCallback(
-    (rawProject?: string | null, fallbackTitle?: string): string => {
-      if (rawProject) {
-        const found = activeSectors.find((s) => s.toLowerCase() === rawProject.toLowerCase());
+    (rawProject?: string | null): string => {
+      const trimmed = rawProject?.trim();
+      if (trimmed) {
+        const found = activeSectors.find((s) => s.toLowerCase() === trimmed.toLowerCase());
         if (found) return found;
-        if (!archivedSet.has(rawProject.toLowerCase())) return rawProject;
-      }
-      if (fallbackTitle) {
-        const lower = fallbackTitle.toLowerCase();
-        for (const s of activeSectors) {
-          if (lower.includes(s.toLowerCase())) return s;
+        if (trimmed.toLowerCase() !== 'general' && !archivedSet.has(trimmed.toLowerCase())) {
+          return trimmed;
         }
       }
-      return activeSectors[0] ?? 'General';
+      return 'General';
     },
     [activeSectors, archivedSet]
   );
@@ -688,7 +692,7 @@ export default function CockpitRadarView({
       const targetId = `approval-${a.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const sess = sessions[a.session];
-      const proj = matchSector(sess?.project, sess?.title);
+      const proj = matchSector(sess?.project);
       if (a.tool === 'AskUserQuestion') {
         const questions = (Array.isArray(a.input.questions) ? a.input.questions : []) as QuestionItem[];
         const firstQ = questions[0];
@@ -797,7 +801,7 @@ export default function CockpitRadarView({
       if (hasKnownOpenGoal(s.goalId)) continue;
       const targetId = `err-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
-      const proj = matchSector(s.project, s.title);
+      const proj = matchSector(s.project);
       const recentLogs = logs[s.id]?.slice(-4) ?? [];
       out.push({
         id: targetId,
@@ -885,7 +889,7 @@ export default function CockpitRadarView({
       const goalWorking =
         isGoalWorking(linkedGoal) ||
         (openGoal != null && Object.values(sessions).some((s) => s.goalId === openGoal && s.status === 'running'));
-      const proj = matchSector(linkedGoal?.project ?? first.project, linkedGoal?.title || first.title || first.text);
+      const proj = matchSector(linkedGoal?.project ?? first.project);
       out.push({
         id: targetId,
         title:
@@ -956,7 +960,7 @@ export default function CockpitRadarView({
       if (proposalsByGroup.has(`goal-${g.id}`)) continue;
       const targetId = `goal-${g.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
-      const proj = matchSector(g.project, g.title);
+      const proj = matchSector(g.project);
       const isWorking = isGoalWorking(g);
       const gSessions = Object.values(sessions).filter((s) => s.goalId === g.id);
       const latestSess = [...gSessions].sort(
@@ -1084,7 +1088,7 @@ export default function CockpitRadarView({
       const targetId = `task-${t.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
       const isUrgent = (t.due && t.due <= nowDate) || t.priority === 1;
-      const proj = matchSector(t.project, t.title);
+      const proj = matchSector(t.project);
       const linkedSess = t.sessionId ? sessions[t.sessionId] : undefined;
       const isWorking = linkedSess?.status === 'running';
       out.push({
@@ -1119,7 +1123,7 @@ export default function CockpitRadarView({
               setBusyAction(true);
               try {
                 const sid = await actions.create(
-                  `p:${proj} Work on this pending priority: "${t.title}"${t.due ? ` (due ${t.due})` : ''}.`
+                  `${proj.toLowerCase() === 'general' ? '' : `p:${proj} `}Work on this pending priority: "${t.title}"${t.due ? ` (due ${t.due})` : ''}.`
                 );
                 await apiCall('PATCH', `/api/tasks/${t.id}`, { sessionId: sid });
                 markHandled(targetId, `Hired agent for ${t.title}`);
@@ -1163,7 +1167,7 @@ export default function CockpitRadarView({
       if (hasKnownOpenGoal(s.goalId) || proposalsByGroup.has(`goal-${s.goalId}`)) continue;
       const targetId = `run-${s.id}`;
       if (handledIds.has(targetId) || snoozedIds.has(targetId)) continue;
-      const proj = matchSector(s.project, s.title);
+      const proj = matchSector(s.project);
       const recentLogs = logs[s.id]?.slice(-5) ?? [];
       out.push({
         id: targetId,
@@ -1252,7 +1256,7 @@ export default function CockpitRadarView({
       const anyRunning = thread.some((s) => s.status === 'running');
       const anyError = thread.some((s) => s.status === 'error');
       const anyUnseen = thread.some((s) => s.id in unseen);
-      const proj = matchSector(head.project ?? active.project, head.title || active.title);
+      const proj = matchSector(head.project ?? active.project);
       const rawProj = head.project ?? active.project;
       const recentLogs = logs[active.id]?.slice(anyRunning ? -5 : -4) ?? [];
       const maxAt = thread.reduce((m, s) => Math.max(m, Date.parse(s.updatedAt) || 0), 0);
@@ -1898,7 +1902,8 @@ export default function CockpitRadarView({
           if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
           afterAction(currentTarget.id, `Started agent on Goal #${currentTarget.goalId}`);
         } else {
-          await actions.create(`p:${currentTarget.project} ${trimmed}`);
+          const projPrefix = currentTarget.project.toLowerCase() === 'general' ? '' : `p:${currentTarget.project} `;
+          await actions.create(`${projPrefix}${trimmed}`);
           afterAction(currentTarget.id, `Launched agent in ${currentTarget.project}`);
         }
       } finally {
@@ -3965,7 +3970,7 @@ export default function CockpitRadarView({
                             setBusyAction(true);
                             try {
                               const sid = await actions.create(
-                                `p:${currentTarget.project} Work on this priority task: "${t.title}"${
+                                `${currentTarget.project.toLowerCase() === 'general' ? '' : `p:${currentTarget.project} `}Work on this priority task: "${t.title}"${
                                   t.due ? ` (due ${t.due})` : ''
                                 }.`
                               );

@@ -130,6 +130,17 @@ pub const DICTATION_HOLD: Duration = Duration::from_millis(350);
 pub const FLASH: Duration = Duration::from_millis(1500);
 /// Face size inside the pill (logical px, same as `<RobotFace size={56}>`... plus padding).
 pub const FACE_SIZE: f32 = 64.0;
+/// `speaking` phase with no TTS playing (TTS off, or playback already ended before the event) → idle.
+pub const SPEAKING_GRACE: Duration = Duration::from_secs(12);
+/// Longest a voice ask may show `thinking` without any voice update.
+pub const THINKING_MAX: Duration = Duration::from_secs(90);
+/// `listening` with no mic level for this long means the key-up / end event was lost.
+pub const LISTENING_MAX: Duration = Duration::from_secs(30);
+/// TTS reported playing with no update at all for this long is treated as ended.
+pub const SPEAKING_MAX: Duration = Duration::from_secs(300);
+/// Animated faces (speaking, thinking, easing) redraw at ~30 fps instead of every vsync: each frame is a
+/// full SVG re-raster, so vsync-rate frames cost ~45% of a core.
+pub const ANIM_FRAME: Duration = Duration::from_millis(33);
 
 /// The web island capped expanded content at 440px.
 pub const MAX_EXPANDED_H: f32 = 440.0;
@@ -158,6 +169,8 @@ pub struct IslandModel {
     pub missed: u32,
     pub flash: Option<(FaceMode, Instant)>,
     pub visible: bool,
+    /// Last phase / speaking / level update, for [`IslandModel::expire_stale_voice`].
+    pub voice_at: Instant,
 }
 
 impl IslandModel {
@@ -173,7 +186,32 @@ impl IslandModel {
             missed: 0,
             flash: None,
             visible,
+            voice_at: Instant::now(),
         }
+    }
+
+    /// Drops a voice phase that nothing will ever end. The server emits `voice_state` `thinking`/`speaking`
+    /// but never `idle` (the web island reset itself locally), so without this the face stayed in an
+    /// animated mode forever and the island re-rendered at full frame rate for hours (~40% of a core).
+    /// Returns true when it changed the phase.
+    pub fn expire_stale_voice(&mut self, now: Instant) -> bool {
+        let quiet = now.saturating_duration_since(self.voice_at);
+        let stale = match self.phase {
+            VoicePhase::Speaking => !self.speaking && quiet > SPEAKING_GRACE,
+            VoicePhase::Thinking => !self.point_ask.as_ref().is_some_and(|p| p.busy) && quiet > THINKING_MAX,
+            VoicePhase::Listening => quiet > LISTENING_MAX,
+            VoicePhase::Idle | VoicePhase::PointAsk => false,
+        };
+        let stuck_tts = self.speaking && quiet > SPEAKING_MAX;
+        if stuck_tts {
+            self.speaking = false;
+        }
+        if stale || (stuck_tts && self.phase == VoicePhase::Speaking) {
+            self.phase = VoicePhase::Idle;
+            self.level = 0.0;
+            return true;
+        }
+        stuck_tts
     }
 
     pub fn apply(&mut self, cmd: IslandCommand, now: Instant) -> Effect {
@@ -181,12 +219,24 @@ impl IslandModel {
         match cmd {
             C::SetPhase(p) => {
                 self.phase = p;
+                self.voice_at = now;
                 if p == VoicePhase::Idle {
                     self.level = 0.0;
                 }
             }
-            C::SetSpeaking(s) => self.speaking = s,
-            C::SetLevel(l) => self.level = if l.is_finite() { l.clamp(0.0, 1.0) } else { 0.0 },
+            C::SetSpeaking(s) => {
+                self.speaking = s;
+                self.voice_at = now;
+                // TTS playback ended: the server's `speaking` phase has no `idle` counterpart.
+                if !s && self.phase == VoicePhase::Speaking {
+                    self.phase = VoicePhase::Idle;
+                    self.level = 0.0;
+                }
+            }
+            C::SetLevel(l) => {
+                self.level = if l.is_finite() { l.clamp(0.0, 1.0) } else { 0.0 };
+                self.voice_at = now;
+            }
             C::SetApprovals(a) => self.approvals = a,
             C::SetGuide(g) => self.guide = g,
             C::SetDnd { on, missed } => {
@@ -339,6 +389,8 @@ pub struct IslandView {
     /// Laid-out height of the cards column, written during prepaint (0 = not measured yet).
     measured_cards: Rc<Cell<f32>>,
     last_size: (f32, f32),
+    /// A ~30 fps animation frame timer is armed (see [`ANIM_FRAME`]).
+    frame_pending: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -378,14 +430,21 @@ impl IslandView {
         });
 
         // Wakes the view for idle blinks, the Point & Ask caret and flash expiry without per-frame rendering.
+        // Re-renders only when something visible changed: most 100 ms float ticks leave the snapped pose where
+        // it was, and each skipped render saves a full GPUI frame and DirectX present.
         let ticker = cx.spawn_in(window, async move |this, cx| loop {
             let wait = this
                 .update_in(cx, |view, _w, cx| {
                     let now = Instant::now();
+                    let mut dirty = view.model.expire_stale_voice(now);
                     if view.model.point_ask.is_some() {
                         view.caret_on = !view.caret_on;
+                        dirty = true;
                     }
-                    cx.notify();
+                    let mode = view.model.face_mode(now);
+                    if dirty || face::face_changed(&view.face, mode, view.model.level, &view.face_raster, now) {
+                        cx.notify();
+                    }
                     view.next_tick(now)
                 })
                 .ok();
@@ -407,6 +466,7 @@ impl IslandView {
             dictation_down: None,
             measured_cards: Rc::new(Cell::new(0.0)),
             last_size: (win32::COLLAPSED_W, win32::COLLAPSED_H),
+            frame_pending: false,
             _tasks: vec![command_loop, ticker],
         }
     }
@@ -597,6 +657,22 @@ impl IslandView {
     }
 
     /// Resizes the native window when the content's desired size changed (deferred, bottom-right anchored).
+    /// Next animation frame in [`ANIM_FRAME`] rather than at vsync rate (`request_animation_frame`).
+    fn schedule_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frame_pending {
+            return;
+        }
+        self.frame_pending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(ANIM_FRAME).await;
+            let _ = this.update_in(cx, |view, _w, cx| {
+                view.frame_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn sync_size(&mut self, cx: &mut Context<Self>) {
         if !self.model.expanded() {
             self.measured_cards.set(0.0);
@@ -625,9 +701,10 @@ impl Render for IslandView {
             self.run_win32(cx, |h| win32::set_activatable(h, false));
         }
 
+        self.model.expire_stale_voice(now);
         let mode = self.model.face_mode(now);
         if self.face.step(mode, self.model.level, (0.0, 0.0), now) {
-            window.request_animation_frame();
+            self.schedule_frame(window, cx);
         }
 
         let expanded = self.model.expanded();
@@ -859,6 +936,58 @@ mod tests {
         assert_eq!(m.face_mode(now), FaceMode::Speaking);
         m.apply(C::SetPhase(VoicePhase::Listening), now);
         assert_eq!(m.face_mode(now), FaceMode::Listening);
+    }
+
+    #[test]
+    fn tts_end_leaves_server_speaking_phase() {
+        let now = Instant::now();
+        let mut m = IslandModel::new(true);
+        m.apply(C::SetPhase(VoicePhase::Speaking), now);
+        m.apply(C::SetSpeaking(true), now);
+        assert_eq!(m.face_mode(now), FaceMode::Speaking);
+        m.apply(C::SetSpeaking(false), now);
+        assert_eq!(m.phase, VoicePhase::Idle);
+        assert_eq!(m.face_mode(now), FaceMode::Idle, "the face must stop animating when playback ends");
+    }
+
+    #[test]
+    fn stale_voice_phases_expire_to_idle() {
+        let t0 = Instant::now();
+        // Server says `speaking` but TTS never plays (TTS off / already finished): idle after the grace.
+        let mut m = IslandModel::new(true);
+        m.apply(C::SetPhase(VoicePhase::Speaking), t0);
+        assert!(!m.expire_stale_voice(t0 + SPEAKING_GRACE - Duration::from_millis(1)));
+        assert!(m.expire_stale_voice(t0 + SPEAKING_GRACE + Duration::from_millis(1)));
+        assert_eq!(m.face_mode(t0 + SPEAKING_GRACE * 2), FaceMode::Idle);
+
+        // Playing TTS keeps the speaking phase well past the grace.
+        let mut m = IslandModel::new(true);
+        m.apply(C::SetPhase(VoicePhase::Speaking), t0);
+        m.apply(C::SetSpeaking(true), t0);
+        assert!(!m.expire_stale_voice(t0 + SPEAKING_GRACE * 5));
+        assert_eq!(m.phase, VoicePhase::Speaking);
+        // …but not forever.
+        assert!(m.expire_stale_voice(t0 + SPEAKING_MAX + Duration::from_secs(1)));
+        assert!(!m.speaking);
+        assert_eq!(m.phase, VoicePhase::Idle);
+
+        // Thinking with no answer ever arriving.
+        let mut m = IslandModel::new(true);
+        m.apply(C::SetPhase(VoicePhase::Thinking), t0);
+        assert!(!m.expire_stale_voice(t0 + THINKING_MAX - Duration::from_secs(1)));
+        assert!(m.expire_stale_voice(t0 + THINKING_MAX + Duration::from_secs(1)));
+
+        // Listening stays while mic levels keep arriving; a lost key-up expires it.
+        let mut m = IslandModel::new(true);
+        m.apply(C::SetPhase(VoicePhase::Listening), t0);
+        m.apply(C::SetLevel(0.3), t0 + LISTENING_MAX);
+        assert!(!m.expire_stale_voice(t0 + LISTENING_MAX + Duration::from_secs(1)));
+        assert!(m.expire_stale_voice(t0 + LISTENING_MAX * 2 + Duration::from_secs(1)));
+        assert_eq!(m.level, 0.0);
+
+        // Idle never "expires".
+        let mut m = IslandModel::new(true);
+        assert!(!m.expire_stale_voice(t0 + Duration::from_secs(3600)));
     }
 
     #[test]

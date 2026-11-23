@@ -14,6 +14,36 @@ use std::time::{Duration, Instant};
 
 const TOKEN_HEADER: &str = "x-relie-token";
 
+/// Ordered, non-blocking client for `/api/voice/duck` so rapid duck/unduck edges
+/// never race over independent HTTP requests.
+#[derive(Clone)]
+pub struct AudioDucker {
+    tx: tokio::sync::mpsc::UnboundedSender<bool>,
+}
+
+impl AudioDucker {
+    pub fn new(port: u16, token: String) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        tauri::async_runtime::spawn(async move {
+            let http = reqwest::Client::new();
+            let url = format!("http://127.0.0.1:{port}/api/voice/duck");
+            while let Some(active) = rx.recv().await {
+                let _ = http
+                    .post(&url)
+                    .header(TOKEN_HEADER, &token)
+                    .json(&serde_json::json!({ "active": active }))
+                    .send()
+                    .await;
+            }
+        });
+        Self { tx }
+    }
+
+    pub fn set_ducked(&self, active: bool) {
+        let _ = self.tx.send(active);
+    }
+}
+
 enum TtsCmd {
     Play(Vec<u8>),
     Stop,
@@ -32,9 +62,10 @@ impl TtsPlayer {
     pub fn new(port: u16, token: String, island_tx: Sender<IslandCommand>) -> Self {
         let (audio_tx, audio_rx) = mpsc::channel::<TtsCmd>();
         let tts_island_tx = island_tx.clone();
+        let ducker = AudioDucker::new(port, token.clone());
         std::thread::Builder::new()
             .name("relie-island-tts".into())
-            .spawn(move || run_tts_thread(audio_rx, tts_island_tx))
+            .spawn(move || run_tts_thread(audio_rx, tts_island_tx, ducker))
             .ok();
 
         let (text_tx, mut text_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, String)>();
@@ -100,7 +131,24 @@ impl TtsPlayer {
     }
 }
 
-fn run_tts_thread(rx: mpsc::Receiver<TtsCmd>, island_tx: Sender<IslandCommand>) {
+fn update_speaking(
+    speaking: &mut bool,
+    next: bool,
+    island_tx: &Sender<IslandCommand>,
+    ducker: &AudioDucker,
+) {
+    if *speaking != next {
+        *speaking = next;
+        let _ = island_tx.try_send(IslandCommand::SetSpeaking(next));
+        ducker.set_ducked(next);
+    }
+}
+
+fn run_tts_thread(
+    rx: mpsc::Receiver<TtsCmd>,
+    island_tx: Sender<IslandCommand>,
+    ducker: AudioDucker,
+) {
     let mut output: Option<(OutputStream, Sink)> = None;
     let mut speaking = false;
 
@@ -131,10 +179,7 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCmd>, island_tx: Sender<IslandCommand>) 
                     if let Some((_, sink)) = &output {
                         if let Ok(source) = Decoder::new(Cursor::new(bytes)) {
                             sink.append(source);
-                            if !speaking {
-                                speaking = true;
-                                let _ = island_tx.try_send(IslandCommand::SetSpeaking(true));
-                            }
+                            update_speaking(&mut speaking, true, &island_tx, &ducker);
                         }
                     }
                 }
@@ -144,10 +189,7 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCmd>, island_tx: Sender<IslandCommand>) 
                         drop(sink);
                         drop(stream);
                     }
-                    if speaking {
-                        speaking = false;
-                        let _ = island_tx.try_send(IslandCommand::SetSpeaking(false));
-                    }
+                    update_speaking(&mut speaking, false, &island_tx, &ducker);
                 }
             }
         }
@@ -156,11 +198,12 @@ fn run_tts_thread(rx: mpsc::Receiver<TtsCmd>, island_tx: Sender<IslandCommand>) 
             let done = output.as_ref().is_none_or(|(_, sink)| sink.empty());
             if done {
                 output = None;
-                speaking = false;
-                let _ = island_tx.try_send(IslandCommand::SetSpeaking(false));
+                update_speaking(&mut speaking, false, &island_tx, &ducker);
             }
         }
     }
+
+    update_speaking(&mut speaking, false, &island_tx, &ducker);
 }
 
 pub struct ActiveRecording {
@@ -173,16 +216,19 @@ pub struct DictationRecorder {
     port: u16,
     token: String,
     island_tx: Sender<IslandCommand>,
+    ducker: AudioDucker,
     active: Mutex<Option<ActiveRecording>>,
     transcribing: Arc<AtomicBool>,
 }
 
 impl DictationRecorder {
     pub fn new(port: u16, token: String, island_tx: Sender<IslandCommand>) -> Self {
+        let ducker = AudioDucker::new(port, token.clone());
         Self {
             port,
             token,
             island_tx,
+            ducker,
             active: Mutex::new(None),
             transcribing: Arc::new(AtomicBool::new(false)),
         }
@@ -289,18 +335,7 @@ impl DictationRecorder {
     }
 
     pub fn set_ducked(&self, active: bool) {
-        let port = self.port;
-        let token = self.token.clone();
-        tauri::async_runtime::spawn(async move {
-            let http = reqwest::Client::new();
-            let url = format!("http://127.0.0.1:{port}/api/voice/duck");
-            let _ = http
-                .post(&url)
-                .header(TOKEN_HEADER, &token)
-                .json(&serde_json::json!({ "active": active }))
-                .send()
-                .await;
-        });
+        self.ducker.set_ducked(active);
     }
 }
 
@@ -511,5 +546,34 @@ mod tests {
         assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), 32767);
         assert_eq!(i16::from_le_bytes([pcm[4], pcm[5]]), -32767);
         assert_eq!(i16::from_le_bytes([pcm[6], pcm[7]]), 32767);
+    }
+
+    #[test]
+    fn update_speaking_ducks_and_unducks_only_on_transitions() {
+        let (island_tx, island_rx) = async_channel::unbounded();
+        let (duck_tx, mut duck_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ducker = AudioDucker { tx: duck_tx };
+        let mut speaking = false;
+
+        update_speaking(&mut speaking, false, &island_tx, &ducker);
+        assert!(!speaking);
+        assert!(island_rx.try_recv().is_err());
+        assert!(duck_rx.try_recv().is_err());
+
+        update_speaking(&mut speaking, true, &island_tx, &ducker);
+        update_speaking(&mut speaking, true, &island_tx, &ducker);
+        assert!(speaking);
+        assert!(matches!(island_rx.try_recv(), Ok(IslandCommand::SetSpeaking(true))));
+        assert!(island_rx.try_recv().is_err());
+        assert_eq!(duck_rx.try_recv(), Ok(true));
+        assert!(duck_rx.try_recv().is_err());
+
+        update_speaking(&mut speaking, false, &island_tx, &ducker);
+        update_speaking(&mut speaking, false, &island_tx, &ducker);
+        assert!(!speaking);
+        assert!(matches!(island_rx.try_recv(), Ok(IslandCommand::SetSpeaking(false))));
+        assert!(island_rx.try_recv().is_err());
+        assert_eq!(duck_rx.try_recv(), Ok(false));
+        assert!(duck_rx.try_recv().is_err());
     }
 }

@@ -478,6 +478,8 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
     }
 
     emit(s, json!({ "type": "voice_state", "state": "thinking", "text": prompt_text }));
+    // Reload Kokoro (if the idle unloader freed it) while the LLM thinks, not when the first sentence is due.
+    super::voice::warm_local_tts(s);
     let (engine, model, primary_tts) = {
         let st = s.settings.read().unwrap();
         let first_tts = st.effective_tts_chain().into_iter().next().unwrap_or_else(|| "off".into());

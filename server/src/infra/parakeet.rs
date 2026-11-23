@@ -7,6 +7,7 @@ use super::kokoro::{self, DownloadProgress, GpuAdapter, ModelVariant};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
 const HF_BASE: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
@@ -72,6 +73,8 @@ struct Engine {
     ep_name: &'static str,
     device: String,
     variant: ModelVariant,
+    /// Last load, warm or transcription; [`unload_if_idle`] frees a GPU engine that sat unused.
+    last_used: Instant,
 }
 
 pub fn is_variant_installed(ws: &Path, variant: ModelVariant) -> bool {
@@ -216,6 +219,18 @@ pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String
     Ok(status(ws, Some(variant.as_str())))
 }
 
+/// Drops the engine when its encoder runs on a GPU (DirectML) and nothing used it for `idle`, so the
+/// discrete GPU can power down and the VRAM is freed (see [`kokoro::unload_if_idle`]). The next [`warm`] or
+/// transcription reloads it; a CPU engine or one busy transcribing is left alone.
+pub fn unload_if_idle(idle: Duration) -> bool {
+    let Ok(mut guard) = engine_lock().try_lock() else { return false };
+    let stale = guard.as_ref().is_some_and(|e| e.ep_name != "CPU" && e.last_used.elapsed() >= idle);
+    if stale {
+        *guard = None;
+    }
+    stale
+}
+
 /// Loads the model in the background (if downloaded) so the first dictation doesn't pay the ~5 s load.
 pub fn warm(ws: &Path, preferred: Option<&str>) {
     let variant = resolve_variant(ws, preferred);
@@ -281,8 +296,9 @@ fn load_vocab(path: &Path) -> Result<(Vec<String>, usize), String> {
 
 fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
     {
-        let guard = engine_lock().lock().unwrap();
-        if guard.as_ref().is_some_and(|e| e.variant == variant) {
+        let mut guard = engine_lock().lock().unwrap();
+        if let Some(e) = guard.as_mut().filter(|e| e.variant == variant) {
+            e.last_used = Instant::now();
             return Ok(());
         }
     }
@@ -322,6 +338,7 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
         ep_name,
         device,
         variant,
+        last_used: Instant::now(),
     };
     // Compile the fixed-window kernels now instead of on the first dictation.
     let silence = vec![0f32; SAMPLE_RATE];
@@ -606,6 +623,7 @@ pub async fn transcribe(ws: &Path, samples: Vec<f32>, preferred_variant: Option<
         ensure_engine_loaded(&ws, variant)?;
         let mut guard = engine_lock().lock().unwrap();
         let e = guard.as_mut().ok_or("Parakeet engine not loaded")?;
+        e.last_used = Instant::now();
         let mut parts = Vec::new();
         for (a, b) in chunk_bounds(&samples) {
             let (enc, dim, len) = encode(e, &samples[a..b])?;
@@ -625,6 +643,41 @@ pub async fn transcribe(ws: &Path, samples: Vec<f32>, preferred_variant: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dedicated VRAM this process holds, summed over adapters (MB), from the `GPU Process Memory` counter.
+    fn own_vram_mb() -> String {
+        let pid = std::process::id();
+        let cmd = format!(r"(Get-Counter '\GPU Process Memory(pid_{pid}*)\Dedicated Usage').CounterSamples | ForEach-Object {{ '{{0}}={{1:N0}}MB' -f ($_.InstanceName -replace '.*luid_0x00000000_',''), ($_.CookedValue/1MB) }}");
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Manual check that the idle unloader really frees the GPU: `RELIE_WS=<workspace> cargo test -p
+    /// relie-server gpu_unload_frees_vram -- --ignored --nocapture`, needs the models downloaded.
+    #[test]
+    #[ignore]
+    fn gpu_unload_frees_vram() {
+        let ws = PathBuf::from(std::env::var("RELIE_WS").expect("RELIE_WS"));
+        println!("start: {}", own_vram_mb());
+        let t = Instant::now();
+        ensure_engine_loaded(&ws, resolve_variant(&ws, None)).unwrap();
+        let ep = engine_lock().lock().unwrap().as_ref().map(|e| (e.ep_name, e.device.clone()));
+        println!("parakeet loaded in {:?} on {ep:?}: {}", t.elapsed(), own_vram_mb());
+        let t = Instant::now();
+        kokoro::ensure_engine_loaded_for_test(&ws);
+        println!("kokoro loaded in {:?}: {}", t.elapsed(), own_vram_mb());
+        assert!(!unload_if_idle(Duration::from_secs(3600)), "a fresh engine must not count as idle");
+        assert!(unload_if_idle(Duration::ZERO));
+        assert!(kokoro::unload_if_idle(Duration::ZERO));
+        std::thread::sleep(Duration::from_secs(2));
+        println!("after unload: {}", own_vram_mb());
+        let t = Instant::now();
+        ensure_engine_loaded(&ws, resolve_variant(&ws, None)).unwrap();
+        println!("parakeet reloaded in {:?}: {}", t.elapsed(), own_vram_mb());
+        assert!(unload_if_idle(Duration::ZERO));
+        std::thread::sleep(Duration::from_secs(2));
+        println!("after second unload: {}", own_vram_mb());
+    }
 
     #[test]
     fn mel_filterbank_matches_librosa_slaney() {

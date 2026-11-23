@@ -110,6 +110,8 @@ export default function CanvasDashboard() {
   // Focused Project View (Layer 2 Deep-Dive inside the Bento workspace)
   const [focusedProject, setFocusedProject] = useState<string | null>(null);
   const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
+  // Focused sector in Cockpit Radar (synced from CockpitRadarView)
+  const [cockpitSector, setCockpitSector] = useState<string | null>(null);
   // Primary workspace view mode: 'office' (Bento project desks) vs 'cockpit' (Universe Radar hyperfocus view)
   const [viewMode, setViewMode] = useState<'office' | 'cockpit'>('cockpit');
   const [hyperfocus, setHyperfocus] = useState(false);
@@ -855,8 +857,16 @@ export default function CanvasDashboard() {
               autoFocus
               onSubmitted={() => setOmnibarOpen(false)}
               onClose={() => setOmnibarOpen(false)}
-              // The open desk's project is prefilled as a visible p: tag; removing it sends unscoped.
-              defaultProject={focusedProject && focusedProject !== GENERAL ? focusedProject : null}
+              // The open desk's or cockpit sector's project is prefilled as a visible p: tag; removing it sends unscoped.
+              defaultProject={(() => {
+                if (focusedProject) return focusedProject !== GENERAL ? focusedProject : null;
+                if (viewMode === 'cockpit' && cockpitSector) {
+                  const lower = cockpitSector.toLowerCase();
+                  const isOtherCatchAll = lower === 'other' && !allProjectsList.some((p) => p.toLowerCase() === 'other');
+                  if (lower !== 'general' && !isOtherCatchAll) return cockpitSector;
+                }
+                return null;
+              })()}
               onRun={(prompt) => actions.create(prompt)}
               engine={engine}
               onEngineChange={changeEngine}
@@ -911,6 +921,7 @@ export default function CanvasDashboard() {
                 onOpenOmnibarModal={openOmnibarModal}
                 onOpenBrainModal={() => setSelectedId((cur) => (cur ? null : 'projects'))}
                 onToggleNotesModal={toggleNotesModal}
+                onSectorChange={setCockpitSector}
               />
             ) : !focusedProject ? (
               /* =========================================================== */

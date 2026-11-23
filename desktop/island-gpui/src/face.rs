@@ -11,6 +11,7 @@
 use gpui::{div, img, prelude::*, px, ObjectFit, RenderImage, Window};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,23 @@ impl Targets {
         pupil: 1.0,
     };
 
+    /// The pose snapped to [`POSE_STEP`], what [`robot_svg`] draws. Steps are under a third of a device pixel at
+    /// the island's size, so the snap is invisible, but it makes looping animations (the speaking flap, the
+    /// thinking glow) repeat exact SVGs that [`FaceRaster`] serves from its frame cache instead of re-rasterizing.
+    pub fn snapped(&self) -> Targets {
+        let q = |v: f32| (v / POSE_STEP).round() * POSE_STEP;
+        Targets {
+            eye_open: q(self.eye_open),
+            gaze_x: q(self.gaze_x),
+            gaze_y: q(self.gaze_y),
+            mouth: q(self.mouth),
+            smile: q(self.smile),
+            brow: q(self.brow),
+            glow: q(self.glow),
+            pupil: q(self.pupil),
+        }
+    }
+
     fn fields(&self) -> [f32; 8] {
         [self.eye_open, self.gaze_x, self.gaze_y, self.mouth, self.smile, self.brow, self.glow, self.pupil]
     }
@@ -141,12 +159,24 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
     }
 }
 
+/// Pose snap for drawing (see [`Targets::snapped`]): the largest use is the 28-unit eye height, 0.9 SVG units
+/// or about 0.27 device px at 64 px and 125% scaling.
+const POSE_STEP: f32 = 1.0 / 32.0;
+/// Thinking-dot opacity snap.
+const DOT_STEP: f32 = 0.125;
+/// Rendered frames kept by [`FaceRaster`] (about 25 KB of atlas each at 80 x 80 device px).
+const FRAME_CACHE: usize = 96;
+
 /// Below this the pose counts as settled and frames stop.
 const SETTLE_EPS: f32 = 0.004;
 const BLINK: Duration = Duration::from_millis(140);
 const DOUBLE_BLINK: Duration = Duration::from_millis(120);
 /// A settled idle face still floats and breathes; the TSX redraws it every 100 ms, so do we.
 const IDLE_FRAME: Duration = Duration::from_millis(100);
+/// Float snap in SVG units (viewBox 256): half a device pixel at the island's 64 px and 125% scaling.
+const FLOAT_STEP: f32 = 1.6;
+/// Breathing scale snap: the ±1% breath is under half a device pixel at 64 px.
+const BREATHE_STEP: f32 = 0.01;
 
 /// Per-window face animation state (the `cur`, blink and float bookkeeping of RobotFace.tsx's frame loop).
 #[derive(Debug, Clone)]
@@ -246,12 +276,17 @@ impl FaceAnim {
         wake
     }
 
-    /// `(float_y, breathe)` of the head at the last step: `sin(t*1.3)*3.2` and `1 + sin(t*1.3+1)*0.01`.
+    /// `(float_y, breathe)` of the head at the last step: `sin(t*1.3)*3.2` and `1 + sin(t*1.3+1)*0.01`,
+    /// snapped to [`FLOAT_STEP`] / [`BREATHE_STEP`]. At the island's 64 px the whole float is about one device
+    /// pixel, so unsnapped values made every 100 ms tick a new SVG and a full resvg re-raster (~10% of a core
+    /// for an invisible sub-pixel change); snapped, the idle SVG only changes a few times per float cycle.
     fn float(&self) -> (f32, f32) {
         if self.reduced_motion {
             (0.0, 1.0)
         } else {
-            ((self.t * 1.3).sin() * 3.2, 1.0 + (self.t * 1.3 + 1.0).sin() * 0.01)
+            let y = (self.t * 1.3).sin() * 3.2;
+            let b = (self.t * 1.3 + 1.0).sin() * 0.01;
+            ((y / FLOAT_STEP).round() * FLOAT_STEP, 1.0 + (b / BREATHE_STEP).round() * BREATHE_STEP)
         }
     }
 }
@@ -265,51 +300,90 @@ const SVG_BODY: &str = r##"<rect x="102" y="154" width="52" height="20" rx="8" f
 /// Helmet shell, rim, visor bezel, visor glass and reflection (static).
 const SVG_HELMET: &str = r##"<rect x="36" y="32" width="184" height="134" rx="52" fill="url(#shell)" stroke="#334155" stroke-width="3.2"/><rect x="40" y="35" width="176" height="128" rx="49" fill="none" stroke="url(#rim)" stroke-width="2.2"/><rect x="50" y="46" width="156" height="106" rx="40" fill="#24344F" stroke="#53688F" stroke-width="2.2"/><rect x="55" y="51" width="146" height="96" rx="35" fill="url(#visor)"/><path d="M 76 56 L 180 56 C 190 56, 194 64, 191 72 C 166 80, 90 80, 65 72 C 62 64, 66 56, 76 56 Z" fill="url(#glass)"/>"##;
 
-/// The Relie robot as a standalone SVG document (viewBox 0 0 256 256) in the pose `anim` is in: the markup
-/// RobotFace.tsx renders plus the attributes its frame loop writes. Keep the two in sync; the
-/// `svg_geometry_matches_robotface_tsx` test fails if the static geometry here drifts from the TSX.
-pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
-    let p = anim.cur;
+/// The robot split into independently cached layers, back to front: halo, shoulder bust, head shell
+/// (ears and helmet), visor features (brows, eyes, mouth, thinking dots). [`render_face`] stacks them as
+/// separate images and applies the float as each layer's vertical offset, so the bob costs a GPU offset instead
+/// of a re-raster, and a looping animation only re-rasterizes the layer that changed (mostly the small
+/// features layer, which then repeats and is served from [`FaceRaster`]'s cache). Before the split, every
+/// speaking or thinking frame re-rasterized the whole robot with its blur filters (~2.4 ms of CPU each).
+pub struct FaceLayers {
+    /// `<defs>` (gradients and filters) in the mode's glow color; every layer document includes them.
+    defs: String,
+    /// Layer markup in viewBox units, without the float.
+    parts: [String; 4],
+    /// Vertical offset of each layer in viewBox units (the float: a third of it for the bust).
+    pub offsets: [f32; 4],
+}
+
+impl FaceLayers {
+    /// Layer `i` as a standalone SVG document (viewBox 0 0 256 256).
+    pub fn doc(&self, i: usize) -> String {
+        let mut s = String::with_capacity(self.defs.len() + self.parts[i].len() + 120);
+        s.push_str(SVG_OPEN);
+        s.push_str(&self.defs);
+        s.push_str(&self.parts[i]);
+        s.push_str("</svg>");
+        s
+    }
+
+    /// Hash of everything [`render_face`] draws: all layer markup and offsets.
+    pub fn key(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.defs.hash(&mut h);
+        for (part, off) in self.parts.iter().zip(self.offsets) {
+            part.hash(&mut h);
+            off.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
+const SVG_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">"#;
+
+/// The face in the pose `anim` is in, as [`FaceLayers`]: the markup RobotFace.tsx renders plus the attributes
+/// its frame loop writes. Keep the two in sync; the `svg_geometry_matches_robotface_tsx` test fails if the
+/// static geometry here drifts from the TSX.
+pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
+    let p = anim.cur.snapped();
     let (glow, eye, _core) = mode.palette();
     let (float_y, breathe) = anim.float();
     let tilt = if anim.reduced_motion { 0.0 } else { p.gaze_x * 3.5 };
     let happy = mode == FaceMode::Happy;
     let glow_c = format!("#{glow:06X}");
     let eye_c = format!("#{eye:06X}");
+    let defs = SVG_DEFS.replace("{GLOW}", &glow_c);
 
-    let mut s = String::with_capacity(7000);
-    s.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">"#);
-    s.push_str(&SVG_DEFS.replace("{GLOW}", &glow_c));
     // Ambient halo
-    let _ = write!(
-        s,
+    let halo = format!(
         r#"<circle cx="128" cy="126" r="{:.2}" fill="url(#halo)" opacity="{:.3}"/>"#,
         112.0 + p.glow * 8.0,
         0.12 + p.glow * 0.28
     );
-    // Shoulder bust (bobs at a third of the head's float)
-    let _ = write!(s, r#"<g transform="translate(0 {:.2})" filter="url(#shadow)">"#, float_y * 0.35);
-    s.push_str(SVG_BODY);
-    s.push_str("</g>");
+    // Shoulder bust
+    let bust = format!(r#"<g filter="url(#shadow)">{SVG_BODY}</g>"#);
 
-    // Head: float, gaze tilt and breathing around (128, 100)
+    // Head shell: gaze tilt and breathing around (128, 100), ear pods with glowing bars, helmet
+    let mut shell = String::with_capacity(2000);
     let _ = write!(
-        s,
-        r#"<g transform="translate(128 {:.2}) rotate({tilt:.2}) scale({breathe:.4}) translate(-128 -100)" filter="url(#shadow)">"#,
-        100.0 + float_y
+        shell,
+        r#"<g transform="translate(128 100) rotate({tilt:.2}) scale({breathe:.4}) translate(-128 -100)" filter="url(#shadow)">"#
     );
-    // Ear pods with glowing bars
     let ear_op = 0.55 + p.glow * 0.45;
     for x in [20, 216] {
         let bar = x + 8;
         let _ = write!(
-            s,
+            shell,
             r##"<rect x="{x}" y="76" width="20" height="50" rx="9" fill="url(#shell)" stroke="#334155" stroke-width="2.5"/><line x1="{bar}" y1="88" x2="{bar}" y2="114" stroke="#0F172A" stroke-width="5.5" stroke-linecap="round"/><line x1="{bar}" y1="89" x2="{bar}" y2="113" stroke="{glow_c}" stroke-width="3" stroke-linecap="round" filter="url(#glow)" opacity="{ear_op:.3}"/>"##
         );
     }
-    s.push_str(SVG_HELMET);
+    shell.push_str(SVG_HELMET);
+    shell.push_str("</g>");
 
-    // Brows, visor eyes and pupils (the per-frame block of the TSX loop)
+    // Visor features (the per-frame block of the TSX loop). Tilted with the head but not scaled by the ±1%
+    // breath (under 0.15 device px at the visor) and without the head's drop shadow (invisible on the dark
+    // visor), so a speaking mouth repeats exact frames whatever the breathing phase.
+    let mut f = String::with_capacity(2000);
+    let _ = write!(f, r#"<g transform="translate(128 100) rotate({tilt:.2}) translate(-128 -100)">"#);
     let eye_h = (28.0 * p.eye_open).max(2.5);
     let brow_op = if happy { 0.0 } else { (p.brow.abs() * 1.5).min(0.9) };
     let mut eyes = String::new();
@@ -319,7 +393,7 @@ pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
         let (x1, x2) = if i == 0 { (cx - 13.0, cx + 11.0) } else { (cx - 11.0, cx + 13.0) };
         let (y1, y2) = if i == 0 { (78.0 - lift, 78.0 - lift - inner) } else { (78.0 - lift - inner, 78.0 - lift) };
         let _ = write!(
-            s,
+            f,
             r#"<line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke="{eye_c}" stroke-width="4" stroke-linecap="round" opacity="{brow_op:.3}"/>"#
         );
         let pupil_x = cx + p.gaze_x * 7.0;
@@ -333,10 +407,10 @@ pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
             (eye_h / 2.0).min(11.0)
         );
     }
-    let _ = write!(s, r#"<g opacity="{}">{eyes}</g>"#, if happy { 0 } else { 1 });
+    let _ = write!(f, r#"<g opacity="{}">{eyes}</g>"#, if happy { 0 } else { 1 });
     // Happy chevron eyes
     let _ = write!(
-        s,
+        f,
         r#"<g opacity="{}" fill="none" stroke="{eye_c}" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"><polyline points="84,92 104,101 84,110"/><polyline points="172,92 152,101 172,110"/></g>"#,
         if happy { 1 } else { 0 }
     );
@@ -347,7 +421,7 @@ pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
     let corner = 132.0 - p.smile * 7.0;
     let open = p.mouth * 16.0;
     let _ = write!(
-        s,
+        f,
         r#"<path d="M {:.2} {corner:.2} Q 128 {:.2} {:.2} {corner:.2} Q 128 {:.2} {:.2} {corner:.2} Z" fill="{eye_c}" opacity="0.92"/>"#,
         128.0 - w,
         top + p.smile * 8.0,
@@ -358,40 +432,74 @@ pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
 
     // Thinking dots
     if mode == FaceMode::Thinking {
-        s.push_str("<g>");
+        f.push_str("<g>");
         for (i, cx) in [114, 128, 142].into_iter().enumerate() {
             let op = 0.25 + 0.75 * (anim.t * 6.0 - i as f32 * 0.9).sin().max(0.0);
-            let _ = write!(s, r#"<circle cx="{cx}" cy="138" r="3" fill="{eye_c}" opacity="{op:.3}"/>"#);
+            let op = (op / DOT_STEP).round() * DOT_STEP;
+            let _ = write!(f, r#"<circle cx="{cx}" cy="138" r="3" fill="{eye_c}" opacity="{op:.3}"/>"#);
         }
-        s.push_str("</g>");
+        f.push_str("</g>");
     }
-    s.push_str("</g></svg>");
+    f.push_str("</g>");
+
+    FaceLayers { defs, parts: [halo, bust, shell, f], offsets: [0.0, float_y * 0.35, float_y, float_y] }
+}
+
+/// The whole robot as one SVG document (the layers of [`face_layers`] stacked with their offsets), for tests
+/// and `FACE_DUMP` snapshots. The island itself draws the layers separately.
+pub fn robot_svg(anim: &FaceAnim, mode: FaceMode) -> String {
+    let l = face_layers(anim, mode);
+    let mut s = String::with_capacity(8000);
+    s.push_str(SVG_OPEN);
+    s.push_str(&l.defs);
+    for (part, off) in l.parts.iter().zip(l.offsets) {
+        let _ = write!(s, r#"<g transform="translate(0 {off:.2})">{part}</g>"#);
+    }
+    s.push_str("</svg>");
     s
 }
 
-/// Rasterizes [`robot_svg`] into a gpui image. Re-renders only when the SVG text changes, and evicts the
-/// previous frame from the sprite atlas so a running animation doesn't pile up GPU textures.
+/// Rasterized face layers, cached by SVG text: an LRU of [`FRAME_CACHE`] images shared by all layers. A hit
+/// re-uses the image already in gpui's sprite atlas (no raster, no upload); an evicted frame is dropped from
+/// the atlas so a long animation doesn't pile up GPU textures.
 #[derive(Default)]
 pub struct FaceRaster {
-    svg: String,
     px: u32,
-    image: Option<Arc<RenderImage>>,
+    /// Least recently used first: (hash of the SVG, SVG, image).
+    frames: std::collections::VecDeque<(u64, String, Arc<RenderImage>)>,
+    /// [`FaceLayers::key`] of the last face [`render_face`] drew.
+    pub last_key: Option<u64>,
+    /// Rasterizations so far (cache misses), for tests and diagnostics.
+    pub rasters: u64,
 }
 
 impl FaceRaster {
     /// Image of `svg` at `px` x `px` device pixels.
-    pub fn update(&mut self, svg: String, px: u32, window: &mut Window) -> Option<Arc<RenderImage>> {
-        if self.image.is_some() && self.px == px && self.svg == svg {
-            return self.image.clone();
-        }
-        if let Some(fresh) = rasterize(&svg, px).map(Arc::new) {
-            if let Some(old) = self.image.replace(fresh) {
+    pub fn get(&mut self, svg: String, px: u32, window: &mut Window) -> Option<Arc<RenderImage>> {
+        if px != self.px {
+            for (_, _, old) in self.frames.drain(..) {
                 let _ = window.drop_image(old);
             }
-            self.svg = svg;
             self.px = px;
         }
-        self.image.clone()
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        svg.hash(&mut h);
+        let hash = h.finish();
+        if let Some(i) = self.frames.iter().position(|(k, s, _)| *k == hash && *s == svg) {
+            let hit = self.frames.remove(i)?;
+            let image = hit.2.clone();
+            self.frames.push_back(hit);
+            return Some(image);
+        }
+        let image = Arc::new(rasterize(&svg, px)?);
+        self.rasters += 1;
+        self.frames.push_back((hash, svg, image.clone()));
+        while self.frames.len() > FRAME_CACHE {
+            if let Some((_, _, old)) = self.frames.pop_front() {
+                let _ = window.drop_image(old);
+            }
+        }
+        Some(image)
     }
 }
 
@@ -425,7 +533,8 @@ pub fn rasterize(svg: &str, px: u32) -> Option<RenderImage> {
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
-/// The robot at `size` logical pixels, rasterized at the window's device scale so it stays crisp.
+/// The robot at `size` logical pixels: its layers rasterized at the window's device scale (crisp) and stacked,
+/// each shifted by its float offset.
 pub fn render_face(
     anim: &FaceAnim,
     mode: FaceMode,
@@ -434,11 +543,26 @@ pub fn render_face(
     window: &mut Window,
 ) -> impl IntoElement {
     let device_px = (size * window.scale_factor()).round() as u32;
-    let el = div().size(px(size)).flex_none();
-    match raster.update(robot_svg(anim, mode), device_px, window) {
-        Some(image) => el.child(img(image).size(px(size)).object_fit(ObjectFit::Contain)),
-        None => el,
+    let unit = size / 256.0;
+    let layers = face_layers(anim, mode);
+    raster.last_key = Some(layers.key());
+    let mut el = div().relative().size(px(size)).flex_none();
+    for (i, off) in layers.offsets.into_iter().enumerate() {
+        if let Some(image) = raster.get(layers.doc(i), device_px, window) {
+            el = el.child(
+                img(image).absolute().left(px(0.0)).top(px(off * unit)).size(px(size)).object_fit(ObjectFit::Contain),
+            );
+        }
     }
+    el
+}
+
+/// Whether a render at `now` would draw a different face than the last one [`render_face`] drew. Steps a copy
+/// of `anim`, so the idle ticker can skip re-rendering the window when the snapped pose didn't move.
+pub fn face_changed(anim: &FaceAnim, mode: FaceMode, level: f32, raster: &FaceRaster, now: Instant) -> bool {
+    let mut probe = anim.clone();
+    let animating = probe.step(mode, level, (0.0, 0.0), now);
+    animating || raster.last_key != Some(face_layers(&probe, mode).key())
 }
 
 #[cfg(test)]
@@ -591,6 +715,51 @@ mod tests {
         }
     }
 
+    /// The island stacks the layers as separate images; stacked, they must draw the same robot as the single
+    /// document (premultiplied source-over, offsets zero with reduced motion).
+    #[test]
+    fn stacked_layers_match_the_single_document() {
+        let t0 = Instant::now();
+        for mode in FaceMode::ALL {
+            let mut anim = FaceAnim::new(t0);
+            anim.reduced_motion = true;
+            for i in 1..30 {
+                anim.step(mode, 0.5, (0.0, 0.0), t0 + Duration::from_millis(16 * i));
+            }
+            let layers = face_layers(&anim, mode);
+            assert_eq!(layers.offsets, [0.0; 4]);
+            let mut stack = vec![0u8; 96 * 96 * 4];
+            for i in 0..4 {
+                let (_, _, src) = rasterize_rgba(&layers.doc(i), 96).unwrap();
+                for (d, s) in stack.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                    let inv = 255 - s[3] as u32;
+                    for c in 0..4 {
+                        d[c] = (s[c] as u32 + (d[c] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+            let (_, _, whole) = rasterize_rgba(&robot_svg(&anim, mode), 96).unwrap();
+            let off = stack.iter().zip(&whole).filter(|(a, b)| a.abs_diff(**b) > 6).count();
+            assert!(off * 200 < whole.len(), "{mode:?}: {off} of {} channels differ", whole.len());
+        }
+    }
+
+    #[test]
+    fn speaking_reuses_a_small_set_of_frames() {
+        // 10 s of speaking at 30 fps: distinct layer documents (= rasters with an unbounded cache).
+        let t0 = Instant::now();
+        let mut anim = FaceAnim::new(t0);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..300u32 {
+            anim.step(FaceMode::Speaking, 0.0, (0.0, 0.0), t0 + Duration::from_millis(33) * i);
+            let layers = face_layers(&anim, FaceMode::Speaking);
+            for d in 0..4 {
+                seen.insert(layers.doc(d));
+            }
+        }
+        assert!(seen.len() <= FRAME_CACHE, "speaking needs {} distinct layer frames (cache holds {FRAME_CACHE})", seen.len());
+    }
+
     #[test]
     fn idle_float_wakes_at_ten_fps_unless_reduced_motion() {
         let t0 = Instant::now();
@@ -599,6 +768,28 @@ mod tests {
         assert_eq!(anim.next_wake(t0), t0 + IDLE_FRAME);
         anim.reduced_motion = true;
         assert_eq!(anim.next_wake(t0), anim.next_blink());
+    }
+
+    #[test]
+    fn idle_float_rarely_changes_the_svg() {
+        // 10 s of settled idle at the 10 fps float tick: count distinct consecutive SVGs (= re-rasters).
+        let t0 = Instant::now();
+        let mut anim = FaceAnim::new(t0);
+        anim.next_blink = t0 + Duration::from_secs(3600);
+        for i in 0..60 {
+            anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0 + Duration::from_millis(16 * i));
+        }
+        let mut prev = String::new();
+        let mut rasters = 0;
+        for i in 0..100u64 {
+            anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0 + Duration::from_secs(1) + IDLE_FRAME * i as u32);
+            let svg = robot_svg(&anim, FaceMode::Idle);
+            if svg != prev {
+                rasters += 1;
+                prev = svg;
+            }
+        }
+        assert!(rasters <= 35, "idle face re-rastered {rasters} times in 10 s (every tick, 100, before snapping)");
     }
 
     #[test]

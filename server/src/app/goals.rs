@@ -223,7 +223,7 @@ pub fn save_steps(c: &rusqlite::Connection, session: &str, end: &TurnEnd, handof
     if db::is_batch_worker(c, session) {
         return Ok(0);
     }
-    let (goal_id, _, depth) = db::session_lineage(c, session)?;
+    let (goal_id, parent_id, mut depth) = db::session_lineage(c, session)?;
     // A reopen works on the session's goal even when it's closed: that's the point of it.
     if let (Some(GoalStatus::Reopen(why)), Some(g)) = (&end.status, goal_id) {
         db::reopen_goal(c, g, why, Some(session), now)?;
@@ -231,11 +231,25 @@ pub fn save_steps(c: &rusqlite::Connection, session: &str, end: &TurnEnd, handof
     if let (Some(lesson), Some(g)) = (&end.lesson, goal_id) {
         db::add_event(c, g, "lesson", Some(session), &format!("lesson: {lesson}"), now)?;
     }
-    let goal = goal_id.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.is_open());
+    let mut goal = goal_id.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.is_open());
     if let (Some(GoalStatus::Blocked(why)), Some(g)) = (&end.status, &goal) {
         db::set_goal_status(c, g.id, "blocked", Some(session), why, now)?;
     }
     let project = db::session_meta(c, session).ok().and_then(|m| m.project);
+    // Wave plans emitted outside an open goal are promoted to their own Goal automatically.
+    if goal.is_none() && is_wave_plan(&end.steps) {
+        let sess_title: Option<String> = c
+            .query_row("SELECT title FROM sessions WHERE id = ?1", [session], |r| r.get(0))
+            .ok()
+            .map(|t: String| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let fallback = end.steps.first().map(|s| strip_category(s)).filter(|t| !t.is_empty());
+        let title = sess_title.or(fallback).unwrap_or_else(|| "Wave Plan".to_string());
+        let new_id = db::add_goal(c, project.as_deref(), &title, "", "", now)?;
+        depth = 0;
+        db::set_lineage(c, session, Some(new_id), parent_id.as_deref(), depth)?;
+        goal = db::get_goal(c, new_id)?;
+    }
     let home = match &goal {
         Some(g) => g.id,
         None => db::loose_group(c, project.as_deref(), now)?,
@@ -493,6 +507,35 @@ mod claim_tests {
         assert_eq!(db::list_parked(&c).unwrap()[0]["goal"], loose);
         assert_eq!(db::take_proposal(&c, pid).unwrap().unwrap().goal, None);
         assert!(!turn_rule(&c, "free").contains("GOAL"));
+
+        // wave plan without a goal auto-promotes to a new Goal and attaches lineage + proposals
+        db::create_session(&c, "wave", "Auth Refactor", "claude", Some("relie"), "t8").unwrap();
+        db::set_lineage(&c, "wave", Some(loose), None, MAX_DEPTH_NO_GOAL - 1).unwrap();
+        let end = TurnEnd {
+            steps: vec![
+                "[Wave 1] Split token store".into(),
+                "[Wave 1] Add refresh endpoint".into(),
+                "[Wave 2] Wire UI auth client".into(),
+            ],
+            parked: vec!["Consider SSO later".into()],
+            ..Default::default()
+        };
+        assert_eq!(save_steps(&c, "wave", &end, &[], "t8").unwrap(), 3);
+        let (promoted_id, _, promoted_depth) = db::session_lineage(&c, "wave").unwrap();
+        let promoted_id = promoted_id.expect("wave session should be promoted to a goal");
+        assert_ne!(promoted_id, loose);
+        assert_eq!(promoted_depth, 0);
+        let promoted = db::get_goal(&c, promoted_id).unwrap().unwrap();
+        assert_eq!(promoted.kind, "goal");
+        assert_eq!(promoted.title, "Auth Refactor");
+        let wave_goals: Vec<i64> = c
+            .prepare("SELECT goal_id FROM proposals WHERE session_id = 'wave'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(wave_goals, vec![promoted_id, promoted_id, promoted_id]);
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -26,17 +26,6 @@ pub fn get_link(c: &Connection, name: &str) -> rusqlite::Result<Option<String>> 
     rows.next().transpose()
 }
 
-/// {name: path} for the registered links among `paths` (a session's folders), for the RELIE_LINKS env var.
-pub fn links_json_for(c: &Connection, paths: &[String]) -> rusqlite::Result<String> {
-    let mut map = serde_json::Map::new();
-    for l in list_links(c)? {
-        if paths.iter().any(|p| Some(p.as_str()) == l["path"].as_str()) {
-            map.insert(l["name"].as_str().unwrap_or_default().to_string(), l["path"].clone());
-        }
-    }
-    Ok(Value::Object(map).to_string())
-}
-
 /// {name: path} for all registered links, for the RELIE_LINKS env var.
 pub fn all_links_json(c: &Connection) -> rusqlite::Result<String> {
     let mut map = serde_json::Map::new();

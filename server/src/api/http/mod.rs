@@ -16,9 +16,10 @@ mod settings;
 mod telegram_setup;
 
 use crate::app::{AppState, Error};
+use crate::infra::sse_ring::{parse_last_event_id, Replay};
 use axum::{
     extract::{DefaultBodyLimit, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         IntoResponse, Response,
@@ -58,11 +59,22 @@ fn done(found: bool) -> StatusCode {
 }
 
 /// GET /events: every app event as one SSE line ({"type":"session"|"log"|"clock"|"study"|...}).
+/// Replays missed events when `Last-Event-ID` is present (or emits `{"type":"gap"}` if evicted).
 /// `no-transform` stops the Next proxy from gzipping the stream; gzip buffers it and the UI never sees events.
-async fn events(State(s): State<AppState>) -> impl IntoResponse {
-    let stream = BroadcastStream::new(s.events.subscribe())
+async fn events(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let last_id = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(parse_last_event_id);
+    let (replay, newest, rx) = s.sse.subscribe(last_id);
+    let initial: Vec<SseEvent> = match replay {
+        Replay::Gap => {
+            let ev = SseEvent::default().data(r#"{"type":"gap"}"#);
+            vec![if newest > 0 { ev.id(newest.to_string()) } else { ev }]
+        }
+        Replay::Events(evts) => evts.into_iter().map(|(id, data)| SseEvent::default().id(id.to_string()).data(data)).collect(),
+    };
+    let live = BroadcastStream::new(rx)
         .filter_map(|m| m.ok()) // a lagging client just skips lines
-        .map(|m| Ok::<_, Infallible>(SseEvent::default().data(m)));
+        .map(|(id, data)| Ok::<_, Infallible>(SseEvent::default().id(id.to_string()).data(data)));
+    let stream = tokio_stream::iter(initial.into_iter().map(Ok::<_, Infallible>)).chain(live);
     ([(header::CACHE_CONTROL, "no-cache, no-transform")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -106,6 +118,9 @@ fn api() -> Router<AppState> {
         .route("/proposals/{id}", delete(agents::dismiss_proposal))
         .route("/proposals/{id}/approve", post(agents::approve_proposal))
         .route("/proposals/{id}/goal", post(agents::promote_proposal))
+        .route("/gates/{id}/diff", get(agents::gate_diff))
+        .route("/gates/{id}/commit", post(agents::gate_commit))
+        .route("/autopilot/tick", post(agents::autopilot_tick))
         .route("/batches", get(batches::list).post(batches::create))
         .route("/batches/{id}", get(batches::get))
         .route("/batches/{id}/merge", post(batches::merge))

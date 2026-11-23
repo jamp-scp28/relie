@@ -4,6 +4,8 @@
 //! (or comes from an earlier server run), `since` reports a gap and the client should do a full refresh.
 //! Memory is bounded by `capacity` events; nothing else grows.
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 
 /// What a reconnecting client gets.
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +73,48 @@ pub fn parse_last_event_id(v: &str) -> Option<u64> {
     v.trim().parse().ok()
 }
 
+/// Thread-safe SSE replay ring paired with a live broadcast channel.
+#[derive(Clone)]
+pub struct SseBus {
+    ring: Arc<Mutex<SseRing>>,
+    tx: broadcast::Sender<(u64, String)>,
+}
+
+impl Default for SseBus {
+    fn default() -> Self {
+        Self::new(512)
+    }
+}
+
+impl SseBus {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            ring: Arc::new(Mutex::new(SseRing::new(capacity))),
+            tx: broadcast::channel(1024).0,
+        }
+    }
+
+    /// Stores an event in the replay ring and broadcasts `(id, data)` to live subscribers.
+    pub fn publish(&self, data: String) -> u64 {
+        let mut ring = self.ring.lock().unwrap();
+        let id = ring.push(data.clone());
+        let _ = self.tx.send((id, data));
+        id
+    }
+
+    /// Atomically subscribes to live events and returns any missed events since `last_id`.
+    pub fn subscribe(&self, last_id: Option<u64>) -> (Replay, u64, broadcast::Receiver<(u64, String)>) {
+        let ring = self.ring.lock().unwrap();
+        let rx = self.tx.subscribe();
+        let newest = ring.last_id();
+        let replay = match last_id {
+            Some(id) => ring.since(id),
+            None => Replay::Events(Vec::new()),
+        };
+        (replay, newest, rx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +159,23 @@ mod tests {
         assert_eq!(r.since(3), Replay::Gap);
         assert_eq!(parse_last_event_id(" 42 "), Some(42));
         assert_eq!(parse_last_event_id("abc"), None);
+    }
+
+    #[test]
+    fn bus_replays_and_streams_without_gaps_or_duplicates() {
+        let bus = SseBus::new(2);
+        let id1 = bus.publish("a".into());
+        let id2 = bus.publish("b".into());
+        assert_eq!((id1, id2), (1, 2));
+
+        let (replay, newest, mut rx) = bus.subscribe(Some(1));
+        assert_eq!(newest, 2);
+        assert_eq!(replay, Replay::Events(vec![(2, "b".into())]));
+
+        let id3 = bus.publish("c".into());
+        assert_eq!(rx.try_recv().unwrap(), (id3, "c".into()));
+
+        let (gap, _, _) = bus.subscribe(Some(0));
+        assert_eq!(gap, Replay::Gap);
     }
 }

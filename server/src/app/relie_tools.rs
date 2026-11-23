@@ -453,7 +453,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         AppState {
             ws, db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
-            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, mcp: Default::default(), port: 0,
+            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
         }
     }

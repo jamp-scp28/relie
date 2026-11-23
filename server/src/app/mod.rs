@@ -27,6 +27,7 @@ pub mod screen;
 pub mod settings;
 pub mod sessions;
 pub mod study;
+pub mod surfaces;
 pub mod talking;
 pub mod talking_memory;
 pub mod tasks;

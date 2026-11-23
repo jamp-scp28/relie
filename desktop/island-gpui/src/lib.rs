@@ -26,7 +26,7 @@ use cards::KeyAction;
 use face::{FaceAnim, FaceRaster};
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -110,8 +110,10 @@ pub enum IslandEvent {
     PointAskOpened,
     PointAskSubmit { question: String, context: Option<String> },
     PointAskClosed,
-    /// Ctrl+D inside Point & Ask.
+    /// Ctrl+D pressed inside Point & Ask (auto-repeat is swallowed): start, or stop if a tap-started recording is live.
     DictationToggle,
+    /// D released after holding Ctrl+D ≥ [`DICTATION_HOLD`]: stop and transcribe if recording (hold-to-talk).
+    DictationStop,
     /// Stop Speaking (✕) button on the face.
     StopSpeaking,
     /// DND badge clicked; `on` is the requested state → `POST /api/voice/dnd`.
@@ -120,6 +122,9 @@ pub enum IslandEvent {
     /// The GPUI loop ended.
     Exited,
 }
+
+/// Holding Ctrl+D at least this long is hold-to-talk; shorter is a tap that toggles (matches `ui/lib/useDictation.ts`).
+pub const DICTATION_HOLD: Duration = Duration::from_millis(350);
 
 /// How long `IslandCommand::Flash` expressions last (matches the web island).
 pub const FLASH: Duration = Duration::from_millis(1500);
@@ -313,6 +318,10 @@ impl IslandModel {
     }
 }
 
+fn is_dictation_key(ks: &Keystroke) -> bool {
+    ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("d")
+}
+
 /// The GPUI root view of the island window.
 pub struct IslandView {
     pub model: IslandModel,
@@ -325,6 +334,8 @@ pub struct IslandView {
     wants_focus: bool,
     release_focus: bool,
     face_press_pos: Option<Point<Pixels>>,
+    /// When Ctrl+D went down (non-repeat); a D key-up ≥ [`DICTATION_HOLD`] later stops hold-to-talk.
+    dictation_down: Option<Instant>,
     /// Laid-out height of the cards column, written during prepaint (0 = not measured yet).
     measured_cards: Rc<Cell<f32>>,
     last_size: (f32, f32),
@@ -390,6 +401,7 @@ impl IslandView {
             wants_focus: false,
             release_focus: false,
             face_press_pos: None,
+            dictation_down: None,
             measured_cards: Rc::new(Cell::new(0.0)),
             last_size: (win32::COLLAPSED_W, win32::COLLAPSED_H),
             _tasks: vec![command_loop, ticker],
@@ -526,6 +538,11 @@ impl IslandView {
             }
             return;
         }
+        if ev.is_held && is_dictation_key(ks) {
+            // OS auto-repeat while Ctrl+D is held: swallow it, or each repeat toggles the mic straight back off.
+            cx.stop_propagation();
+            return;
+        }
         let action = self.model.point_ask.as_mut().map(|p| {
             p.handle_key(&ks.key, ks.key_char.as_deref(), ks.modifiers.control, ks.modifiers.alt)
         });
@@ -535,7 +552,10 @@ impl IslandView {
                 self.emit(IslandEvent::PointAskSubmit { question, context });
             }
             Some(KeyAction::Close) => self.close_point_ask(),
-            Some(KeyAction::ToggleDictation) => self.emit(IslandEvent::DictationToggle),
+            Some(KeyAction::ToggleDictation) => {
+                self.dictation_down = Some(Instant::now());
+                self.emit(IslandEvent::DictationToggle);
+            }
             Some(KeyAction::Paste) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     if let Some(p) = &mut self.model.point_ask {
@@ -557,6 +577,17 @@ impl IslandView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn on_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !ev.keystroke.key.eq_ignore_ascii_case("d") {
+            return;
+        }
+        let Some(since) = self.dictation_down.take() else { return };
+        if since.elapsed() >= DICTATION_HOLD {
+            self.emit(IslandEvent::DictationStop);
+        }
+        cx.stop_propagation();
     }
 
     /// Resizes the native window when the content's desired size changed (deferred, bottom-right anchored).
@@ -624,13 +655,14 @@ impl Render for IslandView {
             cards_col = cards_col.child(cards::guide_card(g, cx));
         }
         if let Some(p) = &point_ask {
-            cards_col = cards_col.child(cards::point_ask_card(p, self.caret_on, cx));
+            cards_col = cards_col.child(cards::point_ask_card(p, self.model.phase, self.caret_on, cx));
         }
 
         div()
             .id("island-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(Self::on_key_up))
             .size_full()
             .flex()
             .flex_col()

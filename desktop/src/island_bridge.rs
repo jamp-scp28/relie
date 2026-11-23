@@ -164,6 +164,9 @@ pub fn start_bridge(
                 IslandEvent::DictationToggle => {
                     dictation.toggle(&tts);
                 }
+                IslandEvent::DictationStop => {
+                    dictation.stop();
+                }
                 IslandEvent::StopSpeaking => {
                     tts.stop();
                     let _ = cmd_tx.try_send(IslandCommand::SetSpeaking(false));

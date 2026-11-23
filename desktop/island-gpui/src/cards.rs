@@ -5,7 +5,7 @@
 //! so the HTTP/SSE client can pass payloads straight through. Rendering only builds elements and emits
 //! [`IslandEvent`]s; all state changes go through [`crate::IslandModel`].
 
-use crate::{IslandEvent, IslandView};
+use crate::{IslandEvent, IslandView, VoicePhase};
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, FontWeight, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
 
@@ -353,13 +353,17 @@ pub fn guide_card(g: &ActiveGuide, cx: &mut Context<IslandView>) -> impl IntoEle
 
 /// Point & Ask card: title with the captured window, the question line (keyboard goes to the island's
 /// focus handle while open) and the streamed answer bubble.
-pub fn point_ask_card(p: &PointAsk, caret_on: bool, cx: &mut Context<IslandView>) -> impl IntoElement {
+pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut Context<IslandView>) -> impl IntoElement {
     let title = match &p.context {
         Some(t) if !t.is_empty() => format!("Point & Ask · {}", t.chars().take(28).collect::<String>()),
         _ => "Point & Ask".to_string(),
     };
     let caret = if caret_on && !p.busy { "▏" } else { " " };
-    let (display_text, color) = if p.question.is_empty() {
+    let (display_text, color) = if phase == VoicePhase::Listening {
+        ("● Listening… release Ctrl+D, or tap again".to_string(), 0x60A5FA)
+    } else if phase == VoicePhase::Thinking && !p.busy {
+        ("Transcribing…".to_string(), 0x818CF8)
+    } else if p.question.is_empty() {
         (format!("Ask or press Ctrl+D to talk…{caret}"), 0x64748B)
     } else {
         let len = p.question.chars().count();

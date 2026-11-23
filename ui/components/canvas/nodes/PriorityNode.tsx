@@ -1505,7 +1505,14 @@ export default function PriorityNode({ data }: { data: Data }) {
       </div>
       {dialog && (
         <GoalDialog
-          key={dialog.mode + ('goalId' in dialog ? dialog.goalId : dialog.proposalId)}
+          key={
+            dialog.mode +
+            ('goalId' in dialog
+              ? dialog.goalId
+              : 'proposalId' in dialog
+                ? dialog.proposalId
+                : dialog.sessionId)
+          }
           state={dialog}
           busy={dialogBusy}
           error={dialogError}

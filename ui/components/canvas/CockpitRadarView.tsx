@@ -4259,7 +4259,11 @@ export default function CockpitRadarView({
         <GoalDialog
           key={
             goalDialog.mode +
-            ('goalId' in goalDialog ? goalDialog.goalId : goalDialog.proposalId)
+            ('goalId' in goalDialog
+              ? goalDialog.goalId
+              : 'proposalId' in goalDialog
+                ? goalDialog.proposalId
+                : goalDialog.sessionId)
           }
           state={goalDialog}
           busy={goalDialogBusy}

@@ -8,10 +8,12 @@ mod goals;
 mod jobs;
 mod limits;
 mod links;
-mod sessions;
+mod memories;
 mod notes;
 mod proposals;
+mod recall;
 mod routines;
+mod sessions;
 mod shortcuts;
 mod tasks;
 
@@ -23,10 +25,12 @@ pub use goals::*;
 pub use jobs::*;
 pub use limits::*;
 pub use links::*;
-pub use sessions::*;
+pub use memories::*;
 pub use notes::*;
 pub use proposals::*;
+pub use recall::*;
 pub use routines::*;
+pub use sessions::*;
 pub use shortcuts::*;
 pub use tasks::*;
 
@@ -192,6 +196,8 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
              ALTER TABLE project_items_new RENAME TO project_items;"
         )?;
     }
+    memories::ensure_memories_table(&c)?;
+    recall::ensure_recall_schema(&c)?;
     Ok(c)
 }
 
@@ -482,6 +488,15 @@ mod tests {
         assert_eq!(get_session(&c, "s-typo").unwrap().unwrap()["project"], "TargetProj");
         let meta = list_project_meta(&c).unwrap();
         assert_eq!(meta.iter().find(|m| m["name"] == "TargetProj").unwrap()["category"], "Me");
+
+        // memories + recall FTS5 wiring
+        let mem = upsert_memory(&c, "editor", "neovim", "preference", Some("TargetProj"), Some("s-typo"), "now").unwrap();
+        assert_eq!(mem.key, "editor");
+        assert_eq!(list_memories(&c, Some("TargetProj")).unwrap().len(), 1);
+        add_turn(&c, "s-typo", "user", "Configure OAuth2 callback handler", "now").unwrap();
+        let hits = search_recall(&c, "OAuth2", Some("TargetProj"), 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s-typo");
 
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);

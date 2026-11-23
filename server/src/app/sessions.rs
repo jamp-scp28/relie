@@ -1285,11 +1285,25 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let (cli_user_prompt, saved_context_path) = prepare_prompt_payload(&s.ws, id, &prompt);
 
     let mut plugins = crate::infra::plugins::scan(&s.ws);
+    if let Some(learned) = super::learned_skills::learned_plugin(&s.ws) {
+        plugins.push(learned);
+    }
     // claude already lists your Claude skills itself; agy only learns of them from the briefing.
     if engine == "agy" {
         plugins.push(crate::infra::plugins::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
     }
-    let briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
+    let mut briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
+    let mem_block = {
+        let c = s.db.lock().unwrap();
+        db::list_memories(&c, project.as_deref())
+            .ok()
+            .map(|ms| db::format_memories_block(&ms, 2400))
+            .unwrap_or_default()
+    };
+    if !mem_block.is_empty() {
+        briefing_str.push_str("\n\n");
+        briefing_str.push_str(&mem_block);
+    }
     let full = prompt_for(&s.ws, id, &briefing_str, &format!("{cli_user_prompt}{note}"));
     let mcp: Vec<String> = services.iter().filter(|m| s.mcp.read().unwrap().contains(m)).cloned().collect();
     let tools = plugins::allowed_tools(&plugins, &services);

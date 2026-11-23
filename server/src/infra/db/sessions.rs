@@ -15,6 +15,8 @@ pub fn add_turn(c: &Connection, session: &str, role: &str, text: &str, now: &str
         "INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![session, role, text, now],
     )?;
+    let turn_id = c.last_insert_rowid();
+    super::recall::index_turn(c, turn_id, session, role, text)?;
     c.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![session, now])?;
     Ok(())
 }

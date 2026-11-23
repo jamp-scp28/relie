@@ -1306,6 +1306,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         }
         procs.insert(id.to_string(), Some(cancel_tx));
     }
+    // From here on the slot is freed however this turn ends: an early `?`, a panic in the turn task, or teardown.
+    let procs_guard = ProcsGuard::new(s, id);
     {
         let now = chrono::Utc::now().to_rfc3339();
         let c = s.db.lock().unwrap();
@@ -1336,6 +1338,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let links_env = db::all_links_json(&s.db.lock().unwrap()).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
+        let procs_guard = procs_guard; // owned by the task, so a panic anywhere below still frees the slot
         // An idle limit, not a turn limit: long turns run as long as the agent keeps working over ACP.
         let idle = Duration::from_secs(s.settings.read().unwrap().agent_timeout_min as u64 * 60);
         let grants = cli::Grants {
@@ -1466,7 +1469,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         super::goals::record_claims(&s, &id, git_before, started).await;
         // Commits/pushes become events, gates become Decisions, and the goal settles (waiting / open).
         super::gates::after_turn(&s, &id, heads_before).await;
-        s.procs.lock().unwrap().remove(&id);
+        procs_guard.release();
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);
         emit(&s, json!({ "type": "projects" }));
@@ -1541,6 +1544,55 @@ fn interrupted_order(turns: &[Value]) -> Option<String> {
     let order = before.iter().rev().find(|t| t["role"] == "user")?["text"].as_str()?;
     // ponytail: the first 1500 chars; the full order is still in the CLI transcript and the History panel.
     Some(order.chars().take(1500).collect())
+}
+
+/// A session's claimed `procs` slot. `release()` frees it on the normal path; if the guard is dropped while still
+/// armed (an early return after claiming, or the turn task panicking), `Drop` frees the slot and, when the session
+/// is still marked `running`, records an error turn and sets it to `error`, so the session doesn't answer
+/// "still working" forever. Drop never panics: it tolerates poisoned locks, since a panic while unwinding aborts.
+struct ProcsGuard {
+    s: AppState,
+    id: String,
+    armed: bool,
+}
+
+impl ProcsGuard {
+    fn new(s: &AppState, id: &str) -> Self {
+        Self { s: s.clone(), id: id.to_string(), armed: true }
+    }
+
+    /// Frees the slot (normal teardown).
+    fn release(mut self) {
+        self.armed = false;
+        self.s.procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.id);
+    }
+}
+
+impl Drop for ProcsGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.s.procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.id);
+        let panicked = std::thread::panicking();
+        eprintln!("[relie] {}: turn ended without teardown{}; freed its slot", self.id, if panicked { " (panic)" } else { "" });
+        let now = chrono::Utc::now().to_rfc3339();
+        let session = {
+            let c = self.s.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let running = c
+                .query_row("SELECT status FROM sessions WHERE id = ?1", [&self.id], |r| r.get::<_, String>(0))
+                .is_ok_and(|st| st == "running");
+            if running {
+                let why = if panicked { "Internal error: the turn crashed. Send the order again." } else { "Internal error: the turn could not start." };
+                let _ = db::add_turn(&c, &self.id, "error", why, &now);
+                let _ = db::set_status(&c, &self.id, "error", &now);
+            }
+            db::get_session(&c, &self.id).ok().flatten()
+        };
+        if let Some(session) = session {
+            emit(&self.s, json!({ "type": "session", "session": session }));
+        }
+    }
 }
 
 fn spawn_queued_turn(s: AppState, id: String, prompt: String) {
@@ -1770,6 +1822,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[test]
+    fn procs_guard_frees_the_slot_on_release() {
+        let (s, ws) = test_app_state("guard-release");
+        s.procs.lock().unwrap().insert("sess-g".into(), None);
+        ProcsGuard::new(&s, "sess-g").release();
+        assert!(!s.procs.lock().unwrap().contains_key("sess-g"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn procs_guard_frees_the_slot_when_the_turn_panics() {
+        let (s, ws) = test_app_state("guard-panic");
+        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-p", "P", "claude", None, "now").unwrap();
+        crate::infra::db::set_status(&s.db.lock().unwrap(), "sess-p", "running", "now").unwrap();
+        s.procs.lock().unwrap().insert("sess-p".into(), None);
+        let guard = ProcsGuard::new(&s, "sess-p");
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("boom");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(!s.procs.lock().unwrap().contains_key("sess-p"), "a panic must not wedge the session");
+        let status: String = s.db.lock().unwrap().query_row("SELECT status FROM sessions WHERE id = 'sess-p'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "error");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn procs_guard_dropped_early_leaves_an_idle_session_alone() {
+        let (s, ws) = test_app_state("guard-early");
+        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-e", "E", "claude", None, "now").unwrap();
+        s.procs.lock().unwrap().insert("sess-e".into(), None);
+        drop(ProcsGuard::new(&s, "sess-e"));
+        assert!(!s.procs.lock().unwrap().contains_key("sess-e"));
+        let status: String = s.db.lock().unwrap().query_row("SELECT status FROM sessions WHERE id = 'sess-e'", [], |r| r.get(0)).unwrap();
+        assert_ne!(status, "error", "only a session left `running` is marked failed");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// A fresh workspace per test (`tag`), so tests running in parallel don't delete each other's.
     fn test_app_state(tag: &str) -> (AppState, std::path::PathBuf) {
         let ws = std::env::temp_dir().join(format!("relie-sess-test-{tag}-{}", std::process::id()));
@@ -1782,6 +1873,7 @@ mod tests {
             db: std::sync::Arc::new(std::sync::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
+            sse: Default::default(),
             mcp: Default::default(),
             port: 0,
             token: "t".into(),

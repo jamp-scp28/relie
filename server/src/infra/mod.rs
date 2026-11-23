@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod pandoc;
 pub mod secrets;
 pub mod settings;
+pub mod sse_ring;
 pub mod telegram_bot;
 pub mod tts_norm;
 pub mod voice;

@@ -332,3 +332,28 @@ pub async fn promote_proposal(State(s): State<AppState>, Path(id): Path<i64>, bo
 pub async fn dismiss_parked(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
     crate::app::goals::dismiss_parked(&s, id).map(Json)
 }
+
+/// POST /autopilot/tick: run one pass of the goal autopilot now.
+pub async fn autopilot_tick(State(s): State<AppState>) -> Answer {
+    crate::app::autopilot::tick(&s).await.map(Json)
+}
+
+fn gate_err(e: String) -> super::Error {
+    if e.starts_with("no proposal ") { super::Error::NotFound(e) } else { super::Error::Bad(e) }
+}
+
+/// GET /gates/{id}/diff: unified diff and file list for a commit gate proposal.
+pub async fn gate_diff(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    crate::app::gates::diff_for_proposal(&s, id).await.map(Json).map_err(gate_err)
+}
+
+#[derive(Deserialize, Default)]
+pub struct GateCommitReq {
+    pub message: Option<String>,
+}
+
+/// POST /gates/{id}/commit {message?}: commit the commit gate's files and re-run the gate pass.
+pub async fn gate_commit(State(s): State<AppState>, Path(id): Path<i64>, body: Bytes) -> Answer {
+    let req: GateCommitReq = if body.is_empty() { Default::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
+    crate::app::gates::commit_gate_proposal(&s, id, req.message).await.map(Json).map_err(gate_err)
+}

@@ -64,6 +64,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
         db: Arc::new(Mutex::new(conn)),
         procs: Default::default(),
         events: tokio::sync::broadcast::channel(1024).0,
+        sse: Default::default(),
         mcp: Default::default(),
         port,
         token: token.clone().into(),
@@ -76,6 +77,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     app::clock::start_clock(state.clone());
     app::jobs::start_jobs(state.clone());
     app::limits::start_limits(state.clone());
+    app::autopilot::spawn(state.clone());
     app::models::watch(state.clone());
     app::talking::start(state.clone());
     app::voice::warm_local_stt(&state);

@@ -2,3 +2,4 @@
 export * from './types';
 export * from './pointer';
 export * from './reducer';
+export * from './sse';

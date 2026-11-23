@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, Puzzle, Network, FolderKanban, FolderTree, History, Link2, Rocket, GraduationCap, Settings, Clock } from 'lucide-react';
+import { Brain, ChevronDown, Puzzle, Network, FolderKanban, FolderTree, History, Link2, Rocket, GraduationCap, Settings, Clock, Zap } from 'lucide-react';
 
 // Everything that isn't an agent: each opens its list in the drawer.
 export const HUBS = [
@@ -14,6 +14,7 @@ export const HUBS = [
   { id: 'links', label: 'Links', icon: Link2 },
   { id: 'history', label: 'History', icon: History },
   { id: 'learn', label: 'Learn', icon: GraduationCap },
+  { id: 'routines', label: 'Routines', icon: Zap },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

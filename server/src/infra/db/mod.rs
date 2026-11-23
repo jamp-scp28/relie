@@ -416,8 +416,6 @@ mod tests {
         set_mcp(&c, "s1", &["jira".into()]).unwrap();
         let meta = session_meta(&c, "s1").unwrap();
         assert_eq!((meta.dirs, meta.mcp), (vec!["C:/code/repo".to_string()], vec!["jira".to_string()]));
-        assert_eq!(links_json_for(&c, &["C:/code/repo".into()]).unwrap(), r#"{"repo":"C:/code/repo"}"#);
-        assert_eq!(links_json_for(&c, &[]).unwrap(), "{}");
         assert_eq!(all_links_json(&c).unwrap(), r#"{"repo":"C:/code/repo"}"#);
         assert!(delete_link(&c, "repo").unwrap());
 

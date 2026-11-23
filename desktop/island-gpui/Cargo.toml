@@ -5,10 +5,6 @@ edition = "2021"
 publish = false
 description = "Native GPUI (DirectX 11) replacement for Relie's floating `island` WebView2 window."
 
-# Standalone for now: the shell is wired up in a later step, which adds this crate to the root
-# workspace `members` and deletes this empty table (a nested package must belong to exactly one workspace).
-[workspace]
-
 [lib]
 path = "src/lib.rs"
 

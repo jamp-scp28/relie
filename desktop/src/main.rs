@@ -3,10 +3,12 @@
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod island_bridge;
 mod islandclient;
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
@@ -24,6 +26,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
 const TAP_THRESHOLD: Duration = Duration::from_millis(240);
 static PTT_PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static GPUI_ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static ISLAND_CMD: OnceLock<async_channel::Sender<island_gpui::IslandCommand>> = OnceLock::new();
 
 /// Every webview shares one WebView2 environment (same user data folder), and WebView2 refuses to create another
 /// with different browser args (0x8007139F: the app panics at startup). So every window must pass exactly these.
@@ -42,6 +46,9 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                 }
                 *guard = Some(Instant::now());
             }
+            if let Some(tx) = ISLAND_CMD.get() {
+                let _ = tx.try_send(island_gpui::IslandCommand::SetPhase(island_gpui::VoicePhase::Listening));
+            }
             if let Some(w) = target {
                 let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'down' }))");
             }
@@ -55,7 +62,11 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                 if let Some(w) = target {
                     let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'cancel' }))");
                 }
-                if let Some(w) = app.get_webview_window("island") {
+                if let Some(tx) = ISLAND_CMD.get() {
+                    // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
+                    let context = island_bridge::capture_prompt_context();
+                    let _ = tx.try_send(island_gpui::IslandCommand::OpenPointAsk { context });
+                } else if let Some(w) = app.get_webview_window("island") {
                     // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
                     let ctx_json = relie_server::capture_screen_context().to_string();
                     let _ = w.show();
@@ -65,8 +76,13 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                         "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
                     ));
                 }
-            } else if let Some(w) = target {
-                let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'up' }))");
+            } else {
+                if let Some(tx) = ISLAND_CMD.get() {
+                    let _ = tx.try_send(island_gpui::IslandCommand::SetPhase(island_gpui::VoicePhase::Thinking));
+                }
+                if let Some(w) = target {
+                    let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'up' }))");
+                }
             }
         }
     }
@@ -85,59 +101,62 @@ fn exclude_from_capture(w: &WebviewWindow) {
     let _ = w;
 }
 
+#[cfg(windows)]
+fn enforce_topmost_hwnd(hwnd: windows::Win32::Foundation::HWND, force: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        WS_EX_TOPMOST,
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
+        let needs_reassert = force || !has_topmost || {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || fg == hwnd {
+                false
+            } else {
+                let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+                let mut steps = 0;
+                let mut covered = false;
+                while !cur.is_invalid() && steps < 128 {
+                    if cur == fg {
+                        covered = true;
+                        break;
+                    }
+                    cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+                    steps += 1;
+                }
+                covered
+            }
+        };
+        if needs_reassert {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensures an overlay window has `WS_EX_TOPMOST` and sits above the foreground window (including
 /// focused or fullscreen third-party apps like Chrome) without stealing focus (`SWP_NOACTIVATE`).
 /// Returns `true` if `SetWindowPos` was called to re-assert topmost Z-order.
 fn enforce_topmost(w: &WebviewWindow, force: bool) -> bool {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos,
-            GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            WS_EX_TOPMOST,
-        };
         let Ok(raw_hwnd) = w.hwnd() else { return false };
-        let hwnd = HWND(raw_hwnd.0);
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                return false;
-            }
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let has_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
-            let needs_reassert = force || !has_topmost || {
-                let fg = GetForegroundWindow();
-                if fg.is_invalid() || fg == hwnd {
-                    false
-                } else {
-                    let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
-                    let mut steps = 0;
-                    let mut covered = false;
-                    while !cur.is_invalid() && steps < 128 {
-                        if cur == fg {
-                            covered = true;
-                            break;
-                        }
-                        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
-                        steps += 1;
-                    }
-                    covered
-                }
-            };
-            if needs_reassert {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                return true;
-            }
-        }
-        false
+        enforce_topmost_hwnd(windows::Win32::Foundation::HWND(raw_hwnd.0), force)
     }
     #[cfg(not(windows))]
     {
@@ -184,6 +203,17 @@ fn sync_overlays_topmost(app: &AppHandle, force: bool) {
         .get_webview_window("overlay")
         .map(|w| enforce_topmost(&w, force))
         .unwrap_or(false);
+    #[cfg(windows)]
+    {
+        let raw = GPUI_ISLAND_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            enforce_topmost_hwnd(
+                windows::Win32::Foundation::HWND(raw as *mut _),
+                force || overlay_reasserted,
+            );
+            return;
+        }
+    }
     if let Some(w) = app.get_webview_window("island") {
         enforce_topmost(&w, force || overlay_reasserted);
     }
@@ -368,7 +398,9 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show(app),
             "toggle_island" => {
-                if let Some(w) = app.get_webview_window("island") {
+                if let Some(tx) = ISLAND_CMD.get() {
+                    let _ = tx.try_send(island_gpui::IslandCommand::Toggle);
+                } else if let Some(w) = app.get_webview_window("island") {
                     if w.is_visible().unwrap_or(false) {
                         let _ = w.hide();
                     } else {
@@ -381,7 +413,12 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
                 let a = app.autolaunch();
                 let _ = if a.is_enabled().unwrap_or(false) { a.disable() } else { a.enable() };
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                if let Some(tx) = ISLAND_CMD.get() {
+                    let _ = tx.try_send(island_gpui::IslandCommand::Quit);
+                }
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, e| {
@@ -443,41 +480,74 @@ fn main() {
                 })
                 .build()?;
 
-            // Floating Robot Face overlay (bottom-right, always-on-top, excluded from capture)
-            let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
-            const ISLAND_W: f64 = 84.0;
-            const ISLAND_H: f64 = 80.0;
-            let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
-                .title("Relie Island")
-                .additional_browser_args(BROWSER_ARGS)
-                .decorations(false)
-                .transparent(true)
-                .shadow(false)
-                .background_color(tauri::window::Color(0, 0, 0, 0))
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .focused(false)
-                .inner_size(ISLAND_W, ISLAND_H)
-                .on_document_title_changed(|window, title| {
-                    let Some(dims) = title.strip_prefix("Relie Island|") else { return; };
-                    let Some((ws, hs)) = dims.split_once('x') else { return; };
-                    let (Ok(w), Ok(h)) = (ws.parse::<f64>(), hs.parse::<f64>()) else { return; };
-                    let w = w.clamp(72.0, 360.0);
-                    let h = h.clamp(72.0, 520.0);
-                    resize_island_anchored(&window, w, h);
-                })
-                .build()?;
-            if let Ok(Some(mon)) = island_w.primary_monitor() {
-                let scale = mon.scale_factor();
-                let wa = mon.work_area();
-                let work_right = (wa.position.x + wa.size.width as i32) as f64 / scale;
-                let work_bottom = (wa.position.y + wa.size.height as i32) as f64 / scale;
-                let x = (work_right - ISLAND_W).max(12.0);
-                let y = (work_bottom - ISLAND_H).max(12.0);
-                let _ = island_w.set_position(tauri::LogicalPosition::new(x, y));
+            // Floating Robot Face overlay: prefer native GPUI window (DX11), fall back to WebView2 if it fails.
+            let mut use_webview_island = true;
+            match island_gpui::spawn_island(island_gpui::IslandOptions { start_visible: true }) {
+                Ok(handle) => match handle.events.recv_blocking() {
+                    Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
+                        GPUI_ISLAND_HWND.store(hwnd, Ordering::Release);
+                        let cmd_tx = handle.sender();
+                        let _ = ISLAND_CMD.set(cmd_tx.clone());
+                        island_bridge::start_bridge(
+                            port,
+                            token.clone(),
+                            cmd_tx,
+                            handle.events,
+                            &GPUI_ISLAND_HWND,
+                        );
+                        use_webview_island = false;
+                    }
+                    Ok(island_gpui::IslandEvent::Failed(err)) => {
+                        eprintln!("[island-gpui] init failed, falling back to WebView2: {err}");
+                    }
+                    Ok(ev) => {
+                        eprintln!("[island-gpui] unexpected startup event {ev:?}, falling back to WebView2");
+                    }
+                    Err(e) => {
+                        eprintln!("[island-gpui] event channel closed ({e}), falling back to WebView2");
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[island-gpui] spawn failed, falling back to WebView2: {e}");
+                }
             }
-            exclude_from_capture(&island_w);
+
+            if use_webview_island {
+                let island_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/island").parse().expect("island url");
+                const ISLAND_W: f64 = 84.0;
+                const ISLAND_H: f64 = 80.0;
+                let island_w = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(island_url))
+                    .title("Relie Island")
+                    .additional_browser_args(BROWSER_ARGS)
+                    .decorations(false)
+                    .transparent(true)
+                    .shadow(false)
+                    .background_color(tauri::window::Color(0, 0, 0, 0))
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .focused(false)
+                    .inner_size(ISLAND_W, ISLAND_H)
+                    .on_document_title_changed(|window, title| {
+                        let Some(dims) = title.strip_prefix("Relie Island|") else { return; };
+                        let Some((ws, hs)) = dims.split_once('x') else { return; };
+                        let (Ok(w), Ok(h)) = (ws.parse::<f64>(), hs.parse::<f64>()) else { return; };
+                        let w = w.clamp(72.0, 360.0);
+                        let h = h.clamp(72.0, 520.0);
+                        resize_island_anchored(&window, w, h);
+                    })
+                    .build()?;
+                if let Ok(Some(mon)) = island_w.primary_monitor() {
+                    let scale = mon.scale_factor();
+                    let wa = mon.work_area();
+                    let work_right = (wa.position.x + wa.size.width as i32) as f64 / scale;
+                    let work_bottom = (wa.position.y + wa.size.height as i32) as f64 / scale;
+                    let x = (work_right - ISLAND_W).max(12.0);
+                    let y = (work_bottom - ISLAND_H).max(12.0);
+                    let _ = island_w.set_position(tauri::LogicalPosition::new(x, y));
+                }
+                exclude_from_capture(&island_w);
+            }
 
             // Click-through Walkthrough Overlay (full primary monitor, permanently ignores cursor events)
             let overlay_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/overlay").parse().expect("overlay url");

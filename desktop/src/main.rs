@@ -2,6 +2,9 @@
 //! logic stays in the server, so the app and a browser at http://127.0.0.1:<port> behave the same. No Tauri commands;
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod islandclient;
+
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

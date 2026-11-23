@@ -203,6 +203,8 @@ export default function CanvasDashboard() {
   const [archivedProjectNames, setArchivedProjectNames] = useState<string[]>([]);
   const [projectContexts, setProjectContexts] = useState<Record<string, ProjectContext>>({});
   const [projectActivity, setProjectActivity] = useState<Record<string, string>>({});
+  // Soft-deleted project names: their sessions/goals stay tagged (re-adding relinks them) but get no desk.
+  const [deletedProjectNames, setDeletedProjectNames] = useState<string[]>([]);
 
   // Bento filters, sorting & new project creation
   const [searchQuery, setSearchQuery] = useState('');
@@ -248,7 +250,7 @@ export default function CanvasDashboard() {
         fetch('/api/learn').then((r) => r.json()),
         fetch('/api/projects')
           .then((r) => r.json())
-          .catch(() => ({ projects: [], archived: [], meta: [], items: [], contexts: {}, activity: {} })),
+          .catch(() => ({ projects: [], archived: [], meta: [], items: [], contexts: {}, activity: {}, deleted: [] })),
       ]);
       setProjectItems(projects.items ?? []);
       setProjectMetaList(projects.meta ?? []);
@@ -256,6 +258,7 @@ export default function CanvasDashboard() {
       setArchivedProjectNames(projects.archived ?? []);
       setProjectContexts(projects.contexts ?? {});
       setProjectActivity(projects.activity ?? {});
+      setDeletedProjectNames(projects.deleted ?? []);
       const rev = Date.now();
       setHubData({
         projects: { count: projects.projects?.length ?? 0, rev },
@@ -576,6 +579,8 @@ export default function CanvasDashboard() {
 
     const grouped: Record<string, Session[]> = {};
     const canonicalName: Record<string, string> = { general: GENERAL };
+    // A deleted project's leftovers fall back to General instead of drawing a ghost desk.
+    for (const d of deletedProjectNames) canonicalName[d.trim().toLowerCase()] = GENERAL;
 
     const registerName = (raw: string) => {
       const key = raw.trim().toLowerCase();
@@ -590,7 +595,7 @@ export default function CanvasDashboard() {
 
     for (const n of projectNames) registerName(n);
     for (const m of projectMetaList) registerName(m.name);
-    for (const it of projectItems) registerName(it.project);
+    for (const it of projectItems) if (it.project) registerName(it.project);
     for (const k of Object.keys(projectContexts)) registerName(k);
     for (const s of Object.values(sessions)) {
       const name = registerName(s.project || GENERAL);
@@ -673,7 +678,7 @@ export default function CanvasDashboard() {
       contextOf: ctxLookup,
       lastActiveOf: getLastActive,
     };
-  }, [projectNames, projectMetaList, projectItems, projectContexts, projectActivity, sessions, activeApprovals, sortBy]);
+  }, [projectNames, projectMetaList, projectItems, projectContexts, projectActivity, deletedProjectNames, sessions, activeApprovals, sortBy]);
 
   const categoryOf = useCallback(
     (name: string) => metaByName[name.toLowerCase()]?.category?.trim() || '',

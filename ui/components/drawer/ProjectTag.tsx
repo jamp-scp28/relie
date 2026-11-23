@@ -66,8 +66,9 @@ export const tagItem = (kind: ProjectItem['kind'], ref: string, project: string)
 export const updateProject = (name: string, patch: { category?: string; archived?: boolean; tools?: string[] }) =>
   postJson('/api/projects', { name, ...patch });
 
-export const renameProject = (name: string, newName: string) =>
-  postJson(`/api/projects/${encodeURIComponent(name)}/rename`, { newName });
+// `merge`: when newName is an existing project, fold this one into it (sessions, goals, items...).
+export const renameProject = (name: string, newName: string, merge = false) =>
+  postJson(`/api/projects/${encodeURIComponent(name)}/rename`, { newName, merge });
 
 export const deleteProject = async (name: string) => {
   const res = await fetch(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE' });

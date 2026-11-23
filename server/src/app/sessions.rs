@@ -167,7 +167,10 @@ pub fn projects(s: &AppState) -> Result<Value> {
         .into_iter()
         .map(|srv| json!({ "server": srv, "alias": crate::domain::agents::service_alias(&srv) }))
         .collect();
-    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items, "services": services, "contexts": contexts, "activity": activity }))
+    // `deleted`: soft-deleted names. Sessions/goals still tagged with one stay in the DB (re-adding relinks them), so the
+    // board must file them under General instead of drawing a ghost desk for the deleted name.
+    let deleted: Vec<&String> = deleted_names.iter().filter(|d| !names.iter().any(|n| n.eq_ignore_ascii_case(d))).collect();
+    Ok(json!({ "projects": active, "archived": archived, "meta": meta_rows, "items": items, "services": services, "contexts": contexts, "activity": activity, "deleted": deleted }))
 }
 
 fn handoff_path(ws: &std::path::Path, project_name: &str) -> Option<std::path::PathBuf> {
@@ -250,7 +253,9 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
 }
 
 /// Renames an existing project across all DB tables and its Living Context (`workspace/next/<Project>.md`).
-pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Value> {
+/// With `merge`, renaming onto an existing project folds the old one into it (sessions, goals, items, tasks...);
+/// without it that's a Conflict the UI turns into a "Merge into X?" prompt.
+pub fn rename_project(s: &AppState, old_name: &str, new_name: &str, merge: bool) -> Result<Value> {
     let old_name = old_name.trim().trim_start_matches("p:");
     let new_name = new_name.trim().trim_start_matches("p:");
     let valid_new = !new_name.is_empty() && new_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
@@ -289,7 +294,7 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
             let lib_conflict = !new_is_deleted
                 && find_library_dir(new_name).is_some_and(|d| !is_tagged_library(&d));
             let handoff_conflict = !new_is_deleted && handoff_path(&s.ws, new_name).is_some();
-            if existing.iter().any(|p| p.eq_ignore_ascii_case(new_name)) || lib_conflict || handoff_conflict {
+            if !merge && (existing.iter().any(|p| p.eq_ignore_ascii_case(new_name)) || lib_conflict || handoff_conflict) {
                 return Err(Error::Conflict(format!("Project '{new_name}' already exists")));
             }
         }
@@ -314,6 +319,14 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
         let new_handoff = s.ws.join("next").join(format!("{new_name}.md"));
         if old_handoff != new_handoff && (case_only || !new_handoff.exists()) {
             std::fs::rename(&old_handoff, &new_handoff).map_err(e500)?;
+        } else if old_handoff != new_handoff && handoff_path(&s.ws, new_name).is_some() {
+            // Merged into a project that has its own Living Context: park the old one out of `next/` (a stray
+            // next/<Old>.md would bring the old name back as a project) without losing it.
+            let parked = s.ws.join("next").join("merged");
+            std::fs::create_dir_all(&parked).map_err(e500)?;
+            let stem = old_handoff.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| old_name.to_string());
+            let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+            std::fs::rename(&old_handoff, parked.join(format!("{stem}-into-{new_name}-{stamp}.md"))).map_err(e500)?;
         }
     }
     emit(s, json!({ "type": "projects" }));
@@ -323,6 +336,89 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Va
     emit(s, json!({ "type": "jobs" }));
     emit(s, json!({ "type": "approvals", "approvals": crate::app::approvals::list(s) }));
     projects(s)
+}
+
+/// What a spoken project name resolves to.
+#[derive(Debug, PartialEq)]
+pub enum ProjectPick {
+    /// An existing project (exact up to case/spaces/accents, or a close misspelling of one).
+    Existing(String),
+    /// No match; the user explicitly asked for a new project with this (sanitized) name.
+    New(String),
+}
+
+/// Resolves a project name from voice (or any free-text source) against the existing projects, so a misspelled
+/// or mis-transcribed name ("jorgespace", "trip tulum") lands on the project the user meant instead of silently
+/// creating a new one. A name that matches nothing only becomes a new project with `allow_new` (the user said
+/// "create a new project ..."); otherwise the error lists the projects so the assistant can ask which one.
+pub fn resolve_project(s: &AppState, raw: &str, allow_new: bool) -> std::result::Result<ProjectPick, String> {
+    let all = projects(s).map_err(|e| e.to_string())?;
+    let mut names: Vec<String> = Vec::new();
+    for key in ["projects", "archived"] {
+        names.extend(all[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)));
+    }
+    pick_project(&names, raw, allow_new)
+}
+
+fn compact(raw: &str) -> String {
+    super::reflex::normalize(raw).chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Pure part of [`resolve_project`] (testable without an AppState).
+fn pick_project(names: &[String], raw: &str, allow_new: bool) -> std::result::Result<ProjectPick, String> {
+    let raw = raw.trim().trim_start_matches("p:").trim();
+    let want = compact(raw);
+    if want.is_empty() {
+        return Err("project name is empty".into());
+    }
+    if let Some(n) = names.iter().find(|n| compact(n) == want) {
+        return Ok(ProjectPick::Existing(n.clone()));
+    }
+    let mut scored: Vec<(f64, &String)> = names
+        .iter()
+        .map(|n| {
+            let c = compact(n);
+            let mut score = super::reflex::similarity(&want, &c);
+            // "relie app" vs "Relie", "tulum" vs "TripTulum": a long-enough containment is a strong hint.
+            if want.len() >= 4 && c.len() >= 4 && (c.contains(&want) || want.contains(&c)) {
+                score = score.max(0.8);
+            }
+            (score, n)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    if let Some(&(best, name)) = scored.first() {
+        let runner_up = scored.get(1).map_or(0.0, |x| x.0);
+        // Close enough and not a toss-up between two projects.
+        if best >= 0.75 && best - runner_up >= 0.1 && !allow_new {
+            return Ok(ProjectPick::Existing(name.clone()));
+        }
+        if best >= 0.9 {
+            return Ok(ProjectPick::Existing(name.clone()));
+        }
+    }
+    if allow_new {
+        // "mom taxes" -> "MomTaxes": project names are letters, digits, - or _.
+        let name: String = raw
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut ch = w.chars();
+                ch.next().map(|f| f.to_uppercase().chain(ch).collect::<String>()).unwrap_or_default()
+            })
+            .collect();
+        if name.is_empty() {
+            return Err("project name needs letters or digits".into());
+        }
+        return Ok(ProjectPick::New(name));
+    }
+    let close: Vec<&str> = scored.iter().filter(|x| x.0 >= 0.5).take(3).map(|x| x.1.as_str()).collect();
+    let listed = if close.is_empty() { names.join(", ") } else { close.join(", ") };
+    Err(format!(
+        "No project named \"{raw}\". {} {listed}. Ask the user which one they meant. Only if they explicitly ask to \
+         create a NEW project (e.g. \"create new project {raw}\"), call again with new_project: true.",
+        if close.is_empty() { "Existing projects:" } else { "Did they mean:" }
+    ))
 }
 
 /// Soft-deletes a project from the Projects list while keeping all files, library folders, sessions, goals, and items intact so re-adding the same name relinks everything.
@@ -1742,5 +1838,23 @@ mod tests {
         assert!(types.contains(&"session".to_string()));
         assert!(types.contains(&"goals".to_string()));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pick_project_snaps_misspellings_and_gates_new() {
+        let names: Vec<String> = ["JorgesSpace", "TripTulum", "MomTaxes", "Relie", "RedHuellas", "General"].iter().map(|x| x.to_string()).collect();
+        let ex = |n: &str| Ok(ProjectPick::Existing(n.to_string()));
+        assert_eq!(pick_project(&names, "jorgesspace", false), ex("JorgesSpace"));
+        assert_eq!(pick_project(&names, "Jorgespace", false), ex("JorgesSpace"));
+        assert_eq!(pick_project(&names, "jorge space", false), ex("JorgesSpace"));
+        assert_eq!(pick_project(&names, "trip tulum", false), ex("TripTulum"));
+        assert_eq!(pick_project(&names, "p:mom taxes", false), ex("MomTaxes"));
+        assert_eq!(pick_project(&names, "Riley", false), Err(pick_project(&names, "Riley", false).unwrap_err()));
+        // A near-duplicate never becomes a new project, even when asked.
+        assert_eq!(pick_project(&names, "Jorgespace", true), ex("JorgesSpace"));
+        // Unknown name: an error for the model unless the user asked for a new project.
+        let err = pick_project(&names, "Garden Plans", false).unwrap_err();
+        assert!(err.contains("new_project: true"), "{err}");
+        assert_eq!(pick_project(&names, "garden plans", true), Ok(ProjectPick::New("GardenPlans".into())));
     }
 }

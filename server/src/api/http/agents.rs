@@ -56,10 +56,12 @@ pub async fn update_project(State(s): State<AppState>, Json(r): Json<ProjectUpda
 #[serde(rename_all = "camelCase")]
 pub struct RenameProjectReq {
     pub new_name: String,
+    #[serde(default)]
+    pub merge: bool,
 }
 
 pub async fn rename_project(State(s): State<AppState>, Path(name): Path<String>, Json(r): Json<RenameProjectReq>) -> Answer {
-    sessions::rename_project(&s, &name, &r.new_name).map(Json)
+    sessions::rename_project(&s, &name, &r.new_name, r.merge).map(Json)
 }
 
 pub async fn delete_project(State(s): State<AppState>, Path(name): Path<String>) -> Answer {

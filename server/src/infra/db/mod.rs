@@ -457,6 +457,16 @@ mod tests {
         assert!(list_projects(&c).unwrap().iter().any(|p| p == "GammaProj"));
         assert!(!list_projects(&c).unwrap().iter().any(|p| p == "SessionOnly"));
 
+        // merging a deleted typo project into a live one: its sessions follow and the target keeps its metadata
+        set_project_meta(&c, "TargetProj", Some("Me"), Some(false), "t").unwrap();
+        create_session(&c, "s-typo", "Typo", "claude", Some("TargtProj"), "now").unwrap();
+        delete_project(&c, "TargtProj", "del").unwrap();
+        rename_project(&c, "TargtProj", "TargetProj", "merge-now").unwrap();
+        assert!(!list_deleted_projects(&c).unwrap().iter().any(|p| p == "TargtProj"));
+        assert_eq!(get_session(&c, "s-typo").unwrap().unwrap()["project"], "TargetProj");
+        let meta = list_project_meta(&c).unwrap();
+        assert_eq!(meta.iter().find(|m| m["name"] == "TargetProj").unwrap()["category"], "Me");
+
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

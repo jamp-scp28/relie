@@ -204,6 +204,11 @@ pub fn set_project_tools(c: &Connection, name: &str, tools: &[String], now: &str
 pub fn rename_project(c: &Connection, old_name: &str, new_name: &str, now: &str) -> rusqlite::Result<()> {
     if !old_name.eq_ignore_ascii_case(new_name) {
         c.execute("DELETE FROM projects WHERE name = ?1 COLLATE NOCASE AND deleted != 0", [new_name])?;
+        // Merging into a live project: it keeps its own metadata; the old row goes.
+        c.execute(
+            "DELETE FROM projects WHERE name = ?1 COLLATE NOCASE AND EXISTS (SELECT 1 FROM projects WHERE name = ?2 COLLATE NOCASE)",
+            params![old_name, new_name],
+        )?;
     }
     let updated = c.execute(
         "UPDATE projects SET name = ?2, deleted = 0, updated_at = ?3 WHERE name = ?1 COLLATE NOCASE",

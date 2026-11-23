@@ -279,7 +279,9 @@ duck_audio, screen_context, guide_show, guide_clear, voice_routine, calculate, p
 run Relie plugins (music playback, Jira, documents, brief...). Call `plugin_discover` when you need a plugin's exact flags, \
 and use `plugin_run`'s `grep`/`max_lines` options to keep large outputs short. Call a tool when the user asks you to act or to see \
 something the state doesn't show. You may say one short phrase before a tool call (e.g. \"On it.\"); after it, say \
-briefly what happened, or that it failed and why. Never read raw JSON or IDs aloud unless asked.";
+briefly what happened, or that it failed and why. Never read raw JSON or IDs aloud unless asked. \
+Projects: pass the name the user said; Relie matches misspellings to an existing project. Never create a project unless the \
+user explicitly says to create a new one (then new_project: true); if Relie says no project matches, ask which one they meant.";
 
 /// Tool rounds per voice turn on the API engines; the round after the last one must answer in words.
 const MAX_TOOL_ROUNDS: usize = 4;

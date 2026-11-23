@@ -163,7 +163,7 @@ export default function ProjectsPanel({
     }
   };
 
-  const commitRename = async (oldName: string) => {
+  const commitRename = async (oldName: string, merge = false) => {
     const clean = renameDraft.trim().replace(/^p:/i, '');
     if (!clean || clean === oldName) {
       setRenaming(null);
@@ -174,7 +174,7 @@ export default function ProjectsPanel({
     setError(null);
     setRenamingBusy(true);
     try {
-      await renameProject(oldName, clean);
+      await renameProject(oldName, clean, merge);
       setRenaming(null);
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : 'Failed to rename project');
@@ -418,9 +418,20 @@ export default function ProjectsPanel({
                                   </button>
                                 </form>
                                 {renameError && (
-                                  <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
-                                    {renameError}
-                                  </p>
+                                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2 py-1 flex items-center gap-2">
+                                    <span className="flex-1">{renameError}</span>
+                                    {/already exists/i.test(renameError) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => commitRename(p.name, true)}
+                                        disabled={renamingBusy}
+                                        title={`Move everything from ${p.name} into the existing project and remove ${p.name}`}
+                                        className="cursor-pointer shrink-0 px-2 py-0.5 rounded bg-red-600 text-white hover:bg-red-700 transition disabled:opacity-50"
+                                      >
+                                        Merge into it
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
                             ) : (

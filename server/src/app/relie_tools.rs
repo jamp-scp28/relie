@@ -99,7 +99,8 @@ snooze (push the next pause), skip (skip this pause).",
         schema: || {
             json!({ "type": "object", "properties": {
                 "prompt": { "type": "string", "description": "What the agent should do." },
-                "project": { "type": "string", "description": "Optional project to file it under." }
+                "project": { "type": "string", "description": "Optional existing project to file it under." },
+                "new_project": { "type": "boolean", "description": "Only true when the user explicitly asked to create a NEW project (\"create new project X\"). Otherwise the name must match an existing project; close misspellings are matched automatically." }
             }, "required": ["prompt"] })
         },
     },
@@ -122,7 +123,8 @@ snooze (push the next pause), skip (skip this pause).",
         schema: || {
             json!({ "type": "object", "properties": {
                 "title": { "type": "string" },
-                "project": { "type": "string", "description": "Optional project." },
+                "project": { "type": "string", "description": "Optional existing project." },
+                "new_project": { "type": "boolean", "description": "Only true when the user explicitly asked to create a NEW project (\"create new project X\"). Otherwise the name must match an existing project; close misspellings are matched automatically." },
                 "done_when": { "type": "string", "description": "Optional definition of done." }
             }, "required": ["title"] })
         },
@@ -233,6 +235,25 @@ fn need(args: &Value, key: &str) -> Result<String, String> {
     opt_text(args, key).ok_or_else(|| format!("{key} is required"))
 }
 
+/// The `project` a voice tool call names, resolved against the existing projects (a misspelling snaps to the right
+/// one; an unknown name is an error for the model unless `new_project: true`). Also returns a note for the model
+/// to tell the user when the name was corrected or a project was created.
+fn talk_project(s: &AppState, args: &Value) -> Result<(Option<String>, Option<String>), String> {
+    let Some(raw) = opt_text(args, "project") else { return Ok((None, None)) };
+    let allow_new = args["new_project"].as_bool().unwrap_or(false);
+    Ok(match sessions::resolve_project(s, &raw, allow_new)? {
+        sessions::ProjectPick::Existing(p) => {
+            let note = (!p.eq_ignore_ascii_case(raw.trim_start_matches("p:"))).then(|| format!("\"{raw}\" matched the existing project {p}"));
+            (Some(p), note)
+        }
+        sessions::ProjectPick::New(p) => {
+            sessions::update_project(s, &p, None, Some(false), None).map_err(|e| e.to_string())?;
+            let note = Some(format!("created new project {p}"));
+            (Some(p), note)
+        }
+    })
+}
+
 /// Runs one tool and records it for voice routine capture. `Err` is a message for the model, not a crash.
 pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
     let res = call_raw(s, audience, name, args).await;
@@ -274,8 +295,9 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                     .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(crate::infra::audio_duck::DEFAULT_DUCK_FACTOR) }))
             }
             "create_session" => {
-                let res = sessions::create(s, need(args, "prompt")?, None, opt_text(args, "project")).await.map_err(e)?;
-                Ok(json!({ "ok": true, "session": res["session"]["id"] }))
+                let (project, note) = talk_project(s, args)?;
+                let res = sessions::create(s, need(args, "prompt")?, None, project.clone()).await.map_err(e)?;
+                Ok(json!({ "ok": true, "session": res["session"]["id"], "project": project, "note": note }))
             }
             "stop_session" => {
                 let id = need(args, "id")?;
@@ -288,12 +310,15 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 Ok(json!({ "ok": true, "closed": id }))
             }
             "create_goal" => {
-                let res = goals::create(s, opt_text(args, "project").as_deref(), &need(args, "title")?, &text(args, "done_when"), "", None)
+                let (project, note) = talk_project(s, args)?;
+                let res = goals::create(s, project.as_deref(), &need(args, "title")?, &text(args, "done_when"), "", None)
                     .map_err(e)?;
-                Ok(json!({ "ok": true, "goal": res["goal"]["id"] }))
+                Ok(json!({ "ok": true, "goal": res["goal"]["id"], "project": project, "note": note }))
             }
             "focus_project" => {
-                let p = need(args, "project")?;
+                let p = match sessions::resolve_project(s, &need(args, "project")?, false)? {
+                    sessions::ProjectPick::Existing(p) | sessions::ProjectPick::New(p) => p,
+                };
                 emit(s, json!({ "type": "focus_project", "project": p }));
                 Ok(json!({ "ok": true, "focused": p }))
             }

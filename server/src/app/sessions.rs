@@ -230,8 +230,8 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
 pub fn rename_project(s: &AppState, old_name: &str, new_name: &str) -> Result<Value> {
     let old_name = old_name.trim().trim_start_matches("p:");
     let new_name = new_name.trim().trim_start_matches("p:");
-    let valid = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    if !valid(old_name) || !valid(new_name) {
+    let valid_new = !new_name.is_empty() && new_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    if old_name.is_empty() || !valid_new {
         return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
     }
     if old_name.eq_ignore_ascii_case("general") || new_name.eq_ignore_ascii_case("general") {

@@ -8,6 +8,7 @@
 //! Rules (which window applies to which model, when it blocks) live in domain::limits.
 use super::{e502, emit, AppState, Result};
 use crate::domain::limits::{self, Pool};
+use crate::domain::models::Model;
 use crate::infra::{cli, db};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -126,8 +127,7 @@ pub fn blocking(rows: &[(Pool, i64)], engine: &str, model: Option<&str>, at: i64
         .map(|(p, seen)| Block { engine: p.engine.clone(), pool: p.pool.clone(), window: p.window.clone(), until: p.free_at(*seen) })
 }
 
-/// Whether a turn on `engine` with `model` must wait. For agy, a stale read is refreshed first.
-pub async fn gate(s: &AppState, engine: &str, model: Option<&str>) -> Option<Block> {
+async fn ensure_fresh(s: &AppState, engine: &str, model: Option<&str>) {
     if engine == "agy" && model.is_some() {
         let checked = db::limits_checked_at(&s.db.lock().unwrap(), "agy").ok().flatten();
         if checked.map_or(true, |t| now() - t > FRESH_SECS) {
@@ -136,8 +136,57 @@ pub async fn gate(s: &AppState, engine: &str, model: Option<&str>) -> Option<Blo
             }
         }
     }
+}
+
+/// Whether a turn on `engine` with `model` must wait. For agy, a stale read is refreshed first.
+pub async fn gate(s: &AppState, engine: &str, model: Option<&str>) -> Option<Block> {
+    ensure_fresh(s, engine, model).await;
     let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
     blocking(&rows, engine, model, now())
+}
+
+fn split_effort(id: &str) -> (&str, Option<&str>) {
+    for sfx in ["-xhigh", "-high", "-medium", "-low"] {
+        if let Some(base) = id.strip_suffix(sfx) {
+            return (base, Some(sfx));
+        }
+    }
+    (id, None)
+}
+
+/// Picks an unblocked fallback model from `models` when `preferred` is currently blocked by quota.
+/// Returns `None` if `preferred` is not blocked or if no unblocked alternative exists.
+/// Prefers healthy ("ok") pools over "warning" pools, preserves model-list family order, and matches
+/// `preferred`'s effort suffix (or `-high`) when available.
+pub fn fallback_for(rows: &[(Pool, i64)], models: &[Model], engine: &str, preferred: Option<&str>, at: i64) -> Option<String> {
+    blocking(rows, engine, preferred, at)?;
+    let want_effort = preferred.and_then(|p| split_effort(p).1);
+    models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| blocking(rows, engine, Some(&m.id), at).is_none())
+        .min_by_key(|(idx, m)| {
+            let warn = rows
+                .iter()
+                .any(|(p, _)| p.engine == engine && p.applies_to(Some(&m.id)) && p.status == "warning");
+            let (fam, eff) = split_effort(&m.id);
+            let fam_idx = models.iter().position(|x| split_effort(&x.id).0 == fam).unwrap_or(*idx);
+            let eff_rank = match (want_effort, eff) {
+                (Some(w), Some(e)) if w == e => 0,
+                (_, Some("-high")) => 1,
+                _ => 2,
+            };
+            (u8::from(warn), fam_idx, eff_rank, *idx)
+        })
+        .map(|(_, m)| m.id.clone())
+}
+
+/// Quota-aware model fallback for `engine` when `model` is blocked; refreshes stale agy limits first.
+pub async fn fallback(s: &AppState, engine: &str, model: Option<&str>) -> Option<String> {
+    ensure_fresh(s, engine, model).await;
+    let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
+    let models = super::models::for_engine(s, engine);
+    fallback_for(&rows, &models, engine, model, now())
 }
 
 /// A turn failed: if it was a quota failure, remember it so the next turns wait instead of failing the same way.
@@ -246,5 +295,75 @@ mod tests {
         assert!(blocking(&rows, "agy", Some("gemini-4-hydrogen-high"), 600).is_none(), "refilled");
         assert_eq!(blocking(&rows, "claude", None, 200).unwrap().until, 700);
         assert!(b.message().starts_with("agy Gemini Models 5h limit is used up; resumes "));
+    }
+
+    fn model_list(ids: &[&str]) -> Vec<Model> {
+        ids.iter().map(|id| Model { id: (*id).into(), label: (*id).into() }).collect()
+    }
+
+    #[test]
+    fn fallback_for_returns_none_when_preferred_is_unblocked() {
+        let rows = vec![(pool("agy", "Gemini Models", "ok", Some(500), &["Gemini 4 Hydrogen"]), 100)];
+        let models = model_list(&["gemini-4-hydrogen-high", "claude-opus-5-5-high"]);
+        assert_eq!(fallback_for(&rows, &models, "agy", Some("gemini-4-hydrogen-high"), 200), None);
+    }
+
+    #[test]
+    fn fallback_for_agy_picks_healthy_pool_and_matches_effort() {
+        let models = model_list(&[
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-argon-high",
+            "gemini-4-argon-medium",
+            "claude-opus-5-5-high",
+            "claude-opus-5-5-medium",
+        ]);
+        let rows = vec![
+            (pool("agy", "Gemini Models", "exhausted", Some(500), &["Gemini 4 Hydrogen"]), 100),
+            (pool("agy", "Gemini 4 Argon", "warning", Some(500), &["Gemini 4 Argon"]), 100),
+            (pool("agy", "Claude and GPT models", "ok", Some(500), &["Claude Opus 5.5"]), 100),
+        ];
+        // Skips exhausted Gemini Models and warning Argon; picks Claude Opus matching -medium effort.
+        assert_eq!(
+            fallback_for(&rows, &models, "agy", Some("gemini-4-hydrogen-medium"), 200).as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+
+        // When Claude is also exhausted, falls back to the warning-tier Argon pool.
+        let rows_warn_only = vec![
+            (pool("agy", "Gemini Models", "exhausted", Some(500), &["Gemini 4 Hydrogen"]), 100),
+            (pool("agy", "Gemini 4 Argon", "warning", Some(500), &["Gemini 4 Argon"]), 100),
+            (pool("agy", "Claude and GPT models", "exhausted", Some(500), &["Claude Opus 5.5"]), 100),
+        ];
+        assert_eq!(
+            fallback_for(&rows_warn_only, &models, "agy", Some("gemini-4-hydrogen-medium"), 200).as_deref(),
+            Some("gemini-4-argon-medium")
+        );
+
+        // When every pool is exhausted, returns None.
+        let rows_all_empty = vec![
+            (pool("agy", "Gemini Models", "exhausted", Some(500), &["Gemini 4 Hydrogen"]), 100),
+            (pool("agy", "Gemini 4 Argon", "exhausted", Some(500), &["Gemini 4 Argon"]), 100),
+            (pool("agy", "Claude and GPT models", "exhausted", Some(500), &["Claude Opus 5.5"]), 100),
+        ];
+        assert_eq!(fallback_for(&rows_all_empty, &models, "agy", Some("gemini-4-hydrogen-medium"), 200), None);
+    }
+
+    #[test]
+    fn fallback_for_claude_respects_per_model_and_global_limits() {
+        let models = model_list(&["opus", "sonnet", "haiku"]);
+        let opus_blocked = vec![
+            (pool("claude", "all", "ok", Some(500), &[]), 100),
+            (pool("claude", "opus", "rejected", Some(500), &[]), 100),
+            (pool("claude", "sonnet", "ok", Some(500), &[]), 100),
+        ];
+        assert_eq!(fallback_for(&opus_blocked, &models, "claude", Some("opus"), 200).as_deref(), Some("sonnet"));
+
+        let all_blocked = vec![
+            (pool("claude", "all", "rejected", Some(500), &[]), 100),
+            (pool("claude", "sonnet", "ok", Some(500), &[]), 100),
+        ];
+        assert_eq!(fallback_for(&all_blocked, &models, "claude", Some("opus"), 200), None);
     }
 }

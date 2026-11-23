@@ -1,0 +1,719 @@
+//! Parallel batch runner & git worktree orchestration.
+use super::{e500, emit, sessions, AppState, Error, Result};
+use crate::infra::{db, gitstatus, worktree};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTaskInput {
+    pub title: String,
+    pub prompt: Option<String>,
+    pub extra_context: Option<String>,
+    pub wave: Option<i64>,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub skip: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartBatchRequest {
+    pub source_session_id: Option<String>,
+    pub goal_id: Option<i64>,
+    pub title: Option<String>,
+    pub repo_root: Option<String>,
+    pub max_concurrency: Option<usize>,
+    pub proposal_ids_to_consume: Option<Vec<i64>>,
+    pub tasks: Vec<BatchTaskInput>,
+}
+
+pub fn list(s: &AppState, goal_id: Option<i64>) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    let batches = db::list_batches(&c, goal_id).map_err(e500)?;
+    Ok(json!({ "batches": batches }))
+}
+
+pub fn get(s: &AppState, batch_id: i64) -> Result<Value> {
+    let c = s.db.lock().unwrap();
+    let b = db::get_batch_row(&c, batch_id)
+        .map_err(e500)?
+        .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
+    let val = db::batch_to_json(&c, &b).map_err(e500)?;
+    Ok(json!({ "batch": val }))
+}
+
+pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> {
+    let active_count = req.tasks.iter().filter(|t| !t.skip.unwrap_or(false) && !t.title.trim().is_empty()).count();
+    if active_count == 0 {
+        return Err(Error::Bad("At least one non-skipped task is required".into()));
+    }
+    let max_conc = req.max_concurrency.unwrap_or(3).clamp(1, 6);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    // Resolve source session, project, dirs, mcp, goal_id
+    let (source_sid, goal_id, project, dirs, _mcp) = {
+        let c = s.db.lock().unwrap();
+        let src_sid = if let Some(ref sid) = req.source_session_id {
+            sid.clone()
+        } else if let Some(gid) = req.goal_id {
+            c.query_row(
+                "SELECT id FROM sessions WHERE goal_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                [gid],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|_| Error::NotFound("No session found for this goal".into()))?
+        } else {
+            return Err(Error::Bad("sourceSessionId or goalId is required".into()));
+        };
+
+        let meta = db::session_meta(&c, &src_sid).map_err(|_| Error::NotFound("Source session not found".into()))?;
+        let (sess_goal, _, _) = db::session_lineage(&c, &src_sid).unwrap_or((None, None, 0));
+        let mut gid = req.goal_id.or(sess_goal);
+        // Promote batches launched without an open goal (including from the Loose group) to their own Goal.
+        if gid.and_then(|g| db::get_goal(&c, g).ok().flatten()).is_none_or(|g| !g.is_open()) {
+            let g_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Parallel Batch");
+            let new_g = db::add_goal(&c, meta.project.as_deref(), g_title, "", "", &now).map_err(e500)?;
+            gid = Some(new_g);
+        }
+        (src_sid, gid, meta.project, meta.dirs, meta.mcp)
+    };
+
+    let repo_root = resolve_repo_root(
+        req.repo_root.as_deref(),
+        &dirs,
+        req.title.as_deref().unwrap_or(""),
+        &req.tasks,
+    );
+    let base_branch = if !repo_root.is_empty() {
+        let r = repo_root.clone();
+        tokio::task::spawn_blocking(move || worktree::current_branch(Path::new(&r)))
+            .await
+            .unwrap_or(None)
+            .unwrap_or_else(|| "main".into())
+    } else {
+        String::new()
+    };
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Parallel Batch")
+        .to_string();
+
+    let batch_id = {
+        let c = s.db.lock().unwrap();
+        let bid = db::create_batch(
+            &c,
+            goal_id,
+            &source_sid,
+            &title,
+            project.as_deref(),
+            &repo_root,
+            &base_branch,
+            "",
+            max_conc,
+            &now,
+        )
+        .map_err(e500)?;
+
+        let int_branch = if !repo_root.is_empty() {
+            match goal_id {
+                Some(g) => format!("relie/goal-{g}-b{bid}"),
+                None => format!("relie/batch-{bid}"),
+            }
+        } else {
+            String::new()
+        };
+        db::set_batch_integration_branches(&c, bid, &int_branch, "", &now).map_err(e500)?;
+
+        for (i, t) in req.tasks.iter().enumerate() {
+            let t_title = t.title.trim();
+            if t_title.is_empty() {
+                continue;
+            }
+            let status = if t.skip.unwrap_or(false) { "skipped" } else { "queued" };
+            let prompt = t.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(t_title);
+            let extra = t.extra_context.as_deref().map(str::trim).unwrap_or("");
+            let wave = t.wave.unwrap_or(1).max(1);
+            db::add_batch_task(
+                &c,
+                bid,
+                i as i64,
+                wave,
+                t_title,
+                prompt,
+                extra,
+                t.engine.as_deref().map(str::trim).filter(|e| !e.is_empty()),
+                t.model.as_deref().map(str::trim).filter(|m| !m.is_empty()),
+                status,
+                &now,
+            )
+            .map_err(e500)?;
+        }
+
+        if let Some(ref pids) = req.proposal_ids_to_consume {
+            for pid in pids {
+                let _ = db::take_proposal(&c, *pid);
+            }
+        }
+        if let Some(g) = goal_id {
+            let _ = db::add_event(&c, g, "note", None, &format!("started batch #{bid}: {title} ({active_count} tasks)"), &now);
+        }
+        bid
+    };
+
+    // Create the integration branch from base_branch
+    if !repo_root.is_empty() {
+        let int_branch = {
+            let c = s.db.lock().unwrap();
+            db::get_batch_row(&c, batch_id).map_err(e500)?.map(|b| b.integration_branch).unwrap_or_default()
+        };
+        let r = repo_root.clone();
+        let b = base_branch.clone();
+        let ib = int_branch.clone();
+        let res = tokio::task::spawn_blocking(move || worktree::ensure_branch(Path::new(&r), &ib, &b))
+            .await
+            .map_err(e500)?;
+        if let Err(e) = res {
+            let now = chrono::Utc::now().to_rfc3339();
+            let c = s.db.lock().unwrap();
+            let _ = db::update_batch_status(&c, batch_id, "failed", &now);
+            return Err(Error::Bad(format!("Failed to create integration branch {int_branch}: {e}")));
+        }
+    }
+
+    emit(s, json!({ "type": "proposals" }));
+    emit(s, json!({ "type": "goals" }));
+    emit(s, json!({ "type": "batches" }));
+
+    dispatch_ready(s, batch_id).await;
+
+    get(s, batch_id)
+}
+
+pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+    loop {
+        let (batch, tasks, source_meta) = {
+            let c = s.db.lock().unwrap();
+            let Some(b) = db::get_batch_row(&c, batch_id).ok().flatten() else {
+                return;
+            };
+            if b.status != "running" {
+                return;
+            }
+            let tasks = db::list_batch_tasks(&c, batch_id).unwrap_or_default();
+            let meta = db::session_meta(&c, &b.source_session_id).ok();
+            (b, tasks, meta)
+        };
+
+        let running_count = tasks.iter().filter(|t| t.status == "running" || t.status == "merging").count();
+        let active_wave = tasks
+            .iter()
+            .filter(|t| t.status == "queued" || t.status == "running" || t.status == "merging")
+            .map(|t| t.wave)
+            .min();
+
+        let Some(wave) = active_wave else {
+            finalize_batch(s, batch_id).await;
+            return;
+        };
+
+        if running_count >= batch.max_concurrency {
+            return;
+        }
+
+        let Some(next_task) = tasks.iter().find(|t| t.wave == wave && t.status == "queued").cloned() else {
+            // Current wave still has running/merging tasks, wait for them to finish.
+            return;
+        };
+
+        // Provision worktree if repo_root is present
+        let (worker_dirs, wt_path_str, branch_name) = if !batch.repo_root.is_empty() {
+            let repo = Path::new(&batch.repo_root);
+            let repo_name = repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into());
+            let wt_path = worktree::worktree_base(repo).join(format!("{repo_name}-b{batch_id}-t{}", next_task.id));
+            let branch = format!("relie/b{batch_id}-t{}", next_task.id);
+
+            let r_clone = batch.repo_root.clone();
+            let wt_clone = wt_path.clone();
+            let br_clone = branch.clone();
+            let int_br = batch.integration_branch.clone();
+            let wt_res = tokio::task::spawn_blocking(move || {
+                worktree::create_worker_worktree(Path::new(&r_clone), &wt_clone, &br_clone, &int_br)
+            })
+            .await;
+
+            match wt_res {
+                Ok(Ok(())) => {
+                    let wt_str = wt_path.display().to_string();
+                    let mut dirs = source_meta.as_ref().map(|m| m.dirs.clone()).unwrap_or_default();
+                    let mut replaced = false;
+                    for d in &mut dirs {
+                        if d == &batch.repo_root || gitstatus::repo_root(Path::new(d)).is_some_and(|r| r.display().to_string() == batch.repo_root) {
+                            *d = wt_str.clone();
+                            replaced = true;
+                        }
+                    }
+                    if !replaced {
+                        dirs.push(wt_str.clone());
+                    }
+                    (dirs, wt_str, branch)
+                }
+                Ok(Err(e)) => {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    let c = s.db.lock().unwrap();
+                    let _ = db::update_task_status(&c, next_task.id, "failed", Some(&format!("Worktree error: {e}")), &now);
+                    emit(s, json!({ "type": "batches" }));
+                    continue;
+                }
+                Err(e) => {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    let c = s.db.lock().unwrap();
+                    let _ = db::update_task_status(&c, next_task.id, "failed", Some(&format!("Worktree join error: {e}")), &now);
+                    emit(s, json!({ "type": "batches" }));
+                    continue;
+                }
+            }
+        } else {
+            let dirs = source_meta.as_ref().map(|m| m.dirs.clone()).unwrap_or_default();
+            (dirs, String::new(), String::new())
+        };
+
+        let mut full_prompt = next_task.prompt.clone();
+        if !next_task.extra_context.trim().is_empty() {
+            full_prompt.push_str(&format!("\n\n[User's additional instructions / context:]\n{}", next_task.extra_context.trim()));
+        }
+        if !wt_path_str.is_empty() {
+            full_prompt.push_str(&format!(
+                "\n\n[Parallel batch worker #{} (wave {}) in isolated git worktree `{}` on branch `{}`.\n\
+                 - Make all edits inside your assigned worktree directory.\n\
+                 - Commit your changes to `{}` when finished.\n\
+                 - Do not spawn sub-sessions or merge into main yourself.]",
+                next_task.id, next_task.wave, wt_path_str, branch_name, branch_name
+            ));
+        }
+
+        let engine = next_task
+            .engine
+            .clone()
+            .or_else(|| source_meta.as_ref().map(|m| m.engine.clone()));
+        let model = next_task.model.clone().or_else(|| {
+            let same_engine = engine.as_deref().is_none_or(|e| source_meta.as_ref().is_some_and(|m| m.engine == e));
+            if same_engine {
+                source_meta.as_ref().and_then(|m| m.model.clone())
+            } else {
+                None
+            }
+        });
+        let mcp = source_meta.as_ref().map(|m| m.mcp.clone()).unwrap_or_default();
+
+        // Pre-insert session placeholder or create via sessions::create_batch_worker
+        let now = chrono::Utc::now().to_rfc3339();
+        match sessions::create_batch_worker(
+            s,
+            next_task.id,
+            full_prompt,
+            engine,
+            model,
+            batch.project.clone(),
+            &worker_dirs,
+            &mcp,
+            batch.goal_id,
+            batch.source_session_id.clone(),
+            &wt_path_str,
+            &branch_name,
+        )
+        .await
+        {
+            Ok(_) => {
+                emit(s, json!({ "type": "batches" }));
+            }
+            Err(e) => {
+                if !wt_path_str.is_empty() && !batch.repo_root.is_empty() {
+                    let r = batch.repo_root.clone();
+                    let w = wt_path_str.clone();
+                    let br = branch_name.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        worktree::remove_worktree(Path::new(&r), Path::new(&w));
+                        worktree::delete_branch(Path::new(&r), &br);
+                    })
+                    .await;
+                }
+                let c = s.db.lock().unwrap();
+                let _ = db::update_task_status(&c, next_task.id, "failed", Some(&e.to_string()), &now);
+                emit(s, json!({ "type": "batches" }));
+            }
+        }
+    }
+    })
+}
+
+pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: Option<&str>) {
+    let (task, batch) = {
+        let c = s.db.lock().unwrap();
+        let Some(t) = db::find_task_by_session(&c, session_id).ok().flatten() else {
+            return;
+        };
+        if t.status != "running" {
+            return;
+        }
+        let Some(b) = db::get_batch_row(&c, t.batch_id).ok().flatten() else {
+            return;
+        };
+        (t, b)
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    if !ok {
+        if !task.worktree_path.is_empty() && !batch.repo_root.is_empty() {
+            let r = batch.repo_root.clone();
+            let w = task.worktree_path.clone();
+            let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&w))).await;
+        }
+        {
+            let c = s.db.lock().unwrap();
+            let _ = db::update_task_status(&c, task.id, "failed", err_msg, &now);
+        }
+        emit(s, json!({ "type": "batches" }));
+        dispatch_ready(s, batch.id).await;
+        return;
+    }
+
+    if task.worktree_path.is_empty() || batch.repo_root.is_empty() {
+        {
+            let c = s.db.lock().unwrap();
+            let _ = db::update_task_status(&c, task.id, "merged", None, &now);
+        }
+        emit(s, json!({ "type": "batches" }));
+        dispatch_ready(s, batch.id).await;
+        return;
+    }
+
+    {
+        let c = s.db.lock().unwrap();
+        let _ = db::update_task_status(&c, task.id, "merging", None, &now);
+    }
+    emit(s, json!({ "type": "batches" }));
+
+    let repo_root = batch.repo_root.clone();
+    let wt_path = task.worktree_path.clone();
+    let worker_branch = task.branch_name.clone();
+    let int_branch = batch.integration_branch.clone();
+    let mut int_wt = batch.integration_worktree.clone();
+    let task_title = task.title.clone();
+    let task_id = task.id;
+    let batch_id = batch.id;
+
+    let merge_res = tokio::task::spawn_blocking(move || -> Result<(String, std::result::Result<(), (String, &'static str)>)> {
+        let repo = Path::new(&repo_root);
+        let wt = Path::new(&wt_path);
+        let committed = match worktree::commit_all_if_dirty(wt, &format!("relie: {task_title}")) {
+            Ok(c) => c,
+            Err(e) => {
+                worktree::remove_worktree(repo, wt);
+                return Ok((int_wt, Err((format!("Auto-commit failed: {e}"), "conflict"))));
+            }
+        };
+        if !committed && worktree::commits_ahead(repo, &int_branch, &worker_branch) == 0 {
+            worktree::remove_worktree(repo, wt);
+            worktree::delete_branch(repo, &worker_branch);
+            return Ok((
+                int_wt,
+                Err(("Worker produced no file changes or commits".into(), "failed")),
+            ));
+        }
+        if int_wt.is_empty() {
+            let repo_name = repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into());
+            let p = worktree::worktree_base(repo).join(format!("{repo_name}-b{batch_id}-int"));
+            int_wt = p.display().to_string();
+        }
+        if let Err(e) = worktree::attach_worktree(repo, Path::new(&int_wt), &int_branch) {
+            worktree::remove_worktree(repo, wt);
+            return Ok((int_wt, Err((format!("Integration worktree failed: {e}"), "conflict"))));
+        }
+        let m = worktree::merge_into_integration(
+            Path::new(&int_wt),
+            &worker_branch,
+            &format!("Merge batch task #{task_id}: {task_title}"),
+        );
+        // Always clean up the worker worktree once merged (or on conflict, keeping the branch)
+        worktree::remove_worktree(repo, wt);
+        if m.is_ok() {
+            worktree::delete_branch(repo, &worker_branch);
+        }
+        Ok((int_wt, m.map_err(|e| (e, "conflict"))))
+    })
+    .await;
+
+    let now2 = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        match merge_res {
+            Ok(Ok((new_int_wt, Ok(())))) => {
+                if !new_int_wt.is_empty() && new_int_wt != batch.integration_worktree {
+                    let _ = db::set_batch_integration_worktree(&c, batch.id, &new_int_wt, &now2);
+                }
+                let _ = db::update_task_status(&c, task.id, "merged", None, &now2);
+            }
+            Ok(Ok((new_int_wt, Err((err, status))))) => {
+                if !new_int_wt.is_empty() && new_int_wt != batch.integration_worktree {
+                    let _ = db::set_batch_integration_worktree(&c, batch.id, &new_int_wt, &now2);
+                }
+                let _ = db::update_task_status(&c, task.id, status, Some(&err), &now2);
+            }
+            Ok(Err(e)) => {
+                let _ = db::update_task_status(&c, task.id, "failed", Some(&e.to_string()), &now2);
+            }
+            Err(e) => {
+                let _ = db::update_task_status(&c, task.id, "failed", Some(&e.to_string()), &now2);
+            }
+        }
+    }
+    emit(s, json!({ "type": "batches" }));
+    dispatch_ready(s, batch.id).await;
+}
+
+async fn finalize_batch(s: &AppState, batch_id: i64) {
+    let (batch, tasks) = {
+        let c = s.db.lock().unwrap();
+        let Some(b) = db::get_batch_row(&c, batch_id).ok().flatten() else {
+            return;
+        };
+        let tasks = db::list_batch_tasks(&c, batch_id).unwrap_or_default();
+        (b, tasks)
+    };
+
+    if !batch.integration_worktree.is_empty() && !batch.repo_root.is_empty() {
+        let r = batch.repo_root.clone();
+        let iw = batch.integration_worktree.clone();
+        let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&iw))).await;
+    }
+
+    let has_failures = tasks.iter().any(|t| t.status == "failed" || t.status == "conflict");
+    let new_status = if has_failures { "failed" } else { "completed" };
+    let has_int_commits = if new_status == "completed" && !batch.repo_root.is_empty() && !batch.integration_branch.is_empty() {
+        let r = batch.repo_root.clone();
+        let b = batch.base_branch.clone();
+        let ib = batch.integration_branch.clone();
+        tokio::task::spawn_blocking(move || worktree::commits_ahead(Path::new(&r), &b, &ib) > 0)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        let _ = db::set_batch_integration_worktree(&c, batch_id, "", &now);
+        let _ = db::update_batch_status(&c, batch_id, new_status, &now);
+        if has_int_commits {
+            let gate_text = format!(
+                "[Gate] Merge {} into {} (batch #{})",
+                batch.integration_branch, batch.base_branch, batch_id
+            );
+            let _ = c.execute(
+                "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'gate')",
+                rusqlite::params![&batch.source_session_id, &gate_text, &now, batch.goal_id],
+            );
+        }
+        if let Some(g) = batch.goal_id {
+            let _ = db::add_event(&c, g, "note", None, &format!("batch #{batch_id} {new_status}"), &now);
+        }
+    }
+    emit(s, json!({ "type": "batches" }));
+    emit(s, json!({ "type": "proposals" }));
+    emit(s, json!({ "type": "goals" }));
+}
+
+pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {
+    let batch = {
+        let c = s.db.lock().unwrap();
+        db::get_batch_row(&c, batch_id)
+            .map_err(e500)?
+            .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?
+    };
+    if batch.repo_root.is_empty() || batch.integration_branch.is_empty() {
+        return Err(Error::Bad("This batch has no git integration branch".into()));
+    }
+    let repo = batch.repo_root.clone();
+    let int_br = batch.integration_branch.clone();
+    let base_br = if batch.base_branch.is_empty() { "main".into() } else { batch.base_branch.clone() };
+    let int_wt = batch.integration_worktree.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let r = Path::new(&repo);
+        if !int_wt.is_empty() {
+            worktree::remove_worktree(r, Path::new(&int_wt));
+        }
+        worktree::merge_integration_into_base(r, &int_br, &base_br)
+    })
+    .await
+    .map_err(e500)?;
+
+    match res {
+        Ok(msg) => {
+            let now = chrono::Utc::now().to_rfc3339();
+            let c = s.db.lock().unwrap();
+            db::update_batch_status(&c, batch_id, "merged", &now).map_err(e500)?;
+            db::set_batch_integration_worktree(&c, batch_id, "", &now).map_err(e500)?;
+            // Also clear any matching gate proposal
+            let pattern = format!("%(batch #{batch_id})%");
+            let _ = c.execute("DELETE FROM proposals WHERE kind = 'gate' AND text LIKE ?1", [&pattern]);
+            if let Some(g) = batch.goal_id {
+                let _ = db::add_event(
+                    &c,
+                    g,
+                    "note",
+                    None,
+                    &format!("merged batch #{batch_id} ({}) into {}", batch.integration_branch, batch.base_branch),
+                    &now,
+                );
+            }
+            emit(s, json!({ "type": "batches" }));
+            emit(s, json!({ "type": "proposals" }));
+            emit(s, json!({ "type": "goals" }));
+            Ok(json!({ "ok": true, "message": msg }))
+        }
+        Err(e) => Err(Error::Conflict(format!("Merge failed: {e}"))),
+    }
+}
+
+pub async fn cancel_batch(s: &AppState, batch_id: i64) -> Result<Value> {
+    let (batch, tasks) = {
+        let c = s.db.lock().unwrap();
+        let b = db::get_batch_row(&c, batch_id)
+            .map_err(e500)?
+            .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
+        let t = db::list_batch_tasks(&c, batch_id).map_err(e500)?;
+        (b, t)
+    };
+
+    for t in &tasks {
+        if t.status == "running" {
+            if let Some(ref sid) = t.session_id {
+                sessions::signal_stop(s, sid, super::StopReason::UserStop);
+            }
+        }
+    }
+
+    if !batch.repo_root.is_empty() {
+        let repo = batch.repo_root.clone();
+        let int_wt = batch.integration_worktree.clone();
+        let int_br = batch.integration_branch.clone();
+        let wts: Vec<(String, String)> = tasks
+            .iter()
+            .filter(|t| !t.worktree_path.is_empty())
+            .map(|t| (t.worktree_path.clone(), t.branch_name.clone()))
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            let r = Path::new(&repo);
+            for (wt, br) in wts {
+                worktree::remove_worktree(r, Path::new(&wt));
+                if !br.is_empty() {
+                    worktree::delete_branch(r, &br);
+                }
+            }
+            if !int_wt.is_empty() {
+                worktree::remove_worktree(r, Path::new(&int_wt));
+            }
+            if !int_br.is_empty() {
+                worktree::delete_branch(r, &int_br);
+            }
+        })
+        .await;
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    {
+        let c = s.db.lock().unwrap();
+        for t in &tasks {
+            if t.status == "queued" || t.status == "running" || t.status == "merging" {
+                let _ = db::update_task_status(&c, t.id, "skipped", Some("Batch cancelled"), &now);
+            }
+        }
+        let _ = db::set_batch_integration_worktree(&c, batch_id, "", &now);
+        let _ = db::update_batch_status(&c, batch_id, "cancelled", &now);
+    }
+    emit(s, json!({ "type": "batches" }));
+    get(s, batch_id)
+}
+
+/// Picks the target git repository for a batch: honors an explicit `repo_root` if provided,
+/// otherwise scores all git roots in `dirs` against file paths and repo names mentioned in tasks.
+fn resolve_repo_root(explicit: Option<&str>, dirs: &[String], title: &str, tasks: &[BatchTaskInput]) -> String {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(root) = gitstatus::repo_root(Path::new(raw)) {
+            return root.display().to_string();
+        }
+        return raw.to_string();
+    }
+    let candidates = gitstatus::repo_roots(dirs);
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().unwrap_or_default();
+    }
+
+    let mut corpus = String::from(title);
+    for t in tasks.iter().filter(|t| !t.skip.unwrap_or(false)) {
+        corpus.push(' ');
+        corpus.push_str(&t.title);
+        if let Some(ref p) = t.prompt {
+            corpus.push(' ');
+            corpus.push_str(p);
+        }
+        if let Some(ref e) = t.extra_context {
+            corpus.push(' ');
+            corpus.push_str(e);
+        }
+    }
+    let corpus_lower = corpus.to_ascii_lowercase();
+    let path_tokens: Vec<String> = corpus
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':')).to_string())
+        .filter(|w| (w.contains('/') || w.contains('\\')) && !w.starts_with("http"))
+        .collect();
+
+    let mut best_idx = 0;
+    let mut best_score: i64 = -1;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let root = Path::new(cand);
+        let mut score: i64 = 0;
+        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+            let name_l = name.to_ascii_lowercase();
+            if !name_l.is_empty() && corpus_lower.contains(&name_l) {
+                score += 3;
+            }
+        }
+        for tok in &path_tokens {
+            let rel = tok.trim_start_matches("./").trim_start_matches(".\\");
+            let joined = root.join(rel);
+            if joined.exists() {
+                score += 10;
+            } else if let Some(parent) = joined.parent() {
+                if parent != root && parent.exists() {
+                    score += 5;
+                }
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    candidates.into_iter().nth(best_idx).unwrap_or_default()
+}

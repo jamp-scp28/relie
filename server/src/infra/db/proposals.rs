@@ -147,7 +147,8 @@ pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
            CASE WHEN g.kind = 'goal' THEN p.goal_id END, CASE WHEN g.kind = 'goal' THEN g.title END, p.kind, s.depth,
            CASE WHEN g.kind = 'group' THEN p.goal_id END, CASE WHEN g.kind = 'group' THEN g.title END
          FROM proposals p JOIN sessions s ON s.id = p.session_id LEFT JOIN goals g ON g.id = p.goal_id
-         WHERE s.status != 'closed' ORDER BY p.created_at DESC, p.id",
+         WHERE s.status != 'closed' OR (g.kind = 'goal' AND p.kind IN ('gate', 'done', 'review'))
+         ORDER BY p.created_at DESC, p.id",
     )?;
     let rows = st.query_map([], |r| {
         Ok(json!({
@@ -281,5 +282,38 @@ mod tests {
         let all_pending = list_pending_items(&c, None).unwrap();
         assert!(all_pending.iter().any(|p| p.contains("Improve agent prompt")));
         assert!(all_pending.iter().any(|p| p.contains("Format APA 7 citations")));
+    }
+
+    #[test]
+    fn list_proposals_keeps_goal_gate_done_review_from_closed_sessions() {
+        let ws = std::env::temp_dir().join(format!("relie-prop-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&ws);
+        let c = crate::infra::db::open(&ws).unwrap();
+
+        let now = "2026-11-22T22:45:00Z";
+        let g = crate::infra::db::add_goal(&c, Some("relie"), "Fix autopilot", "keep gates visible", "", now).unwrap();
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, goal_id, created_at, updated_at) VALUES ('s-closed', 'Closed Ses', 'closed', 'claude', 'relie', ?1, ?2, ?2)",
+            params![g, now],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, created_at, updated_at) VALUES ('s-loose', 'Loose Closed', 'closed', 'claude', 'relie', ?1, ?1)",
+            [now],
+        ).unwrap();
+
+        c.execute("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-closed', 'Closed step', ?1, ?2, 'step')", params![now, g]).unwrap();
+        c.execute("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-closed', 'Commit files', ?1, ?2, 'gate')", params![now, g]).unwrap();
+        c.execute("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-closed', 'Goal met', ?1, ?2, 'done')", params![now, g]).unwrap();
+        c.execute("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-closed', 'Review chain', ?1, ?2, 'review')", params![now, g]).unwrap();
+        c.execute("INSERT INTO proposals (session_id, text, created_at, kind) VALUES ('s-loose', 'Loose closed gate', ?1, 'gate')", [now]).unwrap();
+
+        let open = list_proposals(&c).unwrap();
+        let texts: Vec<&str> = open.iter().filter_map(|v| v["text"].as_str()).collect();
+        assert_eq!(texts.len(), 3, "got {texts:?}");
+        assert!(texts.contains(&"Commit files"));
+        assert!(texts.contains(&"Goal met"));
+        assert!(texts.contains(&"Review chain"));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

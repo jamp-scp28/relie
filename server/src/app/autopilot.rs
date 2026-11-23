@@ -65,7 +65,7 @@ pub fn plan_goal(c: &Connection, goal: i64, status: &str, live: &dyn Fn(&str) ->
     let proposals: Vec<(i64, String, String, String)> = {
         let mut st = c.prepare(
             "SELECT p.id, p.session_id, p.text, p.kind FROM proposals p JOIN sessions s ON s.id = p.session_id
-             WHERE p.goal_id = ?1 AND s.status != 'closed' ORDER BY p.id",
+             WHERE p.goal_id = ?1 AND (s.status != 'closed' OR p.kind IN ('gate', 'done', 'review')) ORDER BY p.id",
         )?;
         let rows = st.query_map([goal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -273,6 +273,27 @@ mod tests {
         update_goal(&c, g, None, None, None, None, Some(true)).unwrap();
         c.execute("UPDATE goals SET status = 'done' WHERE id = ?1", [g]).unwrap();
         assert!(autopilot_goals(&c).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn pauses_on_gate_done_and_review_even_when_session_is_closed() {
+        let (c, ws) = db();
+        let g = goal_with_steps(&c, &["[Next] Closed step should not run"]);
+        c.execute("UPDATE sessions SET status = 'closed' WHERE id = 's1'", []).unwrap();
+        assert_eq!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Idle, "plain steps on closed sessions stay ignored");
+
+        for (kind, text, expected) in [
+            ("review", "[Review] Continue?", "budget"),
+            ("done", "[Done] Goal met", "goal is met"),
+            ("gate", "[Gate] Commit 2 files", "gate waiting for you"),
+        ] {
+            put_special_proposal(&c, "s1", Some(g), kind, text, "now").unwrap();
+            assert!(
+                matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Pause(r) if r.contains(expected)),
+                "expected Pause containing {expected:?} for closed session {kind}"
+            );
+        }
         let _ = std::fs::remove_dir_all(ws);
     }
 }

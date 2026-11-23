@@ -274,6 +274,200 @@ fn record(c: &Connection, session: &str, goal: i64, before: &Heads, found: &[Rep
     db::settle_status(c, goal, Some(session), now)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Inline gate diff & commit: the Decision card shows what a commit gate would commit and commits it on the user's
+// tap, without hiring an agent. Wired to `/api/gates/{id}/diff` and `/api/gates/{id}/commit`.
+
+/// Diffs bigger than this are cut (the card shows a "truncated" note; the full diff is one `git diff` away).
+const DIFF_CAP: usize = 256 * 1024;
+
+/// The repo name a commit gate's text names: "[Gate] Commit the N file(s) this goal changed in {name}: a, b. …".
+fn commit_gate_repo(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("[Gate] Commit ")?;
+    let (_, after) = rest.split_once(" changed in ")?;
+    after.split_once(": ").map(|(name, _)| name.trim()).filter(|n| !n.is_empty())
+}
+
+/// The gate proposal `id` → its goal, session and repo (db only; the git half is `target_files`).
+fn commit_target_ask(c: &Connection, ws: &Path, id: i64) -> Result<(i64, String, RepoAsk), String> {
+    let row: Option<(String, String, Option<i64>, Option<String>)> = c
+        .query_row("SELECT session_id, text, goal_id, kind FROM proposals WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let (session, text, goal, kind) = row.ok_or_else(|| format!("no proposal {id}"))?;
+    if kind.as_deref() != Some("gate") {
+        return Err(format!("proposal {id} is not a gate"));
+    }
+    let goal = goal.ok_or_else(|| format!("gate {id} has no goal"))?;
+    let name = commit_gate_repo(&text).ok_or_else(|| format!("gate {id} is not a commit gate"))?;
+    let (g, asks) = gather(c, ws, &session).ok_or_else(|| format!("gate {id}: its goal is closed or its session is gone"))?;
+    if g != goal {
+        return Err(format!("gate {id}: its session now works on goal {g}, not {goal}"));
+    }
+    let ask = asks.into_iter().find(|a| a.name == name).ok_or_else(|| format!("gate {id}: repo {name} is no longer among the session's folders"))?;
+    Ok((goal, session, ask))
+}
+
+/// The goal's claimed files that git still reports dirty in that repo.
+fn target_files(ask: &RepoAsk) -> Result<Vec<String>, String> {
+    let dirty = gitstatus::dirty(Path::new(&ask.root)).ok_or_else(|| format!("git status failed in {}", ask.root))?;
+    Ok(ask.claims.iter().filter(|p| dirty.contains(p)).cloned().collect())
+}
+
+/// `git -C repo args…` → (success, stdout, stderr). No console window on Windows.
+fn git_raw(repo: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(repo).args(["-c", "core.quotepath=off"]).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::infra::os::NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
+    Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).trim().to_string()))
+}
+
+/// `git -C repo args…` → (success, stdout on success / the error text on failure).
+fn run_git(repo: &Path, args: &[&str]) -> Result<(bool, String), String> {
+    let (ok, out, err) = git_raw(repo, args)?;
+    Ok(if ok || err.is_empty() { (ok, out) } else { (false, err) })
+}
+
+/// The unified diff of `files` against HEAD (staged + unstaged), new untracked files shown as added.
+/// (text, truncated)
+fn diff_of(root: &Path, files: &[String]) -> Result<(String, bool), String> {
+    let mut text = String::new();
+    if !files.is_empty() {
+        let has_head = gitstatus::head(root).is_some();
+        let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
+        // Before the first commit there's no HEAD: the index is all there is to compare with.
+        args.push(if has_head { "HEAD" } else { "--cached" });
+        args.push("--");
+        args.extend(files.iter().map(String::as_str));
+        let (ok, out) = run_git(root, &args)?;
+        if !ok {
+            return Err(format!("git diff: {out}"));
+        }
+        text.push_str(&out);
+        let mut ls: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "--"];
+        ls.extend(files.iter().map(String::as_str));
+        let (_, untracked) = run_git(root, &ls)?;
+        for f in untracked.lines().map(str::trim).filter(|f| !f.is_empty()) {
+            if text.len() > DIFF_CAP {
+                break;
+            }
+            // --no-index exits 1 when the files differ, which they always do here: take stdout either way.
+            let (_, out, _) = git_raw(root, &["diff", "--no-color", "--no-index", "--", "/dev/null", f])?;
+            if out.starts_with("diff ") {
+                text.push_str(&out);
+            }
+        }
+    }
+    if text.len() > DIFF_CAP {
+        let mut cut = DIFF_CAP;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        return Ok((text, true));
+    }
+    Ok((text, false))
+}
+
+/// What a commit gate would commit, read fresh from git: `{ id, goal, repo, root, files, diff, truncated }`.
+/// Err when the proposal isn't an open commit gate or its repo can't be found.
+pub async fn diff_for_proposal(s: &AppState, id: i64) -> Result<serde_json::Value, String> {
+    let (goal, _, ask) = {
+        let c = s.db.lock().unwrap();
+        commit_target_ask(&c, &s.ws, id)?
+    };
+    tokio::task::spawn_blocking(move || {
+        let files = target_files(&ask)?;
+        let (diff, truncated) = diff_of(Path::new(&ask.root), &files)?;
+        Ok(json!({ "id": id, "goal": goal, "repo": ask.name, "root": ask.root, "files": files, "diff": diff, "truncated": truncated }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The default message when the user commits a gate without writing one.
+fn default_message(title: &str, files: &[String]) -> String {
+    let title = title.trim();
+    let title = if title.chars().count() > 60 { format!("{}…", title.chars().take(60).collect::<String>()) } else { title.to_string() };
+    if title.is_empty() {
+        format!("Update {} file(s)", files.len())
+    } else {
+        format!("{title} ({} file(s))", files.len())
+    }
+}
+
+/// Stages exactly `files` (never `-A` on the whole tree) and commits only them; other staged paths stay staged.
+/// Returns the new HEAD.
+fn commit_files(root: &Path, files: &[String], message: &str) -> Result<String, String> {
+    let mut add: Vec<&str> = vec!["add", "--"];
+    add.extend(files.iter().map(String::as_str));
+    let (ok, out) = run_git(root, &add)?;
+    if !ok {
+        return Err(format!("git add: {out}"));
+    }
+    // `commit -- <paths>` is `--only`: just these paths go in, whatever else the index holds.
+    let mut commit: Vec<&str> = vec!["commit", "-q", "-m", message, "--"];
+    commit.extend(files.iter().map(String::as_str));
+    let (ok, out) = run_git(root, &commit)?;
+    if !ok {
+        return Err(format!("git commit: {out}"));
+    }
+    gitstatus::head(root).ok_or_else(|| "commit made but HEAD unreadable".to_string())
+}
+
+/// Commits a commit gate's files on the user's tap, then re-runs the gate pass for the goal: the commit event is
+/// logged, the gate goes away (or shrinks to what's still dirty), a push gate appears if the branch is now ahead,
+/// and the goal's status settles. `message` empty → a default from the goal's title.
+/// Returns `{ id, goal, repo, sha, files, message }`.
+pub async fn commit_gate_proposal(s: &AppState, id: i64, message: Option<String>) -> Result<serde_json::Value, String> {
+    let (goal, session, ask, title) = {
+        let c = s.db.lock().unwrap();
+        let (goal, session, ask) = commit_target_ask(&c, &s.ws, id)?;
+        let title = db::get_goal(&c, goal).ok().flatten().map(|g| g.title).unwrap_or_default();
+        (goal, session, ask, title)
+    };
+    let root = ask.root.clone();
+    let name = ask.name.clone();
+    let message = message.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let (files, before, sha, message) = tokio::task::spawn_blocking(move || {
+        let files = target_files(&ask)?;
+        if files.is_empty() {
+            return Err(format!("nothing left to commit in {}: the goal's files are clean", ask.name));
+        }
+        let p = Path::new(&ask.root);
+        let before: Heads = [(ask.root.clone(), (gitstatus::head(p), gitstatus::upstream(p)))].into();
+        let message = message.unwrap_or_else(|| default_message(&title, &files));
+        let sha = commit_files(p, &files, &message)?;
+        Ok::<_, String>((files, before, sha, message))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // The same pass a turn's end runs, so events, gates and status stay in one place.
+    let asks = {
+        let c = s.db.lock().unwrap();
+        gather(&c, &s.ws, &session).map(|(_, a)| a).unwrap_or_default()
+    };
+    let found: Vec<RepoNow> = tokio::task::spawn_blocking(move || asks.into_iter().map(look).collect()).await.unwrap_or_default();
+    {
+        let c = s.db.lock().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = record(&c, &session, goal, &before, &found, &now) {
+            eprintln!("[relie] gate {id} commit in {root}: {e}");
+        }
+    }
+    emit(s, json!({ "type": "goals" }));
+    emit(s, json!({ "type": "proposals" }));
+    Ok(json!({ "id": id, "goal": goal, "repo": name, "root": root, "sha": sha, "files": files, "message": message }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +562,85 @@ mod tests {
         let gates: i64 = c.query_row("SELECT COUNT(*) FROM proposals WHERE kind = 'gate'", [], |r| r.get(0)).unwrap();
         assert_eq!(gates, 0);
         assert_eq!(db::get_goal(&c, g).unwrap().unwrap().status, "open");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn commit_gate_text_names_its_repo() {
+        let t = "[Gate] Commit the 2 file(s) this goal changed in relie: a.rs, b.rs. Stage only those paths (never `git add -A`) and follow the repo's commit rules.";
+        assert_eq!(commit_gate_repo(t), Some("relie"));
+        assert_eq!(commit_gate_repo("[Gate] Push relie: 1 commit(s) ahead of origin/main."), None);
+        assert_eq!(commit_gate_repo("[Next] Commit the thing changed in x: y"), None);
+    }
+
+    /// The commit gate's diff shows only the goal's files (tracked edits and new files), and committing it commits
+    /// just those, logs the commit and swaps the commit gate for a push gate.
+    #[test]
+    fn a_commit_gate_diffs_and_commits_only_the_goals_files() {
+        let ws = std::env::temp_dir().join(format!("relie-gate-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let (origin, repo) = (ws.join("origin.git"), ws.join("repo"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&ws, &["init", "-q", "--bare", "origin.git"]);
+        git(&ws, &["clone", "-q", &origin.display().to_string(), "repo"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        std::fs::write(repo.join("a.rs"), "old\n").unwrap();
+        std::fs::write(repo.join("other.rs"), "x\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        git(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+
+        let c = db::open(&ws).unwrap();
+        let g = db::add_goal(&c, Some("relie"), "Ship the gate card", "", "", "2026-01-01T00:00:00Z").unwrap();
+        db::create_session(&c, "s", "t", "claude", Some("relie"), "now").unwrap();
+        db::set_lineage(&c, "s", Some(g), None, 0).unwrap();
+        let root = repo.display().to_string();
+        db::set_dirs(&c, "s", &[root.clone()]).unwrap();
+        // The goal edited a.rs and created new.rs; someone else left other.rs dirty.
+        std::fs::write(repo.join("a.rs"), "new\n").unwrap();
+        std::fs::write(repo.join("new.rs"), "fresh\n").unwrap();
+        std::fs::write(repo.join("other.rs"), "theirs\n").unwrap();
+        for f in ["a.rs", "new.rs"] {
+            c.execute("INSERT INTO claims (repo, path, session_id, at) VALUES (?1, ?2, 's', 'now')", params![root, f]).unwrap();
+        }
+        let p = Path::new(&root);
+        let before: Heads = [(root.clone(), (gitstatus::head(p), gitstatus::upstream(p)))].into();
+        let (goal, asks) = gather(&c, &ws, "s").unwrap();
+        let found: Vec<RepoNow> = asks.into_iter().map(look).collect();
+        record(&c, "s", goal, &before, &found, "2026-01-02T00:00:00Z").unwrap();
+        let id: i64 = c.query_row("SELECT id FROM proposals WHERE goal_id = ?1 AND kind = 'gate'", [g], |r| r.get(0)).unwrap();
+
+        // diff
+        let (_, _, ask) = commit_target_ask(&c, &ws, id).unwrap();
+        let files = target_files(&ask).unwrap();
+        assert_eq!(files, vec!["a.rs".to_string(), "new.rs".to_string()]);
+        let (diff, truncated) = diff_of(p, &files).unwrap();
+        assert!(!truncated);
+        assert!(diff.contains("-old") && diff.contains("+new"), "{diff}");
+        assert!(diff.contains("+fresh") && diff.contains("new.rs"), "untracked file shown as added: {diff}");
+        assert!(!diff.contains("theirs"), "{diff}");
+
+        // commit
+        let before: Heads = [(root.clone(), (gitstatus::head(p), gitstatus::upstream(p)))].into();
+        let sha = commit_files(p, &files, &default_message("Ship the gate card", &files)).unwrap();
+        assert_eq!(gitstatus::head(p).as_deref(), Some(sha.as_str()));
+        let dirty = gitstatus::dirty(p).unwrap();
+        assert_eq!(dirty, vec!["other.rs".to_string()], "only the goal's files were committed");
+        let (_, asks) = gather(&c, &ws, "s").unwrap();
+        let found: Vec<RepoNow> = asks.into_iter().map(look).collect();
+        record(&c, "s", g, &before, &found, "2026-01-03T00:00:00Z").unwrap();
+        let gates: Vec<String> =
+            c.prepare("SELECT text FROM proposals WHERE kind = 'gate'").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(gates.len(), 1, "{gates:?}");
+        assert!(gates[0].starts_with("[Gate] Push"), "{gates:?}");
+        assert!(db::goal_events(&c, g, None, 10).unwrap().iter().any(|e| e.kind == "commit"));
+        assert!(commit_target_ask(&c, &ws, id).is_err(), "the commit gate is gone");
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

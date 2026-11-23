@@ -1,0 +1,384 @@
+//! Win32 side of the island window: overlay styles (`WS_EX_TOPMOST`, tool window, no-activate),
+//! `WDA_EXCLUDEFROMCAPTURE`, show/hide, and the bottom-right anchored resize that the WebView2 island did
+//! in `desktop/src/main.rs::resize_island_anchored`.
+//!
+//! The geometry is pure (`anchored_rect`, `initial_rect`, `clamp_logical`) so it is unit-tested on any OS;
+//! the HWND calls are Windows-only and compile to no-ops elsewhere.
+
+/// Collapsed pill: just the robot face (logical pixels, same as the WebView2 island).
+pub const COLLAPSED_W: f32 = 84.0;
+pub const COLLAPSED_H: f32 = 80.0;
+/// Width when a card (approval, guide, Point & Ask) is open.
+pub const EXPANDED_W: f32 = 280.0;
+/// Bounds the old `on_document_title_changed` handler clamped to.
+pub const MIN_W: f32 = 72.0;
+pub const MAX_W: f32 = 360.0;
+pub const MIN_H: f32 = 72.0;
+pub const MAX_H: f32 = 520.0;
+/// Gap kept from the work-area edges on first placement.
+pub const EDGE_MARGIN: i32 = 12;
+
+/// A rectangle in physical (device) pixels, `right`/`bottom` exclusive like Win32 `RECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub const fn new(left: i32, top: i32, width: i32, height: i32) -> Self {
+        Self { left, top, right: left + width, bottom: top + height }
+    }
+    pub const fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub const fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// Clamps a requested logical size to the island's allowed range.
+pub fn clamp_logical(width: f32, height: f32) -> (f32, f32) {
+    (width.clamp(MIN_W, MAX_W), height.clamp(MIN_H, MAX_H))
+}
+
+/// Logical -> physical pixels at `scale` (1.0 = 96 DPI), never below 1px.
+pub fn to_physical(logical: f32, scale: f32) -> i32 {
+    (logical * scale).round().max(1.0) as i32
+}
+
+/// New window rect after resizing to `new_w` x `new_h` physical pixels while keeping the bottom-right
+/// corner where it was (so the face doesn't jump and a collapsed pill leaves no invisible click-blocking
+/// area), then clamped inside `work_area` when known.
+pub fn anchored_rect(old: Rect, new_w: i32, new_h: i32, work_area: Option<Rect>) -> Rect {
+    let new_w = new_w.max(1);
+    let new_h = new_h.max(1);
+    let mut x = old.right - new_w;
+    let mut y = old.bottom - new_h;
+    if let Some(wa) = work_area {
+        let max_x = (wa.right - new_w).max(wa.left);
+        let max_y = (wa.bottom - new_h).max(wa.top);
+        x = x.clamp(wa.left, max_x);
+        y = y.clamp(wa.top, max_y);
+    }
+    Rect::new(x, y, new_w, new_h)
+}
+
+/// First placement: bottom-right corner of the work area (taskbar excluded), `margin` px from the
+/// top/left edges at most, mirroring the WebView2 island's initial position.
+pub fn initial_rect(work_area: Rect, w: i32, h: i32, margin: i32) -> Rect {
+    let x = (work_area.right - w).max(work_area.left + margin);
+    let y = (work_area.bottom - h).max(work_area.top + margin);
+    Rect::new(x, y, w, h)
+}
+
+#[cfg(windows)]
+pub use imp::*;
+#[cfg(not(windows))]
+pub use stub::*;
+
+#[cfg(windows)]
+mod imp {
+    use super::{anchored_rect, clamp_logical, initial_rect, to_physical, Rect, EDGE_MARGIN};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME, GWL_STYLE,
+    };
+
+    /// The island's native window handle. Plain integer so it is `Send` and can be stored in GPUI views.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Hwnd(isize);
+
+    impl Hwnd {
+        fn raw(self) -> HWND {
+            HWND(self.0 as *mut core::ffi::c_void)
+        }
+        /// From the value in `IslandEvent::Ready { hwnd }`.
+        pub fn from_isize(raw: isize) -> Self {
+            Self(raw)
+        }
+        pub fn as_isize(self) -> isize {
+            self.0
+        }
+    }
+
+    /// Native handle of a GPUI window (Win32 backend).
+    pub fn hwnd_of(window: &impl HasWindowHandle) -> Option<Hwnd> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(Hwnd(h.hwnd.get())),
+            _ => None,
+        }
+    }
+
+    /// Display scale of the window (1.0 = 96 DPI).
+    pub fn scale_factor(hwnd: Hwnd) -> f32 {
+        let dpi = unsafe { GetDpiForWindow(hwnd.raw()) };
+        if dpi == 0 {
+            1.0
+        } else {
+            dpi as f32 / 96.0
+        }
+    }
+
+    fn from_rect(r: RECT) -> Rect {
+        Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+
+    /// Work area (monitor minus taskbar) of the monitor the window is on.
+    pub fn work_area(hwnd: Hwnd) -> Option<Rect> {
+        unsafe {
+            let mon = MonitorFromWindow(hwnd.raw(), MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: core::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(mon, &mut info).as_bool().then(|| from_rect(info.rcWork))
+        }
+    }
+
+    pub fn window_rect(hwnd: Hwnd) -> Option<Rect> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd.raw(), &mut r) }.ok().map(|_| from_rect(r))
+    }
+
+    /// Outer size minus client size: the non-client frame still around the client area, in physical px.
+    fn frame_extra(hwnd: Hwnd) -> (i32, i32) {
+        let (Some(outer), mut client) = (window_rect(hwnd), RECT::default()) else { return (0, 0) };
+        if unsafe { GetClientRect(hwnd.raw(), &mut client) }.is_err() {
+            return (0, 0);
+        }
+        ((outer.width() - client.right).max(0), (outer.height() - client.bottom).max(0))
+    }
+
+    /// Makes the window behave like the WebView2 island: always on top, out of the taskbar and Alt+Tab,
+    /// not activated by clicks (keeps focus in the user's app) and invisible to screen capture
+    /// (so screenshots for Point & Ask never contain Relie's own face).
+    pub fn apply_overlay_styles(hwnd: Hwnd) {
+        unsafe {
+            let h = hwnd.raw();
+            // GPUI's popup windows are created as WS_OVERLAPPED, which Windows turns into WS_CAPTION: an
+            // invisible frame that shrinks the client area (18x10px at 125%) and clips right-aligned content.
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let frame = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+            SetWindowLongPtrW(h, GWL_STYLE, ((style & !frame) | WS_POPUP.0) as isize);
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let ex = (ex | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex as isize);
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            // Windows 11 draws a 1px frame and rounds corners on every top-level window; on a transparent
+            // pill that shows up as a grey rectangle around the face. (Both fail harmlessly on Windows 10.)
+            let none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                &none as *const u32 as *const core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+            let corners = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corners as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&corners) as u32,
+            );
+        }
+    }
+
+    /// Re-asserts `HWND_TOPMOST` (fullscreen apps and other topmost windows can push the island down).
+    pub fn reassert_topmost(hwnd: Hwnd) {
+        unsafe {
+            let _ = SetWindowPos(hwnd.raw(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Point & Ask needs keyboard input: drop `WS_EX_NOACTIVATE` and take focus while the card is open,
+    /// then restore it so a click on the face never steals focus from the user's app.
+    pub fn set_activatable(hwnd: Hwnd, activatable: bool) {
+        unsafe {
+            let h = hwnd.raw();
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let ex = if activatable { ex & !WS_EX_NOACTIVATE.0 } else { ex | WS_EX_NOACTIVATE.0 };
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex as isize);
+            if activatable {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
+    pub fn set_visible(hwnd: Hwnd, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(hwnd.raw(), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        if visible {
+            reassert_topmost(hwnd);
+        }
+    }
+
+    pub fn is_visible(hwnd: Hwnd) -> bool {
+        unsafe { IsWindowVisible(hwnd.raw()).as_bool() }
+    }
+
+    fn set_rect(hwnd: Hwnd, r: Rect) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd.raw(),
+                None,
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Resizes the client area to `width` x `height` logical pixels keeping the bottom-right corner anchored.
+    /// Returns false when the size was already current (no Win32 call made).
+    pub fn resize_anchored(hwnd: Hwnd, width: f32, height: f32) -> bool {
+        let (width, height) = clamp_logical(width, height);
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        let Some(old) = window_rect(hwnd) else { return false };
+        if old.width() == w && old.height() == h {
+            return false;
+        }
+        set_rect(hwnd, anchored_rect(old, w, h, work_area(hwnd)));
+        true
+    }
+
+    /// Moves the window to the bottom-right corner of its monitor's work area at the given logical size.
+    pub fn place_bottom_right(hwnd: Hwnd, width: f32, height: f32) {
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        if let Some(wa) = work_area(hwnd) {
+            set_rect(hwnd, initial_rect(wa, w, h, to_physical(EDGE_MARGIN as f32, scale)));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod stub {
+    //! No-op stand-ins so the crate (and its tests) build on non-Windows hosts.
+    use super::Rect;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Hwnd(isize);
+    impl Hwnd {
+        /// From the value in `IslandEvent::Ready { hwnd }`.
+        pub fn from_isize(raw: isize) -> Self {
+            Self(raw)
+        }
+        pub fn as_isize(self) -> isize {
+            self.0
+        }
+    }
+    pub fn hwnd_of(_window: &impl raw_window_handle::HasWindowHandle) -> Option<Hwnd> {
+        None
+    }
+    pub fn scale_factor(_: Hwnd) -> f32 {
+        1.0
+    }
+    pub fn work_area(_: Hwnd) -> Option<Rect> {
+        None
+    }
+    pub fn window_rect(_: Hwnd) -> Option<Rect> {
+        None
+    }
+    pub fn apply_overlay_styles(_: Hwnd) {}
+    pub fn reassert_topmost(_: Hwnd) {}
+    pub fn set_activatable(_: Hwnd, _: bool) {}
+    pub fn set_visible(_: Hwnd, _: bool) {}
+    pub fn is_visible(_: Hwnd) -> bool {
+        true
+    }
+    pub fn resize_anchored(_: Hwnd, _: f32, _: f32) -> bool {
+        false
+    }
+    pub fn place_bottom_right(_: Hwnd, _: f32, _: f32) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+    #[test]
+    fn expanding_keeps_bottom_right_corner() {
+        let old = Rect::new(1836, 960, 84, 80);
+        let new = anchored_rect(old, 280, 300, Some(WORK));
+        assert_eq!((new.right, new.bottom), (old.right, old.bottom));
+        assert_eq!((new.width(), new.height()), (280, 300));
+    }
+
+    #[test]
+    fn collapsing_shrinks_toward_corner() {
+        let old = Rect::new(1640, 740, 280, 300);
+        let new = anchored_rect(old, 84, 80, Some(WORK));
+        assert_eq!(new, Rect::new(1836, 960, 84, 80));
+    }
+
+    #[test]
+    fn growth_is_clamped_inside_work_area() {
+        // Face dragged near the top-left: growing up/left would leave the screen.
+        let old = Rect::new(10, 10, 84, 80);
+        let new = anchored_rect(old, 280, 440, Some(WORK));
+        assert_eq!((new.left, new.top), (0, 0));
+        assert_eq!((new.width(), new.height()), (280, 440));
+    }
+
+    #[test]
+    fn oversize_window_pins_to_work_area_origin() {
+        let tiny = Rect::new(100, 100, 200, 150);
+        let new = anchored_rect(Rect::new(150, 150, 84, 80), 400, 300, Some(tiny));
+        assert_eq!((new.left, new.top), (100, 100));
+    }
+
+    #[test]
+    fn without_work_area_only_anchor_applies() {
+        let new = anchored_rect(Rect::new(10, 10, 84, 80), 280, 300, None);
+        assert_eq!(new, Rect::new(-186, -210, 280, 300));
+    }
+
+    #[test]
+    fn zero_size_requests_become_one_pixel() {
+        let new = anchored_rect(Rect::new(0, 0, 10, 10), 0, -5, None);
+        assert_eq!((new.width(), new.height()), (1, 1));
+    }
+
+    #[test]
+    fn initial_rect_sits_in_bottom_right_corner() {
+        assert_eq!(initial_rect(WORK, 84, 80, 12), Rect::new(1836, 960, 84, 80));
+        // Work area smaller than the window: keep the margin from the top-left instead.
+        let small = Rect::new(0, 0, 50, 50);
+        assert_eq!(initial_rect(small, 84, 80, 12), Rect::new(12, 12, 84, 80));
+    }
+
+    #[test]
+    fn logical_sizes_are_clamped_and_scaled() {
+        assert_eq!(clamp_logical(10.0, 9999.0), (MIN_W, MAX_H));
+        assert_eq!(clamp_logical(280.0, 300.0), (280.0, 300.0));
+        assert_eq!(to_physical(84.0, 1.5), 126);
+        assert_eq!(to_physical(0.0, 2.0), 1);
+    }
+}

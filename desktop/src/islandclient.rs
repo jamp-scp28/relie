@@ -15,6 +15,7 @@
 //! Nothing here is wired into the shell yet; the WebView island stays the live one.
 #![allow(dead_code)]
 
+pub use island_gpui::{ActiveGuide, PendingApproval, VoicePhase};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -27,30 +28,6 @@ pub const EXPANDED_MAX_HEIGHT: u32 = 440;
 /// A `Ctrl+Alt+S` press held at least this long is push-to-talk; shorter is a tap (Point & Ask).
 pub const PTT_HOLD_MS: u64 = 240;
 
-/// Voice pipeline phase, as sent in `voice_state` events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VoicePhase {
-    #[default]
-    Idle,
-    Listening,
-    Thinking,
-    Speaking,
-    PointAsk,
-}
-
-impl VoicePhase {
-    /// Unknown or missing states read as `Idle`, like the web island does.
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "listening" => Self::Listening,
-            "thinking" => Self::Thinking,
-            "speaking" => Self::Speaking,
-            "point_ask" => Self::PointAsk,
-            _ => Self::Idle,
-        }
-    }
-}
-
 /// The robot face's expression (`RobotFace.tsx` modes the island uses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaceMode {
@@ -61,62 +38,6 @@ pub enum FaceMode {
     Alert,
     Happy,
     Worried,
-}
-
-/// One pending tool approval from `GET /api/approvals`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingApproval {
-    pub id: String,
-    #[serde(default, alias = "session")]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub tool: Option<String>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-
-impl PendingApproval {
-    /// The card's one-line label: summary, else prompt, else tool, else id.
-    pub fn label(&self) -> &str {
-        [&self.summary, &self.prompt, &self.tool]
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or(&self.id)
-    }
-}
-
-/// The active walkthrough step from `GET /api/guide` or a `guide` event.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveGuide {
-    #[serde(default)]
-    pub step_key: String,
-    #[serde(default)]
-    pub caption: String,
-    #[serde(default)]
-    pub detail: String,
-    #[serde(default)]
-    pub step: u32,
-    #[serde(default)]
-    pub total: u32,
-    /// 0 = full beacon + Keep/Skip, 1 = subtle hint, 2 = solo (hidden unless forced).
-    #[serde(default)]
-    pub level: i64,
-    #[serde(default)]
-    pub force: bool,
-}
-
-impl ActiveGuide {
-    pub fn visible(&self) -> bool {
-        self.level < 2 || self.force
-    }
 }
 
 /// A control seen near the cursor, from `relie_server::capture_screen_context()`.
@@ -263,7 +184,7 @@ impl IslandState {
     }
 
     pub fn show_guide(&self) -> bool {
-        self.guide.as_ref().is_some_and(ActiveGuide::visible)
+        self.guide.as_ref().is_some_and(ActiveGuide::shows_card)
     }
 
     pub fn expanded(&self) -> bool {
@@ -603,7 +524,7 @@ mod tests {
     use super::*;
 
     fn approval(id: &str) -> PendingApproval {
-        PendingApproval { id: id.into(), session_id: None, tool: Some("Bash".into()), summary: None, prompt: None, project: None }
+        PendingApproval { id: id.into(), session_id: None, tool: Some("Bash".into()), summary: None, prompt: None }
     }
 
     #[test]

@@ -20,6 +20,8 @@ tauri-plugin-global-shortcut = "2"
 reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rodio = "0.20"
+cpal = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 # Same versions Tauri/wry already pull in: lets the shell put WebView2 in low-memory mode while hidden.

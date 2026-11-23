@@ -88,6 +88,23 @@ fn record_voice_turn(user_text: &str, reply_text: &str) {
     }
 }
 
+/// Formats the last 6 voice turns for single-request API engines so multi-turn follow-ups work.
+fn recent_voice_turns_prompt() -> String {
+    let g = state().lock().unwrap();
+    if g.voice_turns.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["Recent voice conversation:".to_string()];
+    let recent_turns: Vec<&(String, String)> = g.voice_turns.iter().rev().take(6).collect();
+    for (u, a) in recent_turns.into_iter().rev() {
+        let u_clip: String = u.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+        let a_clip: String = a.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(320).collect();
+        lines.push(format!("- User: {u_clip}"));
+        lines.push(format!("- Assistant: {a_clip}"));
+    }
+    lines.join("\n")
+}
+
 /// Builds a compact digest from `TalkingState::history` and recent voice turns to seed a fresh
 /// ACP session after compaction rollover.
 fn compaction_digest() -> String {
@@ -473,10 +490,16 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
     };
     let cli_res = match (api, engine.as_str()) {
         (Some((wire, endpoint, label)), _) => {
-            let user_prompt = match narrated_ctx.as_deref() {
-                Some(ctx) => format!("Current Relie state:\n{snapshot}\n\nJust narrated:\n{ctx}\n\nUser said:\n{prompt_text}"),
-                None => format!("Current Relie state:\n{snapshot}\n\nUser said:\n{prompt_text}"),
-            };
+            let recent = recent_voice_turns_prompt();
+            let mut sections = vec![format!("Current Relie state:\n{snapshot}")];
+            if !recent.is_empty() {
+                sections.push(recent);
+            }
+            if let Some(ctx) = narrated_ctx.as_deref() {
+                sections.push(format!("Just narrated:\n{ctx}"));
+            }
+            sections.push(format!("User said:\n{prompt_text}"));
+            let user_prompt = sections.join("\n\n");
             match infra_voice::resolve_api_key(&s.ws, &engine) {
                 Some((key, _)) => api_turn(s, wire, endpoint, label, &key, &model, &user_prompt, &mut on_delta, &mut actions).await,
                 None => Err(format!("{label} API key not configured for Talking Agent")),

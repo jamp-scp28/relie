@@ -25,9 +25,9 @@ use async_channel::{Receiver, Sender};
 use cards::KeyAction;
 use face::{FaceAnim, FaceRaster};
 use gpui::{
-    canvas, div, point, prelude::*, px, size, App, Application, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions,
+    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -45,6 +45,19 @@ pub enum VoicePhase {
     Thinking,
     Speaking,
     PointAsk,
+}
+
+impl VoicePhase {
+    /// Unknown or missing states read as `Idle`, like the web island does.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "listening" => Self::Listening,
+            "thinking" => Self::Thinking,
+            "speaking" => Self::Speaking,
+            "point_ask" => Self::PointAsk,
+            _ => Self::Idle,
+        }
+    }
 }
 
 /// Host → island.
@@ -99,6 +112,8 @@ pub enum IslandEvent {
     PointAskClosed,
     /// Ctrl+D inside Point & Ask.
     DictationToggle,
+    /// Stop Speaking (✕) button on the face.
+    StopSpeaking,
     /// DND badge clicked; `on` is the requested state → `POST /api/voice/dnd`.
     DndToggled { on: bool },
     VisibilityChanged(bool),
@@ -190,7 +205,7 @@ impl IslandModel {
             }
             C::SetPointAskQuestion(q) => {
                 if let Some(p) = &mut self.point_ask {
-                    p.question = q.chars().take(cards::MAX_QUESTION).collect();
+                    p.set_question(q.chars().take(cards::MAX_QUESTION).collect());
                 }
             }
             C::AppendAnswer(chunk) => {
@@ -309,6 +324,7 @@ pub struct IslandView {
     caret_on: bool,
     wants_focus: bool,
     release_focus: bool,
+    face_press_pos: Option<Point<Pixels>>,
     /// Laid-out height of the cards column, written during prepaint (0 = not measured yet).
     measured_cards: Rc<Cell<f32>>,
     last_size: (f32, f32),
@@ -373,6 +389,7 @@ impl IslandView {
             caret_on: true,
             wants_focus: false,
             release_focus: false,
+            face_press_pos: None,
             measured_cards: Rc::new(Cell::new(0.0)),
             last_size: (win32::COLLAPSED_W, win32::COLLAPSED_H),
             _tasks: vec![command_loop, ticker],
@@ -454,6 +471,10 @@ impl IslandView {
         }
     }
 
+    pub(crate) fn focus_input(&self, window: &mut Window) {
+        self.focus.focus(window);
+    }
+
     pub(crate) fn close_point_ask(&mut self) {
         if self.model.close_point_ask() != Effect::None {
             self.wants_focus = false;
@@ -463,7 +484,28 @@ impl IslandView {
         }
     }
 
-    fn face_clicked(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn face_mouse_down(&mut self, ev: &MouseDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.face_press_pos = Some(ev.position);
+    }
+
+    fn face_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.face_press_pos else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.face_press_pos = None;
+            return;
+        }
+        let dx = f32::from(ev.position.x - start.x);
+        let dy = f32::from(ev.position.y - start.y);
+        if dx.hypot(dy) >= 4.0 {
+            self.face_press_pos = None;
+            self.run_win32(cx, win32::start_drag);
+        }
+    }
+
+    fn face_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.face_press_pos.take().is_none() {
+            return;
+        }
         if self.model.point_ask.is_some() {
             self.close_point_ask();
         } else {
@@ -494,6 +536,22 @@ impl IslandView {
             }
             Some(KeyAction::Close) => self.close_point_ask(),
             Some(KeyAction::ToggleDictation) => self.emit(IslandEvent::DictationToggle),
+            Some(KeyAction::Paste) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if let Some(p) = &mut self.model.point_ask {
+                        if p.insert_str(&text) {
+                            self.caret_on = true;
+                        }
+                    }
+                }
+            }
+            Some(KeyAction::Copy) => {
+                if let Some(p) = &self.model.point_ask {
+                    if !p.question.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(p.question.clone()));
+                    }
+                }
+            }
             Some(KeyAction::Edited) => self.caret_on = true,
             Some(KeyAction::Ignored) | None => return,
         }
@@ -589,8 +647,42 @@ impl Render for IslandView {
                     .size(px(FACE_SIZE + 12.0))
                     .p(px(6.0))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::face_clicked))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::face_mouse_down))
+                    .on_mouse_move(cx.listener(Self::face_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::face_mouse_up))
                     .child(face::render_face(&self.face, mode, FACE_SIZE, &mut self.face_raster, window))
+                    .when(mode == FaceMode::Speaking, |d| {
+                        d.child(
+                            div()
+                                .id("stop-speaking")
+                                .absolute()
+                                .top(px(0.0))
+                                .right(px(0.0))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .bg(rgba(0x0F172AE6))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF33))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xE2E8F0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0xE11D48)).text_color(rgb(0xFFFFFF)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.model.speaking = false;
+                                    if view.model.phase == VoicePhase::Speaking {
+                                        view.model.phase = VoicePhase::Idle;
+                                    }
+                                    view.emit(IslandEvent::StopSpeaking);
+                                    cx.notify();
+                                }))
+                                .child("✕"),
+                        )
+                    })
                     .child(cards::dnd_badge(self.model.dnd, self.model.missed, cx)),
             )
     }

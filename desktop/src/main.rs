@@ -3,6 +3,7 @@
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod island_audio;
 mod island_bridge;
 mod islandclient;
 
@@ -28,6 +29,7 @@ const TAP_THRESHOLD: Duration = Duration::from_millis(240);
 static PTT_PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static GPUI_ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static ISLAND_CMD: OnceLock<async_channel::Sender<island_gpui::IslandCommand>> = OnceLock::new();
+static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = OnceLock::new();
 
 /// Every webview shares one WebView2 environment (same user data folder), and WebView2 refuses to create another
 /// with different browser args (0x8007139F: the app panics at startup). So every window must pass exactly these.
@@ -37,7 +39,7 @@ const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreen
 /// The page is an external URL with no Tauri IPC, so the shell hands the hotkey over as DOM events
 /// (`relie:ptt` with "down" | "up" | "cancel", and `relie:point-ask` on quick tap) to the always-active island webview.
 fn ptt(app: &AppHandle, state: ShortcutState) {
-    let target = app.get_webview_window("island").or_else(|| app.get_webview_window("main"));
+    let gpui_active = ISLAND_CMD.get().is_some();
     match state {
         ShortcutState::Pressed => {
             if let Ok(mut guard) = PTT_PRESSED_AT.lock() {
@@ -46,10 +48,11 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                 }
                 *guard = Some(Instant::now());
             }
-            if let Some(tx) = ISLAND_CMD.get() {
-                let _ = tx.try_send(island_gpui::IslandCommand::SetPhase(island_gpui::VoicePhase::Listening));
-            }
-            if let Some(w) = target {
+            if gpui_active {
+                if let Some(ptt_tx) = ISLAND_PTT.get() {
+                    let _ = ptt_tx.try_send(island_bridge::PttEdge::Down);
+                }
+            } else if let Some(w) = app.get_webview_window("island").or_else(|| app.get_webview_window("main")) {
                 let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'down' }))");
             }
         }
@@ -59,30 +62,36 @@ fn ptt(app: &AppHandle, state: ShortcutState) {
                 return;
             };
             if started.elapsed() < TAP_THRESHOLD {
-                if let Some(w) = target {
-                    let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'cancel' }))");
+                if gpui_active {
+                    if let Some(ptt_tx) = ISLAND_PTT.get() {
+                        let _ = ptt_tx.try_send(island_bridge::PttEdge::Cancel);
+                    }
+                    if let Some(tx) = ISLAND_CMD.get() {
+                        // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
+                        let context = island_bridge::capture_prompt_context();
+                        let _ = tx.try_send(island_gpui::IslandCommand::OpenPointAsk { context });
+                    }
+                } else {
+                    if let Some(w) = app.get_webview_window("island").or_else(|| app.get_webview_window("main")) {
+                        let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'cancel' }))");
+                    }
+                    if let Some(w) = app.get_webview_window("island") {
+                        // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
+                        let ctx_json = relie_server::capture_screen_context().to_string();
+                        let _ = w.show();
+                        enforce_topmost(&w, true);
+                        let _ = w.set_focus();
+                        let _ = w.eval(format!(
+                            "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
+                        ));
+                    }
                 }
-                if let Some(tx) = ISLAND_CMD.get() {
-                    // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
-                    let context = island_bridge::capture_prompt_context();
-                    let _ = tx.try_send(island_gpui::IslandCommand::OpenPointAsk { context });
-                } else if let Some(w) = app.get_webview_window("island") {
-                    // Capture screen context BEFORE showing/focusing island so we read the user's target app and cursor.
-                    let ctx_json = relie_server::capture_screen_context().to_string();
-                    let _ = w.show();
-                    enforce_topmost(&w, true);
-                    let _ = w.set_focus();
-                    let _ = w.eval(format!(
-                        "window.dispatchEvent(new CustomEvent('relie:point-ask', {{ detail: {ctx_json} }}))"
-                    ));
+            } else if gpui_active {
+                if let Some(ptt_tx) = ISLAND_PTT.get() {
+                    let _ = ptt_tx.try_send(island_bridge::PttEdge::Up);
                 }
-            } else {
-                if let Some(tx) = ISLAND_CMD.get() {
-                    let _ = tx.try_send(island_gpui::IslandCommand::SetPhase(island_gpui::VoicePhase::Thinking));
-                }
-                if let Some(w) = target {
-                    let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'up' }))");
-                }
+            } else if let Some(w) = app.get_webview_window("island").or_else(|| app.get_webview_window("main")) {
+                let _ = w.eval("window.dispatchEvent(new CustomEvent('relie:ptt', { detail: 'up' }))");
             }
         }
     }
@@ -488,11 +497,14 @@ fn main() {
                         GPUI_ISLAND_HWND.store(hwnd, Ordering::Release);
                         let cmd_tx = handle.sender();
                         let _ = ISLAND_CMD.set(cmd_tx.clone());
+                        let (ptt_tx, ptt_rx) = async_channel::unbounded();
+                        let _ = ISLAND_PTT.set(ptt_tx);
                         island_bridge::start_bridge(
                             port,
                             token.clone(),
                             cmd_tx,
                             handle.events,
+                            ptt_rx,
                             &GPUI_ISLAND_HWND,
                         );
                         use_webview_island = false;

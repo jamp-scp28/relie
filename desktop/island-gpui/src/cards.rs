@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", default)]
 pub struct PendingApproval {
     pub id: String,
+    #[serde(default, alias = "session")]
     pub session_id: Option<String>,
     pub tool: Option<String>,
     pub summary: Option<String>,
@@ -58,6 +59,8 @@ pub struct PointAsk {
     /// Foreground window title captured by the host when the card opened.
     pub context: Option<String>,
     pub question: String,
+    /// Caret position in characters (`0..=question.chars().count()`).
+    pub cursor: usize,
     pub answer: String,
     pub busy: bool,
 }
@@ -70,30 +73,125 @@ pub enum KeyAction {
     Submit(String),
     Close,
     ToggleDictation,
+    Paste,
+    Copy,
 }
 
 /// Longest question accepted from the keyboard.
 pub const MAX_QUESTION: usize = 500;
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
+}
+
 impl PointAsk {
-    /// Minimal line editor (no IME/selection): printable chars append, Backspace deletes, Enter submits a
-    /// non-empty question, Escape closes, Ctrl+D toggles dictation like the web card.
+    pub fn set_question(&mut self, q: String) {
+        self.cursor = q.chars().count();
+        self.question = q;
+    }
+
+    /// Inserts `text` (stripping control chars like `\r`/`\n` into spaces) at the current cursor.
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        let clean: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        let len = self.question.chars().count();
+        let avail = MAX_QUESTION.saturating_sub(len);
+        if avail == 0 {
+            return false;
+        }
+        let to_insert: String = clean.chars().take(avail).collect();
+        let added = to_insert.chars().count();
+        if added == 0 {
+            return false;
+        }
+        let byte_idx = char_to_byte_idx(&self.question, self.cursor.min(len));
+        self.question.insert_str(byte_idx, &to_insert);
+        self.cursor = self.cursor.min(len) + added;
+        true
+    }
+
+    /// Line editor (no IME/selection): printable chars insert at cursor, Left/Right/Home/End move cursor,
+    /// Backspace/Delete edit around cursor, Ctrl+C/V copy/paste, Enter submits, Escape closes, Ctrl+D dictates.
     pub fn handle_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool) -> KeyAction {
+        let len = self.question.chars().count();
+        self.cursor = self.cursor.min(len);
         match key {
             "escape" => return KeyAction::Close,
-            "d" if ctrl && !alt => return KeyAction::ToggleDictation,
+            "d" | "D" if ctrl && !alt => return KeyAction::ToggleDictation,
+            "v" | "V" if ctrl && !alt => return KeyAction::Paste,
+            "c" | "C" if ctrl && !alt => return KeyAction::Copy,
+            "left" if !ctrl && !alt => {
+                return if self.cursor > 0 {
+                    self.cursor -= 1;
+                    KeyAction::Edited
+                } else {
+                    KeyAction::Ignored
+                };
+            }
+            "right" if !ctrl && !alt => {
+                return if self.cursor < len {
+                    self.cursor += 1;
+                    KeyAction::Edited
+                } else {
+                    KeyAction::Ignored
+                };
+            }
+            "home" if !ctrl && !alt => {
+                return if self.cursor > 0 {
+                    self.cursor = 0;
+                    KeyAction::Edited
+                } else {
+                    KeyAction::Ignored
+                };
+            }
+            "end" if !ctrl && !alt => {
+                return if self.cursor < len {
+                    self.cursor = len;
+                    KeyAction::Edited
+                } else {
+                    KeyAction::Ignored
+                };
+            }
             "enter" => {
                 let q = self.question.trim();
                 if q.is_empty() || self.busy {
                     return KeyAction::Ignored;
                 }
                 let q = q.to_string();
+                self.question.clear();
+                self.cursor = 0;
                 self.busy = true;
                 self.answer.clear();
                 return KeyAction::Submit(q);
             }
             "backspace" => {
-                return if self.question.pop().is_some() { KeyAction::Edited } else { KeyAction::Ignored };
+                if self.cursor == 0 {
+                    return KeyAction::Ignored;
+                }
+                let end = char_to_byte_idx(&self.question, self.cursor);
+                let start = char_to_byte_idx(&self.question, self.cursor - 1);
+                self.question.drain(start..end);
+                self.cursor -= 1;
+                return KeyAction::Edited;
+            }
+            "delete" => {
+                if self.cursor >= len {
+                    return KeyAction::Ignored;
+                }
+                let start = char_to_byte_idx(&self.question, self.cursor);
+                let end = char_to_byte_idx(&self.question, self.cursor + 1);
+                self.question.drain(start..end);
+                return KeyAction::Edited;
+            }
+            // GPUI on Windows maps VK_SPACE via parse_immutable with key_char = None.
+            "space" if ctrl == alt => {
+                return if self.insert_str(" ") { KeyAction::Edited } else { KeyAction::Ignored };
             }
             _ => {}
         }
@@ -103,11 +201,7 @@ impl PointAsk {
         }
         match key_char {
             Some(c) if !c.is_empty() && !c.chars().any(char::is_control) => {
-                if self.question.chars().count() + c.chars().count() > MAX_QUESTION {
-                    return KeyAction::Ignored;
-                }
-                self.question.push_str(c);
-                KeyAction::Edited
+                if self.insert_str(c) { KeyAction::Edited } else { KeyAction::Ignored }
             }
             _ => KeyAction::Ignored,
         }
@@ -264,12 +358,15 @@ pub fn point_ask_card(p: &PointAsk, caret_on: bool, cx: &mut Context<IslandView>
         Some(t) if !t.is_empty() => format!("Point & Ask · {}", t.chars().take(28).collect::<String>()),
         _ => "Point & Ask".to_string(),
     };
-    let (text, color) = if p.question.is_empty() {
-        ("Ask or press Ctrl+D to talk…".to_string(), 0x64748B)
-    } else {
-        (p.question.clone(), 0xF8FAFC)
-    };
     let caret = if caret_on && !p.busy { "▏" } else { " " };
+    let (display_text, color) = if p.question.is_empty() {
+        (format!("Ask or press Ctrl+D to talk…{caret}"), 0x64748B)
+    } else {
+        let len = p.question.chars().count();
+        let split = char_to_byte_idx(&p.question, p.cursor.min(len));
+        let (before, after) = p.question.split_at(split);
+        (format!("{before}{caret}{after}"), 0xF8FAFC)
+    };
     card(0x60A5FA)
         .child(
             div()
@@ -299,6 +396,7 @@ pub fn point_ask_card(p: &PointAsk, caret_on: bool, cx: &mut Context<IslandView>
                 .items_center()
                 .child(
                     div()
+                        .id("point-ask-input")
                         .flex_1()
                         .min_w(px(0.0))
                         .px(px(8.0))
@@ -310,7 +408,11 @@ pub fn point_ask_card(p: &PointAsk, caret_on: bool, cx: &mut Context<IslandView>
                         .text_size(px(12.0))
                         .text_color(rgb(color))
                         .overflow_hidden()
-                        .child(format!("{text}{caret}")),
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| {
+                            view.focus_input(window);
+                            cx.notify();
+                        }))
+                        .child(display_text),
                 )
                 .child(button("point-ask-send", if p.busy { "…" } else { "Ask" }, Some(0x22D3EE), cx, |v| {
                     v.submit_point_ask()
@@ -396,12 +498,15 @@ mod tests {
     fn point_ask_typing_and_submit() {
         let mut p = PointAsk::default();
         assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Ignored, "empty question");
-        for c in ["h", "i", " ", "?"] {
+        for c in ["h", "i"] {
             assert_eq!(p.handle_key(c, Some(c), false, false), KeyAction::Edited);
         }
+        assert_eq!(p.handle_key("space", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("?", Some("?"), false, false), KeyAction::Edited);
         assert_eq!(p.handle_key("backspace", None, false, false), KeyAction::Edited);
         assert_eq!(p.question, "hi ");
         assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Submit("hi".into()));
+        assert!(p.question.is_empty(), "question clears on submit");
         assert!(p.busy);
         assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Ignored, "no double submit");
     }
@@ -411,11 +516,30 @@ mod tests {
         let mut p = PointAsk::default();
         assert_eq!(p.handle_key("escape", None, false, false), KeyAction::Close);
         assert_eq!(p.handle_key("d", Some("d"), true, false), KeyAction::ToggleDictation);
-        assert_eq!(p.handle_key("c", Some("c"), true, false), KeyAction::Ignored, "ctrl chords are not text");
+        assert_eq!(p.handle_key("v", Some("v"), true, false), KeyAction::Paste);
+        assert_eq!(p.handle_key("c", Some("c"), true, false), KeyAction::Copy);
+        assert_eq!(p.handle_key("k", Some("k"), true, false), KeyAction::Ignored, "ctrl chords are not text");
         // AltGr+Q on a Spanish layout types '@'.
         assert_eq!(p.handle_key("q", Some("@"), true, true), KeyAction::Edited);
         assert_eq!(p.handle_key("tab", Some("\t"), false, false), KeyAction::Ignored);
         assert_eq!(p.question, "@");
+    }
+
+    #[test]
+    fn point_ask_cursor_and_paste() {
+        let mut p = PointAsk::default();
+        assert!(p.insert_str("ab\ncd"));
+        assert_eq!(p.question, "ab cd");
+        assert_eq!(p.cursor, 5);
+        assert_eq!(p.handle_key("left", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("left", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("delete", None, false, false), KeyAction::Edited);
+        assert_eq!(p.question, "ab d");
+        assert_eq!(p.handle_key("home", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("z", Some("z"), false, false), KeyAction::Edited);
+        assert_eq!(p.question, "zab d");
+        assert_eq!(p.handle_key("end", None, false, false), KeyAction::Edited);
+        assert_eq!(p.cursor, 5);
     }
 
     #[test]

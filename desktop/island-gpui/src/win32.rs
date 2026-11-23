@@ -274,6 +274,17 @@ mod imp {
             set_rect(hwnd, initial_rect(wa, w, h, to_physical(EDGE_MARGIN as f32, scale)));
         }
     }
+
+    /// Starts a native OS window drag (equivalent to `data-tauri-drag-region`).
+    pub fn start_drag(hwnd: Hwnd) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, HTCAPTION, WM_NCLBUTTONDOWN};
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(hwnd.raw(), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -298,6 +309,7 @@ mod stub {
     pub fn scale_factor(_: Hwnd) -> f32 {
         1.0
     }
+    pub fn start_drag(_: Hwnd) {}
     pub fn work_area(_: Hwnd) -> Option<Rect> {
         None
     }

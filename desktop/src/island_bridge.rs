@@ -5,45 +5,25 @@
 //! - Translates `IslandEvent`s (approval answers, guide feedback/clear, DND toggle, Point & Ask
 //!   context capture and `/api/voice/ask/stream`) back into HTTP calls and streamed `AppendAnswer`s.
 
-use crate::islandclient::{self, action_for_event, IslandAction, IslandClient, ScreenContext};
+use crate::island_audio::{
+    collect_recording, resample_to_16k_public, transcribe_16k, DictationRecorder, TtsPlayer,
+};
+use crate::islandclient::{action_for_event, IslandAction, IslandClient, ScreenContext};
 use async_channel::{Receiver, Sender};
-use island_gpui::{ActiveGuide, IslandCommand, IslandEvent, PendingApproval, VoicePhase};
+use island_gpui::{IslandCommand, IslandEvent, VoicePhase};
 use serde_json::Value;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const TOKEN_HEADER: &str = "x-relie-token";
 
-pub fn convert_phase(p: islandclient::VoicePhase) -> VoicePhase {
-    match p {
-        islandclient::VoicePhase::Idle => VoicePhase::Idle,
-        islandclient::VoicePhase::Listening => VoicePhase::Listening,
-        islandclient::VoicePhase::Thinking => VoicePhase::Thinking,
-        islandclient::VoicePhase::Speaking => VoicePhase::Speaking,
-        islandclient::VoicePhase::PointAsk => VoicePhase::PointAsk,
-    }
-}
-
-pub fn convert_approval(a: islandclient::PendingApproval) -> PendingApproval {
-    PendingApproval {
-        id: a.id,
-        session_id: a.session_id,
-        tool: a.tool,
-        summary: a.summary,
-        prompt: a.prompt,
-    }
-}
-
-pub fn convert_guide(g: islandclient::ActiveGuide) -> ActiveGuide {
-    ActiveGuide {
-        step_key: g.step_key,
-        caption: g.caption,
-        detail: g.detail,
-        step: g.step,
-        total: g.total,
-        level: g.level.max(0) as u32,
-        force: g.force,
-    }
+/// Push-to-talk hotkey edge from `main.rs`, handled natively without WebView2 `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttEdge {
+    Down,
+    Up,
+    Cancel,
 }
 
 /// Captures the foreground Windows screen context formatted for Point & Ask prompts.
@@ -58,9 +38,12 @@ pub fn start_bridge(
     token: String,
     cmd_tx: Sender<IslandCommand>,
     events: Receiver<IslandEvent>,
+    ptt_rx: Receiver<PttEdge>,
     hwnd_slot: &'static AtomicIsize,
 ) {
     let client = IslandClient::new(port, token.clone());
+    let tts = TtsPlayer::new(port, token.clone(), cmd_tx.clone());
+    let dictation = Arc::new(DictationRecorder::new(port, token.clone(), cmd_tx.clone()));
 
     // 1. Initial state + /api/events SSE subscription.
     let sse_client = client.clone();
@@ -71,7 +54,49 @@ pub fn start_bridge(
         run_sse_loop(port, sse_token, sse_client, sse_tx).await;
     });
 
-    // 2. GPUI IslandEvent -> HTTP API / ask stream.
+    // 2. Native push-to-talk edges (independent of WebView2 `main`).
+    let ptt_rec = dictation.clone();
+    let ptt_tts = tts.clone();
+    let ptt_cmd = cmd_tx.clone();
+    let ptt_tok = token.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Ok(edge) = ptt_rx.recv().await {
+            match edge {
+                PttEdge::Down => {
+                    ptt_rec.start(&ptt_tts);
+                }
+                PttEdge::Cancel => {
+                    ptt_rec.cancel();
+                }
+                PttEdge::Up => {
+                    let Some(rec) = ptt_rec.take_active() else {
+                        let _ = ptt_cmd.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
+                        continue;
+                    };
+                    ptt_rec.set_ducked(false);
+                    let tx = ptt_cmd.clone();
+                    let tok = ptt_tok.clone();
+                    let tts_c = ptt_tts.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let (samples, rate) = collect_recording(rec).await;
+                        let resampled = resample_to_16k_public(&samples, rate);
+                        if resampled.len() < 4000 {
+                            let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
+                            return;
+                        }
+                        let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Thinking));
+                        if let Some(text) = transcribe_16k(port, &tok, &resampled).await {
+                            let gen_id = tts_c.current_generation();
+                            stream_ask_and_speak(port, &tok, &text, None, &tts_c, gen_id).await;
+                        }
+                        let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
+                    });
+                }
+            }
+        }
+    });
+
+    // 3. GPUI IslandEvent -> HTTP API / ask stream.
     tauri::async_runtime::spawn(async move {
         while let Ok(ev) = events.recv().await {
             match ev {
@@ -89,9 +114,7 @@ pub fn start_bridge(
                     tauri::async_runtime::spawn(async move {
                         let _ = c.answer_approval(&id, allow).await;
                         if let Ok(list) = c.approvals().await {
-                            let _ = tx.try_send(IslandCommand::SetApprovals(
-                                list.into_iter().map(convert_approval).collect(),
-                            ));
+                            let _ = tx.try_send(IslandCommand::SetApprovals(list));
                         }
                     });
                 }
@@ -121,23 +144,38 @@ pub fn start_bridge(
                     let _ = cmd_tx.try_send(IslandCommand::SetPointAskContext(ctx));
                 }
                 IslandEvent::PointAskSubmit { question, context } => {
+                    tts.stop();
+                    let gen_id = tts.current_generation();
                     let prompt = match context {
                         Some(ctx) => format!("{ctx}\n\nUser question: {question}"),
                         None => question,
                     };
                     let tx = cmd_tx.clone();
                     let tok = token.clone();
+                    let tts_clone = tts.clone();
                     tauri::async_runtime::spawn(async move {
-                        stream_point_ask(port, &tok, &prompt, &tx).await;
+                        stream_ask_and_speak(port, &tok, &prompt, Some(&tx), &tts_clone, gen_id).await;
                     });
                 }
+                IslandEvent::PointAskClosed => {
+                    dictation.cancel();
+                    tts.stop();
+                }
+                IslandEvent::DictationToggle => {
+                    dictation.toggle(&tts);
+                }
+                IslandEvent::StopSpeaking => {
+                    tts.stop();
+                    let _ = cmd_tx.try_send(IslandCommand::SetSpeaking(false));
+                    let _ = cmd_tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
+                }
                 IslandEvent::Exited => {
+                    dictation.cancel();
+                    tts.stop();
                     hwnd_slot.store(0, Ordering::Release);
                     break;
                 }
-                IslandEvent::PointAskClosed
-                | IslandEvent::DictationToggle
-                | IslandEvent::VisibilityChanged(_) => {}
+                IslandEvent::VisibilityChanged(_) => {}
             }
         }
     });
@@ -145,12 +183,10 @@ pub fn start_bridge(
 
 async fn sync_initial(client: &IslandClient, cmd_tx: &Sender<IslandCommand>) {
     if let Ok(list) = client.approvals().await {
-        let _ = cmd_tx.try_send(IslandCommand::SetApprovals(
-            list.into_iter().map(convert_approval).collect(),
-        ));
+        let _ = cmd_tx.try_send(IslandCommand::SetApprovals(list));
     }
     if let Ok(guide) = client.guide().await {
-        let _ = cmd_tx.try_send(IslandCommand::SetGuide(guide.map(convert_guide)));
+        let _ = cmd_tx.try_send(IslandCommand::SetGuide(guide));
     }
     if let Ok((on, missed)) = client.voice_status().await {
         let _ = cmd_tx.try_send(IslandCommand::SetDnd { on, missed });
@@ -201,17 +237,15 @@ async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<Is
 
     match action_for_event(&val) {
         Some(IslandAction::VoiceState(phase)) => {
-            let _ = cmd_tx.try_send(IslandCommand::SetPhase(convert_phase(phase)));
+            let _ = cmd_tx.try_send(IslandCommand::SetPhase(phase));
         }
         Some(IslandAction::ApprovalsChanged) => {
             if let Ok(list) = client.approvals().await {
-                let _ = cmd_tx.try_send(IslandCommand::SetApprovals(
-                    list.into_iter().map(convert_approval).collect(),
-                ));
+                let _ = cmd_tx.try_send(IslandCommand::SetApprovals(list));
             }
         }
         Some(IslandAction::GuideLoaded(g)) => {
-            let _ = cmd_tx.try_send(IslandCommand::SetGuide(g.map(convert_guide)));
+            let _ = cmd_tx.try_send(IslandCommand::SetGuide(g));
         }
         Some(IslandAction::VoiceStatusChanged) => {
             if let Ok((on, missed)) = client.voice_status().await {
@@ -222,13 +256,27 @@ async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<Is
     }
 }
 
-async fn stream_point_ask(
+async fn is_tts_enabled(http: &reqwest::Client, port: u16, token: &str) -> bool {
+    let url = format!("http://127.0.0.1:{port}/api/voice/status");
+    let Ok(resp) = http.get(&url).header(TOKEN_HEADER, token).send().await else {
+        return true;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return true;
+    };
+    val.get("ttsProvider").and_then(Value::as_str) != Some("off")
+}
+
+async fn stream_ask_and_speak(
     port: u16,
     token: &str,
     prompt: &str,
-    cmd_tx: &Sender<IslandCommand>,
+    cmd_tx: Option<&Sender<IslandCommand>>,
+    tts: &TtsPlayer,
+    gen_id: u64,
 ) {
     let http = reqwest::Client::new();
+    let speak_enabled = is_tts_enabled(&http, port, token).await;
     let url = format!("http://127.0.0.1:{port}/api/voice/ask/stream");
     let res = http
         .post(&url)
@@ -240,16 +288,20 @@ async fn stream_point_ask(
     let mut resp = match res {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            let _ = cmd_tx.try_send(IslandCommand::AppendAnswer(format!(
-                "Request failed ({})",
-                r.status()
-            )));
-            let _ = cmd_tx.try_send(IslandCommand::FinishAnswer);
+            if let Some(tx) = cmd_tx {
+                let _ = tx.try_send(IslandCommand::AppendAnswer(format!(
+                    "Request failed ({})",
+                    r.status()
+                )));
+                let _ = tx.try_send(IslandCommand::FinishAnswer);
+            }
             return;
         }
         Err(e) => {
-            let _ = cmd_tx.try_send(IslandCommand::AppendAnswer(format!("Request error: {e}")));
-            let _ = cmd_tx.try_send(IslandCommand::FinishAnswer);
+            if let Some(tx) = cmd_tx {
+                let _ = tx.try_send(IslandCommand::AppendAnswer(format!("Request error: {e}")));
+                let _ = tx.try_send(IslandCommand::FinishAnswer);
+            }
             return;
         }
     };
@@ -265,22 +317,45 @@ async fn stream_point_ask(
                     match ev_name.as_deref() {
                         Some("sentence") => {
                             if let Some(text) = val.get("text").and_then(Value::as_str) {
-                                let chunk_str = if first_sentence {
-                                    first_sentence = false;
-                                    text.to_string()
-                                } else {
-                                    format!(" {text}")
-                                };
-                                let _ = cmd_tx.try_send(IslandCommand::AppendAnswer(chunk_str));
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    let chunk_str = if first_sentence {
+                                        first_sentence = false;
+                                        trimmed.to_string()
+                                    } else {
+                                        format!(" {trimmed}")
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let _ = tx.try_send(IslandCommand::AppendAnswer(chunk_str));
+                                    }
+                                    if speak_enabled {
+                                        tts.speak(gen_id, trimmed.to_string());
+                                    }
+                                }
                             }
                         }
                         Some("error") => {
-                            if let Some(err) = val.get("error").and_then(Value::as_str) {
-                                let _ = cmd_tx.try_send(IslandCommand::AppendAnswer(err.to_string()));
+                            if let (Some(tx), Some(err)) = (cmd_tx, val.get("error").and_then(Value::as_str)) {
+                                let _ = tx.try_send(IslandCommand::AppendAnswer(err.to_string()));
                             }
                         }
                         Some("done") => {
-                            let _ = cmd_tx.try_send(IslandCommand::FinishAnswer);
+                            if first_sentence {
+                                if let Some(reply) = val.get("reply").and_then(Value::as_str) {
+                                    let trimmed = reply.trim();
+                                    if !trimmed.is_empty() {
+                                        if let Some(tx) = cmd_tx {
+                                            let _ = tx.try_send(IslandCommand::AppendAnswer(trimmed.to_string()));
+                                        }
+                                        if speak_enabled {
+                                            tts.speak(gen_id, trimmed.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(tx) = cmd_tx {
+                                let _ = tx.try_send(IslandCommand::FinishAnswer);
+                            }
                             return;
                         }
                         _ => {}
@@ -291,7 +366,9 @@ async fn stream_point_ask(
         }
     }
 
-    let _ = cmd_tx.try_send(IslandCommand::FinishAnswer);
+    if let Some(tx) = cmd_tx {
+        let _ = tx.try_send(IslandCommand::FinishAnswer);
+    }
 }
 
 fn split_sse_block(buf: &str) -> Option<(String, String)> {
@@ -329,33 +406,6 @@ fn parse_sse_fields(block: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn converts_types_accurately() {
-        assert_eq!(convert_phase(islandclient::VoicePhase::PointAsk), VoicePhase::PointAsk);
-        let ap = convert_approval(islandclient::PendingApproval {
-            id: "ap-1".into(),
-            session_id: Some("s-1".into()),
-            tool: Some("Bash".into()),
-            summary: Some("Run test".into()),
-            prompt: None,
-            project: Some("Relie".into()),
-        });
-        assert_eq!(ap.id, "ap-1");
-        assert_eq!(ap.summary.as_deref(), Some("Run test"));
-
-        let g = convert_guide(islandclient::ActiveGuide {
-            step_key: "k".into(),
-            caption: "Click".into(),
-            detail: "Here".into(),
-            step: 1,
-            total: 2,
-            level: -1,
-            force: true,
-        });
-        assert_eq!(g.level, 0);
-        assert!(g.force);
-    }
 
     #[test]
     fn parses_sse_blocks_and_fields() {

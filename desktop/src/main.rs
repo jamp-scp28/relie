@@ -110,8 +110,34 @@ fn exclude_from_capture(w: &WebviewWindow) {
     let _ = w;
 }
 
+pub(crate) fn log_island(msg: &str) {
+    eprintln!("[island-gpui] {msg}");
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Relie"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("island.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("island.log.old"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
 #[cfg(windows)]
-fn enforce_topmost_hwnd(hwnd: windows::Win32::Foundation::HWND, force: bool) -> bool {
+fn enforce_topmost_hwnd(
+    hwnd: windows::Win32::Foundation::HWND,
+    force: bool,
+    ignore_above: Option<windows::Win32::Foundation::HWND>,
+) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos,
         GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -125,22 +151,22 @@ fn enforce_topmost_hwnd(hwnd: windows::Win32::Foundation::HWND, force: bool) -> 
         let has_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
         let needs_reassert = force || !has_topmost || {
             let fg = GetForegroundWindow();
-            if fg.is_invalid() || fg == hwnd {
-                false
-            } else {
-                let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
-                let mut steps = 0;
-                let mut covered = false;
-                while !cur.is_invalid() && steps < 128 {
-                    if cur == fg {
+            let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+            let mut steps = 0;
+            let mut covered = false;
+            while !cur.is_invalid() && steps < 128 {
+                if ignore_above != Some(cur) && IsWindowVisible(cur).as_bool() {
+                    let cur_ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                    let is_topmost = (cur_ex & WS_EX_TOPMOST.0) != 0;
+                    if (!fg.is_invalid() && cur == fg) || is_topmost {
                         covered = true;
                         break;
                     }
-                    cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
-                    steps += 1;
                 }
-                covered
+                cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+                steps += 1;
             }
+            covered
         };
         if needs_reassert {
             let _ = SetWindowPos(
@@ -165,7 +191,7 @@ fn enforce_topmost(w: &WebviewWindow, force: bool) -> bool {
     #[cfg(windows)]
     {
         let Ok(raw_hwnd) = w.hwnd() else { return false };
-        enforce_topmost_hwnd(windows::Win32::Foundation::HWND(raw_hwnd.0), force)
+        enforce_topmost_hwnd(windows::Win32::Foundation::HWND(raw_hwnd.0), force, None)
     }
     #[cfg(not(windows))]
     {
@@ -206,22 +232,43 @@ fn resize_island_anchored(w: &WebviewWindow, width: f64, height: f64) {
     }
 }
 
-/// Re-asserts topmost ordering for both overlays, keeping `island` (Relie face) above `overlay`.
+/// Re-asserts topmost ordering for both overlays, keeping `island` (Relie face) above `overlay`
+/// and any other non-foreground topmost windows.
 fn sync_overlays_topmost(app: &AppHandle, force: bool) {
+    #[cfg(windows)]
+    let island_hwnd = {
+        let raw = GPUI_ISLAND_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            Some(windows::Win32::Foundation::HWND(raw as *mut _))
+        } else {
+            app.get_webview_window("island")
+                .and_then(|w| w.hwnd().ok())
+                .map(|h| windows::Win32::Foundation::HWND(h.0))
+        }
+    };
+
+    #[cfg(windows)]
+    let overlay_reasserted = app
+        .get_webview_window("overlay")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| {
+            enforce_topmost_hwnd(
+                windows::Win32::Foundation::HWND(h.0),
+                force,
+                island_hwnd,
+            )
+        })
+        .unwrap_or(false);
+    #[cfg(not(windows))]
     let overlay_reasserted = app
         .get_webview_window("overlay")
         .map(|w| enforce_topmost(&w, force))
         .unwrap_or(false);
+
     #[cfg(windows)]
-    {
-        let raw = GPUI_ISLAND_HWND.load(Ordering::Acquire);
-        if raw != 0 {
-            enforce_topmost_hwnd(
-                windows::Win32::Foundation::HWND(raw as *mut _),
-                force || overlay_reasserted,
-            );
-            return;
-        }
+    if let Some(hwnd) = island_hwnd {
+        enforce_topmost_hwnd(hwnd, force || overlay_reasserted, None);
+        return;
     }
     if let Some(w) = app.get_webview_window("island") {
         enforce_topmost(&w, force || overlay_reasserted);
@@ -494,6 +541,7 @@ fn main() {
             match island_gpui::spawn_island(island_gpui::IslandOptions { start_visible: true }) {
                 Ok(handle) => match handle.events.recv_blocking() {
                     Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
+                        log_island(&format!("ready hwnd=0x{hwnd:x}"));
                         GPUI_ISLAND_HWND.store(hwnd, Ordering::Release);
                         let cmd_tx = handle.sender();
                         let _ = ISLAND_CMD.set(cmd_tx.clone());
@@ -510,17 +558,17 @@ fn main() {
                         use_webview_island = false;
                     }
                     Ok(island_gpui::IslandEvent::Failed(err)) => {
-                        eprintln!("[island-gpui] init failed, falling back to WebView2: {err}");
+                        log_island(&format!("init failed, falling back to WebView2: {err}"));
                     }
                     Ok(ev) => {
-                        eprintln!("[island-gpui] unexpected startup event {ev:?}, falling back to WebView2");
+                        log_island(&format!("unexpected startup event {ev:?}, falling back to WebView2"));
                     }
                     Err(e) => {
-                        eprintln!("[island-gpui] event channel closed ({e}), falling back to WebView2");
+                        log_island(&format!("event channel closed ({e}), falling back to WebView2"));
                     }
                 },
                 Err(e) => {
-                    eprintln!("[island-gpui] spawn failed, falling back to WebView2: {e}");
+                    log_island(&format!("spawn failed, falling back to WebView2: {e}"));
                 }
             }
 

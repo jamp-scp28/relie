@@ -508,6 +508,71 @@ struct Lineage {
     depth: i64,
 }
 
+fn norm_link_path(p: &str) -> String {
+    let trimmed = p.trim_end_matches(['/', '\\']).replace('/', "\\");
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
+fn goal_project(c: &rusqlite::Connection, goal_id: i64) -> Option<String> {
+    db::get_goal(c, goal_id)
+        .ok()
+        .flatten()
+        .and_then(|g| g.project)
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// Infers a session's project from `@<link>` mentions in the prompt and pre-granted `dirs` via `project_items`.
+/// Returns `Some(project)` only when all matched links map unambiguously to a single project.
+fn infer_project_from_links_and_dirs(c: &rusqlite::Connection, prompt: &str, dirs: &[String]) -> Option<String> {
+    let user_part = prompt.split("\n\n[This is a next step").next().unwrap_or(prompt);
+    let mut link_names = crate::domain::agents::mentions(user_part);
+
+    if !dirs.is_empty() {
+        let dir_norms: Vec<String> = dirs.iter().map(|d| norm_link_path(d)).collect();
+        for l in db::list_links(c).unwrap_or_default() {
+            if let (Some(name), Some(path)) = (l["name"].as_str(), l["path"].as_str()) {
+                let p_norm = norm_link_path(path);
+                if dir_norms.iter().any(|d| d == &p_norm) && !link_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    link_names.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    if link_names.is_empty() {
+        return None;
+    }
+
+    let items = db::list_project_items(c).unwrap_or_default();
+    let mut projects: Vec<String> = Vec::new();
+    for item in items {
+        if item["kind"].as_str() != Some("link") {
+            continue;
+        }
+        let (Some(rf), Some(proj)) = (item["ref"].as_str(), item["project"].as_str()) else {
+            continue;
+        };
+        if proj.trim().is_empty() {
+            continue;
+        }
+        if link_names.iter().any(|n| n.eq_ignore_ascii_case(rf))
+            && !projects.iter().any(|p| p.eq_ignore_ascii_case(proj))
+        {
+            projects.push(proj.to_string());
+        }
+    }
+
+    if projects.len() == 1 {
+        projects.into_iter().next()
+    } else {
+        None
+    }
+}
+
 /// `create`, starting with these linked folders and MCP servers already granted (an approved next step keeps its
 /// predecessor's access). `model` pins this session's model (None = the engine's default in settings).
 #[allow(clippy::too_many_arguments)]
@@ -530,8 +595,17 @@ async fn create_with(
         return Err(Error::Bad(format!("Unknown engine \"{engine}\"")));
     }
     let (parsed_proj, clean_prompt) = crate::domain::agents::extract_project(&prompt);
-    let project = explicit_proj.filter(|p| !p.trim().is_empty()).or(parsed_proj);
+    let mut project = explicit_proj.filter(|p| !p.trim().is_empty()).or(parsed_proj);
     let run_prompt = if !clean_prompt.trim().is_empty() { clean_prompt } else { prompt.clone() };
+    if project.is_none() {
+        let c = s.db.lock().unwrap();
+        if let Some(g) = lineage.goal {
+            project = goal_project(&c, g);
+        }
+        if project.is_none() {
+            project = infer_project_from_links_and_dirs(&c, &run_prompt, dirs);
+        }
+    }
 
     // A fresh prompt (not an approved step, not a `goal:` line) may be work we already have a goal for.
     let mut lineage = lineage;
@@ -558,6 +632,11 @@ async fn create_with(
     let title: String = run_prompt.trim().chars().take(120).collect();
     {
         let c = s.db.lock().unwrap();
+        if project.is_none() {
+            if let Some(g) = lineage.goal {
+                project = goal_project(&c, g);
+            }
+        }
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now.to_rfc3339()).map_err(e500)?;
         db::set_dirs(&c, &id, dirs).map_err(e500)?;
         db::set_mcp(&c, &id, mcp).map_err(e500)?;
@@ -1947,6 +2026,116 @@ mod tests {
         assert_eq!(goal_id, None);
         assert_eq!(parent_id.as_deref(), Some("sess-nongoal"));
         assert_eq!(depth, 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn infer_project_from_links_and_dirs_cases() {
+        let (s, ws) = test_app_state("infer-proj");
+        {
+            let c = s.db.lock().unwrap();
+            db::add_link(&c, "Relie", r"C:\repos\relie", "now").unwrap();
+            db::add_link(&c, "RelieUI", r"C:\repos\relie\ui", "now").unwrap();
+            db::add_link(&c, "Emagnas", r"C:\repos\Emagnas", "now").unwrap();
+            db::tag_project_item(&c, "link", "Relie", Some("Engineering")).unwrap();
+            db::tag_project_item(&c, "link", "RelieUI", Some("Engineering")).unwrap();
+            db::tag_project_item(&c, "link", "Emagnas", Some("Emagnas")).unwrap();
+
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "fix bug in @relie", &[]),
+                Some("Engineering".into())
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "fix @relie and @relieui", &[]),
+                Some("Engineering".into())
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "sync @relie and @emagnas", &[]),
+                None,
+                "ambiguous across two projects"
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "check @gmail and @relie", &[]),
+                Some("Engineering".into()),
+                "non-link mentions do not block inference"
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "fix the bug", &["C:/repos/relie/".into()]),
+                Some("Engineering".into())
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(&c, "fix @emagnas", &[r"C:\repos\relie".into()]),
+                None,
+                "conflict between @mention and dirs is ambiguous"
+            );
+            assert_eq!(
+                infer_project_from_links_and_dirs(
+                    &c,
+                    "fix @relie\n\n[This is a next step...]\nmentioned @emagnas earlier",
+                    &[]
+                ),
+                Some("Engineering".into()),
+                "synthetic context after next-step marker should not cause ambiguity"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn create_with_infers_from_link_and_inherits_from_goal() {
+        let (s, ws) = test_app_state("create-infer");
+        let goal_id = {
+            let c = s.db.lock().unwrap();
+            db::add_link(&c, "Relie", r"C:\repos\relie", "now").unwrap();
+            db::tag_project_item(&c, "link", "Relie", Some("Engineering")).unwrap();
+            db::add_goal(&c, Some("Engineering"), "Ship fix", "tests pass", "", "now").unwrap()
+        };
+
+        // 1. Infers project from @<link> when no explicit project or p: tag is given.
+        let inferred = create_with(
+            &s,
+            "investigate @relie issue".into(),
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            Lineage::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(inferred["session"]["project"], "Engineering");
+
+        // 2. Explicit p: tag wins over @<link> inference.
+        let explicit = create_with(
+            &s,
+            "p:Personal investigate @relie issue".into(),
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            Lineage::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit["session"]["project"], "Personal");
+
+        // 3. Inherits project from goal_id when session project is missing.
+        let from_goal = create_with(
+            &s,
+            "continue goal work".into(),
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            Lineage { goal: Some(goal_id), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_goal["session"]["project"], "Engineering");
 
         let _ = std::fs::remove_dir_all(&ws);
     }

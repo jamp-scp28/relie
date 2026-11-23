@@ -98,14 +98,17 @@ pub fn start_bridge(
 
     // 3. GPUI IslandEvent -> HTTP API / ask stream.
     tauri::async_runtime::spawn(async move {
+        let mut clean_end = false;
         while let Ok(ev) = events.recv().await {
             match ev {
                 IslandEvent::Ready { hwnd } => {
+                    crate::log_island(&format!("ready hwnd=0x{hwnd:x}"));
                     hwnd_slot.store(hwnd, Ordering::Release);
                 }
                 IslandEvent::Failed(err) => {
-                    eprintln!("[island-gpui] failed: {err}");
+                    crate::log_island(&format!("runtime failed: {err}"));
                     hwnd_slot.store(0, Ordering::Release);
+                    clean_end = true;
                     break;
                 }
                 IslandEvent::ApprovalAnswered { id, allow } => {
@@ -173,13 +176,18 @@ pub fn start_bridge(
                     let _ = cmd_tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
                 }
                 IslandEvent::Exited => {
+                    crate::log_island("exited");
                     dictation.cancel();
                     tts.stop();
                     hwnd_slot.store(0, Ordering::Release);
+                    clean_end = true;
                     break;
                 }
                 IslandEvent::VisibilityChanged(_) => {}
             }
+        }
+        if !clean_end {
+            crate::log_island("event channel closed unexpectedly");
         }
     });
 }

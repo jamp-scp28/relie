@@ -173,27 +173,45 @@ fn next_id() -> String {
 }
 
 fn compact_snapshot(s: &AppState) -> String {
-    let sessions_list = {
+    let (open_goals, goal_projects, sessions_list, session_projects) = {
         let c = s.db.lock().unwrap();
-        db::list_sessions(&c, true, None, 12).unwrap_or_default()
-    };
-    let open_goals: Vec<Value> = {
-        let c = s.db.lock().unwrap();
-        db::list_goals(&c)
+        let sessions_list = db::list_sessions(&c, true, None, 12).unwrap_or_default();
+        let open_goals: Vec<Value> = db::list_goals(&c)
             .map(|gs| {
                 gs.into_iter()
                     .filter(|g| !matches!(g["status"].as_str(), Some("done" | "dropped")))
+                    .filter(|g| g["kind"].as_str() != Some("group"))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let goal_projects: Vec<String> = open_goals
+            .iter()
+            .take(12)
+            .map(|g| {
+                db::non_empty_project(g["project"].as_str())
+                    .map(str::to_string)
+                    .or_else(|| g["id"].as_i64().and_then(|id| db::resolve_goal_project(&c, id)))
+                    .unwrap_or_else(|| "General".to_string())
+            })
+            .collect();
+        let session_projects: Vec<String> = sessions_list
+            .iter()
+            .take(10)
+            .map(|sess| {
+                db::non_empty_project(sess["project"].as_str())
+                    .map(str::to_string)
+                    .or_else(|| sess["id"].as_str().and_then(|id| db::resolve_session_project(&c, id)))
+                    .unwrap_or_else(|| "General".to_string())
+            })
+            .collect();
+        (open_goals, goal_projects, sessions_list, session_projects)
     };
     let approvals_list = super::approvals::list(s);
     let clock_desc = super::clock::describe(&super::clock::get(s));
 
     let mut lines = vec![format!("clock: {clock_desc}"), format!("open_goals: {}", open_goals.len())];
-    for g in open_goals.iter().take(12) {
+    for (g, proj) in open_goals.iter().take(12).zip(goal_projects.iter()) {
         let id = g["id"].as_i64().unwrap_or(0);
-        let proj = g["project"].as_str().unwrap_or("General");
         let status = g["status"].as_str().unwrap_or("open");
         let title: String = g["title"].as_str().unwrap_or("").chars().take(60).collect();
         lines.push(format!("- #{id} [{status}] p:{proj} \"{title}\""));
@@ -202,9 +220,8 @@ fn compact_snapshot(s: &AppState) -> String {
         lines.push("open_sessions: none".into());
     } else {
         lines.push("open_sessions:".into());
-        for sess in sessions_list.iter().take(10) {
+        for (sess, proj) in sessions_list.iter().take(10).zip(session_projects.iter()) {
             let id = sess["id"].as_str().unwrap_or("");
-            let proj = sess["project"].as_str().unwrap_or("General");
             let status = sess["status"].as_str().unwrap_or("");
             let title: String = sess["title"].as_str().unwrap_or("").chars().take(60).collect();
             let last: String = sess["last"].as_str().unwrap_or("").replace('\n', " ").chars().take(100).collect();
@@ -216,7 +233,7 @@ fn compact_snapshot(s: &AppState) -> String {
         for ap in arr.iter().take(5) {
             let id = ap["id"].as_str().unwrap_or("");
             let tool = ap["tool"].as_str().unwrap_or("");
-            let proj = ap["project"].as_str().unwrap_or("General");
+            let proj = db::non_empty_project(ap["project"].as_str()).unwrap_or("General");
             let sess = ap["session"].as_str().unwrap_or("");
             lines.push(format!("- {id} tool={tool} p:{proj} session={sess}"));
         }
@@ -928,7 +945,13 @@ pub fn start(s: AppState) {
                     let status = sess["status"].as_str().unwrap_or("");
                     let prev = session_status.insert(id.to_string(), status.to_string());
                     if prev.as_deref() == Some("running") && matches!(status, "idle" | "error") {
-                        let proj = sess["project"].as_str().unwrap_or("General").to_string();
+                        let proj = db::non_empty_project(sess["project"].as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                let c = s.db.lock().unwrap();
+                                db::resolve_session_project(&c, id)
+                            })
+                            .unwrap_or_else(|| "General".to_string());
                         let title = sess["title"].as_str().unwrap_or("agent").to_string();
                         let reply = sess["last"].as_str().unwrap_or("").to_string();
                         let failed = status == "error";
@@ -959,8 +982,16 @@ pub fn start(s: AppState) {
                         current_ids.insert(id.to_string());
                         if seen_approvals.insert(id.to_string()) {
                             let tool = ap["tool"].as_str().unwrap_or("tool").to_string();
-                            let proj = ap["project"].as_str().unwrap_or("General").to_string();
                             let sid = ap["session"].as_str().map(String::from);
+                            let proj = db::non_empty_project(ap["project"].as_str())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    sid.as_deref().and_then(|x| {
+                                        let c = s.db.lock().unwrap();
+                                        db::resolve_session_project(&c, x)
+                                    })
+                                })
+                                .unwrap_or_else(|| "General".to_string());
                             let (what, spoken) = describe_approval(&tool, &ap["input"]);
                             let fallback = if tool == "AskUserQuestion" { format!("{proj} asks: {spoken}") } else { format!("{proj} {spoken}") };
                             let s2 = s.clone();
@@ -1122,5 +1153,69 @@ mod tests {
         assert!(digest.contains("- User: What is running?"));
         assert!(digest.contains("- Assistant: Two sessions are active."));
         assert!(digest.contains("- Event (event): Project Relie finished."));
+    }
+
+    #[tokio::test]
+    async fn compact_snapshot_excludes_loose_and_resolves_projects() {
+        let ws = std::env::temp_dir().join(format!("relie-talk-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            sse: Default::default(),
+            mcp: Default::default(),
+            port: 0,
+            token: "t".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+        };
+
+        {
+            let c = s.db.lock().unwrap();
+            let _loose = db::loose_group(&c, Some("Alpha"), "now").unwrap();
+            let g_alpha = db::add_goal(&c, Some("Alpha"), "Real Alpha Goal", "", "", "now").unwrap();
+            let g_empty = db::add_goal(&c, Some(""), "Empty Proj Goal", "", "", "now").unwrap();
+            let _g_none = db::add_goal(&c, None, "Unassigned Goal", "", "", "now").unwrap();
+
+            db::add_link(&c, "gamma-repo", r"C:\repos\gamma", "now").unwrap();
+            db::tag_project_item(&c, "link", "gamma-repo", Some("Gamma")).unwrap();
+
+            // Session with NULL project inheriting from goal_id -> Alpha
+            db::create_session(&c, "sess-a", "Alpha Sess", "claude", None, "now").unwrap();
+            db::set_lineage(&c, "sess-a", Some(g_alpha), None, 0).unwrap();
+
+            // Session with empty project resolving via dirs -> project_items -> Gamma (and resolving g_empty too)
+            db::create_session(&c, "sess-g", "Gamma Sess", "claude", Some(""), "now").unwrap();
+            db::set_lineage(&c, "sess-g", Some(g_empty), None, 0).unwrap();
+            db::set_dirs(&c, "sess-g", &[r"C:\repos\gamma".to_string()]).unwrap();
+
+            // Session with no project, no goal, no dirs -> General
+            db::create_session(&c, "sess-z", "Fallback Sess", "claude", None, "now").unwrap();
+        }
+
+        let s1 = s.clone();
+        let p1 = tokio::spawn(async move { super::super::approvals::ask(&s1, "sess-a", "Bash", json!({})).await });
+        while s.approvals.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        let snap = compact_snapshot(&s);
+        assert!(snap.contains("open_goals: 3\n"), "Loose group must be excluded from open_goals count: {snap}");
+        assert!(!snap.contains("\"Loose\""), "Loose group must be excluded from open_goals list: {snap}");
+        assert!(snap.contains("p:Alpha \"Real Alpha Goal\""), "Alpha goal: {snap}");
+        assert!(snap.contains("p:Gamma \"Empty Proj Goal\""), "Empty goal resolved via session dirs/project_items: {snap}");
+        assert!(snap.contains("p:General \"Unassigned Goal\""), "Unassigned goal falls back to General: {snap}");
+        assert!(snap.contains("sess-a [idle] p:Alpha \"Alpha Sess\""), "Session resolved via goal_id: {snap}");
+        assert!(snap.contains("sess-g [idle] p:Gamma \"Gamma Sess\""), "Empty session resolved via project_items: {snap}");
+        assert!(snap.contains("sess-z [idle] p:General \"Fallback Sess\""), "Unassigned session falls back to General: {snap}");
+        assert!(snap.contains("tool=Bash p:Alpha session=sess-a"), "Approval resolved via session/goal_id: {snap}");
+
+        p1.abort();
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

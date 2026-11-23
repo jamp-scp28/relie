@@ -22,10 +22,10 @@ pub fn list(s: &AppState) -> Value {
     let (sess_projects, archived_projects) = {
         let c = s.db.lock().unwrap();
         let mut sp = std::collections::HashMap::new();
-        if let Ok(mut st) = c.prepare("SELECT id, project FROM sessions WHERE project IS NOT NULL AND project != ''") {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                for r in rows.flatten() {
-                    sp.insert(r.0, r.1);
+        for (_, p) in &v {
+            if !sp.contains_key(&p.session) {
+                if let Some(proj) = crate::infra::db::resolve_session_project(&c, &p.session) {
+                    sp.insert(p.session.clone(), proj);
                 }
             }
         }
@@ -192,6 +192,55 @@ mod tests {
         let list_val2 = list(&s);
         assert_eq!(list_val2[0]["archived"], false);
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn approvals_resolve_null_and_empty_session_projects() {
+        let ws = std::env::temp_dir().join(format!("relie-appr-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+        };
+
+        {
+            let c = s.db.lock().unwrap();
+            let g_alpha = crate::infra::db::add_goal(&c, Some("Alpha"), "Goal Alpha", "", "", "now").unwrap();
+            crate::infra::db::create_session(&c, "sess-goal", "Goal Sess", "claude", None, "now").unwrap();
+            crate::infra::db::set_lineage(&c, "sess-goal", Some(g_alpha), None, 0).unwrap();
+
+            crate::infra::db::add_link(&c, "beta-repo", r"C:\repos\beta", "now").unwrap();
+            crate::infra::db::tag_project_item(&c, "link", "beta-repo", Some("Beta")).unwrap();
+            crate::infra::db::create_session(&c, "sess-dirs", "Dirs Sess", "claude", Some(""), "now").unwrap();
+            crate::infra::db::set_dirs(&c, "sess-dirs", &[r"C:\repos\beta\sub".to_string()]).unwrap();
+
+            crate::infra::db::create_session(&c, "sess-none", "None Sess", "claude", None, "now").unwrap();
+        }
+
+        let s1 = s.clone();
+        let p1 = tokio::spawn(async move { ask(&s1, "sess-goal", "Bash", json!({})).await });
+        let s2 = s.clone();
+        let p2 = tokio::spawn(async move { ask(&s2, "sess-dirs", "Write", json!({})).await });
+        let s3 = s.clone();
+        let p3 = tokio::spawn(async move { ask(&s3, "sess-none", "Read", json!({})).await });
+        while s.approvals.lock().unwrap().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+
+        let arr = list(&s);
+        let items = arr.as_array().unwrap();
+        let by_sess = |sid: &str| items.iter().find(|x| x["session"] == sid).unwrap().clone();
+        assert_eq!(by_sess("sess-goal")["project"], "Alpha");
+        assert_eq!(by_sess("sess-dirs")["project"], "Beta");
+        assert_eq!(by_sess("sess-none")["project"], Value::Null);
+
+        p1.abort();
+        p2.abort();
+        p3.abort();
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

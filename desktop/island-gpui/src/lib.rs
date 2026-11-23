@@ -354,16 +354,19 @@ impl IslandView {
         if let Some(h) = hwnd {
             // Win32 calls re-enter GPUI's wndproc (WM_SIZE, WM_STYLECHANGED); run them after this update.
             // The window was created hidden so its temporary caption frame is never seen.
-            cx.foreground_executor()
-                .spawn(async move {
-                    win32::apply_overlay_styles(h);
-                    win32::place_bottom_right(h, win32::COLLAPSED_W, win32::COLLAPSED_H);
-                    if visible {
-                        win32::set_visible(h, true);
-                    }
-                })
-                .detach();
-            let _ = events.try_send(IslandEvent::Ready { hwnd: h.as_isize() });
+            // Emit Ready only after styles, placement, and initial show/refresh have run so callers
+            // see the final HWND state and the first GPUI frame is presented on show.
+            let ready_events = events.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                win32::apply_overlay_styles(h);
+                win32::place_bottom_right(h, win32::COLLAPSED_W, win32::COLLAPSED_H);
+                if visible {
+                    win32::set_visible(h, true);
+                    let _ = this.update_in(cx, |_, window, _| window.refresh());
+                }
+                let _ = ready_events.try_send(IslandEvent::Ready { hwnd: h.as_isize() });
+            })
+            .detach();
         }
 
         let command_loop = cx.spawn_in(window, async move |this, cx| {
@@ -444,6 +447,9 @@ impl IslandView {
                 let visible = effect == Effect::Show;
                 self.wants_focus = visible && self.model.point_ask.is_some();
                 self.run_win32(cx, move |h| win32::set_visible(h, visible));
+                if visible {
+                    window.refresh();
+                }
                 self.emit(IslandEvent::VisibilityChanged(visible));
             }
             Effect::Focus(take) => {

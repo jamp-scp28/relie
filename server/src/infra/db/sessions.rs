@@ -320,3 +320,123 @@ pub fn counts(c: &Connection) -> rusqlite::Result<(i64, i64, i64)> {
         one("SELECT COUNT(*) FROM documents")?,
     ))
 }
+
+pub fn non_empty_project(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|p| !p.is_empty())
+}
+
+fn norm_path(p: &str) -> String {
+    let s = p.trim().replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
+/// Resolves a project from a session's `dirs` list by matching against linked repos in `project_items` (`kind = 'link'`).
+pub fn resolve_project_from_dirs(c: &Connection, dirs: &[String]) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut st = c
+        .prepare(
+            "SELECT l.path, pi.project
+             FROM project_items pi
+             JOIN links l ON pi.kind = 'link' AND pi.ref = l.name COLLATE NOCASE",
+        )
+        .ok()?;
+    let mut links: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?
+        .flatten()
+        .filter_map(|(path, proj)| {
+            let p = proj.trim().to_string();
+            let n = norm_path(&path);
+            if p.is_empty() || n.is_empty() {
+                None
+            } else {
+                Some((n, p))
+            }
+        })
+        .collect();
+    // Prefer the most specific (longest) link path if nested links exist.
+    links.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    for dir in dirs {
+        let d = norm_path(dir);
+        if d.is_empty() {
+            continue;
+        }
+        for (link_path, proj) in &links {
+            if d == *link_path || d.starts_with(&format!("{link_path}/")) {
+                return Some(proj.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a goal's project: its own `project` column (if non-empty), otherwise from its sessions'
+/// `project` or `dirs` via `project_items`.
+pub fn resolve_goal_project(c: &Connection, goal_id: i64) -> Option<String> {
+    if let Ok(Some(proj)) = c.query_row("SELECT project FROM goals WHERE id = ?1", [goal_id], |r| {
+        Ok(r.get::<_, Option<String>>(0)?.and_then(|s| non_empty_project(Some(&s)).map(str::to_string)))
+    }) {
+        return Some(proj);
+    }
+    let mut st = c
+        .prepare("SELECT project, dirs FROM sessions WHERE goal_id = ?1 ORDER BY updated_at DESC, id DESC")
+        .ok()?;
+    let rows: Vec<(Option<String>, String)> = st
+        .query_map([goal_id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))
+        .ok()?
+        .flatten()
+        .collect();
+    for (proj, _) in &rows {
+        if let Some(p) = non_empty_project(proj.as_deref()) {
+            return Some(p.to_string());
+        }
+    }
+    for (_, dirs_json) in &rows {
+        let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
+        if let Some(p) = resolve_project_from_dirs(c, &dirs) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolves a session's project: its own `project` column (if non-empty), then its `goal_id`'s project,
+/// then its `dirs` via `project_items` (`kind = 'link'`), then any sibling session in its `goal_id`.
+pub fn resolve_session_project(c: &Connection, session_id: &str) -> Option<String> {
+    let (proj, goal_id, dirs_json): (Option<String>, Option<i64>, String) = c
+        .query_row(
+            "SELECT project, goal_id, dirs FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    if let Some(p) = non_empty_project(proj.as_deref()) {
+        return Some(p.to_string());
+    }
+    if let Some(gid) = goal_id {
+        if let Ok(Some(gp)) = c.query_row("SELECT project FROM goals WHERE id = ?1", [gid], |r| {
+            Ok(r.get::<_, Option<String>>(0)?.and_then(|s| non_empty_project(Some(&s)).map(str::to_string)))
+        }) {
+            return Some(gp);
+        }
+    }
+    let dirs: Vec<String> = serde_json::from_str(&dirs_json).unwrap_or_default();
+    if let Some(p) = resolve_project_from_dirs(c, &dirs) {
+        return Some(p);
+    }
+    if let Some(gid) = goal_id {
+        return resolve_goal_project(c, gid);
+    }
+    None
+}

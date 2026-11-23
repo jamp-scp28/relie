@@ -92,7 +92,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION,
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME, GWL_STYLE,
     };
@@ -225,10 +225,21 @@ mod imp {
 
     pub fn set_visible(hwnd: Hwnd, visible: bool) {
         unsafe {
-            let _ = ShowWindow(hwnd.raw(), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
-        if visible {
-            reassert_topmost(hwnd);
+            if visible {
+                // SetWindowPos with SWP_SHOWWINDOW | SWP_NOACTIVATE shows the window and enforces
+                // HWND_TOPMOST in one call without activating it.
+                let _ = SetWindowPos(
+                    hwnd.raw(),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = ShowWindow(hwnd.raw(), SW_HIDE);
+            }
         }
     }
 

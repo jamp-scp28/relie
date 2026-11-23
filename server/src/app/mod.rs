@@ -13,6 +13,7 @@ pub mod goals;
 pub mod guide;
 pub mod jobs;
 pub mod launchpad;
+pub mod learned_skills;
 pub mod library;
 pub mod limits;
 pub mod links;

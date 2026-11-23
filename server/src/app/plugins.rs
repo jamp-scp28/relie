@@ -245,6 +245,9 @@ pub fn mentions(s: &AppState) -> Vec<String> {
 pub fn invocable_skills(ws: &Path) -> Vec<(crate::domain::plugins::Skill, String)> {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let mut plugins = crate::infra::plugins::scan(ws);
+    if let Some(learned) = super::learned_skills::learned_plugin(ws) {
+        plugins.push(learned);
+    }
     plugins.push(crate::infra::plugins::claude_skills(Path::new(&home)));
     let mut out: Vec<(crate::domain::plugins::Skill, String)> = Vec::new();
     for p in plugins {

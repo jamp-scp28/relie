@@ -15,6 +15,7 @@ import {
   MessageSquarePlus,
   Play,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 
@@ -28,7 +29,7 @@ export interface BatchTask {
   extraContext: string;
   engine?: string | null;
   model?: string | null;
-  status: 'queued' | 'running' | 'merging' | 'merged' | 'conflict' | 'failed' | 'skipped' | string;
+  status: 'queued' | 'running' | 'merging' | 'merged' | 'done' | 'conflict' | 'failed' | 'skipped' | string;
   sessionId?: string | null;
   worktreePath: string;
   branchName: string;
@@ -510,11 +511,12 @@ export function BatchProgressCard({
   onRefresh: () => void;
   apiCall: (method: string, url: string, body?: object) => Promise<any>;
 }) {
-  const [busy, setBusy] = useState<'merge' | 'cancel' | null>(null);
+  const [busy, setBusy] = useState<'merge' | 'cancel' | 'resolve' | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const mergedCount = batch.tasks.filter((t) => t.status === 'merged').length;
+  const mergedCount = batch.tasks.filter((t) => t.status === 'merged' || t.status === 'done').length;
   const activeCount = batch.tasks.filter((t) => t.status !== 'skipped').length;
+  const hasIssues = batch.tasks.some((t) => t.status === 'failed' || t.status === 'conflict');
 
   const handleMerge = async () => {
     setBusy('merge');
@@ -537,6 +539,19 @@ export function BatchProgressCard({
       onRefresh();
     } catch (e: any) {
       setErr(e?.message || 'Cancel failed');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleResolve = async () => {
+    setBusy('resolve');
+    setErr(null);
+    try {
+      await apiCall('POST', `/api/batches/${batch.id}/resolve`);
+      onRefresh();
+    } catch (e: any) {
+      setErr(e?.message || 'Resolve failed');
     } finally {
       setBusy(null);
     }
@@ -576,6 +591,18 @@ export function BatchProgressCard({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {batch.status !== 'running' && hasIssues && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleResolve}
+              title="Launch an agent to audit and resolve failed/conflicted tasks and unblock remaining waves"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/50 text-[10.5px] font-mono text-amber-200 hover:bg-amber-500/30 cursor-pointer disabled:opacity-50"
+            >
+              {busy === 'resolve' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
+              Resolve &amp; Unblock
+            </button>
+          )}
           {batch.status === 'completed' && batch.integrationBranch && (
             <button
               type="button"
@@ -612,7 +639,7 @@ export function BatchProgressCard({
                 <span className="text-[9.5px] font-mono text-white/45 shrink-0">W{t.wave}</span>
                 {t.status === 'running' || t.status === 'merging' ? (
                   <Loader2 className="w-3 h-3 text-rose-400 animate-spin shrink-0" />
-                ) : t.status === 'merged' ? (
+                ) : t.status === 'merged' || t.status === 'done' ? (
                   <CheckCircle2 className="w-3 h-3 text-purple-400 shrink-0" />
                 ) : t.status === 'conflict' || t.status === 'failed' ? (
                   <AlertTriangle className="w-3 h-3 text-red-400 shrink-0" />
@@ -624,7 +651,7 @@ export function BatchProgressCard({
                 </span>
               </div>
               <span className="text-[9.5px] font-mono text-white/55 shrink-0">
-                {t.status === 'merged' ? 'merged · cleaned' : t.status}
+                {t.status === 'merged' ? 'merged · cleaned' : t.status === 'done' ? 'done · no changes' : t.status}
               </span>
             </div>
             {t.error && (

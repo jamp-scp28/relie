@@ -31,3 +31,7 @@ pub async fn merge(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
 pub async fn cancel(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
     Ok(Json(batches::cancel_batch(&s, id).await?))
 }
+
+pub async fn resolve(State(s): State<AppState>, Path(id): Path<i64>) -> Answer {
+    Ok(Json(batches::resolve_batch(&s, id).await?))
+}

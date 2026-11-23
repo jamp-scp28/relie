@@ -49,10 +49,43 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
     let id = db::add_goal(&c, project.as_deref(), title, done_when, non_goals, &now).map_err(e500)?;
     if let Some(sid) = session {
         db::join_goal(&c, sid, id, true).map_err(e500)?;
+        db::settle_status(&c, id, None, &now).map_err(e500)?;
     }
     drop(c);
     changed(s);
+    if let Some(sid) = session {
+        crate::app::sessions::emit_session(s, sid);
+    }
     Ok(json!({ "id": id }))
+}
+
+/// POST /sessions/{id}/goal {goalId}: links a session to an existing open goal (or unlinks when null).
+pub fn link_session(s: &AppState, session_id: &str, goal_id: Option<i64>) -> Result<Value> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let c = s.db.lock().unwrap();
+    let sess = db::get_session(&c, session_id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such session".into()))?;
+    let prev_goal = sess["goalId"].as_i64();
+    if let Some(gid) = goal_id {
+        let g = db::get_goal(&c, gid).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
+        if g.kind != "goal" {
+            return Err(Error::Bad("Cannot link a session to a group".into()));
+        }
+        if !g.is_open() {
+            return Err(Error::Bad("That goal is already closed".into()));
+        }
+        db::join_goal(&c, session_id, gid, true).map_err(e500)?;
+        db::add_event(&c, gid, "linked", Some(session_id), "", &now).map_err(e500)?;
+        db::settle_status(&c, gid, None, &now).map_err(e500)?;
+    } else {
+        c.execute("UPDATE sessions SET goal_id = NULL, depth = 0 WHERE id = ?1", [session_id]).map_err(e500)?;
+    }
+    if let Some(old_gid) = prev_goal.filter(|&g| Some(g) != goal_id) {
+        let _ = db::settle_status(&c, old_gid, None, &now);
+    }
+    drop(c);
+    changed(s);
+    crate::app::sessions::emit_session(s, session_id);
+    Ok(json!({ "ok": true, "goalId": goal_id }))
 }
 
 /// POST /goals with kind "group": a bucket for loose things in a project (e.g. "Q1 deadlines").

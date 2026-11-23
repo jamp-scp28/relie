@@ -2,20 +2,31 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Target, X, CheckCircle2, Trash2, Pencil } from 'lucide-react';
+import { Target, X, CheckCircle2, Trash2, Pencil, Link2, Search } from 'lucide-react';
 import { pasteImages, withPiece } from '../drawer/shared';
 
+export type GoalOption = {
+  id: number;
+  title: string;
+  project?: string | null;
+  status: string;
+};
+
 // The Decisions panel's goal dialogs, in place of the browser's prompt()/confirm():
-// - create: make a proposed step a goal (asks "done when" and what's out of scope)
-// - edit:   change a goal's title, done-when and non-goals
-// - close:  finish a goal (done) or drop it; either way its pending steps go away
+// - create:  make a proposed step a goal (asks "done when" and what's out of scope)
+// - session: convert a standalone session into a new goal or link it to an existing open goal
+// - edit:    change a goal's title, done-when and non-goals
+// - close:   finish a goal (done) or drop it; either way its pending steps go away
 export type GoalDialogState =
   | { mode: 'create'; proposalId: number; title: string; project?: string | null }
+  | { mode: 'session'; sessionId: string; title: string; project?: string | null; existingGoals: GoalOption[] }
   | { mode: 'edit'; goalId: number; title: string; doneWhen: string; nonGoals: string; project?: string | null }
   | { mode: 'close'; goalId: number; title: string; doneWhen?: string; openSteps: number; project?: string | null };
 
 export type GoalDialogResult =
   | { mode: 'create'; doneWhen: string; nonGoals: string }
+  | { mode: 'session-create'; title: string; doneWhen: string; nonGoals: string }
+  | { mode: 'session-link'; goalId: number }
   | { mode: 'edit'; title: string; doneWhen: string; nonGoals: string }
   | { mode: 'close'; status: 'done' | 'dropped' };
 
@@ -35,9 +46,12 @@ export default function GoalDialog({
   onSubmit: (r: GoalDialogResult) => void;
   onCancel: () => void;
 }) {
-  const [title, setTitle] = useState(state.mode === 'edit' ? state.title : '');
+  const [title, setTitle] = useState(state.mode === 'edit' || state.mode === 'session' ? state.title : '');
   const [doneWhen, setDoneWhen] = useState(state.mode === 'edit' ? state.doneWhen : '');
   const [nonGoals, setNonGoals] = useState(state.mode === 'edit' ? state.nonGoals : '');
+  const [sessionTab, setSessionTab] = useState<'new' | 'link'>('new');
+  const [selectedGoalId, setSelectedGoalId] = useState<number | null>(null);
+  const [goalSearch, setGoalSearch] = useState('');
   const [pasteError, setPasteError] = useState<string | null>(null);
   const first = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
   useEffect(() => {
@@ -58,7 +72,14 @@ export default function GoalDialog({
   const submit = () => {
     if (busy) return;
     if (state.mode === 'create') onSubmit({ mode: 'create', doneWhen: doneWhen.trim(), nonGoals: nonGoals.trim() });
-    else if (state.mode === 'edit') {
+    else if (state.mode === 'session') {
+      if (sessionTab === 'new') {
+        if (!title.trim()) return;
+        onSubmit({ mode: 'session-create', title: title.trim(), doneWhen: doneWhen.trim(), nonGoals: nonGoals.trim() });
+      } else if (selectedGoalId != null) {
+        onSubmit({ mode: 'session-link', goalId: selectedGoalId });
+      }
+    } else if (state.mode === 'edit') {
       if (!title.trim()) return;
       onSubmit({ mode: 'edit', title: title.trim(), doneWhen: doneWhen.trim(), nonGoals: nonGoals.trim() });
     }
@@ -71,8 +92,32 @@ export default function GoalDialog({
     }
   };
 
-  const heading = state.mode === 'create' ? 'Make it a goal' : state.mode === 'edit' ? 'Edit goal' : 'Close goal';
-  const Icon = state.mode === 'edit' ? Pencil : Target;
+  const heading =
+    state.mode === 'create'
+      ? 'Make it a goal'
+      : state.mode === 'session'
+        ? sessionTab === 'link'
+          ? 'Link session to goal'
+          : 'Set session goal'
+        : state.mode === 'edit'
+          ? 'Edit goal'
+          : 'Close goal';
+  const Icon = state.mode === 'edit' ? Pencil : state.mode === 'session' && sessionTab === 'link' ? Link2 : Target;
+
+  const filteredGoals =
+    state.mode === 'session'
+      ? state.existingGoals
+          .filter((g) => {
+            const q = goalSearch.trim().toLowerCase();
+            if (!q) return true;
+            return g.title.toLowerCase().includes(q) || (g.project ?? '').toLowerCase().includes(q) || `#${g.id}`.includes(q);
+          })
+          .sort((a, b) => {
+            const aMatch = state.project && a.project?.toLowerCase() === state.project.toLowerCase() ? 0 : 1;
+            const bMatch = state.project && b.project?.toLowerCase() === state.project.toLowerCase() ? 0 : 1;
+            return aMatch - bMatch || b.id - a.id;
+          })
+      : [];
 
   if (typeof document === 'undefined') return null;
   return createPortal(
@@ -105,7 +150,9 @@ export default function GoalDialog({
                 </span>
               )}
             </div>
-            {state.mode !== 'edit' && <p className="mt-0.5 text-[13px] leading-snug text-ink/85 break-words line-clamp-3">{state.title}</p>}
+            {state.mode === 'create' || state.mode === 'close' ? (
+              <p className="mt-0.5 text-[13px] leading-snug text-ink/85 break-words line-clamp-3">{state.title}</p>
+            ) : null}
           </div>
           <button
             type="button"
@@ -134,9 +181,90 @@ export default function GoalDialog({
                 Agents already running keep going.
               </p>
             </>
+          ) : state.mode === 'session' && sessionTab === 'link' ? (
+            <>
+              <div className="flex gap-1 p-1 rounded-2xl bg-paper/70 border border-line">
+                <button
+                  type="button"
+                  onClick={() => setSessionTab('new')}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-xs font-semibold text-muted hover:text-ink transition cursor-pointer"
+                >
+                  <Target className="w-3.5 h-3.5" /> New goal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionTab('link')}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-xs font-semibold bg-azure text-white shadow-2xs transition cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5" /> Link existing ({state.existingGoals.length})
+                </button>
+              </div>
+              {state.existingGoals.length > 4 && (
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-faint absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={goalSearch}
+                    onChange={(e) => setGoalSearch(e.target.value)}
+                    placeholder="Filter goals by title, project, or #id…"
+                    className={`${field} pl-8 py-1.5 text-xs`}
+                  />
+                </div>
+              )}
+              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+                {filteredGoals.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-muted">
+                    {state.existingGoals.length === 0
+                      ? 'No open goals yet. Switch to New goal to create one.'
+                      : 'No matching goals found.'}
+                  </p>
+                ) : (
+                  filteredGoals.map((g) => {
+                    const selected = selectedGoalId === g.id;
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => setSelectedGoalId(g.id)}
+                        className={`w-full text-left px-3 py-2 rounded-xl border transition cursor-pointer flex items-center gap-2.5 ${
+                          selected
+                            ? 'bg-azure-soft border-azure text-ink'
+                            : 'bg-paper/60 hover:bg-paper border-line text-ink/85'
+                        }`}
+                      >
+                        <span className="font-mono text-[10px] text-muted shrink-0">#{g.id}</span>
+                        <span className="flex-1 text-xs font-medium truncate">{g.title}</span>
+                        {g.project && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-card border border-line text-muted shrink-0">
+                            {g.project}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
           ) : (
             <>
-              {state.mode === 'edit' && (
+              {state.mode === 'session' && (
+                <div className="flex gap-1 p-1 rounded-2xl bg-paper/70 border border-line">
+                  <button
+                    type="button"
+                    onClick={() => setSessionTab('new')}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-xs font-semibold bg-azure text-white shadow-2xs transition cursor-pointer"
+                  >
+                    <Target className="w-3.5 h-3.5" /> New goal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSessionTab('link')}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-xs font-semibold text-muted hover:text-ink transition cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5" /> Link existing ({state.existingGoals.length})
+                  </button>
+                </div>
+              )}
+              {(state.mode === 'edit' || state.mode === 'session') && (
                 <label className="block space-y-1">
                   <span className="text-[11px] font-semibold text-ink">Goal</span>
                   <input
@@ -146,6 +274,7 @@ export default function GoalDialog({
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     onKeyDown={keys}
+                    placeholder="What is this session working toward?"
                     className={field}
                   />
                 </label>
@@ -180,7 +309,7 @@ export default function GoalDialog({
                   className={field}
                 />
               </label>
-              {state.mode === 'create' && (
+              {(state.mode === 'create' || state.mode === 'session') && (
                 <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-muted">
                   <span className="px-2 py-0.5 rounded-full bg-paper border border-line">steps must serve it</span>
                   <span className="px-2 py-0.5 rounded-full bg-paper border border-line">≤ 3 open at once</span>
@@ -222,14 +351,23 @@ export default function GoalDialog({
                   <CheckCircle2 className="w-3.5 h-3.5" /> Mark done
                 </button>
               </>
-            ) : (
+            ) : state.mode === 'session' && sessionTab === 'link' ? (
               <button
                 type="button"
-                disabled={busy || (state.mode === 'edit' && !title.trim())}
+                disabled={busy || selectedGoalId == null}
                 onClick={submit}
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold text-white bg-azure hover:bg-azure/85 disabled:opacity-50 shadow-2xs transition cursor-pointer"
               >
-                <Target className="w-3.5 h-3.5" /> {busy ? 'Saving…' : state.mode === 'create' ? 'Set goal' : 'Save'}
+                <Link2 className="w-3.5 h-3.5" /> {busy ? 'Linking…' : 'Link goal'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy || ((state.mode === 'edit' || state.mode === 'session') && !title.trim())}
+                onClick={submit}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold text-white bg-azure hover:bg-azure/85 disabled:opacity-50 shadow-2xs transition cursor-pointer"
+              >
+                <Target className="w-3.5 h-3.5" /> {busy ? 'Saving…' : state.mode === 'create' || state.mode === 'session' ? 'Set goal' : 'Save'}
               </button>
             )}
           </div>

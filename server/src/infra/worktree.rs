@@ -97,13 +97,27 @@ pub fn create_worker_worktree(repo: &Path, worktree: &Path, branch: &str, from_b
 /// Attaches a worktree to an existing `branch` (used for the integration branch).
 pub fn attach_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<(), String> {
     if worktree.exists() {
-        return Ok(());
+        if worktree.join(".git").exists() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(worktree);
     }
     if let Some(p) = worktree.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("mkdir worktree parent: {e}"))?;
     }
     let wt_str = worktree.display().to_string();
     git_ok(repo, &["worktree", "add", &wt_str, branch])?;
+    Ok(())
+}
+
+/// Ensures an integration worktree has no leftover merge state, local modifications, or untracked files.
+pub fn reset_integration_worktree(integration_worktree: &Path) -> Result<(), String> {
+    if !integration_worktree.join(".git").exists() {
+        return Ok(());
+    }
+    let _ = git_ok(integration_worktree, &["merge", "--abort"]);
+    git_ok(integration_worktree, &["reset", "--hard", "HEAD"])?;
+    git_ok(integration_worktree, &["clean", "-fd"])?;
     Ok(())
 }
 
@@ -143,12 +157,15 @@ pub fn commit_all_if_dirty(worktree: &Path, message: &str) -> Result<bool, Strin
 }
 
 /// Merges `worker_branch` into the branch checked out at `integration_worktree`.
-/// On conflict, aborts the merge and returns `Err`.
+/// Resets any stray state beforehand and aborts/cleans on conflict.
 pub fn merge_into_integration(integration_worktree: &Path, worker_branch: &str, message: &str) -> Result<(), String> {
+    reset_integration_worktree(integration_worktree)?;
     match git_ok(integration_worktree, &["merge", "--no-ff", "-m", message, worker_branch]) {
         Ok(_) => Ok(()),
         Err(e) => {
             let _ = git_ok(integration_worktree, &["merge", "--abort"]);
+            let _ = git_ok(integration_worktree, &["reset", "--hard", "HEAD"]);
+            let _ = git_ok(integration_worktree, &["clean", "-fd"]);
             Err(e)
         }
     }
@@ -188,4 +205,47 @@ pub fn merge_integration_into_base(repo: &Path, integration_branch: &str, base_b
     )?;
     delete_branch(repo, integration_branch);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_into_integration_cleans_stray_local_changes() {
+        let tmp = std::env::temp_dir().join(format!("relie-wt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        git_ok(&repo, &["init", "-b", "main"]).unwrap();
+        git_ok(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git_ok(&repo, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git_ok(&repo, &["add", "-A"]).unwrap();
+        git_ok(&repo, &["commit", "-m", "init"]).unwrap();
+
+        ensure_branch(&repo, "relie/int", "main").unwrap();
+        let int_wt = tmp.join("int-wt");
+        // Simulate a stale empty dir before attach_worktree
+        std::fs::create_dir_all(&int_wt).unwrap();
+        attach_worktree(&repo, &int_wt, "relie/int").unwrap();
+
+        let worker_wt = tmp.join("worker-wt");
+        create_worker_worktree(&repo, &worker_wt, "relie/worker", "relie/int").unwrap();
+        std::fs::write(worker_wt.join("README.md"), "updated by worker\n").unwrap();
+        assert!(commit_all_if_dirty(&worker_wt, "worker change").unwrap());
+        remove_worktree(&repo, &worker_wt);
+
+        // Simulate stray local changes in integration worktree that would otherwise block merge
+        std::fs::write(int_wt.join("README.md"), "stray dirty edit\n").unwrap();
+        std::fs::write(int_wt.join("stray.txt"), "untracked\n").unwrap();
+
+        merge_into_integration(&int_wt, "relie/worker", "Merge worker").unwrap();
+        assert_eq!(std::fs::read_to_string(int_wt.join("README.md")).unwrap().trim(), "updated by worker");
+        assert!(!int_wt.join("stray.txt").exists());
+
+        remove_worktree(&repo, &int_wt);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

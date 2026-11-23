@@ -3,7 +3,35 @@ use super::{e500, emit, sessions, AppState, Error, Result};
 use crate::infra::{db, gitstatus, worktree};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const RESOLVER_PREFIX: &str = "[Resolve & Unblock]";
+
+fn batch_lock(batch_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap();
+    g.entry(batch_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn replace_repo_dir(base_dirs: &[String], repo_root: &str, wt_str: &str) -> Vec<String> {
+    let mut dirs = base_dirs.to_vec();
+    let mut replaced = false;
+    for d in &mut dirs {
+        if d == repo_root || gitstatus::repo_root(Path::new(d)).is_some_and(|r| r.display().to_string() == repo_root) {
+            *d = wt_str.to_string();
+            replaced = true;
+        }
+    }
+    if !replaced {
+        dirs.push(wt_str.to_string());
+    }
+    dirs
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +256,14 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
             return;
         };
 
+        let prior_wave_failed = tasks
+            .iter()
+            .any(|t| t.wave < wave && (t.status == "failed" || t.status == "conflict"));
+        if prior_wave_failed {
+            finalize_batch(s, batch_id).await;
+            return;
+        }
+
         if running_count >= batch.max_concurrency {
             return;
         }
@@ -259,18 +295,8 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
             match wt_res {
                 Ok(Ok(())) => {
                     let wt_str = wt_path.display().to_string();
-                    let mut dirs = source_meta.as_ref().map(|m| m.dirs.clone()).unwrap_or_default();
-                    let mut replaced = false;
-                    for d in &mut dirs {
-                        if d == &batch.repo_root || gitstatus::repo_root(Path::new(d)).is_some_and(|r| r.display().to_string() == batch.repo_root) {
-                            *d = wt_str.clone();
-                            replaced = true;
-                        }
-                    }
-                    if !replaced {
-                        dirs.push(wt_str.clone());
-                    }
-                    (dirs, wt_str, branch)
+                    let base_dirs = source_meta.as_ref().map(|m| m.dirs.as_slice()).unwrap_or(&[]);
+                    (replace_repo_dir(base_dirs, &batch.repo_root, &wt_str), wt_str, branch)
                 }
                 Ok(Err(e)) => {
                     let now = chrono::Utc::now().to_rfc3339();
@@ -376,9 +402,10 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
         (t, b)
     };
 
+    let is_resolver = task.title.starts_with(RESOLVER_PREFIX);
     let now = chrono::Utc::now().to_rfc3339();
     if !ok {
-        if !task.worktree_path.is_empty() && !batch.repo_root.is_empty() {
+        if !is_resolver && !task.worktree_path.is_empty() && !batch.repo_root.is_empty() {
             let r = batch.repo_root.clone();
             let w = task.worktree_path.clone();
             let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&w))).await;
@@ -387,6 +414,56 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
             let c = s.db.lock().unwrap();
             let _ = db::update_task_status(&c, task.id, "failed", err_msg, &now);
         }
+        emit(s, json!({ "type": "batches" }));
+        dispatch_ready(s, batch.id).await;
+        return;
+    }
+
+    if is_resolver {
+        let lock = batch_lock(batch.id);
+        let _guard = lock.lock().await;
+        let all_tasks = {
+            let c = s.db.lock().unwrap();
+            db::list_batch_tasks(&c, batch.id).unwrap_or_default()
+        };
+        if !task.worktree_path.is_empty() && !batch.repo_root.is_empty() {
+            let r = batch.repo_root.clone();
+            let wt = task.worktree_path.clone();
+            let conflict_branches: Vec<String> = all_tasks
+                .iter()
+                .filter(|t| t.id != task.id && t.status == "conflict" && !t.branch_name.is_empty())
+                .map(|t| t.branch_name.clone())
+                .collect();
+            let commit_res = tokio::task::spawn_blocking(move || {
+                let res = worktree::commit_all_if_dirty(Path::new(&wt), "relie: resolve batch conflicts/failures");
+                for br in conflict_branches {
+                    worktree::delete_branch(Path::new(&r), &br);
+                }
+                res
+            })
+            .await;
+            if let Ok(Err(e)) = commit_res {
+                {
+                    let c = s.db.lock().unwrap();
+                    let _ = db::update_task_status(&c, task.id, "failed", Some(&format!("Auto-commit failed: {e}")), &now);
+                }
+                drop(_guard);
+                emit(s, json!({ "type": "batches" }));
+                dispatch_ready(s, batch.id).await;
+                return;
+            }
+        }
+        let now2 = chrono::Utc::now().to_rfc3339();
+        {
+            let c = s.db.lock().unwrap();
+            let _ = db::update_task_status(&c, task.id, "done", None, &now2);
+            for t in &all_tasks {
+                if t.id != task.id && (t.status == "failed" || t.status == "conflict") {
+                    let _ = db::update_task_status(&c, t.id, "done", None, &now2);
+                }
+            }
+        }
+        drop(_guard);
         emit(s, json!({ "type": "batches" }));
         dispatch_ready(s, batch.id).await;
         return;
@@ -408,16 +485,29 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
     }
     emit(s, json!({ "type": "batches" }));
 
+    let lock = batch_lock(batch.id);
+    let _guard = lock.lock().await;
+
+    // Re-read integration_worktree under the per-batch lock so concurrent workers don't race.
+    let current_int_wt = {
+        let c = s.db.lock().unwrap();
+        db::get_batch_row(&c, batch.id)
+            .ok()
+            .flatten()
+            .map(|b| b.integration_worktree)
+            .unwrap_or_else(|| batch.integration_worktree.clone())
+    };
+
     let repo_root = batch.repo_root.clone();
     let wt_path = task.worktree_path.clone();
     let worker_branch = task.branch_name.clone();
     let int_branch = batch.integration_branch.clone();
-    let mut int_wt = batch.integration_worktree.clone();
+    let mut int_wt = current_int_wt.clone();
     let task_title = task.title.clone();
     let task_id = task.id;
     let batch_id = batch.id;
 
-    let merge_res = tokio::task::spawn_blocking(move || -> Result<(String, std::result::Result<(), (String, &'static str)>)> {
+    let merge_res = tokio::task::spawn_blocking(move || -> Result<(String, std::result::Result<&'static str, (String, &'static str)>)> {
         let repo = Path::new(&repo_root);
         let wt = Path::new(&wt_path);
         let committed = match worktree::commit_all_if_dirty(wt, &format!("relie: {task_title}")) {
@@ -430,10 +520,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
         if !committed && worktree::commits_ahead(repo, &int_branch, &worker_branch) == 0 {
             worktree::remove_worktree(repo, wt);
             worktree::delete_branch(repo, &worker_branch);
-            return Ok((
-                int_wt,
-                Err(("Worker produced no file changes or commits".into(), "failed")),
-            ));
+            return Ok((int_wt, Ok("done")));
         }
         if int_wt.is_empty() {
             let repo_name = repo
@@ -457,7 +544,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
         if m.is_ok() {
             worktree::delete_branch(repo, &worker_branch);
         }
-        Ok((int_wt, m.map_err(|e| (e, "conflict"))))
+        Ok((int_wt, m.map(|()| "merged").map_err(|e| (e, "conflict"))))
     })
     .await;
 
@@ -465,14 +552,14 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
     {
         let c = s.db.lock().unwrap();
         match merge_res {
-            Ok(Ok((new_int_wt, Ok(())))) => {
-                if !new_int_wt.is_empty() && new_int_wt != batch.integration_worktree {
+            Ok(Ok((new_int_wt, Ok(new_status)))) => {
+                if !new_int_wt.is_empty() && new_int_wt != current_int_wt {
                     let _ = db::set_batch_integration_worktree(&c, batch.id, &new_int_wt, &now2);
                 }
-                let _ = db::update_task_status(&c, task.id, "merged", None, &now2);
+                let _ = db::update_task_status(&c, task.id, new_status, None, &now2);
             }
             Ok(Ok((new_int_wt, Err((err, status))))) => {
-                if !new_int_wt.is_empty() && new_int_wt != batch.integration_worktree {
+                if !new_int_wt.is_empty() && new_int_wt != current_int_wt {
                     let _ = db::set_batch_integration_worktree(&c, batch.id, &new_int_wt, &now2);
                 }
                 let _ = db::update_task_status(&c, task.id, status, Some(&err), &now2);
@@ -485,11 +572,14 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
             }
         }
     }
+    drop(_guard);
     emit(s, json!({ "type": "batches" }));
     dispatch_ready(s, batch.id).await;
 }
 
 async fn finalize_batch(s: &AppState, batch_id: i64) {
+    let lock = batch_lock(batch_id);
+    let _guard = lock.lock().await;
     let (batch, tasks) = {
         let c = s.db.lock().unwrap();
         let Some(b) = db::get_batch_row(&c, batch_id).ok().flatten() else {
@@ -542,6 +632,8 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
 }
 
 pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {
+    let lock = batch_lock(batch_id);
+    let _guard = lock.lock().await;
     let batch = {
         let c = s.db.lock().unwrap();
         db::get_batch_row(&c, batch_id)
@@ -592,6 +684,175 @@ pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {
         }
         Err(e) => Err(Error::Conflict(format!("Merge failed: {e}"))),
     }
+}
+
+pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
+    let lock = batch_lock(batch_id);
+    let _guard = lock.lock().await;
+
+    let (batch, tasks, source_meta) = {
+        let c = s.db.lock().unwrap();
+        let b = db::get_batch_row(&c, batch_id)
+            .map_err(e500)?
+            .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
+        let t = db::list_batch_tasks(&c, batch_id).map_err(e500)?;
+        let meta = db::session_meta(&c, &b.source_session_id).ok();
+        (b, t, meta)
+    };
+
+    if batch.status == "running" || tasks.iter().any(|t| t.status == "running" || t.status == "merging") {
+        return Err(Error::Conflict("Batch is currently running".into()));
+    }
+
+    let failed_tasks: Vec<&db::BatchTaskRow> = tasks
+        .iter()
+        .filter(|t| t.status == "failed" || t.status == "conflict")
+        .collect();
+    if failed_tasks.is_empty() {
+        return Err(Error::Bad("No failed or conflicted tasks to resolve".into()));
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut int_wt = batch.integration_worktree.clone();
+    if !batch.repo_root.is_empty() && !batch.integration_branch.is_empty() {
+        let repo_root = batch.repo_root.clone();
+        let base_br = if batch.base_branch.is_empty() { "main".into() } else { batch.base_branch.clone() };
+        let int_br = batch.integration_branch.clone();
+        if int_wt.is_empty() {
+            let repo = Path::new(&repo_root);
+            let repo_name = repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into());
+            int_wt = worktree::worktree_base(repo)
+                .join(format!("{repo_name}-b{batch_id}-int"))
+                .display()
+                .to_string();
+        }
+        let wt_clone = int_wt.clone();
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let repo = Path::new(&repo_root);
+            worktree::ensure_branch(repo, &int_br, &base_br)?;
+            worktree::attach_worktree(repo, Path::new(&wt_clone), &int_br)?;
+            worktree::reset_integration_worktree(Path::new(&wt_clone))?;
+            Ok(())
+        })
+        .await
+        .map_err(e500)?
+        .map_err(Error::Bad)?;
+
+        let c = s.db.lock().unwrap();
+        db::set_batch_integration_worktree(&c, batch_id, &int_wt, &now).map_err(e500)?;
+    }
+
+    let resolver_wave = failed_tasks.iter().map(|t| t.wave).min().unwrap_or(1);
+    let next_ord = tasks.iter().map(|t| t.ord).max().unwrap_or(0) + 1;
+
+    let mut summary_lines = Vec::new();
+    for t in &tasks {
+        let mut line = format!("- [W{}] #{} ({}) {}", t.wave, t.id, t.status, t.title);
+        if !t.branch_name.is_empty() && (t.status == "conflict" || t.status == "failed") {
+            line.push_str(&format!(" | branch: `{}`", t.branch_name));
+        }
+        if let Some(ref err) = t.error {
+            if !err.trim().is_empty() {
+                line.push_str(&format!(" | error: {}", err.trim()));
+            }
+        }
+        summary_lines.push(line);
+    }
+
+    let work_dir_note = if !int_wt.is_empty() {
+        format!(
+            "Work inside the integration worktree `{}` on branch `{}` (base `{}`).",
+            int_wt, batch.integration_branch, batch.base_branch
+        )
+    } else {
+        "Work in the assigned project directory.".to_string()
+    };
+
+    let prompt = format!(
+        "Audit and resolve the failures/conflicts in Parallel Batch #{batch_id} (\"{}\") so remaining waves or final merge can proceed cleanly.\n\n\
+         {work_dir_note}\n\n\
+         Batch tasks:\n{}\n\n\
+         Instructions:\n\
+         1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).\n\
+         2. For any `conflict` task whose worker branch still exists, inspect its commits/diff (`git log ..<branch>` / `git diff ...<branch>`) and merge or cleanly apply its intended changes.\n\
+         3. For any `failed` task, diagnose the root cause (code bug, missing wiring, build/test failure, or verification gap) and fix/complete it.\n\
+         4. Run the relevant build/test/verification commands to confirm the integration branch is clean and passing.\n\
+         5. Commit all resolved changes to `{}` (do NOT merge into `{}` yourself — Relie's merge gate handles that).",
+        batch.title,
+        summary_lines.join("\n"),
+        batch.integration_branch,
+        batch.base_branch,
+    );
+
+    let resolver_title = format!("{RESOLVER_PREFIX} Audit and resolve batch #{batch_id} issues");
+    let resolver_task_id = {
+        let c = s.db.lock().unwrap();
+        let tid = db::add_batch_task(
+            &c,
+            batch_id,
+            next_ord,
+            resolver_wave,
+            &resolver_title,
+            &prompt,
+            "",
+            None,
+            None,
+            "queued",
+            &now,
+        )
+        .map_err(e500)?;
+        db::update_batch_status(&c, batch_id, "running", &now).map_err(e500)?;
+        if let Some(g) = batch.goal_id {
+            let _ = db::add_event(&c, g, "note", None, &format!("started resolver for batch #{batch_id}"), &now);
+        }
+        tid
+    };
+
+    emit(s, json!({ "type": "batches" }));
+    emit(s, json!({ "type": "goals" }));
+
+    let base_dirs = source_meta.as_ref().map(|m| m.dirs.as_slice()).unwrap_or(&[]);
+    let worker_dirs = if !int_wt.is_empty() && !batch.repo_root.is_empty() {
+        replace_repo_dir(base_dirs, &batch.repo_root, &int_wt)
+    } else {
+        base_dirs.to_vec()
+    };
+    let engine = source_meta.as_ref().map(|m| m.engine.clone());
+    let model = source_meta.as_ref().and_then(|m| m.model.clone());
+    let mcp = source_meta.as_ref().map(|m| m.mcp.clone()).unwrap_or_default();
+
+    let spawn_res = sessions::create_batch_worker(
+        s,
+        resolver_task_id,
+        prompt,
+        engine,
+        model,
+        batch.project.clone(),
+        &worker_dirs,
+        &mcp,
+        batch.goal_id,
+        batch.source_session_id.clone(),
+        &int_wt,
+        &batch.integration_branch,
+    )
+    .await;
+
+    if let Err(e) = spawn_res {
+        let now2 = chrono::Utc::now().to_rfc3339();
+        {
+            let c = s.db.lock().unwrap();
+            let _ = db::update_task_status(&c, resolver_task_id, "failed", Some(&e.to_string()), &now2);
+        }
+        drop(_guard);
+        finalize_batch(s, batch_id).await;
+        return Err(e);
+    }
+
+    emit(s, json!({ "type": "batches" }));
+    get(s, batch_id)
 }
 
 pub async fn cancel_batch(s: &AppState, batch_id: i64) -> Result<Value> {

@@ -252,6 +252,17 @@ pub struct NewGoal {
     pub kind: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionGoalReq {
+    pub goal_id: Option<i64>,
+}
+
+/// POST /sessions/{id}/goal: link this session to an existing open goal (or unlink with goalId: null).
+pub async fn set_session_goal(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<SetSessionGoalReq>) -> Answer {
+    crate::app::goals::link_session(&s, &id, r.goal_id).map(Json)
+}
+
 /// POST /goals: a goal, or with `kind: "group"` a bucket for loose things.
 pub async fn create_goal(State(s): State<AppState>, Json(r): Json<NewGoal>) -> Answer {
     if r.kind.as_deref() == Some("group") {

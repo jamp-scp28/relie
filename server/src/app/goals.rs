@@ -220,6 +220,9 @@ pub struct TurnEnd {
 /// to the Ideas list. `blocked` / `reopen` move the goal and a `<lesson>` is logged on it. Whatever has no goal lands
 /// in the project's Loose group. Returns how many steps were saved.
 pub fn save_steps(c: &rusqlite::Connection, session: &str, end: &TurnEnd, handoff: &[String], now: &str) -> rusqlite::Result<usize> {
+    if db::is_batch_worker(c, session) {
+        return Ok(0);
+    }
     let (goal_id, _, depth) = db::session_lineage(c, session)?;
     // A reopen works on the session's goal even when it's closed: that's the point of it.
     if let (Some(GoalStatus::Reopen(why)), Some(g)) = (&end.status, goal_id) {
@@ -282,13 +285,27 @@ fn place_steps(
         }
         return Ok(1);
     }
-    let cap = goal.map_or(MAX_OPEN_NO_GOAL, |g| g.max_open);
+    let base_cap = goal.map_or(MAX_OPEN_NO_GOAL, |g| g.max_open);
+    let cap = if is_wave_plan(&steps) { base_cap.max(10) } else { base_cap };
     let saved = db::replace_proposals_in_goal(c, session, &steps, handoff, goal.map(|g| g.id), cap, now)?;
     if let (Some(g), false) = (goal, saved.is_empty()) {
         db::add_event(c, g.id, "decision", Some(session), &format!("steps: {}", saved.len()), now)?;
     }
     Ok(saved.len())
 }
+/// True when the agent emitted wave-tagged steps (`[Wave 1]`, `[W2]`, ...), e.g. via `/batch-plan`.
+fn is_wave_plan(steps: &[String]) -> bool {
+    steps.iter().any(|s| {
+        let t = s.trim_start();
+        if let (Some(rest), Some(end)) = (t.strip_prefix('['), t.find(']')) {
+            let tag = rest[..end.saturating_sub(1)].trim().to_ascii_lowercase();
+            let num = tag.strip_prefix("wave").map(str::trim).or_else(|| tag.strip_prefix('w'));
+            return num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        }
+        false
+    })
+}
+
 /// "[Next] Do x" → "Do x".
 fn strip_category(step: &str) -> String {
     let t = step.trim();

@@ -61,4 +61,15 @@ assert.equal(plain.category, null);
 assert.equal(plain.label, '');
 assert.equal(plain.cleanText, 'Plain uncategorized step without tag');
 
+const w1 = parseStepCategory('[Wave 1] Implement parser in server/src/foo.rs');
+assert.equal(w1.category, 'next');
+assert.equal(w1.label, 'Wave 1');
+assert.equal(w1.wave, 1);
+assert.equal(w1.cleanText, 'Implement parser in server/src/foo.rs');
+
+const w2 = parseStepCategory('[W2] Wire UI in ui/components/Bar.tsx');
+assert.equal(w2.label, 'Wave 2');
+assert.equal(w2.wave, 2);
+assert.equal(w2.cleanText, 'Wire UI in ui/components/Bar.tsx');
+
 console.log('priorities ok');

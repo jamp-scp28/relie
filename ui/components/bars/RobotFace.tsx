@@ -20,7 +20,7 @@ type Props = {
 
 const PALETTE: Record<FaceMode, { glow: string; eye: string; core: string }> = {
   idle: { glow: '#38BDF8', eye: '#BAE6FD', core: '#0EA5E9' },
-  listening: { glow: '#F87171', eye: '#FECACA', core: '#EF4444' },
+  listening: { glow: '#60A5FA', eye: '#DBEAFE', core: '#3B82F6' },
   thinking: { glow: '#818CF8', eye: '#C7D2FE', core: '#6366F1' },
   speaking: { glow: '#22D3EE', eye: '#CFFAFE', core: '#06B6D4' },
   alert: { glow: '#FBBF24', eye: '#FDE68A', core: '#D97706' },

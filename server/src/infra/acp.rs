@@ -507,9 +507,9 @@ pub struct UpdateEffect {
 }
 
 /// Spawns an ACP server process (`agy.exe acp` or `node .../claude-agent-acp/dist/index.js`) with piped stdio.
-pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState) -> Result<Child, String> {
-    Command::new(bin)
-        .args(args)
+pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState, cargo_target_dir: Option<&str>) -> Result<Child, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .creation_flags(crate::infra::os::NO_WINDOW)
         // "true", not "1": agy ignores any other value and keeps spawning its background updater.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -521,8 +521,11 @@ pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState) -> R
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    if let Some(dir) = cargo_target_dir {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
+    cmd.spawn()
         .map_err(|e| format!("Failed to start ACP agent ({bin}): {e}"))
 }
 
@@ -751,7 +754,11 @@ pub async fn run_turn_with_cmd(
     args: &[String],
     cfg: AcpTurnConfig<'_>,
 ) -> Result<String, String> {
-    let mut child = spawn_acp(bin, args, cfg.links_env, s)?;
+    let cargo_target = {
+        let c = s.db.lock().unwrap();
+        crate::infra::db::batch_cargo_target_dir(&c, session_id)
+    };
+    let mut child = spawn_acp(bin, args, cfg.links_env, s, cargo_target.as_deref())?;
     let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ACP stdin".to_string())?;
     let stdout = child.stdout.take().ok_or_else(|| "Failed to open ACP stdout".to_string())?;
     let mut stderr = child.stderr.take().ok_or_else(|| "Failed to open ACP stderr".to_string())?;

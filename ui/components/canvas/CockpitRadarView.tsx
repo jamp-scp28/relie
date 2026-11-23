@@ -43,6 +43,12 @@ import {
   X,
 } from 'lucide-react';
 import type { Session } from './nodes/DeskNode';
+import {
+  BatchProgressCard,
+  BatchReviewModal,
+  type Batch,
+  type DraftBatchTask,
+} from './BatchPanel';
 import type { Approval } from '../drawer/AgentQuestion';
 import { updateProjectContext, type ProjectContext } from '../drawer/ProjectTag';
 import { postJson, pasteImages, withPiece } from '../drawer/shared';
@@ -436,6 +442,13 @@ export default function CockpitRadarView({
   );
   const [parked, setParked] = useState<Parked[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [batchModal, setBatchModal] = useState<{
+    title: string;
+    sourceSessionId?: string;
+    goalId?: number | null;
+    tasks: DraftBatchTask[];
+  } | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [goalEvents, setGoalEvents] = useState<GoalEvent[]>([]);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
@@ -626,6 +639,12 @@ export default function CockpitRadarView({
       .then((d) => {
         if (tSeq !== fetchSeqRef.current.tasks) return;
         setTasks(d.tasks ?? []);
+      })
+      .catch(() => {});
+    fetch('/api/batches')
+      .then((r) => (r.ok ? r.json() : { batches: [] }))
+      .then((d) => {
+        setBatches(d.batches ?? []);
       })
       .catch(() => {});
   }, []);
@@ -3755,20 +3774,57 @@ export default function CockpitRadarView({
                   <span>
                     Choose Decision / Next Step ({currentTarget.proposalsList.length})
                   </span>
-                  {currentTarget.proposalsList.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        for (const p of currentTarget.proposalsList!) {
-                          await apiCall('DELETE', `/api/proposals/${p.id}`);
-                        }
-                        afterAction(currentTarget.id, 'Dismissed all proposed steps');
-                      }}
-                      className="text-white/50 hover:text-[#FE8585] cursor-pointer"
-                    >
-                      Skip all
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2.5">
+                    {currentTarget.proposalsList.filter(
+                      (p) => p.kind !== 'gate' && p.kind !== 'done' && p.kind !== 'review'
+                    ).length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const steps = currentTarget.proposalsList!.filter(
+                            (p) => p.kind !== 'gate' && p.kind !== 'done' && p.kind !== 'review'
+                          );
+                          setBatchModal({
+                            title: currentTarget.goalTitle || currentTarget.title || 'Parallel Batch',
+                            sourceSessionId: steps[0]?.session || currentTarget.sessionId,
+                            goalId: currentTarget.goalId ?? steps[0]?.goal ?? null,
+                            tasks: steps.map((p) => {
+                              const parsed = parseStepCategory(plain(p.text));
+                              return {
+                                proposalId: p.id,
+                                title: parsed.cleanText,
+                                prompt: parsed.cleanText,
+                                extraContext: proposalDetails[p.id] ?? '',
+                                wave: parsed.wave ?? 1,
+                                engine:
+                                  proposalEngines[p.id] ??
+                                  (p.engine === 'agy' ? 'agy' : engine),
+                                skip: false,
+                              };
+                            }),
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/40 text-sky-200 hover:bg-sky-500/30 cursor-pointer"
+                      >
+                        <Layers className="w-3 h-3" />
+                        Run All in Parallel
+                      </button>
+                    )}
+                    {currentTarget.proposalsList.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          for (const p of currentTarget.proposalsList!) {
+                            await apiCall('DELETE', `/api/proposals/${p.id}`);
+                          }
+                          afterAction(currentTarget.id, 'Dismissed all proposed steps');
+                        }}
+                        className="text-white/50 hover:text-[#FE8585] cursor-pointer"
+                      >
+                        Skip all
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
@@ -4142,6 +4198,31 @@ export default function CockpitRadarView({
               </div>
             )}
 
+            {/* Active / Recent Parallel Batches for this Goal or Session */}
+            {(() => {
+              const relBatches = batches.filter(
+                (b) =>
+                  (currentTarget.goalId != null && b.goalId === currentTarget.goalId) ||
+                  (currentTarget.sessionId != null && b.sourceSessionId === currentTarget.sessionId)
+              );
+              if (relBatches.length === 0) return null;
+              return (
+                <div className="space-y-2">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-sky-300/80">
+                    Parallel Batches ({relBatches.length})
+                  </div>
+                  {relBatches.slice(0, 3).map((b) => (
+                    <BatchProgressCard
+                      key={b.id}
+                      batch={b}
+                      apiCall={apiCall}
+                      onRefresh={fetchRadarData}
+                    />
+                  ))}
+                </div>
+              );
+            })()}
+
             {/* 4. One-Tap Prescription Chips (when not already shown as proposalsList/approval/taskObj) */}
             {(!currentTarget.proposalsList || currentTarget.proposalsList.length === 0) &&
               !currentTarget.approvalItem &&
@@ -4384,6 +4465,18 @@ export default function CockpitRadarView({
           url={viewingFile.url}
           name={viewingFile.name}
           onClose={() => setViewingFile(null)}
+        />
+      )}
+
+      {batchModal && (
+        <BatchReviewModal
+          initialTitle={batchModal.title}
+          sourceSessionId={batchModal.sourceSessionId}
+          goalId={batchModal.goalId}
+          initialTasks={batchModal.tasks}
+          apiCall={apiCall}
+          onClose={() => setBatchModal(null)}
+          onStarted={() => fetchRadarData()}
         />
       )}
 

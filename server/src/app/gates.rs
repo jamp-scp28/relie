@@ -106,6 +106,9 @@ pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
     let now = chrono::Utc::now().to_rfc3339();
     let asks = {
         let c = s.db.lock().unwrap();
+        if db::is_batch_worker(&c, session) {
+            return;
+        }
         match gather(&c, &s.ws, session) {
             Some(a) => a,
             None => return,

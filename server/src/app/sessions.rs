@@ -588,6 +588,47 @@ async fn create_with(
     get(s, &id)
 }
 
+/// Spawns a depth-1 leaf worker session for a parallel batch task and links it in `batch_tasks` before starting its turn.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_batch_worker(
+    s: &AppState,
+    task_id: i64,
+    prompt: String,
+    engine: Option<String>,
+    model: Option<String>,
+    project: Option<String>,
+    dirs: &[String],
+    mcp: &[String],
+    goal_id: Option<i64>,
+    parent_id: String,
+    worktree_path: &str,
+    branch_name: &str,
+) -> Result<Value> {
+    static BSEQ: AtomicU64 = AtomicU64::new(0);
+    let engine = engine.unwrap_or_else(|| s.settings.read().unwrap().engine.clone());
+    if cli::acp_command(&engine, &[], None).is_none() {
+        return Err(Error::Bad(format!("Unknown engine \"{engine}\"")));
+    }
+    let now = chrono::Utc::now();
+    let now_str = now.to_rfc3339();
+    let id = format!("sess-{}-b{}", now.timestamp_millis(), BSEQ.fetch_add(1, Ordering::Relaxed) % 1000);
+    let title: String = prompt.trim().chars().take(120).collect();
+    {
+        let c = s.db.lock().unwrap();
+        db::create_session(&c, &id, &title, &engine, project.as_deref(), &now_str).map_err(e500)?;
+        db::set_dirs(&c, &id, dirs).map_err(e500)?;
+        db::set_mcp(&c, &id, mcp).map_err(e500)?;
+        if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            db::set_model(&c, &id, Some(m)).map_err(e500)?;
+        }
+        db::set_lineage(&c, &id, goal_id, Some(&parent_id), 1).map_err(e500)?;
+        db::update_task_running(&c, task_id, &id, worktree_path, branch_name, &now_str).map_err(e500)?;
+    }
+    emit_session(s, &id);
+    start_turn(s.clone(), id.clone(), prompt).await?;
+    get(s, &id)
+}
+
 
 /// GET /proposals: next steps agents proposed, waiting for a go.
 pub fn proposals(s: &AppState) -> Result<Value> {
@@ -637,6 +678,17 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
         if let Some(rest) = taken.text.strip_prefix("[Gate] Promote ") {
             let repo = rest.split(" (").next().unwrap_or(rest);
             db::add_event(&c, g, "promote", None, &format!("repo: {repo}"), &now).map_err(e500)?;
+        }
+    }
+    if taken.kind == "gate" {
+        if let Some(bid) = taken
+            .text
+            .rsplit("(batch #")
+            .next()
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|n| n.parse::<i64>().ok())
+        {
+            return super::batches::merge_batch_to_base(s, bid).await;
         }
     }
     if taken.kind == "done" {
@@ -1418,6 +1470,14 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);
         emit(&s, json!({ "type": "projects" }));
+
+        let s_batch = s.clone();
+        let id_batch = id.clone();
+        let ok_batch = outcome.is_ok();
+        let err_batch = outcome.as_ref().err().map(|e| e.to_string());
+        tokio::spawn(async move {
+            super::batches::on_session_done(&s_batch, &id_batch, ok_batch, err_batch.as_deref()).await;
+        });
 
         // Check if there is a queued follow-up prompt to run next
         let next_queued = s.queues.lock().unwrap().get_mut(&id).and_then(|q| q.pop_front());

@@ -1,5 +1,6 @@
 //! SQLite (workspace/relie.db): the schema and one file of queries per area. Everything is re-exported, so
 //! callers write `db::add_task(..)`.
+mod batches;
 mod cards;
 mod clock;
 mod documents;
@@ -14,6 +15,7 @@ mod routines;
 mod shortcuts;
 mod tasks;
 
+pub use batches::*;
 pub use cards::*;
 pub use clock::*;
 pub use documents::*;
@@ -136,8 +138,24 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            last_run_at TEXT, run_count INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS guide_progress (
            step_key TEXT PRIMARY KEY, level INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS batches (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER, source_session_id TEXT NOT NULL,
+           title TEXT NOT NULL, project TEXT, repo_root TEXT NOT NULL DEFAULT '',
+           base_branch TEXT NOT NULL DEFAULT '', integration_branch TEXT NOT NULL DEFAULT '',
+           integration_worktree TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'running',
+           max_concurrency INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS batch_tasks (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+           ord INTEGER NOT NULL DEFAULT 0, wave INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL,
+           prompt TEXT NOT NULL, extra_context TEXT NOT NULL DEFAULT '', engine TEXT, model TEXT,
+           status TEXT NOT NULL DEFAULT 'queued', session_id TEXT, worktree_path TEXT NOT NULL DEFAULT '',
+           branch_name TEXT NOT NULL DEFAULT '', error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS batch_tasks_batch ON batch_tasks(batch_id, wave, ord);
+         CREATE INDEX IF NOT EXISTS batch_tasks_session ON batch_tasks(session_id);
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
-         UPDATE sessions SET status = 'idle' WHERE status = 'running';",
+         UPDATE sessions SET status = 'idle' WHERE status = 'running';
+         UPDATE batch_tasks SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'merging');
+         UPDATE batches SET status = 'failed' WHERE status = 'running';",
     )?;
     // Columns that arrived after their table did.
     add_column(&c, "sessions", "dirs", "TEXT NOT NULL DEFAULT '[]'")?; // linked folder paths (JSON)

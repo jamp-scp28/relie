@@ -133,7 +133,7 @@ When you end this turn (a project is never finished), close your reply with a <n
 Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
-/// (reply without the block, the steps). The last block counts; at most 5 steps of 300 chars.
+/// (reply without the block, the steps). The last block counts; at most 10 steps of 500 chars.
 pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
     let (Some(start), Some(end)) = (reply.rfind("<next-steps>"), reply.rfind("</next-steps>")) else {
         return (reply.to_string(), Vec::new());
@@ -154,8 +154,8 @@ pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
             }
         })
         .filter(|l| !l.is_empty())
-        .take(5)
-        .map(|l| l.chars().take(300).collect())
+        .take(10)
+        .map(|l| l.chars().take(500).collect())
         .collect();
     let clean = format!("{}{}", &reply[..start], &reply[end + "</next-steps>".len()..]);
     (clean.trim().to_string(), steps)
@@ -173,8 +173,8 @@ pub fn split_parked(reply: &str) -> (String, Vec<String>) {
         .lines()
         .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
         .filter(|l| !l.is_empty())
-        .take(5)
-        .map(|l| l.chars().take(300).collect())
+        .take(10)
+        .map(|l| l.chars().take(500).collect())
         .collect();
     let clean = format!("{}{}", &reply[..start], &reply[end + "</parked>".len()..]);
     (clean.trim().to_string(), ideas)

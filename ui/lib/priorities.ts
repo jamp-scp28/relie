@@ -59,6 +59,7 @@ export interface ParsedStepCategory {
   label: string;
   badgeClass: string;
   cleanText: string;
+  wave?: number;
 }
 
 export function parseStepCategory(raw: string): ParsedStepCategory {
@@ -92,6 +93,17 @@ export function parseStepCategory(raw: string): ParsedStepCategory {
         label: 'Finding',
         badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border-amber-300 dark:border-amber-800 font-bold',
         cleanText,
+      };
+    }
+    const waveMatch = rawTag.match(/^(?:wave\s*|w)(\d+)$/);
+    if (waveMatch) {
+      const wave = Math.max(1, parseInt(waveMatch[1], 10));
+      return {
+        category: 'next',
+        label: `Wave ${wave}`,
+        badgeClass: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-400/40 font-semibold',
+        cleanText,
+        wave,
       };
     }
     if (['next', 'priority', 'primary'].includes(rawTag)) {

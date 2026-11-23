@@ -22,3 +22,4 @@ pub mod tts_norm;
 pub mod voice;
 pub mod voice_llm;
 pub mod whisper;
+pub mod worktree;

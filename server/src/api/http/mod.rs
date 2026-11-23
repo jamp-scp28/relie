@@ -2,6 +2,7 @@
 //! read the request, call a use case in app/, turn its answer or Error into a response.
 mod agents;
 mod approvals;
+mod batches;
 mod guard;
 pub use guard::TOKEN_HEADER;
 mod integrations;
@@ -105,6 +106,10 @@ fn api() -> Router<AppState> {
         .route("/proposals/{id}", delete(agents::dismiss_proposal))
         .route("/proposals/{id}/approve", post(agents::approve_proposal))
         .route("/proposals/{id}/goal", post(agents::promote_proposal))
+        .route("/batches", get(batches::list).post(batches::create))
+        .route("/batches/{id}", get(batches::get))
+        .route("/batches/{id}/merge", post(batches::merge))
+        .route("/batches/{id}/cancel", post(batches::cancel))
         .route("/goals", get(agents::goals).post(agents::create_goal))
         .route("/goals/{id}", axum::routing::patch(agents::update_goal))
         .route("/goals/{id}/start", post(agents::start_for_goal))

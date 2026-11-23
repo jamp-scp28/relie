@@ -411,7 +411,7 @@ export default function CanvasDashboard() {
         refreshHubs();
       } else if (msg.type === 'sessions') {
         loadSessions();
-      } else if (msg.type === 'tasks' || msg.type === 'proposals' || msg.type === 'goals') {
+      } else if (msg.type === 'tasks' || msg.type === 'proposals' || msg.type === 'goals' || msg.type === 'batches') {
         setTasksVersion((v) => v + 1);
       } else if (msg.type === 'approvals') {
         const list: Approval[] = msg.approvals;

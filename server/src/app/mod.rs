@@ -1,5 +1,6 @@
 //! Use cases: what Relie does. Calls domain rules and infra adapters; knows nothing about HTTP or Telegram.
 pub mod approvals;
+pub mod batches;
 pub mod clock;
 pub mod connections;
 pub mod files;

@@ -15,9 +15,12 @@ register(
 
 const P = await import('./pointer.ts');
 const R = await import('./reducer.ts');
+const S = await import('./sse.ts');
 type SurfacesState = import('./reducer.ts').SurfacesState;
 type ServerMessage = import('./types.ts').ServerMessage;
 type EventAction = import('./types.ts').EventAction;
+
+const { extractSurfaceMessage } = S;
 
 const { getPointer, setPointer, removePointer, parsePointer, formatPointer, resolvePath, PointerError } = P;
 const {
@@ -160,5 +163,29 @@ const cyc = reduceAll(EMPTY_SURFACES, [
   },
 ]);
 assert.deepEqual([...reachableIds(cyc.c)].sort(), ['a', 'root']);
+
+// SSE surface event extraction
+assert.equal(extractSurfaceMessage(null, 's1'), null);
+assert.equal(extractSurfaceMessage({ type: 'queue', session: 's1', queue: [] }, 's1'), null);
+assert.equal(
+  extractSurfaceMessage({ type: 'surface', session: 's2', message: { version: 'v0.9', createSurface: { surfaceId: 'x', catalogId: 'c' } } }, 's1'),
+  null,
+);
+assert.deepEqual(
+  extractSurfaceMessage({ type: 'surface', session: 's1', message: { version: 'v0.9', createSurface: { surfaceId: 'x', catalogId: 'c' } } }, 's1'),
+  { version: 'v0.9', createSurface: { surfaceId: 'x', catalogId: 'c' } },
+);
+assert.deepEqual(
+  extractSurfaceMessage({ type: 'a2ui', sessionId: 's1', payload: { version: 'v0.9', deleteSurface: { surfaceId: 'x' } } }, 's1'),
+  { version: 'v0.9', deleteSurface: { surfaceId: 'x' } },
+);
+assert.deepEqual(
+  extractSurfaceMessage({ type: 'surface', session: 's1', version: 'v0.9', updateDataModel: { surfaceId: 'x', path: '/k', value: 42 } }, 's1'),
+  { type: 'surface', session: 's1', version: 'v0.9', updateDataModel: { surfaceId: 'x', path: '/k', value: 42 } },
+);
+assert.deepEqual(
+  extractSurfaceMessage({ version: 'v0.9', createSurface: { surfaceId: 'x', catalogId: 'c' } }, 's1'),
+  { version: 'v0.9', createSurface: { surfaceId: 'x', catalogId: 'c' } },
+);
 
 console.log('a2ui ok');

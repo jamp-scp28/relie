@@ -10,8 +10,10 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Command,
   Copy,
@@ -3494,12 +3496,17 @@ export default function CockpitRadarView({
               )}
 
             {/* =========================================================== */}
-            {/* 3B. GOAL DETAILS, STATUS TELEMETRY, CHAIN BAR & CONTROLS    */}
+            {/* 3B. UNIFIED GOAL / SESSION SCOPE, STATUS & CONTROLS         */}
             {/* =========================================================== */}
-            {(currentTarget.goalObj || currentTarget.goalTitle || currentTarget.doneWhen || currentTarget.nonGoals) && (
+            {(currentTarget.goalObj ||
+              (currentTarget.sessionId && sessions[currentTarget.sessionId]) ||
+              currentTarget.goalTitle ||
+              currentTarget.doneWhen ||
+              currentTarget.nonGoals) && (
               <div className="cockpit-glass-card rounded-2xl p-3 space-y-2.5 text-[11.5px]">
                 {(() => {
                   const g = currentTarget.goalObj;
+                  const sess = !g && currentTarget.sessionId ? sessions[currentTarget.sessionId] : undefined;
                   const chainDone = g ? (g.sessions > 0 ? Math.min(g.depth + 1, g.maxDepth) : 0) : 0;
                   const chainMax = g ? g.maxDepth || 4 : 4;
                   const openCount = currentTarget.proposalsList?.length ?? g?.openProposals ?? 0;
@@ -3509,19 +3516,23 @@ export default function CockpitRadarView({
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="w-7 h-7 rounded-xl bg-white/[0.06] border border-white/12 flex items-center justify-center text-amber-300 shrink-0">
-                            <Target className="w-3.5 h-3.5" />
+                            {g ? <Target className="w-3.5 h-3.5" /> : <Bot className="w-3.5 h-3.5 text-sky-300" />}
                           </span>
                           <div className="min-w-0">
                             <div className="text-[10px] font-mono uppercase tracking-wider text-white/55">
-                              {g ? `Goal #${g.id} · ${g.sessions} sessions` : 'Mission Scope'}
+                              {g
+                                ? `Goal #${g.id} · ${g.sessions} sessions`
+                                : sess
+                                  ? `Chat · ${sess.engine.toUpperCase()} · ${sess.status.toUpperCase()}`
+                                  : 'Mission Scope'}
                             </div>
                             <div className="text-xs font-semibold text-white truncate">
-                              {g?.title || currentTarget.goalTitle}
+                              {g?.title || sess?.title || currentTarget.goalTitle}
                             </div>
                           </div>
                         </div>
 
-                        {g && (
+                        {g ? (
                           <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
@@ -3553,10 +3564,33 @@ export default function CockpitRadarView({
                               <History className="w-3 h-3" /> History
                             </button>
                           </div>
-                        )}
+                        ) : sess ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              markSeen(sess.id);
+                              onOpenSession(sess.id);
+                            }}
+                            title="Open full chat transcript"
+                            className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-mono text-white/80 hover:text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <ArrowUpRight className="w-3 h-3" /> Open
+                          </button>
+                        ) : null}
                       </div>
 
-                      {currentTarget.doneWhen && (
+                      {g && currentTarget.doneWhen && (
+                        <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-1.5">
+                          <div className="text-[9.5px] font-mono uppercase tracking-wider text-emerald-300/90">
+                            Done when
+                          </div>
+                          <p className="text-xs text-white/90 mt-0.5 break-words">
+                            {currentTarget.doneWhen}
+                          </p>
+                        </div>
+                      )}
+
+                      {!g && !sess && currentTarget.doneWhen && (
                         <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-1.5">
                           <div className="text-[9.5px] font-mono uppercase tracking-wider text-emerald-300/90">
                             Done when
@@ -3791,6 +3825,107 @@ export default function CockpitRadarView({
                           )}
                         </div>
                       )}
+
+                      {sess && (
+                        <div className="space-y-2 pt-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                markSeen(sess.id);
+                                onOpenSession(sess.id);
+                              }}
+                              className="px-2.5 py-1 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-200 text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <ArrowUpRight className="w-3 h-3" /> Open transcript
+                            </button>
+
+                            {sess.status === 'running' ? (
+                              <button
+                                type="button"
+                                disabled={busyAction}
+                                onClick={async () => {
+                                  setBusyAction(true);
+                                  try {
+                                    await actions.stop(sess.id);
+                                    showToast(`Stopped ${sess.title || 'session'}`);
+                                  } finally {
+                                    setBusyAction(false);
+                                  }
+                                }}
+                                className="ml-auto px-2.5 py-1 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-rose-200 text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <X className="w-3 h-3" /> Stop turn
+                              </button>
+                            ) : sess.status !== 'closed' ? (
+                              <button
+                                type="button"
+                                disabled={busyAction}
+                                onClick={async () => {
+                                  setBusyAction(true);
+                                  try {
+                                    await actions.close(sess.id);
+                                    markHandled(currentTarget.id, `Closed ${sess.title || 'chat'}`);
+                                  } finally {
+                                    setBusyAction(false);
+                                  }
+                                }}
+                                className="ml-auto px-2.5 py-1 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3 h-3" /> Close chat
+                              </button>
+                            ) : null}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              markSeen(sess.id);
+                              onOpenSession(sess.id);
+                            }}
+                            title={sess.last ?? sess.title}
+                            className={`w-full text-left rounded-xl border px-2.5 py-1.5 flex items-center gap-2 hover:bg-white/[0.07] transition cursor-pointer ${
+                              sess.status === 'running'
+                                ? 'border-sky-400/25'
+                                : sess.status === 'error'
+                                  ? 'border-rose-400/45 bg-rose-500/[0.08]'
+                                  : sess.id in unseen
+                                    ? 'border-emerald-400/45 bg-emerald-500/[0.08]'
+                                    : 'border-white/10'
+                            }`}
+                          >
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                sess.status === 'running'
+                                  ? 'bg-sky-400 animate-pulse'
+                                  : sess.status === 'error'
+                                    ? 'bg-rose-400 animate-pulse'
+                                    : sess.id in unseen
+                                      ? 'bg-emerald-400 animate-pulse'
+                                      : 'bg-white/25'
+                              }`}
+                            />
+                            <span className="flex-1 min-w-0 text-[11px] text-white/90 truncate">
+                              {sess.title || 'Agent chat'}
+                            </span>
+                            <span className="text-[9px] font-mono uppercase shrink-0 text-white/60">
+                              {sess.status === 'running'
+                                ? 'running'
+                                : sess.status === 'error'
+                                  ? 'failed'
+                                  : sess.id in unseen
+                                    ? 'just finished'
+                                    : 'viewed'}
+                            </span>
+                            <span className="text-[9px] font-mono text-white/35 shrink-0">
+                              {new Date(sess.updatedAt || sess.createdAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </button>
+                        </div>
+                      )}
                     </>
                   );
                 })()}
@@ -3873,6 +4008,7 @@ export default function CockpitRadarView({
                       proposalEngines[prop.id] ?? (prop.engine === 'agy' ? 'agy' : engine);
                     const isLong = parsed.cleanText.length > 135;
                     const expanded = !!expandedProposals[prop.id];
+                    const sourceSess = prop.session ? sessions[prop.session] : undefined;
 
                     return (
                       <div
@@ -3911,21 +4047,66 @@ export default function CockpitRadarView({
                               {expanded || !isLong
                                 ? parsed.cleanText
                                 : `${parsed.cleanText.slice(0, 135)}…`}
-                              {isLong && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedProposals((prev) => ({
-                                      ...prev,
-                                      [prop.id]: !prev[prop.id],
-                                    }))
-                                  }
-                                  className="ml-1.5 text-[10.5px] font-mono text-sky-300 hover:underline cursor-pointer"
-                                >
-                                  {expanded ? 'Less' : 'More'}
-                                </button>
-                              )}
                             </p>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedProposals((prev) => ({
+                                  ...prev,
+                                  [prop.id]: !prev[prop.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-[10.5px] font-mono text-sky-300/90 hover:text-sky-200 cursor-pointer"
+                            >
+                              {expanded ? (
+                                <>
+                                  <ChevronUp className="w-3 h-3" /> See less
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="w-3 h-3" /> See more
+                                </>
+                              )}
+                            </button>
+
+                            {expanded && (
+                              <div className="rounded-xl bg-black/35 border border-white/10 p-2.5 space-y-1.5 text-[11px]">
+                                <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] font-mono text-white/55">
+                                  <span className="truncate">
+                                    Proposed by:{' '}
+                                    <span className="text-white/85">
+                                      {sourceSess?.title || prop.session || 'Agent'}
+                                    </span>
+                                  </span>
+                                  {prop.session && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        markSeen(prop.session);
+                                        onOpenSession(prop.session);
+                                      }}
+                                      className="inline-flex items-center gap-0.5 text-sky-300 hover:underline shrink-0 cursor-pointer"
+                                    >
+                                      Open chat <ArrowUpRight className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+
+                                {sourceSess?.last && (
+                                  <div className="max-h-36 overflow-y-auto pr-1 text-[11px] text-white/80 leading-relaxed whitespace-pre-wrap break-words border-t border-white/10 pt-1.5">
+                                    {plain(sourceSess.last).slice(0, 800)}
+                                    {plain(sourceSess.last).length > 800 ? '…' : ''}
+                                  </div>
+                                )}
+
+                                <div className="flex items-center gap-2 flex-wrap text-[9.5px] font-mono text-white/45 pt-0.5">
+                                  {prop.project && <span>Project: {prop.project}</span>}
+                                  {prop.goalTitle && <span>Goal: {prop.goalTitle}</span>}
+                                  <span>Engine: {curEngine}</span>
+                                </div>
+                              </div>
+                            )}
 
                             {hasCustom && !isEditing && (
                               <button
@@ -4260,7 +4441,8 @@ export default function CockpitRadarView({
             {(!currentTarget.proposalsList || currentTarget.proposalsList.length === 0) &&
               !currentTarget.approvalItem &&
               !currentTarget.taskObj &&
-              !currentTarget.goalObj /* a goal's actions live in its card above: one layout with or without steps */ &&
+              !currentTarget.goalObj &&
+              !(currentTarget.sessionId && sessions[currentTarget.sessionId]) &&
               currentTarget.chips.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-white/55">

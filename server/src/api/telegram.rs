@@ -5,11 +5,117 @@
 //! - Files are saved to downloads/telegram/ and an agent files them; texts become tasks; voice notes are
 //!   transcribed and become tasks. The agent's answer is sent back. Reply to one of the bot's answers to continue
 //!   that same agent. Work clock (/in /out /pause /clock) and study cards (/study) have buttons.
-use crate::app::{clock, sessions, settings, study, AppState, Error};
-use crate::domain::paths::safe_name;
+use crate::app::{clock, sessions, settings, study, surfaces, AppState, Error};
+use crate::domain::{
+    a2ui_telegram::{self, TelegramAction, TelegramButton},
+    markdown,
+    paths::safe_name,
+};
 use crate::infra::{db, telegram_bot::*};
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+
+static A2UI_SEQ: AtomicU64 = AtomicU64::new(1);
+static A2UI_BUTTONS: Mutex<Option<HashMap<String, TelegramAction>>> = Mutex::new(None);
+/// surface_id -> (telegram message_id, surface rev)
+static A2UI_SENT: Mutex<Option<HashMap<String, (i64, u64)>>> = Mutex::new(None);
+/// Sessions started or continued from Telegram, so their A2UI surfaces are mirrored to Telegram.
+static TELEGRAM_SESSIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn register_a2ui_markup(keyboard: &[Vec<TelegramButton>]) -> Option<Value> {
+    if keyboard.is_empty() {
+        return None;
+    }
+    let mut map = A2UI_BUTTONS.lock().unwrap();
+    let store = map.get_or_insert_with(HashMap::new);
+    if store.len() > 1000 {
+        store.clear();
+    }
+    let rows: Vec<Vec<Value>> = keyboard
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|btn| {
+                    let key = format!("a2ui:{}", A2UI_SEQ.fetch_add(1, Ordering::Relaxed));
+                    store.insert(key.clone(), btn.action.clone());
+                    json!({ "text": btn.text, "callback_data": key })
+                })
+                .collect()
+        })
+        .collect();
+    Some(json!({ "inline_keyboard": rows }))
+}
+
+/// Serializes an A2UI surface into Telegram HTML + inline keyboard and sends or updates it in `chat`.
+pub async fn send_surface(bot: &Bot, chat: i64, surface_id: &str) {
+    let Some((comps, data, rev)) = surfaces::snapshot(surface_id) else { return };
+    let rendered = a2ui_telegram::serialize(surface_id, &comps, &data);
+    if rendered.markdown.is_empty() && rendered.keyboard.is_empty() {
+        return;
+    }
+    let prev = A2UI_SENT.lock().unwrap().as_ref().and_then(|m| m.get(surface_id).copied());
+    if let Some((_, last_rev)) = prev {
+        if last_rev == rev {
+            return;
+        }
+    }
+    let md = if rendered.markdown.is_empty() { "Select an option:".to_string() } else { rendered.markdown };
+    let markup = register_a2ui_markup(&rendered.keyboard);
+
+    if let Some((msg_id, _)) = prev {
+        let mut edit = json!({
+            "chat_id": chat,
+            "message_id": msg_id,
+            "text": markdown::to_telegram_html(&md),
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(m) = &markup {
+            edit["reply_markup"] = m.clone();
+        }
+        if bot.call("editMessageText", edit).await.is_ok() {
+            A2UI_SENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
+            return;
+        }
+    }
+    if let Some(msg_id) = bot.say_markdown_markup(chat, &md, markup).await {
+        A2UI_SENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
+    }
+}
+
+fn resolve_choice_selection(data: &Value, path: Option<&str>, value: &str, multiple: bool) -> Vec<String> {
+    let mut current: Vec<String> = path
+        .and_then(|p| p.strip_prefix('/'))
+        .and_then(|rest| {
+            let mut cur = data;
+            if !rest.is_empty() {
+                for raw in rest.split('/') {
+                    let key = raw.replace("~1", "/").replace("~0", "~");
+                    cur = cur.get(&key)?;
+                }
+            }
+            cur.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        })
+        .unwrap_or_default();
+
+    if multiple {
+        if let Some(pos) = current.iter().position(|x| x == value) {
+            current.remove(pos);
+        } else {
+            current.push(value.to_string());
+        }
+        current
+    } else {
+        vec![value.to_string()]
+    }
+}
 
 /// Runs a work clock action and answers in the chat; after starting a pause, offers "I'm back".
 async fn clock_reply(s: &AppState, bot: &Bot, chat: i64, action: &str, note: &str, minutes: Option<i64>) {
@@ -163,6 +269,44 @@ async fn on_button(s: &AppState, bot: &Bot, chat: i64, q: &Value) {
     let _ = bot.call("answerCallbackQuery", json!({ "callback_query_id": q["id"] })).await;
     let msg_id = q["message"]["message_id"].as_i64();
     let data = q["data"].as_str().unwrap_or("");
+    if let Some(action) = data.strip_prefix("a2ui:").and_then(|_| A2UI_BUTTONS.lock().unwrap().as_ref()?.get(data).cloned()) {
+        match action {
+            TelegramAction::Event { surface_id, source_component_id, name, context } => {
+                let msg = json!({
+                    "version": "v0.9",
+                    "action": { "name": name, "surfaceId": surface_id, "sourceComponentId": source_component_id, "context": context }
+                });
+                if let Err(e) = surfaces::action(s, &surface_id, &msg) {
+                    let _ = bot.say(chat, &format!("⚠️ {e}")).await;
+                } else if let Some(msg) = msg_id {
+                    let _ = bot.call("editMessageReplyMarkup", json!({ "chat_id": chat, "message_id": msg })).await;
+                }
+            }
+            TelegramAction::Choice { surface_id, source_component_id, value, binding_path, multiple } => {
+                let selected = surfaces::snapshot(&surface_id)
+                    .map(|(_, data, _)| resolve_choice_selection(&data, binding_path.as_deref(), &value, multiple))
+                    .unwrap_or_else(|| vec![value.clone()]);
+                if let Some(path) = &binding_path {
+                    let _ = surfaces::apply(s, None, &[json!({
+                        "version": "v0.9",
+                        "updateDataModel": { "surfaceId": surface_id, "path": path, "value": selected }
+                    })]);
+                }
+                let msg = json!({
+                    "version": "v0.9",
+                    "action": {
+                        "name": "choice",
+                        "surfaceId": surface_id,
+                        "sourceComponentId": source_component_id,
+                        "context": { "value": value, "selected": selected }
+                    }
+                });
+                let _ = surfaces::action(s, &surface_id, &msg);
+                send_surface(bot, chat, &surface_id).await;
+            }
+        }
+        return;
+    }
     if let Some(eng) = data.strip_prefix("agent:engine:") {
         match apply_agent_setting(s, Some(eng), None) {
             Ok(note) => send_agent_config(s, bot, chat, note.as_deref(), msg_id).await,
@@ -238,6 +382,7 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
         }
     };
     let _ = std::fs::write(current_file(&s.ws), &id); // where the next message goes
+    TELEGRAM_SESSIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(id.clone());
     // The agent's status leaves "running" when it's done (idle) or failed (error).
     let mut session = None;
     for _ in 0..(30 * 60 / 3) {
@@ -467,6 +612,42 @@ pub fn start(s: AppState) {
             *CODE.lock().unwrap() = code;
         }
         let _ = BOT.set(bot.clone());
+        {
+            let (s, bot) = (s.clone(), bot.clone());
+            let mut rx = s.events.subscribe();
+            tokio::spawn(async move {
+                while let Ok(line) = rx.recv().await {
+                    let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                    if ev["type"].as_str() != Some("a2ui") {
+                        continue;
+                    }
+                    let Some(sess) = ev["session"].as_str() else { continue };
+                    if !TELEGRAM_SESSIONS.lock().unwrap().as_ref().is_some_and(|set| set.contains(sess)) {
+                        continue;
+                    }
+                    let Some(chat) = paired_chat(&s.ws) else { continue };
+                    let msg = &ev["message"];
+                    if let Some(del_id) = msg["deleteSurface"]["surfaceId"].as_str() {
+                        let removed = A2UI_SENT.lock().unwrap().as_mut().and_then(|m| m.remove(del_id));
+                        if let Some((msg_id, _)) = removed {
+                            let _ = bot.call("editMessageReplyMarkup", json!({ "chat_id": chat, "message_id": msg_id })).await;
+                        }
+                        continue;
+                    }
+                    let sid = msg["createSurface"]["surfaceId"]
+                        .as_str()
+                        .or_else(|| msg["updateComponents"]["surfaceId"].as_str())
+                        .or_else(|| msg["updateDataModel"]["surfaceId"].as_str());
+                    if let Some(sid) = sid.map(str::to_string) {
+                        let bot = bot.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            send_surface(&bot, chat, &sid).await;
+                        });
+                    }
+                }
+            });
+        }
         // Telegram refuses getUpdates while a webhook is set.
         let _ = bot.call("deleteWebhook", json!({})).await;
         // the "/" menu in Telegram

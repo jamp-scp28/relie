@@ -49,14 +49,28 @@ impl Bot {
     /// Sends an agent's Markdown answer formatted (Telegram HTML), split between paragraphs; a piece Telegram
     /// can't parse goes again as plain text. Returns the last message id.
     pub async fn say_markdown(&self, chat: i64, md: &str) -> Option<i64> {
+        self.say_markdown_markup(chat, md, None).await
+    }
+
+    /// Like `say_markdown`, attaching `reply_markup` (e.g. an inline keyboard) to the final message chunk.
+    pub async fn say_markdown_markup(&self, chat: i64, md: &str, reply_markup: Option<Value>) -> Option<i64> {
+        let parts = markdown::split(md, 3500);
+        let total = parts.len();
         let mut last = None;
-        for part in markdown::split(md, 3500) {
-            let html = json!({ "chat_id": chat, "text": markdown::to_telegram_html(&part), "parse_mode": "HTML", "link_preview_options": { "is_disabled": true } });
+        for (idx, part) in parts.into_iter().enumerate() {
+            let mut html = json!({ "chat_id": chat, "text": markdown::to_telegram_html(&part), "parse_mode": "HTML", "link_preview_options": { "is_disabled": true } });
+            let mut plain = json!({ "chat_id": chat, "text": part });
+            if idx + 1 == total {
+                if let Some(m) = &reply_markup {
+                    html["reply_markup"] = m.clone();
+                    plain["reply_markup"] = m.clone();
+                }
+            }
             let r = match self.call("sendMessage", html).await {
                 Ok(m) => Ok(m),
                 Err(e) => {
                     eprintln!("[relie] Telegram HTML rejected ({e}); sending plain text");
-                    self.call("sendMessage", json!({ "chat_id": chat, "text": part })).await
+                    self.call("sendMessage", plain).await
                 }
             };
             last = r.ok().and_then(|m| m["message_id"].as_i64()).or(last);

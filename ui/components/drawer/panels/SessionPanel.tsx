@@ -32,6 +32,17 @@ import { chatEnter } from '@/lib/chatKeys';
 import { useDictation } from '@/lib/useDictation';
 import { replyNeedsInput } from '@/lib/goalReply';
 import AgentQuestion, { type Approval } from '../AgentQuestion';
+import A2UISurface from '@/components/a2ui/A2UISurface';
+import {
+  EMPTY_SURFACES,
+  extractSurfaceMessage,
+  isRenderable,
+  reduceSurfaces,
+  writeBinding,
+  type ActionMessage,
+  type JsonValue,
+  type SurfacesState,
+} from '@/lib/a2ui';
 
 // Agent replies were re-parsed from Markdown on every render of this panel (each streamed log line, each
 // scroll-state flip, each keystroke in the composer), for every turn in the chat. A reply's text never changes
@@ -86,6 +97,7 @@ export default function SessionPanel({
   const [expandedOrder, setExpandedOrder] = useState(false);
   const [collapsedOrder, setCollapsedOrder] = useState(false);
   const [queue, setQueue] = useState<string[]>([]);
+  const [surfaces, setSurfaces] = useState<SurfacesState>(EMPTY_SURFACES);
   const [isRedirecting, setIsRedirecting] = useState(false);
   // The order just sent, shown right away until the server records it as a turn (that can take a few seconds).
   // `after`: how many turns existed when it was sent; a new user turn past that replaces it.
@@ -121,6 +133,10 @@ export default function SessionPanel({
         const msg = JSON.parse(e.data);
         if (msg.type === 'queue' && msg.session === id) {
           setQueue(msg.queue ?? []);
+        }
+        const surfaceMsg = extractSurfaceMessage(msg, id);
+        if (surfaceMsg) {
+          setSurfaces((prev) => reduceSurfaces(prev, surfaceMsg));
         }
       } catch {}
     };
@@ -407,16 +423,19 @@ export default function SessionPanel({
     void loadPermissions();
   };
 
-  // Reset stick-to-bottom when switching to a different session
+  const renderableSurfaces = Object.values(surfaces).filter(isRenderable);
+
+  // Reset stick-to-bottom and surfaces when switching to a different session
   useEffect(() => {
     stickToBottomRef.current = true;
     setShowJumpToBottom(false);
+    setSurfaces(EMPTY_SURFACES);
   }, [id]);
 
   // Only auto-scroll the conversation container if the user hasn't scrolled up to read earlier messages
   useEffect(() => {
     scrollToBottom(false);
-  }, [turns.length, approvals.length, running, scrollToBottom]);
+  }, [turns.length, approvals.length, renderableSurfaces.length, running, scrollToBottom]);
 
   // Keep the inner live-progress log box scrolled to its own bottom without moving the outer chat scroll
   useEffect(() => {
@@ -1055,6 +1074,19 @@ export default function SessionPanel({
         )}
         {approvals.map((a) => (
           <AgentQuestion key={a.id} a={a} />
+        ))}
+        {renderableSurfaces.map((surface) => (
+          <div key={surface.surfaceId} className="mr-6">
+            <A2UISurface
+              surface={surface}
+              onDataChange={(surfaceId: string, path: string, value: JsonValue) => {
+                setSurfaces((prev) => writeBinding(prev, surfaceId, path, value));
+              }}
+              onAction={async (actionMsg: ActionMessage) => {
+                await act(() => actions.send(id, JSON.stringify(actionMsg)));
+              }}
+            />
+          </div>
         ))}
 
         {showJumpToBottom && (

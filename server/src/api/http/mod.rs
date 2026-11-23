@@ -13,6 +13,7 @@ mod relie_mcp;
 mod plugins;
 mod planning;
 mod settings;
+mod surfaces;
 mod telegram_setup;
 
 use crate::app::{AppState, Error};
@@ -137,6 +138,11 @@ fn api() -> Router<AppState> {
         .route("/parked/{id}", delete(agents::dismiss_parked))
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))
+        // A2UI surfaces (agent-driven cards/forms)
+        .route("/surfaces", get(surfaces::list).post(surfaces::push))
+        .route("/surfaces/actions/take", post(surfaces::take_actions))
+        .route("/surfaces/{id}", get(surfaces::get).delete(surfaces::delete))
+        .route("/surfaces/{id}/action", post(surfaces::action))
         .route("/projects", get(agents::projects).post(agents::update_project))
         .route("/projects/{name}", delete(agents::delete_project))
         .route("/projects/{name}/rename", post(agents::rename_project))

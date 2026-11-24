@@ -83,6 +83,9 @@ export default function SessionPanel({
   approvals,
   actions,
   toolbarExtra,
+  onGoalChanged,
+  onBackToDetails,
+  showInlineBack = false,
 }: {
   id: string;
   live?: Session;
@@ -90,6 +93,9 @@ export default function SessionPanel({
   approvals: Approval[];
   actions: SessionActions;
   toolbarExtra?: React.ReactNode; // e.g. the project desk's "New task" button, shown beside Permissions
+  onGoalChanged?: (goalId: number) => void;
+  onBackToDetails?: (sessionId: string, goalId?: number | null) => void;
+  showInlineBack?: boolean;
 }) {
   // Refetch whenever the live session changes (new turn / status); History items load once.
   const { session, turns } = useApi<{ session?: Session; turns: Turn[] }>(`/api/sessions/${id}`, live?.updatedAt, { turns: [] });
@@ -554,15 +560,21 @@ export default function SessionPanel({
     setLinkedGoalTitle(null);
   }, [id, s?.goalId]);
 
-  const openGoalDialog = async () => {
+  const openGoalDialog = () => {
     setGoalDialogError(null);
-    let existingGoals: GoalOption[] = [];
-    try {
-      const res = await fetch('/api/goals');
-      if (res.ok) {
-        const data = await res.json();
+    setGoalDialog({
+      mode: 'session',
+      sessionId: id,
+      title: s?.title ?? '',
+      project: s?.project ?? null,
+      existingGoals: [],
+    });
+    fetch('/api/goals')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return;
         const raw = Array.isArray(data.goals) ? data.goals : [];
-        existingGoals = raw
+        const existingGoals: GoalOption[] = raw
           .filter(
             (g: { kind?: string; status?: string }) =>
               (g.kind ?? 'goal') === 'goal' && g.status !== 'done' && g.status !== 'dropped'
@@ -573,15 +585,11 @@ export default function SessionPanel({
             project: g.project ?? null,
             status: g.status,
           }));
-      }
-    } catch {}
-    setGoalDialog({
-      mode: 'session',
-      sessionId: id,
-      title: s?.title ?? '',
-      project: s?.project ?? null,
-      existingGoals,
-    });
+        setGoalDialog((cur) =>
+          cur && cur.mode === 'session' && cur.sessionId === id ? { ...cur, existingGoals } : cur
+        );
+      })
+      .catch(() => {});
   };
 
   const submitGoalDialog = async (r: GoalDialogResult) => {
@@ -605,6 +613,7 @@ export default function SessionPanel({
         if (typeof data?.id === 'number') {
           setLocalGoalId(data.id);
           setLinkedGoalTitle(r.title);
+          onGoalChanged?.(data.id);
         }
         setGoalDialog(null);
       } else if (r.mode === 'session-link') {
@@ -620,6 +629,7 @@ export default function SessionPanel({
             : null;
         setLocalGoalId(r.goalId);
         setLinkedGoalTitle(matched);
+        onGoalChanged?.(r.goalId);
         setGoalDialog(null);
       }
     } catch (e) {
@@ -681,13 +691,41 @@ export default function SessionPanel({
           </button>
         )}
         {effectiveGoalId != null && (
-          <span
-            className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-azure-soft text-azure border-azure-line"
-            title={linkedGoalTitle ? `Goal #${effectiveGoalId}: ${linkedGoalTitle}` : `Linked to Goal #${effectiveGoalId}`}
+          onBackToDetails ? (
+            <button
+              type="button"
+              onClick={() => onBackToDetails(id, effectiveGoalId)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-azure-soft hover:bg-azure/20 text-azure border-azure-line transition cursor-pointer"
+              title={
+                linkedGoalTitle
+                  ? `Back to Goal #${effectiveGoalId}: ${linkedGoalTitle} (G)`
+                  : `Back to Goal #${effectiveGoalId} details (G)`
+              }
+            >
+              <Target className="w-3 h-3" />
+              <span>Goal #{effectiveGoalId}</span>
+            </button>
+          ) : (
+            <span
+              className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-azure-soft text-azure border-azure-line"
+              title={linkedGoalTitle ? `Goal #${effectiveGoalId}: ${linkedGoalTitle}` : `Linked to Goal #${effectiveGoalId}`}
+            >
+              <Target className="w-3 h-3" />
+              <span>Goal #{effectiveGoalId}</span>
+            </span>
+          )
+        )}
+        {showInlineBack && onBackToDetails && effectiveGoalId == null && (
+          <button
+            type="button"
+            onClick={() => onBackToDetails(id, null)}
+            className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-card hover:bg-paper text-ink border-line transition cursor-pointer"
+            title="Back to session details panel (G)"
           >
-            <Target className="w-3 h-3" />
-            <span>Goal #{effectiveGoalId}</span>
-          </span>
+            <Target className="w-3 h-3 text-azure" />
+            <span>Details</span>
+            <kbd className="text-[9px] px-1 rounded bg-paper border border-line">G</kbd>
+          </button>
         )}
         {toolbarExtra}
 

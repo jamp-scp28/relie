@@ -54,12 +54,16 @@ export default function GoalDialog({
   const [goalSearch, setGoalSearch] = useState('');
   const [pasteError, setPasteError] = useState<string | null>(null);
   const first = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+  }, [onCancel]);
   useEffect(() => {
     const t = setTimeout(() => first.current?.focus(), 30);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onCancel();
+        onCancelRef.current();
       }
     };
     window.addEventListener('keydown', onKey, true);
@@ -67,7 +71,7 @@ export default function GoalDialog({
       clearTimeout(t);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [onCancel]);
+  }, []);
 
   const submit = () => {
     if (busy) return;

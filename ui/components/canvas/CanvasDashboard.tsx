@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 
 import { HUBS } from './nodes/CoreNode';
-import CockpitRadarView from './CockpitRadarView';
+import CockpitRadarView, { type CockpitFocusTarget } from './CockpitRadarView';
 import { reloadModels } from '../../lib/models';
 import {
   CategoryBadge,
@@ -482,6 +482,20 @@ export default function CanvasDashboard() {
   // A session always opens in the side drawer (one view). The full-height project desk is only for
   // browsing a project, so opening a session never switches between the two layouts.
   const openSessionById = useCallback((id: string) => setSelectedId(id), []);
+  const [cockpitFocusTarget, setCockpitFocusTarget] = useState<CockpitFocusTarget | null>(null);
+  const backToDetails = useCallback(
+    (sessionId: string, goalId?: number | null) => {
+      const effectiveGoalId = goalId !== undefined ? goalId : (sessions[sessionId]?.goalId ?? null);
+      setSelectedId(null);
+      setFocusedProject(null);
+      setFocusedSessionId(null);
+      if (viewMode !== 'cockpit') {
+        switchViewMode('cockpit');
+      }
+      setCockpitFocusTarget({ goalId: effectiveGoalId, sessionId, seq: Date.now() });
+    },
+    [sessions, viewMode, switchViewMode]
+  );
 
   const actions = useMemo<SessionActions>(
     () => ({
@@ -578,11 +592,15 @@ export default function CanvasDashboard() {
       } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         switchViewMode(viewMode === 'cockpit' ? 'office' : 'cockpit');
+      } else if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey && !e.altKey && !selectedId && focusedProject && focusedSessionId) {
+        if (document.querySelectorAll('[role="dialog"]').length > 0) return;
+        e.preventDefault();
+        backToDetails(focusedSessionId);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [omnibarOpen, selectedId, focusedProject, viewMode, switchViewMode]);
+  }, [omnibarOpen, selectedId, focusedProject, focusedSessionId, viewMode, switchViewMode, backToDetails]);
 
   // Active approvals: decisions waiting on user input, excluding those belonging to archived projects
   const activeApprovals = useMemo(() => {
@@ -954,6 +972,7 @@ export default function CanvasDashboard() {
                 onOpenBrainModal={() => setSelectedId((cur) => (cur ? null : 'projects'))}
                 onToggleNotesModal={toggleNotesModal}
                 onSectorChange={setCockpitSector}
+                focusTarget={cockpitFocusTarget}
               />
             ) : !focusedProject ? (
               /* =========================================================== */
@@ -1480,6 +1499,8 @@ export default function CanvasDashboard() {
                           approvals={approvals.filter((a) => a.session === activeFocusedSession.id)}
                           actions={actions}
                           toolbarExtra={newTaskButton}
+                          onBackToDetails={backToDetails}
+                          showInlineBack
                         />
                       </div>
                     ) : (
@@ -1527,6 +1548,7 @@ export default function CanvasDashboard() {
         onChangeViewMode={switchViewMode}
         onOpenSession={openSessionById}
         onSelectHub={setSelectedId}
+        onBackToDetails={backToDetails}
         onClose={() => setSelectedId(null)}
       />
 

@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef } from 'react';
-import { Brain, Cpu, Sparkles, Terminal, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Brain, Cpu, Sparkles, Target, Terminal, X } from 'lucide-react';
 import type { Session, SessionActions } from '../canvas/CanvasDashboard';
 import { HUBS } from '../canvas/nodes/CoreNode';
 
@@ -33,6 +33,7 @@ interface DetailDrawerProps {
   onChangeViewMode?: (m: 'office' | 'cockpit') => void;
   onOpenSession: (id: string) => void;
   onSelectHub?: (id: string) => void;
+  onBackToDetails?: (sessionId: string, goalId?: number | null) => void;
   onClose: () => void;
 }
 
@@ -53,10 +54,32 @@ export default function DetailDrawer({
   onChangeViewMode,
   onOpenSession,
   onSelectHub,
+  onBackToDetails,
   onClose,
 }: DetailDrawerProps) {
   const ref = useRef<HTMLDivElement>(null);
   const open = !!(selectedNode || sessionId);
+  const [goalOverride, setGoalOverride] = useState<{ sessionId: string; goalId: number } | null>(null);
+  const resolvedGoalId =
+    liveSession?.goalId ?? (sessionId && goalOverride?.sessionId === sessionId ? goalOverride.goalId : null);
+
+  // Press G inside a session drawer to jump back to its Goal / Session details panel.
+  useEffect(() => {
+    if (!open || !sessionId || !onBackToDetails) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== 'g' && e.key !== 'G') return;
+      const el = e.target as HTMLElement | null;
+      const inInput =
+        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+      if (inInput) return;
+      if (document.querySelectorAll('[role="dialog"]').length > 1) return;
+      e.preventDefault();
+      onBackToDetails(sessionId, resolvedGoalId);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, sessionId, onBackToDetails, resolvedGoalId]);
 
   const activeId = selectedNode?.id || 'projects';
 
@@ -149,6 +172,22 @@ export default function DetailDrawer({
                 <span>↑/↓ or 1–0 to select</span>
               </span>
             )}
+            {sessionId && onBackToDetails && (
+              <button
+                type="button"
+                onClick={() => onBackToDetails(sessionId, resolvedGoalId)}
+                title={
+                  resolvedGoalId != null
+                    ? `Back to Goal #${resolvedGoalId} details (G)`
+                    : 'Back to session details panel (G)'
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 hover:text-white transition cursor-pointer"
+              >
+                <Target className="w-3.5 h-3.5 text-amber-300" />
+                <span>{resolvedGoalId != null ? `Goal #${resolvedGoalId}` : 'Details'}</span>
+                <kbd className="text-[10px] px-1 rounded bg-white/10 text-amber-100/90">G</kbd>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -170,6 +209,8 @@ export default function DetailDrawer({
               logs={logs}
               approvals={approvals}
               actions={actions}
+              onGoalChanged={(gid) => setGoalOverride({ sessionId, goalId: gid })}
+              onBackToDetails={onBackToDetails}
             />
           </div>
         ) : (

@@ -225,6 +225,12 @@ const onRing = (t: RadarTarget, unseen: Record<string, unknown>) =>
   (t.sessionId != null && t.sessionId in unseen) ||
   (t.threadSessionIds?.some((id) => id in unseen) ?? false);
 
+export type CockpitFocusTarget = {
+  goalId?: number | null;
+  sessionId: string;
+  seq: number;
+};
+
 type Props = {
   version: number;
   sessions: Record<string, Session>;
@@ -248,6 +254,7 @@ type Props = {
   onOpenBrainModal?: () => void;
   onToggleNotesModal?: () => void;
   onSectorChange?: (sector: string | null) => void;
+  focusTarget?: CockpitFocusTarget | null;
 };
 
 // Calm, deterministic starfield: few dim white/cool stars so the radar markers stay the brightest
@@ -323,6 +330,7 @@ export default function CockpitRadarView({
   onOpenBrainModal,
   onToggleNotesModal,
   onSectorChange,
+  focusTarget,
 }: Props) {
   const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -1600,6 +1608,29 @@ export default function CockpitRadarView({
     return needsYouQueue[0] ?? runningTargets[0] ?? visibleTargets[0] ?? null;
   }, [pinnedId, cardDismissed, visibleTargets, allTargets, needsYouQueue, runningTargets]);
 
+  const handledFocusSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!focusTarget || handledFocusSeqRef.current === focusTarget.seq) return;
+    const match =
+      focusTarget.goalId != null
+        ? allTargets.find((t) => t.goalId === focusTarget.goalId || t.id === `goal-${focusTarget.goalId}`)
+        : allTargets.find(
+            (t) => t.sessionId === focusTarget.sessionId || t.threadSessionIds?.includes(focusTarget.sessionId)
+          );
+    if (!match) return;
+    handledFocusSeqRef.current = focusTarget.seq;
+    setBucketOpen(false);
+    setCardDismissed(false);
+    setPinnedId(match.id);
+    if (snoozedIds.has(match.id)) {
+      setSnoozedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(match.id);
+        return next;
+      });
+    }
+  }, [focusTarget, allTargets, snoozedIds]);
+
   // Reset question selections when currentTarget changes
   useEffect(() => {
     setQuestionPicked({});
@@ -1841,6 +1872,22 @@ export default function CockpitRadarView({
             nonGoals: r.nonGoals,
           });
           showToast(`Created goal: ${goalDialog.title.slice(0, 38)}`);
+        } else if (r.mode === 'session-create' && goalDialog.mode === 'session') {
+          const created = await apiCall('POST', '/api/goals', {
+            title: r.title,
+            project: goalDialog.project ?? null,
+            doneWhen: r.doneWhen,
+            nonGoals: r.nonGoals,
+            session: goalDialog.sessionId,
+          });
+          showToast(`Created goal: ${r.title.slice(0, 38)}`);
+          if (typeof created?.id === 'number') setPinnedId(`goal-${created.id}`);
+        } else if (r.mode === 'session-link' && goalDialog.mode === 'session') {
+          await apiCall('POST', `/api/sessions/${goalDialog.sessionId}/goal`, {
+            goalId: r.goalId,
+          });
+          showToast(`Linked session to Goal #${r.goalId}`);
+          setPinnedId(`goal-${r.goalId}`);
         } else if (r.mode === 'edit' && goalDialog.mode === 'edit') {
           await apiCall('PATCH', `/api/goals/${goalDialog.goalId}`, {
             title: r.title,
@@ -3122,17 +3169,41 @@ export default function CockpitRadarView({
                             </button>
                           </div>
                         ) : sess ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              markSeen(sess.id);
-                              onOpenSession(sess.id);
-                            }}
-                            title="Open full chat transcript"
-                            className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-mono text-white/80 hover:text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                          >
-                            <ArrowUpRight className="w-3 h-3" /> Open
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {sess.status !== 'closed' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const existingGoals = goals
+                                    .filter((x) => (x.kind ?? 'goal') === 'goal' && x.status !== 'done' && x.status !== 'dropped')
+                                    .map((x) => ({ id: x.id, title: x.title, project: x.project ?? null, status: x.status }));
+                                  setGoalDialogError(null);
+                                  setGoalDialog({
+                                    mode: 'session',
+                                    sessionId: sess.id,
+                                    title: sess.title ?? '',
+                                    project: sess.project ?? null,
+                                    existingGoals,
+                                  });
+                                }}
+                                title="Convert this session into a new goal or link it to an existing goal"
+                                className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[10px] font-mono text-amber-200 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Target className="w-3 h-3" /> Set Goal
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                markSeen(sess.id);
+                                onOpenSession(sess.id);
+                              }}
+                              title="Open full chat transcript"
+                              className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-mono text-white/80 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <ArrowUpRight className="w-3 h-3" /> Open
+                            </button>
+                          </div>
                         ) : null}
                       </div>
 

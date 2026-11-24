@@ -6,6 +6,7 @@
 mod island_audio;
 mod island_bridge;
 mod islandclient;
+mod omnibar_bridge;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -25,11 +26,35 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 /// - Quick tap (< 240ms): cancels the mic capture and opens Point & Ask with screen context.
 /// Keep in step with PTT_LABEL in ui/lib/pttHotkey.ts.
 const PTT_SHORTCUT: &str = "ctrl+alt+KeyS";
+const OMNIBAR_SHORTCUT: &str = "ctrl+alt+KeyK";
 const TAP_THRESHOLD: Duration = Duration::from_millis(240);
 static PTT_PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static GPUI_ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static GPUI_OMNIBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static ISLAND_CMD: OnceLock<async_channel::Sender<island_gpui::IslandCommand>> = OnceLock::new();
 static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = OnceLock::new();
+static OMNIBAR_CMD: OnceLock<async_channel::Sender<island_gpui::OmnibarCommand>> = OnceLock::new();
+static OMNIBAR_OPENER: OnceLock<omnibar_bridge::OmnibarOpener> = OnceLock::new();
+
+fn toggle_omnibar() {
+    if let Some(tx) = OMNIBAR_CMD.get() {
+        let _ = tx.try_send(island_gpui::OmnibarCommand::Toggle);
+    }
+}
+
+#[tauri::command]
+fn open_omnibar(prefill: Option<String>) {
+    if let Some(opener) = OMNIBAR_OPENER.get() {
+        match prefill {
+            Some(text) => {
+                let _ = opener.open_with(text);
+            }
+            None => {
+                let _ = opener.open();
+            }
+        }
+    }
+}
 
 /// Every webview shares one WebView2 environment (same user data folder), and WebView2 refuses to create another
 /// with different browser args (0x8007139F: the app panics at startup). So every window must pass exactly these.
@@ -444,12 +469,13 @@ fn show(app: &AppHandle) {
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Relie", true, None::<&str>)?;
     let island = MenuItem::with_id(app, "toggle_island", "Toggle Floating Island", true, None::<&str>)?;
+    let omnibar = MenuItem::with_id(app, "toggle_omnibar", "Toggle Omnibar", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Relie", true, None::<&str>)?;
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().expect("app icon"))
         .tooltip("Relie")
-        .menu(&Menu::with_items(app, &[&open, &island, &autostart, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &island, &omnibar, &autostart, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show(app),
@@ -465,6 +491,7 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                 }
             }
+            "toggle_omnibar" => toggle_omnibar(),
             "autostart" => {
                 let a = app.autolaunch();
                 let _ = if a.is_enabled().unwrap_or(false) { a.disable() } else { a.enable() };
@@ -472,6 +499,9 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 if let Some(tx) = ISLAND_CMD.get() {
                     let _ = tx.try_send(island_gpui::IslandCommand::Quit);
+                }
+                if let Some(tx) = OMNIBAR_CMD.get() {
+                    let _ = tx.try_send(island_gpui::OmnibarCommand::Quit);
                 }
                 app.exit(0);
             }
@@ -486,6 +516,242 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn local_now_utc() -> island_gpui::omnibar_model::LocalNow {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    island_gpui::omnibar_model::LocalNow {
+        year: y as i32,
+        month: m as u32,
+        day: d as u32,
+        hour: (rem / 3600) as u32,
+        minute: ((rem % 3600) / 60) as u32,
+    }
+}
+
+fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::OmnibarHandle) {
+    use island_gpui::omnibar_view as view;
+    use island_gpui::{OmnibarCommand, OmnibarEvent};
+    use omnibar_bridge as bridge;
+
+    let hwnd = match handle.events.recv_blocking() {
+        Ok(OmnibarEvent::Ready { hwnd }) => hwnd,
+        Ok(OmnibarEvent::Failed(err)) => {
+            log_island(&format!("omnibar init failed: {err}"));
+            return;
+        }
+        Ok(ev) => {
+            log_island(&format!("omnibar unexpected startup event {ev:?}"));
+            return;
+        }
+        Err(e) => {
+            log_island(&format!("omnibar event channel closed ({e})"));
+            return;
+        }
+    };
+
+    log_island(&format!("omnibar ready hwnd=0x{hwnd:x}"));
+    GPUI_OMNIBAR_HWND.store(hwnd, Ordering::Release);
+    let host_cmd_tx = handle.sender();
+    let _ = OMNIBAR_CMD.set(host_cmd_tx.clone());
+
+    let (opener, opens_rx) = bridge::open_channel();
+    let _ = OMNIBAR_OPENER.set(opener);
+
+    let (bridge_cmd_tx, bridge_cmd_rx) = async_channel::unbounded();
+    let (bridge_ev_tx, bridge_ev_rx) = async_channel::unbounded();
+    bridge::start_bridge(port, token, bridge_cmd_tx, bridge_ev_rx, opens_rx);
+
+    let engine_state = std::sync::Arc::new(Mutex::new("claude".to_string()));
+    let engine_for_cmd = engine_state.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let mut goal_jumps: Vec<view::JumpTarget> = Vec::new();
+        let mut session_jumps: Vec<view::JumpTarget> = Vec::new();
+        let map_sug = |s: bridge::Suggestion| view::Suggestion { label: s.label, hint: s.hint, insert: s.insert };
+        let map_mod = |m: bridge::ModelOption| view::ModelOption { id: m.id, label: m.label };
+
+        while let Ok(cmd) = bridge_cmd_rx.recv().await {
+            match cmd {
+                bridge::OmnibarCommand::Open { prefill } => {
+                    if let Some(text) = prefill {
+                        let _ = host_cmd_tx.send(OmnibarCommand::AddText(text)).await;
+                    }
+                    let _ = host_cmd_tx.send(OmnibarCommand::Focus).await;
+                }
+                bridge::OmnibarCommand::Prefill(text) => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::AddText(text)).await;
+                }
+                bridge::OmnibarCommand::SetSources(s) => {
+                    let src = view::Sources {
+                        links: s.links,
+                        services: s.services,
+                        files: s.files,
+                        link_files: Default::default(),
+                        commands: s.commands.into_iter().map(map_sug).collect(),
+                        skills: s.skills.into_iter().map(map_sug).collect(),
+                    };
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetSources(src)).await;
+                }
+                bridge::OmnibarCommand::SetProjects(p) => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetProjects(p)).await;
+                }
+                bridge::OmnibarCommand::SetLinkFiles { link, files } => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetLinkFiles { link, files }).await;
+                }
+                bridge::OmnibarCommand::SetModels(m) => {
+                    let _ = host_cmd_tx
+                        .send(OmnibarCommand::SetModels {
+                            claude: m.claude.into_iter().map(map_mod).collect(),
+                            agy: m.agy.into_iter().map(map_mod).collect(),
+                        })
+                        .await;
+                }
+                bridge::OmnibarCommand::SetEngineState(e) => {
+                    if let Ok(mut g) = engine_for_cmd.lock() {
+                        *g = e.engine.clone();
+                    }
+                    let (eng, model) = if e.engine.eq_ignore_ascii_case("agy") {
+                        (view::Engine::Agy, e.agy_model)
+                    } else {
+                        (view::Engine::Claude, e.claude_model)
+                    };
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetEngine(eng)).await;
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetModel(model)).await;
+                }
+                bridge::OmnibarCommand::SetGoals(goals) => {
+                    goal_jumps = goals
+                        .into_iter()
+                        .map(|g| view::JumpTarget {
+                            kind: view::JumpKind::Goal,
+                            id: g.id.to_string(),
+                            title: g.title,
+                            status: Some(g.status),
+                            project: g.project,
+                        })
+                        .collect();
+                    let mut all = goal_jumps.clone();
+                    all.extend(session_jumps.iter().cloned());
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetJumpTargets(all)).await;
+                }
+                bridge::OmnibarCommand::SetSessions(sessions) => {
+                    session_jumps = sessions
+                        .into_iter()
+                        .map(|s| view::JumpTarget {
+                            kind: view::JumpKind::Session,
+                            id: s.id,
+                            title: s.title,
+                            status: Some(s.status),
+                            project: s.project,
+                        })
+                        .collect();
+                    let mut all = goal_jumps.clone();
+                    all.extend(session_jumps.iter().cloned());
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetJumpTargets(all)).await;
+                }
+                bridge::OmnibarCommand::Submitted { .. } | bridge::OmnibarCommand::FollowUpSent { .. } => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::Submitted).await;
+                    let _ = host_cmd_tx.send(OmnibarCommand::Hide).await;
+                }
+                bridge::OmnibarCommand::Note(text) => {
+                    let _ = host_cmd_tx
+                        .send(OmnibarCommand::Toast {
+                            kind: view::ToastKind::Success,
+                            text,
+                        })
+                        .await;
+                }
+                bridge::OmnibarCommand::Error(text) => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::SubmitFailed(text)).await;
+                }
+                bridge::OmnibarCommand::Dictation(phase) => {
+                    let d = match phase {
+                        bridge::DictationPhase::Idle => view::Dictation::Off,
+                        bridge::DictationPhase::Listening => view::Dictation::Recording,
+                        bridge::DictationPhase::Transcribing => view::Dictation::Transcribing,
+                    };
+                    let _ = host_cmd_tx.send(OmnibarCommand::SetDictation(d)).await;
+                }
+                bridge::OmnibarCommand::DictationLevel(_) => {}
+                bridge::OmnibarCommand::DictationText(text) => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::DictationResult(text)).await;
+                }
+            }
+        }
+    });
+
+    let host_events = handle.events;
+    tauri::async_runtime::spawn(async move {
+        let engine_str = |e: view::Engine| match e {
+            view::Engine::Claude => "claude".to_string(),
+            view::Engine::Agy => "agy".to_string(),
+        };
+        while let Ok(ev) = host_events.recv().await {
+            let mapped = match ev {
+                OmnibarEvent::VisibilityChanged(true) => Some(bridge::OmnibarEvent::Opened),
+                OmnibarEvent::VisibilityChanged(false) => Some(bridge::OmnibarEvent::Closed),
+                OmnibarEvent::Ready { .. }
+                | OmnibarEvent::Failed(_)
+                | OmnibarEvent::Exited
+                | OmnibarEvent::ImagePasted { .. }
+                | OmnibarEvent::Close => None,
+                OmnibarEvent::Submit { text, project, engine, .. } => {
+                    if let Some(r) = island_gpui::omnibar_model::parse_reminder(&text, local_now_utc()) {
+                        Some(bridge::OmnibarEvent::Remind { title: r.title, due: r.due, due_time: r.due_time })
+                    } else {
+                        Some(bridge::OmnibarEvent::Submit {
+                            prompt: text,
+                            engine: Some(engine_str(engine)),
+                            project,
+                        })
+                    }
+                }
+                OmnibarEvent::EngineChanged(e) => {
+                    let s = engine_str(e);
+                    if let Ok(mut g) = engine_state.lock() {
+                        *g = s.clone();
+                    }
+                    Some(bridge::OmnibarEvent::SetEngine(s))
+                }
+                OmnibarEvent::ModelChanged(model) => {
+                    let engine = engine_state.lock().map(|g| g.clone()).unwrap_or_else(|_| "claude".into());
+                    Some(bridge::OmnibarEvent::SetModel { engine, model })
+                }
+                OmnibarEvent::ReloadProjects => Some(bridge::OmnibarEvent::Refresh),
+                OmnibarEvent::NeedLinkFiles(link) => Some(bridge::OmnibarEvent::NeedLinkFiles { link }),
+                OmnibarEvent::DictationToggle => Some(bridge::OmnibarEvent::DictationToggle),
+                OmnibarEvent::DictationStop => Some(bridge::OmnibarEvent::DictationStop),
+                OmnibarEvent::DictationCancel => Some(bridge::OmnibarEvent::DictationCancel),
+                OmnibarEvent::Jump(_) => {
+                    if let Some(tx) = OMNIBAR_CMD.get() {
+                        let _ = tx.try_send(OmnibarCommand::Hide);
+                    }
+                    show(&app);
+                    None
+                }
+            };
+            if let Some(out) = mapped {
+                if bridge_ev_tx.send(out).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         // a second launch just brings the window back: one server per workspace
@@ -493,6 +759,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![open_omnibar])
         .setup(|app| {
             point_at_bundle(app.handle())?;
             let (port, token, server) = tauri::async_runtime::block_on(relie_server::start());
@@ -536,37 +803,44 @@ fn main() {
                 })
                 .build()?;
 
-            // Floating Robot Face overlay: prefer native GPUI window (DX11), fall back to WebView2 if it fails.
+            // Floating Robot Face overlay + Omnibar: prefer native GPUI windows (DX11) on a shared loop,
+            // fall back to WebView2 for the island if GPUI fails.
             let mut use_webview_island = true;
-            match island_gpui::spawn_island(island_gpui::IslandOptions { start_visible: true }) {
-                Ok(handle) => match handle.events.recv_blocking() {
-                    Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
-                        log_island(&format!("ready hwnd=0x{hwnd:x}"));
-                        GPUI_ISLAND_HWND.store(hwnd, Ordering::Release);
-                        let cmd_tx = handle.sender();
-                        let _ = ISLAND_CMD.set(cmd_tx.clone());
-                        let (ptt_tx, ptt_rx) = async_channel::unbounded();
-                        let _ = ISLAND_PTT.set(ptt_tx);
-                        island_bridge::start_bridge(
-                            port,
-                            token.clone(),
-                            cmd_tx,
-                            handle.events,
-                            ptt_rx,
-                            &GPUI_ISLAND_HWND,
-                        );
-                        use_webview_island = false;
+            match island_gpui::spawn_shared(
+                island_gpui::IslandOptions { start_visible: true },
+                island_gpui::OmnibarOptions::default(),
+            ) {
+                Ok((handle, omnibar_handle)) => {
+                    match handle.events.recv_blocking() {
+                        Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
+                            log_island(&format!("ready hwnd=0x{hwnd:x}"));
+                            GPUI_ISLAND_HWND.store(hwnd, Ordering::Release);
+                            let cmd_tx = handle.sender();
+                            let _ = ISLAND_CMD.set(cmd_tx.clone());
+                            let (ptt_tx, ptt_rx) = async_channel::unbounded();
+                            let _ = ISLAND_PTT.set(ptt_tx);
+                            island_bridge::start_bridge(
+                                port,
+                                token.clone(),
+                                cmd_tx,
+                                handle.events,
+                                ptt_rx,
+                                &GPUI_ISLAND_HWND,
+                            );
+                            use_webview_island = false;
+                        }
+                        Ok(island_gpui::IslandEvent::Failed(err)) => {
+                            log_island(&format!("init failed, falling back to WebView2: {err}"));
+                        }
+                        Ok(ev) => {
+                            log_island(&format!("unexpected startup event {ev:?}, falling back to WebView2"));
+                        }
+                        Err(e) => {
+                            log_island(&format!("event channel closed ({e}), falling back to WebView2"));
+                        }
                     }
-                    Ok(island_gpui::IslandEvent::Failed(err)) => {
-                        log_island(&format!("init failed, falling back to WebView2: {err}"));
-                    }
-                    Ok(ev) => {
-                        log_island(&format!("unexpected startup event {ev:?}, falling back to WebView2"));
-                    }
-                    Err(e) => {
-                        log_island(&format!("event channel closed ({e}), falling back to WebView2"));
-                    }
-                },
+                    start_omnibar(app.handle().clone(), port, token.clone(), omnibar_handle);
+                }
                 Err(e) => {
                     log_island(&format!("spawn failed, falling back to WebView2: {e}"));
                 }
@@ -641,6 +915,13 @@ fn main() {
             // while Relie is focused.
             if let Err(e) = app.global_shortcut().on_shortcut(PTT_SHORTCUT, |app, _, e| ptt(app, e.state)) {
                 eprintln!("push-to-talk hotkey {PTT_SHORTCUT} not registered: {e}");
+            }
+            if let Err(e) = app.global_shortcut().on_shortcut(OMNIBAR_SHORTCUT, |_, _, e| {
+                if e.state == ShortcutState::Pressed {
+                    toggle_omnibar();
+                }
+            }) {
+                eprintln!("omnibar hotkey {OMNIBAR_SHORTCUT} not registered: {e}");
             }
             Ok(())
         })

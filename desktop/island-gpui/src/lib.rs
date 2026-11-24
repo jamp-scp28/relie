@@ -16,6 +16,7 @@
 
 pub mod cards;
 pub mod face;
+pub mod omnibar_model;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};

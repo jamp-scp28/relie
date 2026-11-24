@@ -39,16 +39,29 @@ interface OmnibarProps {
 
 let pendingOmnibarText: string | null = null;
 
-// Other panels (e.g. a file's "Add to task bar") append text to the task bar with this.
+type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+function invokeOpenOmnibar(prefill: string | null) {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke?: TauriInvoke };
+    __TAURI__?: { core?: { invoke?: TauriInvoke } };
+  };
+  const invoke = w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.core?.invoke;
+  if (!invoke) return;
+  void invoke('open_omnibar', { prefill }).catch(() => {});
+}
+
+// Other panels (e.g. a file's "Add to task bar") open the native Omnibar with prefilled text.
 export function addToOmnibar(text: string) {
   pendingOmnibarText = text;
-  window.dispatchEvent(new CustomEvent('relie:omnibar-add', { detail: text }));
+  invokeOpenOmnibar(text);
 }
 
 const TAG = /(?:^|\s)(?:p|project):([\p{L}\p{N}_-]+)(?=\s|$)/iu;
 
 export function focusOmnibar() {
-  window.dispatchEvent(new CustomEvent('relie:omnibar-focus'));
+  invokeOpenOmnibar(null);
 }
 
 // Each send hires a new agent in the Office and returns right away, so several can work at once.

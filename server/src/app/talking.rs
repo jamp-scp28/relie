@@ -317,6 +317,49 @@ briefly what happened, or that it failed and why. Never read raw JSON or IDs alo
 Projects: pass the name the user said; Relie matches misspellings to an existing project. Never create a project unless the \
 user explicitly says to create a new one (then new_project: true); if Relie says no project matches, ask which one they meant.";
 
+/// Budget for the persistent-memories block appended to the Talking Agent's system prompt.
+const MEMORIES_MAX_CHARS: usize = 2400;
+
+/// The project the user last focused through the Talking Agent (`focus_project`); its memories join the global ones.
+static FOCUSED_PROJECT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_focused_project(project: Option<&str>) {
+    *FOCUSED_PROJECT.lock().unwrap() = project.map(str::trim).filter(|p| !p.is_empty()).map(String::from);
+}
+
+fn focused_project() -> Option<String> {
+    FOCUSED_PROJECT.lock().unwrap().clone()
+}
+
+/// Global memories, plus the focused project's (listed first) when one is focused.
+fn memories_block(c: &rusqlite::Connection, project: Option<&str>) -> String {
+    let Ok(mut ms) = db::list_memories(c, project) else { return String::new() };
+    if project.is_none() {
+        ms.retain(|m| m.project.is_none());
+    }
+    db::format_memories_block(&ms, MEMORIES_MAX_CHARS)
+}
+
+fn system_prompt_with(memories: &str) -> String {
+    if memories.is_empty() {
+        SYS_ASK_STREAM.to_string()
+    } else {
+        format!("{SYS_ASK_STREAM}
+
+{memories}")
+    }
+}
+
+/// The Talking Agent's system prompt: the fixed instructions plus the persistent memories block.
+fn talking_system_prompt(s: &AppState) -> String {
+    let project = focused_project();
+    let block = {
+        let c = s.db.lock().unwrap();
+        memories_block(&c, project.as_deref())
+    };
+    system_prompt_with(&block)
+}
+
 /// Tool rounds per voice turn on the API engines; the round after the last one must answer in words.
 const MAX_TOOL_ROUNDS: usize = 4;
 
@@ -335,7 +378,8 @@ async fn api_turn<F: FnMut(&str)>(
     actions: &mut Vec<String>,
 ) -> std::result::Result<infra_voice::CliReply, String> {
     let tools = relie_tools::list(s, Audience::Talk);
-    let mut convo = Convo::new(wire, endpoint, label, SYS_ASK_STREAM, user_prompt, tools);
+    let system = talking_system_prompt(s);
+    let mut convo = Convo::new(wire, endpoint, label, &system, user_prompt, tools);
     let mut total = infra_voice::CliReply::default();
     for round in 0..=MAX_TOOL_ROUNDS {
         if round == MAX_TOOL_ROUNDS {
@@ -526,10 +570,11 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
         }
         (None, "claude" | "agy") => {
             let seed = compaction_digest();
+            let system = talking_system_prompt(s);
             infra_voice::talk_acp_stream(
                 &engine,
                 &model,
-                SYS_ASK_STREAM,
+                &system,
                 &snapshot,
                 narrated_ctx.as_deref(),
                 prompt_text,
@@ -603,7 +648,7 @@ pub fn warm(s: &AppState) {
         resolve_talking_engine_and_model(s, &st)
     };
     if matches!(engine.as_str(), "agy" | "claude") {
-        tokio::spawn(infra_voice::warm_acp_talker(engine, model, SYS_ASK_STREAM.to_string(), s.port, s.token.to_string()));
+        tokio::spawn(infra_voice::warm_acp_talker(engine, model, talking_system_prompt(s), s.port, s.token.to_string()));
     }
 }
 
@@ -1050,6 +1095,38 @@ pub fn start(s: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn talking_memories_block_is_global_plus_focused_project() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        db::ensure_memories_table(&c).unwrap();
+        let now = "2026-11-23T00:00:00Z";
+        db::upsert_memory(&c, "editor", "VS Code", "user", None, None, now).unwrap();
+        db::upsert_memory(&c, "stack", "Rust + React", "project", Some("Relie"), None, now).unwrap();
+        db::upsert_memory(&c, "db", "Postgres", "project", Some("Other"), None, now).unwrap();
+
+        let global = memories_block(&c, None);
+        assert!(global.contains("editor: VS Code"));
+        assert!(!global.contains("Rust + React") && !global.contains("Postgres"));
+
+        let focused = memories_block(&c, Some("Relie"));
+        assert!(focused.contains("editor: VS Code") && focused.contains("stack: Rust + React"));
+        assert!(!focused.contains("Postgres"));
+        assert!(focused.find("stack").unwrap() < focused.find("editor").unwrap(), "project memories come first");
+        assert!(focused.len() <= MEMORIES_MAX_CHARS);
+
+        let prompt = system_prompt_with(&focused);
+        assert!(prompt.starts_with(SYS_ASK_STREAM) && prompt.ends_with(&focused));
+        assert_eq!(system_prompt_with(""), SYS_ASK_STREAM);
+    }
+
+    #[test]
+    fn talking_focused_project_is_trimmed_and_clearable() {
+        set_focused_project(Some("  Relie "));
+        assert_eq!(focused_project().as_deref(), Some("Relie"));
+        set_focused_project(Some("   "));
+        assert_eq!(focused_project(), None);
+    }
 
     fn emitted(whole_reply: bool, deltas: &[&str]) -> Vec<String> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

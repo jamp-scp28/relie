@@ -319,6 +319,7 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 let p = match sessions::resolve_project(s, &need(args, "project")?, false)? {
                     sessions::ProjectPick::Existing(p) | sessions::ProjectPick::New(p) => p,
                 };
+                super::talking::set_focused_project(Some(&p));
                 emit(s, json!({ "type": "focus_project", "project": p }));
                 Ok(json!({ "ok": true, "focused": p }))
             }

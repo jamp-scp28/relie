@@ -1491,6 +1491,8 @@ export default function CanvasDashboard() {
         approvals={isSessionDrawer && selectedId ? approvals.filter((a) => a.session === selectedId) : []}
         actions={actions}
         counts={hubData}
+        viewMode={viewMode}
+        onChangeViewMode={switchViewMode}
         onOpenSession={openSessionById}
         onSelectHub={setSelectedId}
         onClose={() => setSelectedId(null)}

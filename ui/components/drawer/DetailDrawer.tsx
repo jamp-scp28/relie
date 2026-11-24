@@ -29,6 +29,8 @@ interface DetailDrawerProps {
   approvals: Approval[];
   actions: SessionActions;
   counts?: Record<string, { count?: number; rev?: number }>;
+  viewMode?: 'office' | 'cockpit';
+  onChangeViewMode?: (m: 'office' | 'cockpit') => void;
   onOpenSession: (id: string) => void;
   onSelectHub?: (id: string) => void;
   onClose: () => void;
@@ -47,6 +49,8 @@ export default function DetailDrawer({
   approvals,
   actions,
   counts = {},
+  viewMode,
+  onChangeViewMode,
   onOpenSession,
   onSelectHub,
   onClose,
@@ -237,7 +241,7 @@ export default function DetailDrawer({
               {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
               {id === 'routines' && <RoutinesPanel version={data.rev} onAsk={ask} />}
               {id === 'memories' && <MemoriesPanel version={data.rev} onAsk={ask} />}
-              {id === 'settings' && <SettingsPanel version={data.rev} />}
+              {id === 'settings' && <SettingsPanel version={data.rev} viewMode={viewMode} onChangeViewMode={onChangeViewMode} />}
               {id === 'core-brain' && (
                 <div className="space-y-4">
                   <div className="cockpit-glass-card rounded-2xl p-4 space-y-2.5">

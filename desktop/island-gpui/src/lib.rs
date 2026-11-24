@@ -27,9 +27,10 @@ use async_channel::{Receiver, Sender};
 use cards::KeyAction;
 use face::{FaceAnim, FaceRaster};
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    WindowOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -901,6 +902,242 @@ pub fn run_island(options: IslandOptions, commands: Receiver<IslandCommand>, eve
         }
     });
     let _ = exit_events.try_send(IslandEvent::Exited);
+}
+
+/// Host → GPUI Omnibar window.
+#[derive(Debug, Clone)]
+pub enum OmnibarHostCommand {
+    Show { prefill: Option<String> },
+    Hide,
+    Toggle,
+    Quit,
+    View(omnibar_view::OmnibarCommand),
+}
+
+/// GPUI Omnibar window → host.
+#[derive(Debug, Clone)]
+pub enum OmnibarHostEvent {
+    Ready { hwnd: isize },
+    Failed(String),
+    Opened,
+    Closed,
+    Exited,
+    View(omnibar_view::OmnibarEvent),
+}
+
+/// Handle to a running GPUI Omnibar window.
+pub struct OmnibarHandle {
+    commands: Sender<OmnibarHostCommand>,
+    pub events: Receiver<OmnibarHostEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OmnibarHandle {
+    pub fn send(&self, cmd: OmnibarHostCommand) -> bool {
+        self.commands.try_send(cmd).is_ok()
+    }
+
+    pub fn sender(&self) -> Sender<OmnibarHostCommand> {
+        self.commands.clone()
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.commands.try_send(OmnibarHostCommand::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct OmnibarWindow {
+    view: Entity<omnibar_view::OmnibarView>,
+    view_cmd_tx: Sender<omnibar_view::OmnibarCommand>,
+    events: Sender<OmnibarHostEvent>,
+    hwnd: Option<win32::Hwnd>,
+    visible: bool,
+    last_height: f32,
+    _tasks: Vec<Task<()>>,
+}
+
+impl OmnibarWindow {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commands: Receiver<OmnibarHostCommand>,
+        events: Sender<OmnibarHostEvent>,
+    ) -> Self {
+        let hwnd = win32::hwnd_of(window);
+        let (view_cmd_tx, view_cmd_rx) = async_channel::unbounded();
+        let (view_ev_tx, view_ev_rx) = async_channel::unbounded();
+        let view = cx.new(|cx| omnibar_view::OmnibarView::new(window, cx, view_cmd_rx, view_ev_tx, None));
+        let initial_h = view.read(cx).model.desired_height();
+
+        if let Some(h) = hwnd {
+            let ready_events = events.clone();
+            cx.spawn_in(window, async move |_, _| {
+                win32::apply_overlay_styles(h);
+                win32::place_bottom_center(h, win32::OMNIBAR_W, initial_h);
+                let _ = ready_events.try_send(OmnibarHostEvent::Ready { hwnd: h.as_isize() });
+            })
+            .detach();
+        }
+
+        let cmd_loop = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(cmd) = commands.recv().await {
+                if this.update_in(cx, |win, window, cx| win.handle_command(cmd, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let events_out = events.clone();
+        let ev_loop = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(ev) = view_ev_rx.recv().await {
+                if matches!(ev, omnibar_view::OmnibarEvent::Close) {
+                    let _ = this.update_in(cx, |win, _, cx| win.hide(cx));
+                } else {
+                    let _ = events_out.try_send(OmnibarHostEvent::View(ev));
+                }
+            }
+        });
+
+        Self {
+            view,
+            view_cmd_tx,
+            events,
+            hwnd,
+            visible: false,
+            last_height: initial_h,
+            _tasks: vec![cmd_loop, ev_loop],
+        }
+    }
+
+    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_visible = self.visible;
+        self.visible = true;
+        let _ = self.view_cmd_tx.try_send(omnibar_view::OmnibarCommand::Focus);
+        window.refresh();
+        if let Some(h) = self.hwnd {
+            cx.foreground_executor()
+                .spawn(async move {
+                    win32::set_activatable(h, true);
+                    win32::set_visible(h, true);
+                    win32::reassert_topmost(h);
+                })
+                .detach();
+        }
+        if !was_visible {
+            let _ = self.events.try_send(OmnibarHostEvent::Opened);
+        }
+    }
+
+    fn hide(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        if let Some(h) = self.hwnd {
+            cx.foreground_executor()
+                .spawn(async move {
+                    win32::set_activatable(h, false);
+                    win32::set_visible(h, false);
+                })
+                .detach();
+        }
+        let _ = self.events.try_send(OmnibarHostEvent::Closed);
+    }
+
+    fn handle_command(&mut self, cmd: OmnibarHostCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            OmnibarHostCommand::Show { prefill } => {
+                if let Some(text) = prefill {
+                    let _ = self.view_cmd_tx.try_send(omnibar_view::OmnibarCommand::AddText(text));
+                }
+                self.show(window, cx);
+            }
+            OmnibarHostCommand::Hide => self.hide(cx),
+            OmnibarHostCommand::Toggle => {
+                if self.visible {
+                    self.hide(cx);
+                } else {
+                    self.show(window, cx);
+                }
+            }
+            OmnibarHostCommand::Quit => cx.quit(),
+            OmnibarHostCommand::View(vcmd) => {
+                let hide_after = matches!(vcmd, omnibar_view::OmnibarCommand::Submitted);
+                let _ = self.view_cmd_tx.try_send(vcmd);
+                if hide_after {
+                    self.hide(cx);
+                }
+            }
+        }
+    }
+}
+
+impl Render for OmnibarWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let h = self.view.read(cx).model.desired_height();
+        if (h - self.last_height).abs() > 0.5 {
+            self.last_height = h;
+            if let Some(hwnd) = self.hwnd {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        win32::resize_omnibar_anchored(hwnd, win32::OMNIBAR_W, h);
+                    })
+                    .detach();
+            }
+        }
+        div().size_full().child(self.view.clone())
+    }
+}
+
+/// Starts the GPUI Omnibar on its own thread (hidden until `OmnibarHostCommand::Show` / `Toggle`).
+pub fn spawn_omnibar() -> std::io::Result<OmnibarHandle> {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let thread = std::thread::Builder::new()
+        .name("relie-omnibar".into())
+        .spawn(move || run_omnibar(cmd_rx, ev_tx))?;
+    Ok(OmnibarHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
+}
+
+fn omnibar_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(win32::OMNIBAR_W), px(92.0)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Relie Omnibar".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: Some(WindowDecorations::Server),
+        ..Default::default()
+    }
+}
+
+fn run_omnibar(commands: Receiver<OmnibarHostCommand>, events: Sender<OmnibarHostEvent>) {
+    let exit_events = events.clone();
+    Application::new().run(move |cx: &mut App| {
+        let ev = events.clone();
+        let opened = cx.open_window(omnibar_window_options(), move |window, cx| {
+            cx.new(|cx| OmnibarWindow::new(window, cx, commands, ev))
+        });
+        if let Err(e) = opened {
+            let _ = events.try_send(OmnibarHostEvent::Failed(e.to_string()));
+            cx.quit();
+        }
+    });
+    let _ = exit_events.try_send(OmnibarHostEvent::Exited);
 }
 
 #[cfg(test)]

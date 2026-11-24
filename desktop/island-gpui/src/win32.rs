@@ -18,6 +18,11 @@ pub const MAX_H: f32 = 520.0;
 /// Gap kept from the work-area edges on first placement.
 pub const EDGE_MARGIN: i32 = 12;
 
+/// Native GPUI Omnibar logical dimensions.
+pub const OMNIBAR_W: f32 = 640.0;
+pub const OMNIBAR_MIN_H: f32 = 56.0;
+pub const OMNIBAR_MAX_H: f32 = 560.0;
+
 /// A rectangle in physical (device) pixels, `right`/`bottom` exclusive like Win32 `RECT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -286,6 +291,34 @@ mod imp {
         }
     }
 
+    /// Moves the window to the bottom-center of its monitor's work area at the given logical size.
+    pub fn place_bottom_center(hwnd: Hwnd, width: f32, height: f32) {
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        if let Some(wa) = work_area(hwnd) {
+            let x = wa.left + ((wa.width() - w) / 2).max(0);
+            let y = (wa.bottom - h - to_physical(24.0, scale)).max(wa.top + to_physical(EDGE_MARGIN as f32, scale));
+            set_rect(hwnd, Rect::new(x, y, w, h));
+        }
+    }
+
+    /// Resizes the Omnibar window to `width` x `height` logical pixels keeping its bottom-right
+    /// (and thus bottom edge and horizontal position when width is constant) anchored.
+    pub fn resize_omnibar_anchored(hwnd: Hwnd, width: f32, height: f32) -> bool {
+        let width = width.clamp(320.0, super::OMNIBAR_W);
+        let height = height.clamp(super::OMNIBAR_MIN_H, super::OMNIBAR_MAX_H);
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        let Some(old) = window_rect(hwnd) else { return false };
+        if old.width() == w && old.height() == h {
+            return false;
+        }
+        set_rect(hwnd, anchored_rect(old, w, h, work_area(hwnd)));
+        true
+    }
+
     /// Starts a native OS window drag (equivalent to `data-tauri-drag-region`).
     pub fn start_drag(hwnd: Hwnd) {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -338,6 +371,10 @@ mod stub {
         false
     }
     pub fn place_bottom_right(_: Hwnd, _: f32, _: f32) {}
+    pub fn place_bottom_center(_: Hwnd, _: f32, _: f32) {}
+    pub fn resize_omnibar_anchored(_: Hwnd, _: f32, _: f32) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

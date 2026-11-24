@@ -15,7 +15,9 @@
 //! ```
 
 pub mod cards;
+pub mod console;
 pub mod face;
+pub mod guide_overlay;
 pub mod omnibar_model;
 pub mod omnibar_view;
 pub mod ops_ground;

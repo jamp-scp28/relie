@@ -72,6 +72,16 @@ import type { CosmicBody } from './CosmicStage';
 
 // three.js only runs in the browser; load the 3D operations table on demand.
 const OpsStage = dynamic(() => import('./OpsStage'), { ssr: false });
+// Users who left the 3D table on: start fetching three.js and the table as soon as this module loads, not
+// after hydration and the persisted-state effect flip `universe` on (that ordering added the whole chunk
+// download and parse to the black-map wait at startup).
+if (typeof window !== 'undefined') {
+  try {
+    if (localStorage.getItem('relie_cockpit_universe') === 'true') void import('./OpsStage');
+  } catch {
+    /* storage blocked: load on demand */
+  }
+}
 
 // The 3D map holds a WebGL context (framebuffers, geometry, textures, compiled shaders: 100-200 MB across
 // WebView2's GPU and renderer processes) even while it draws nothing. When nobody can see it for a while
@@ -96,6 +106,7 @@ function useStageReleased(covered: boolean): boolean {
   return released;
 }
 import OpsRadar2D from './OpsRadar2D';
+import StageBoot from './StageBoot';
 import type { Engine, SessionActions } from './CanvasDashboard';
 
 type Proposal = {
@@ -2121,6 +2132,12 @@ export default function CockpitRadarView({
   // backdrop. The rings stay exactly where they are.
   const inPlace = !!currentTarget || bucketOpen;
   const stageReleased = useStageReleased(mapCovered || inPlace || leftPanelOpen);
+  // The 3D table reports ready after its first real frame (chunk loaded, WebGL up, shaders compiled). Until
+  // then a loading screen covers it so the map is never a silent black screen while the table warms up.
+  const stageOn = universe && !stageReleased;
+  const [stageReady, setStageReady] = useState(false);
+  if (!stageOn && stageReady) setStageReady(false);
+  const onStageReady = useCallback(() => setStageReady(true), []);
   useEffect(() => {
     inPlaceRef.current = inPlace;
   }, [inPlace]);
@@ -2477,9 +2494,10 @@ export default function CockpitRadarView({
             if (inPlace || e.target === e.currentTarget) goOverview();
           }}
         >
-          {universe && !stageReleased && (
-            <div className="absolute inset-0 z-0 isolate">
+          {stageOn && (
+            <div className="absolute inset-0 z-0 isolate" style={stageReady ? undefined : { opacity: 0 }}>
               <OpsStage
+                onReady={onStageReady}
                 bodies={cosmicBodies}
                 sectors={activeSectors}
                 focusSector={sectorFilter}
@@ -2518,6 +2536,7 @@ export default function CockpitRadarView({
               {universe ? '2D radar' : '3D ops'}
             </button>
           )}
+          {stageOn && <StageBoot ready={stageReady} />}
           {!universe && (
             <div className="absolute inset-0 z-0 isolate">
               <OpsRadar2D

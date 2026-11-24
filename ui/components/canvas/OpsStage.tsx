@@ -57,6 +57,8 @@ type Props = {
   onSelect: (id: string) => void;
   /** Clicking a chat dot orbiting a goal opens that conversation. */
   onOpenSession?: (sessionId: string) => void;
+  /** Called once the table has drawn its first real frame (shaders compiled): the caller keeps a placeholder until then. */
+  onReady?: () => void;
   /** The intake pad (Unsorted). */
   onSun: () => void;
 };
@@ -390,6 +392,92 @@ const MAX_ANIM_GAP_S = 0.3;
 // FrameGovernor (useFrame priority -1, before every other frame callback).
 // `power` (0..1) eases motion and brightness down during standby fade-out and back up on wake.
 const anim = { t: 0, dt: 0, power: 1 };
+
+// ---- Startup gate ---------------------------------------------------------------------------------------------
+//
+// Opening Relie with the 3D table showed a black map for seconds on some laptops (fast ones too). The first
+// frame compiles every shader in the scene (ground, nebula, stars, sparkles, beams, markers...); on Windows,
+// WebView2 goes through ANGLE -> D3D11, and those compiles block the main thread inside that one gl.render.
+// So: compile them first with compileAsync (KHR_parallel_shader_compile, off the main thread where the driver
+// supports it), draw nothing until it's done (the canvas stays transparent and the caller keeps the 2D radar
+// in front), then draw and report ready. WARMUP_MAX_MS caps the wait if compileAsync never settles.
+const WARMUP_MAX_MS = 6000;
+
+// Startup timings (ms since the page started) for the FPS probe: shows on the slow machine which phase costs
+// the time. `chunk` is when this module was evaluated (three.js + the table loaded), the rest are per mount.
+const startup = {
+  chunk: typeof performance !== 'undefined' ? performance.now() : 0,
+  mounted: 0,
+  created: 0,
+  compiled: 0,
+  compileMs: 0,
+  firstFrame: 0,
+  firstFrameMs: 0,
+  programs: 0,
+  timedOut: false,
+};
+
+function StartupGate({ onReady }: { onReady?: () => void }) {
+  const gl = useThree((s) => s.gl);
+  const scene = useThree((s) => s.scene);
+  const camera = useThree((s) => s.camera);
+  const invalidate = useThree((s) => s.invalidate);
+  const warm = useRef(false);
+  const reported = useRef(false);
+  const onReadyRef = useRef(onReady);
+  useEffect(() => {
+    onReadyRef.current = onReady;
+  }, [onReady]);
+
+  useEffect(() => {
+    let alive = true;
+    const t0 = performance.now();
+    const done = (timedOut: boolean) => {
+      if (!alive || warm.current) return;
+      warm.current = true;
+      startup.compiled = performance.now();
+      startup.compileMs = startup.compiled - t0;
+      startup.timedOut = timedOut;
+      invalidate();
+    };
+    let p: Promise<unknown>;
+    try {
+      p = gl.compileAsync(scene, camera);
+    } catch {
+      p = Promise.resolve();
+    }
+    p.then(
+      () => done(false),
+      () => done(false)
+    );
+    const t = window.setTimeout(() => done(true), WARMUP_MAX_MS);
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
+  }, [gl, scene, camera, invalidate]);
+
+  // Priority 1: R3F stops drawing on its own and this draws, after every other frame callback (priority <= 0).
+  useFrame(() => {
+    if (!warm.current) return;
+    const t0 = performance.now();
+    gl.render(scene, camera);
+    if (reported.current) return;
+    reported.current = true;
+    startup.firstFrame = performance.now();
+    startup.firstFrameMs = startup.firstFrame - t0;
+    startup.programs = gl.info.programs?.length ?? 0;
+    console.info(
+      `[OpsStage] startup: chunk ${startup.chunk.toFixed(0)} · mounted ${startup.mounted.toFixed(0)} · gl ${startup.created.toFixed(0)} · ` +
+        `compile ${startup.compileMs.toFixed(0)} ms${startup.timedOut ? ' (timed out)' : ''} · first frame ${startup.firstFrameMs.toFixed(0)} ms · ` +
+        `${startup.programs} programs`
+    );
+    // Hand over on the next frame, once this one is on screen.
+    requestAnimationFrame(() => onReadyRef.current?.());
+  }, 1);
+
+  return null;
+}
 // Shortest gap between two drawn frames: cap at ~60 fps even on 144 Hz displays.
 const MIN_FRAME_MS = 16;
 
@@ -737,7 +825,11 @@ function FpsProbe() {
 ` +
             `focus ${document.hasFocus() ? 'yes' : 'no'} · ${document.visibilityState} · dpr ${dpr}
 ` +
-            `gpu ${gpu}`;
+            `gpu ${gpu}
+` +
+            `startup     chunk ${(startup.chunk / 1000).toFixed(2)}s · gl ${(startup.created / 1000).toFixed(2)}s · compile ${startup.compileMs.toFixed(0)} ms${
+              startup.timedOut ? ' (timed out)' : ''
+            } · 1st frame ${startup.firstFrameMs.toFixed(0)} ms (${startup.programs} programs) · shown ${(startup.firstFrame / 1000).toFixed(2)}s`;
         fpsStats.frames = fpsStats.governor = fpsStats.controls = fpsStats.requests = 0;
         fpsStats.wakes = {};
         pageFrames = longN = longMs = 0;
@@ -1645,11 +1737,17 @@ export default function OpsStage({
   onSelect,
   onOpenSession,
   onSun,
+  onReady,
 }: Props) {
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [hoverMoon, setHoverMoon] = useState<CosmicMoon | null>(null);
   const [hoverSector, setHoverSector] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  // Startup timing for the FPS probe: when this mount began (the canvas and the shader warm-up follow).
+  useState(() => {
+    if (typeof performance !== 'undefined') startup.mounted = performance.now();
+    return 0;
+  });
 
   const resetFocus = useCallback(() => {
     if (onResetFocus) onResetFocus();
@@ -1784,6 +1882,7 @@ export default function OpsStage({
         camera={{ position: [0, 7, 5.4], fov: 40, near: 0.1, far: 180 }}
         gl={{ antialias: true, powerPreference: 'default', stencil: false }}
         onCreated={({ gl }) => {
+          startup.created = performance.now();
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.setClearColor('#02040A');
         }}
@@ -1916,6 +2015,7 @@ export default function OpsStage({
               rootRef={rootRef}
             />
             <FpsProbe />
+            <StartupGate onReady={onReady} />
           </Suspense>
         </LabelCtx.Provider>
       </Canvas>

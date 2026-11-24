@@ -791,6 +791,206 @@ button:not(:disabled), label:has(input) { cursor: pointer; }
   .animate-cockpitFocusIn { animation: none; }
 }
 
+/* 3D table boot screen (StageBoot.tsx): the workstation assembles while OpsStage warms up.
+   It plays while the main thread is busy (chunk parse, shader compile), so every looping part is an
+   HTML layer animating only transform/opacity (compositor-driven, smooth even with JS blocked). The
+   SVG is static. Reduced motion still animates (fades, sweep, chaser, scan), minus the tilt and scale-ins. */
+.stage-boot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse 60% 55% at 50% 52%, #06101f 0%, #03070f 55%, #02040a 100%);
+  contain: layout paint style;
+  opacity: 1;
+  transition: opacity 0.7s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0s;
+  animation: stageBootFade 0.45s ease-out both;
+}
+.stage-boot.is-ready {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.7s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0.7s;
+}
+.stage-boot.is-ready * { animation-play-state: paused; }
+.stage-boot-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 80% 70% at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.55) 100%);
+}
+.stage-boot-rig {
+  position: relative;
+  width: min(440px, 70vmin);
+  aspect-ratio: 1;
+  perspective: 1100px;
+  transform: translateY(-4%);
+}
+.stage-boot-table {
+  position: absolute;
+  inset: 0;
+  transform: rotateX(62deg);
+  transform-style: preserve-3d;
+  animation: stageBootSettle 1.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.stage-boot-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.sb-grid line {
+  stroke: #7dd3fc;
+  stroke-opacity: 0.09;
+  stroke-width: 0.6;
+  stroke-dasharray: 2 4;
+}
+.sb-tick { stroke: #38bdf8; stroke-width: 1.2; stroke-linecap: round; opacity: 0.32; }
+.sb-tick.is-major { stroke: #bae6fd; stroke-width: 1.8; opacity: 0.55; }
+.stage-boot-ring {
+  position: absolute;
+  border-radius: 9999px;
+  border: 1px solid rgba(125, 211, 252, 0.38);
+  animation: stageBootRingIn 0.9s cubic-bezier(0.16, 1, 0.3, 1) both, stageBootBreathe 3.2s ease-in-out infinite;
+}
+.stage-boot-ring.is-outer { border-color: rgba(125, 211, 252, 0.6); border-width: 1.5px; }
+.stage-boot-chaser {
+  position: absolute;
+  inset: 2.22%;
+  border-radius: 9999px;
+  background: conic-gradient(from 0deg, rgba(186, 230, 253, 0) 0deg, rgba(186, 230, 253, 0) 250deg, rgba(125, 211, 252, 0.22) 320deg, rgba(186, 230, 253, 0.7) 360deg);
+  -webkit-mask: radial-gradient(closest-side, transparent 93.5%, #000 94.5%, #000 99%, transparent 100%);
+  mask: radial-gradient(closest-side, transparent 93.5%, #000 94.5%, #000 99%, transparent 100%);
+  animation: stageBootSpin 2.4s linear infinite, stageBootFade 0.6s ease-out 0.7s both;
+}
+.stage-boot-sweep {
+  position: absolute;
+  inset: 2.5%;
+  border-radius: 9999px;
+  background: conic-gradient(from 0deg, rgba(56, 189, 248, 0) 0deg, rgba(56, 189, 248, 0) 300deg, rgba(56, 189, 248, 0.08) 340deg, rgba(125, 211, 252, 0.32) 360deg);
+  -webkit-mask: radial-gradient(circle, transparent 12%, #000 13%);
+  mask: radial-gradient(circle, transparent 12%, #000 13%);
+  animation: stageBootSpin 3.6s linear infinite reverse, stageBootFade 0.6s ease-out 0.5s both;
+}
+.stage-boot-blip { position: absolute; width: 0; height: 0; }
+.stage-boot-blip i,
+.stage-boot-blip b {
+  position: absolute;
+  left: -3px;
+  top: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  opacity: 0;
+}
+.stage-boot-blip i {
+  background: #e0f2fe;
+  box-shadow: 0 0 6px rgba(125, 211, 252, 0.8);
+  animation: stageBootBlip 2.9s ease-out infinite;
+}
+.stage-boot-blip b {
+  border: 1px solid #7dd3fc;
+  animation: stageBootPing 2.9s ease-out infinite;
+}
+.stage-boot-core { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
+.stage-boot-halo {
+  position: absolute;
+  left: -60px;
+  top: -60px;
+  width: 120px;
+  height: 120px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.28) 0%, rgba(56, 189, 248, 0.08) 45%, rgba(56, 189, 248, 0) 70%);
+  animation: stageBootHalo 2.2s ease-in-out infinite;
+}
+.stage-boot-orb {
+  position: absolute;
+  left: -7px;
+  top: -7px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, #ffffff 0%, #e0f2fe 35%, rgba(56, 189, 248, 0.6) 70%, rgba(56, 189, 248, 0) 100%);
+  box-shadow: 0 0 18px 4px rgba(56, 189, 248, 0.45);
+  animation: stageBootCore 2.2s ease-in-out infinite;
+}
+.stage-boot-beam {
+  position: absolute;
+  left: -0.5px;
+  bottom: 0;
+  width: 1px;
+  height: 64px;
+  background: linear-gradient(to top, rgba(186, 230, 253, 0.7), rgba(186, 230, 253, 0));
+  transform-origin: bottom;
+  animation: stageBootBeam 2.2s ease-in-out infinite;
+}
+.stage-boot-progress {
+  position: relative;
+  width: 132px;
+  height: 2px;
+  margin-top: max(-2%, -12px);
+  border-radius: 9999px;
+  background: rgba(125, 211, 252, 0.1);
+  overflow: hidden;
+}
+.stage-boot-progress span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0), #7dd3fc, rgba(56, 189, 248, 0));
+  animation: stageBootScan 1.3s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+@keyframes stageBootFade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes stageBootSettle {
+  from { transform: rotateX(70deg) scale(0.86); opacity: 0; }
+  to { transform: rotateX(62deg) scale(1); opacity: 1; }
+}
+@keyframes stageBootRingIn {
+  from { transform: scale(0.55); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+@keyframes stageBootBreathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+@keyframes stageBootSpin { to { transform: rotate(360deg); } }
+@keyframes stageBootBlip {
+  0%, 10% { opacity: 0; }
+  18% { opacity: 1; }
+  70% { opacity: 0.6; }
+  100% { opacity: 0; }
+}
+@keyframes stageBootPing {
+  0%, 14% { opacity: 0; transform: scale(1); }
+  18% { opacity: 0.9; }
+  60%, 100% { opacity: 0; transform: scale(5); }
+}
+@keyframes stageBootHalo {
+  0%, 100% { transform: scale(0.85); opacity: 0.55; }
+  50% { transform: scale(1.1); opacity: 1; }
+}
+@keyframes stageBootCore {
+  0%, 100% { transform: scale(0.9); opacity: 0.8; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+@keyframes stageBootBeam {
+  0%, 100% { transform: scaleY(0.6); opacity: 0.5; }
+  50% { transform: scaleY(1); opacity: 0.9; }
+}
+@keyframes stageBootScan {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(265%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* No tilt-in, no scale-ins, no expanding pings: the table is in place from the first frame, and
+     the loading cues that stay are fades plus light moving within fixed shapes. */
+  .stage-boot-table { animation: stageBootFade 0.6s ease-out both; }
+  .stage-boot-ring { animation: stageBootFade 0.6s ease-out both, stageBootBreathe 3.2s ease-in-out infinite; }
+  .stage-boot-blip b { animation: none; }
+  .stage-boot-chaser { animation-duration: 4s, 0.6s; }
+  .stage-boot-sweep { animation-duration: 6s, 0.6s; }
+}
+
 @keyframes tetherFlow {
   to { stroke-dashoffset: -24; }
 }

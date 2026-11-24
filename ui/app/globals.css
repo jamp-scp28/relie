@@ -1313,8 +1313,6 @@ html[data-modal='open'] [data-motion-keep] {
   -webkit-backdrop-filter: none !important;
   background-color: rgba(2, 4, 10, 0.72) !important;
 }
-/* One screen pixel whatever the zoom: --upx is world units per pixel, set by the camera. */
-.ops2d-hair { stroke-width: calc(var(--upx, 0.01) * 1px); }
 @keyframes ops2d-spin { to { transform: rotate(360deg); } }
 .ops2d-spin { animation: ops2d-spin var(--dur, 6s) linear infinite; }
 @keyframes ops2d-ripple {
@@ -1332,12 +1330,11 @@ html[data-modal='open'] [data-motion-keep] {
   50% { transform: scale(1.15); }
 }
 .ops2d-breathe { animation: ops2d-breathe var(--dur, 1.8s) ease-in-out infinite; }
-@keyframes ops2d-wave {
-  0% { transform: scale(0.02); opacity: 0; }
-  8% { opacity: 1; }
-  100% { transform: scale(1); opacity: 0; }
+@keyframes ops2d-blink {
+  0%, 48% { opacity: 1; }
+  52%, 100% { opacity: 0.15; }
 }
-.ops2d-wave { animation: ops2d-wave 20s linear infinite; }
+.ops2d-blink { animation: ops2d-blink 1.05s steps(2, end) infinite; }
 @keyframes ops2d-twinkle {
   0%, 100% { opacity: var(--o, 0.3); }
   50% { opacity: calc(var(--o, 0.3) * 0.25); }
@@ -1346,7 +1343,6 @@ html[data-modal='open'] [data-motion-keep] {
 @media (prefers-reduced-motion: reduce) {
   /* Decorative motion off; ripples and pulses carry status and keep running. */
   .ops2d-spin,
-  .ops2d-wave,
   .ops2d-twinkle { animation: none; }
 }
 

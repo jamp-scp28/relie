@@ -3,8 +3,11 @@
 /**
  * OpsRadar2D: the flat twin of the 3D operations table (OpsStage), seen straight from above.
  *
- * Same layout (opsLayout.ts), colors and behavior as the 3D map, drawn as SVG:
- * - Sector zones on a grid, each an open circular scope (now / working / open rings, crosshair, sweep).
+ * Same layout (opsLayout.ts), colors and behavior as the 3D map, split between two canvases (ground + wave via
+ * opsGround2D.ts) and an SVG overlay:
+ * - Baked land/coast map, 3-level crisp grid, circuit sparkles, radial fade and center wave on canvas.
+ * - Sector zones, each an open circular scope (status rings, range sub-rings, dashed working ring, bearing bezel,
+ *   notches, crosshair, lit rim and radar sweep).
  * - Goals on their ring with the same markers: halo, ripples, beam emitter for working goals, target rings
  *   for "needs you", a lock square on the selected goal; chat dots orbit a goal once its sector is entered.
  * - Overview shows sector tags only; clicking a sector glides and zooms into it, revealing goal tags,
@@ -15,8 +18,9 @@
  *   been in the background for a minute.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { CosmicBody, CosmicMoon } from './CosmicStage';
+import { buildGround, drawGround, drawWave, WAVE_PERIOD, waveRadius, type GroundView } from './opsGround2D';
 import {
   DONE_GREEN,
   NEED_AMBER,
@@ -132,21 +136,29 @@ function Ripple({ color, period, max, base, delay = 0 }: { color: string; period
   );
 }
 
-function Sweep({ r, color, speed }: { r: number; color: string; speed: number }) {
+const SWEEP_R = SCOPE_R.idle + 0.04;
+const SWEEP_WEDGES = [0.2, 0.14, 0.09, 0.05, 0.025].map((o, i) => ({
+  o: o * 1.25,
+  d: wedge(SWEEP_R, -(i + 1) * 0.12, -i * 0.12),
+}));
+
+function Sweep({ color, speed }: { color: string; speed: number }) {
   const c = lighten(color, 1.4);
   return (
     <g className="ops2d-spin" style={{ ...SPIN_ORIGIN, '--dur': `${((Math.PI * 2) / speed).toFixed(2)}s` } as CSSVars} pointerEvents="none">
       {/* Full-size invisible disk: keeps the group's box centered so it spins around the zone center. */}
-      <circle r={r} fill="none" />
-      {[0.2, 0.14, 0.09, 0.05, 0.025].map((o, i) => (
-        <path key={i} d={wedge(r, -(i + 1) * 0.12, -i * 0.12)} fill={c} opacity={o * 1.25} />
+      <circle r={SWEEP_R} fill="none" />
+      {SWEEP_WEDGES.map((w, i) => (
+        <path key={i} d={w.d} fill={c} opacity={w.o} />
       ))}
-      <line x1={0} y1={0} x2={r} y2={0} stroke={c} strokeOpacity={0.7} className="ops2d-hair" />
+      <line x1={0} y1={0} x2={SWEEP_R} y2={0} stroke={c} strokeOpacity={0.7} vectorEffect="non-scaling-stroke" strokeWidth={1} />
     </g>
   );
 }
 
 const BEAM_BASE = 0.075;
+const BEAM_HEX = hexagon(BEAM_BASE * 1.075);
+const BEAM_ARC = arcPath(BEAM_BASE * 1.65, 0, Math.PI * 1.3);
 
 /** The working goal's light column, seen from above: a hot core, a breathing glow and the spinning emitter. */
 function Beam({ color }: { color: string }) {
@@ -162,34 +174,78 @@ function Beam({ color }: { color: string }) {
       />
       <g className="ops2d-spin" style={{ ...SPIN_ORIGIN, '--dur': '7.85s' } as CSSVars}>
         <circle r={b * 1.7} fill="none" />
-        <polygon points={hexagon(b * 1.075)} fill="none" stroke={ec} strokeWidth={b * 0.35} strokeOpacity={0.9} strokeLinejoin="round" />
-        <path d={arcPath(b * 1.65, 0, Math.PI * 1.3)} fill="none" stroke={ec} strokeWidth={b * 0.1} strokeOpacity={0.5} />
+        <polygon points={BEAM_HEX} fill="none" stroke={ec} strokeWidth={b * 0.35} strokeOpacity={0.9} strokeLinejoin="round" />
+        <path d={BEAM_ARC} fill="none" stroke={ec} strokeWidth={b * 0.1} strokeOpacity={0.5} />
       </g>
       <circle r={b * 0.35} fill="#F0F9FF" />
     </g>
   );
 }
 
-function ZoneFloor({
+// Scope geometry, shared by every sector (local coordinates, built once). The three status rings keep their radii
+// (goals sit on them), and the space around them gets structure: a bearing bezel outside, faint range rings between,
+// a dashed working ring, cardinal notches on the "now" ring and a crosshair with an open center.
+const BEZEL = 0.075;
+const SCOPE_PATHS = (() => {
+  const R = SCOPE_R.idle;
+  const f = (n: number) => n.toFixed(4);
+  const seg = (a: number, r0: number, r1: number) =>
+    `M ${f(Math.cos(a) * r0)} ${f(Math.sin(a) * r0)} L ${f(Math.cos(a) * r1)} ${f(Math.sin(a) * r1)}`;
+  const ticks: string[] = [];
+  for (let deg = 0; deg < 360; deg += 5) {
+    const a = (deg * Math.PI) / 180;
+    const r0 = deg % 30 === 0 ? R : deg % 10 === 0 ? R + BEZEL * 0.45 : R + BEZEL * 0.7;
+    ticks.push(seg(a, r0, R + BEZEL));
+  }
+  const dashes: string[] = [];
+  const n = 72;
+  for (let i = 0; i < n; i++) {
+    const a0 = (i / n) * Math.PI * 2;
+    dashes.push(arcPath(SCOPE_R.run, a0, a0 + ((Math.PI * 2) / n) * 0.62));
+  }
+  const cross: string[] = [];
+  const notches: string[] = [];
+  for (let q = 0; q < 4; q++) {
+    const a = (q * Math.PI) / 2;
+    cross.push(seg(a, 0.07, SCOPE_R.now - 0.07), seg(a, SCOPE_R.now + 0.05, R + BEZEL));
+    notches.push(seg(a, SCOPE_R.now - 0.055, SCOPE_R.now + 0.035));
+    const d = a + Math.PI / 4;
+    notches.push(seg(d, SCOPE_R.run - 0.045, SCOPE_R.run + 0.045), seg(d, R - 0.06, R));
+  }
+  const ring = (r: number) => `M ${f(r)} 0 A ${f(r)} ${f(r)} 0 1 1 ${f(-r)} 0 A ${f(r)} ${f(r)} 0 1 1 ${f(r)} 0`;
+  return {
+    ticks: ticks.join(' '),
+    dashes: dashes.join(' '),
+    cross: cross.join(' '),
+    notches: notches.join(' '),
+    main: `${ring(R)} ${ring(SCOPE_R.now)}`,
+    bezel: ring(R + BEZEL),
+    range: `${ring((SCOPE_R.now + SCOPE_R.run) / 2)} ${ring((SCOPE_R.run + R) / 2)} ${ring(0.16)}`,
+  };
+})();
+const HAIR = { vectorEffect: 'non-scaling-stroke', strokeWidth: 1 } as const;
+
+const ZoneFloor = memo(function ZoneFloor({
   zone,
   dim,
   focused,
   hovered,
   onHover,
-  onSelect,
+  onPick,
 }: {
   zone: Zone;
   dim: boolean;
   focused: boolean;
   hovered: boolean;
-  onHover: (h: boolean) => void;
-  onSelect: () => void;
+  onHover: (name: string, on: boolean) => void;
+  onPick: (name: string, focused: boolean) => void;
 }) {
   const tint = zoneTint(zone);
   const quiet = zone.bodies.length === 0;
   const k = dim ? 0.16 : 1;
   const ringC = lighten(focused ? '#BAE6FD' : '#7DD3FC', focused ? 1.5 : 1.1);
   const R = SCOPE_R.idle;
+  const o = (lo: number, hi: number) => (focused ? hi : hovered ? (lo + hi) / 2 : lo) * k;
   return (
     <g transform={`translate(${zone.cx} ${zone.cz})`}>
       <circle
@@ -200,28 +256,35 @@ function ZoneFloor({
         style={{ transition: 'fill-opacity 220ms ease' }}
         onClick={(e) => {
           e.stopPropagation();
-          onSelect();
+          onPick(zone.name, focused);
         }}
-        onPointerEnter={() => onHover(true)}
-        onPointerLeave={() => onHover(false)}
+        onPointerEnter={() => onHover(zone.name, true)}
+        onPointerLeave={() => onHover(zone.name, false)}
       />
       {(focused || hovered) && <Halo color={tint} r={R + 0.45} strength={(focused ? 0.42 : 0.26) * k} />}
-      <g pointerEvents="none" stroke={ringC}>
-        {(['now', 'run', 'idle'] as const).map((ring) => (
-          <circle key={ring} r={SCOPE_R[ring]} fill="none" strokeOpacity={(focused ? 0.6 : 0.32) * k} className="ops2d-hair" />
-        ))}
-        <line x1={-R * 1.075} x2={R * 1.075} y1={0} y2={0} strokeOpacity={(focused ? 0.3 : 0.16) * k} className="ops2d-hair" />
-        <line y1={-R * 1.075} y2={R * 1.075} x1={0} x2={0} strokeOpacity={(focused ? 0.3 : 0.16) * k} className="ops2d-hair" />
+      {/* Lit rim inside the scope, so the disk reads as a lens rather than flat rings. */}
+      <circle r={R} fill="url(#ops2d-scope)" opacity={(focused ? 1 : 0.6) * k} pointerEvents="none" />
+      <g pointerEvents="none" stroke={ringC} fill="none" {...HAIR}>
+        <path d={SCOPE_PATHS.range} strokeOpacity={o(0.07, 0.15)} />
+        <path d={SCOPE_PATHS.cross} strokeOpacity={o(0.13, 0.28)} />
+        <path d={SCOPE_PATHS.main} strokeOpacity={o(0.34, 0.62)} />
+        <path d={SCOPE_PATHS.dashes} strokeOpacity={o(0.3, 0.55)} />
+        <path d={SCOPE_PATHS.notches} strokeOpacity={o(0.3, 0.6)} />
+        <path d={SCOPE_PATHS.bezel} strokeOpacity={o(0.12, 0.3)} />
+        <path d={SCOPE_PATHS.ticks} strokeOpacity={o(0.2, 0.45)} />
       </g>
-      {!dim && !quiet && <Sweep r={R + 0.04} color={tint} speed={zone.working > 0 ? 1.4 : 0.5} />}
+      {!dim && !quiet && <Sweep color={tint} speed={zone.working > 0 ? 1.4 : 0.5} />}
       {focused && (
         <circle r={R + 0.19} fill="none" stroke={lighten(RUN_BLUE, 1.8)} strokeWidth={0.02} strokeOpacity={0.85} pointerEvents="none" />
       )}
     </g>
   );
-}
+});
 
-function SessionNode2D({
+const SESSION_CHEVRON = 'M -0.036 -0.024 L -0.01 0 L -0.036 0.024';
+const SESSION_CURSOR = 'M 0.004 0.024 L 0.038 0.024';
+
+const SessionNode2D = memo(function SessionNode2D({
   session,
   held,
   interactive,
@@ -274,27 +337,37 @@ function SessionNode2D({
       />
       <g transform={`translate(${x.toFixed(4)} ${z.toFixed(4)})`}>
         <g
-          className={moon.running ? 'ops2d-breathe' : undefined}
           style={{
             transform: `scale(${held ? 1.24 : 1})`,
             transition: 'transform 160ms ease-out',
-            ...(moon.running ? ({ ...SPIN_ORIGIN, '--dur': '1.8s' } as CSSVars) : {}),
           }}
           pointerEvents="none"
         >
-          {/* Dark backing disc */}
-          <circle r={0.088} fill="#050914" fillOpacity={0.86} />
-          {/* Glowing outer ring */}
-          <circle r={0.088} fill="none" stroke={ringC} strokeWidth={0.016} strokeOpacity={held ? 1 : 0.84} />
-          {/* Inner character/agent emblem: head + shoulders arc */}
-          <circle cx={0} cy={-0.018} r={0.02} fill={coreC} />
-          <path
-            d="M -0.038 0.03 A 0.038 0.032 0 0 1 0.038 0.03"
-            fill="none"
-            stroke={coreC}
-            strokeWidth={0.015}
-            strokeLinecap="round"
-          />
+          <g
+            className={moon.running ? 'ops2d-breathe' : undefined}
+            style={moon.running ? ({ ...SPIN_ORIGIN, '--dur': '1.8s' } as CSSVars) : undefined}
+          >
+            {/* Dark backing disc */}
+            <circle r={0.088} fill="#050914" fillOpacity={0.86} />
+            {/* Glowing outer ring */}
+            <circle r={0.088} fill="none" stroke={ringC} strokeWidth={0.016} strokeOpacity={held ? 1 : 0.84} />
+            {/* Agent session emblem: a terminal prompt (chevron + cursor); the cursor blinks while it works. */}
+            <path
+              d={SESSION_CHEVRON}
+              fill="none"
+              stroke={coreC}
+              strokeWidth={0.014}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d={SESSION_CURSOR}
+              stroke={coreC}
+              strokeWidth={0.014}
+              strokeLinecap="round"
+              className={moon.running ? 'ops2d-blink' : undefined}
+            />
+          </g>
         </g>
         <circle
           r={0.135}
@@ -311,9 +384,9 @@ function SessionNode2D({
       </g>
     </g>
   );
-}
+});
 
-function GoalMarker({
+const GoalMarker = memo(function GoalMarker({
   body,
   zoneName,
   position,
@@ -406,7 +479,7 @@ function GoalMarker({
       />
     </g>
   );
-}
+});
 
 function IntakePad({ y, count, interactive, onClick }: { y: number; count: number; interactive: boolean; onClick: () => void }) {
   const has = count > 0;
@@ -437,6 +510,14 @@ type Cam = { x: number; y: number; span: number }; // span = visible world width
 const GLIDE_RATE = 6.5;
 const DRAG_PX = 4;
 const BLUR_FREEZE_MS = 60_000;
+
+const subscribeReducedMotion = (cb: () => void) => {
+  const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  mq.addEventListener('change', cb);
+  return () => mq.removeEventListener('change', cb);
+};
+const getReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const getReducedMotionServer = () => false;
 
 export default function OpsRadar2D({
   bodies,
@@ -495,6 +576,19 @@ export default function OpsRadar2D({
   const isDim = (sector: string) => focusSector != null && focusSector.toLowerCase() !== sector.toLowerCase();
   const interactive = !parked;
 
+  // Stable callbacks in refs so memoized ZoneFloor / GoalMarker / SessionNode2D skip re-renders.
+  const cbRef = useRef({ onSelect, onOpenSession, onSector, resetFocus });
+  const handleHoverSector = useCallback((name: string, on: boolean) => {
+    setHoverSector((cur) => (on ? name : cur === name ? null : cur));
+  }, []);
+  const handlePickSector = useCallback((name: string, focused: boolean) => {
+    if (focused) cbRef.current.resetFocus();
+    else cbRef.current.onSector?.(name);
+  }, []);
+  const handleSelectGoal = useCallback((id: string) => cbRef.current.onSelect(id), []);
+  const handleFocusSector = useCallback((name: string) => cbRef.current.onSector?.(name), []);
+  const handleOpenSession = useCallback((sid: string) => cbRef.current.onOpenSession?.(sid), []);
+
   // World anchor of every DOM label, read by the camera loop.
   const labelPos = useMemo(() => {
     const m = new Map<string, [number, number]>();
@@ -508,6 +602,10 @@ export default function OpsRadar2D({
   const focusRef = useRef(focusSector);
   const parkedRef = useRef(parked);
   const resetRef = useRef(resetFocus);
+  const groundRRef = useRef(groundR);
+  const anyRunningRef = useRef(anyRunning);
+  const pausedRef = useRef(false);
+  const labelElsRef = useRef(new Map<string, HTMLElement>());
   const leaderRefs = useRef(new Map<string, { path: SVGPathElement; dot: SVGCircleElement }>());
   const hubItemRefs = useRef(new Map<string, HTMLButtonElement>());
   const hubSides = useRef(new Map<string, 'left' | 'right'>());
@@ -515,10 +613,11 @@ export default function OpsRadar2D({
     left: null,
     right: null,
   });
-  const focusRingRef = useRef<{ cx: number; cz: number; r: number } | null>(null);
-  focusRingRef.current = focusedZone
-    ? { cx: focusedZone.cx, cz: focusedZone.cz, r: focusHubRadius(focusedSessions.length) }
-    : null;
+  const focusRing = useMemo(
+    () => (focusedZone ? { cx: focusedZone.cx, cz: focusedZone.cz, r: focusHubRadius(focusedSessions.length) } : null),
+    [focusedZone, focusedSessions.length]
+  );
+  const focusRingRef = useRef<{ cx: number; cz: number; r: number } | null>(focusRing);
 
   useLayoutEffect(() => {
     const m = hubSides.current;
@@ -529,6 +628,8 @@ export default function OpsRadar2D({
 
   // ---- camera state lives in refs: moving it never re-renders React ----
   const rootRef = useRef<HTMLDivElement>(null);
+  const groundCanvasRef = useRef<HTMLCanvasElement>(null);
+  const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const size = useRef({ w: 1, h: 1 });
   const cam = useRef<Cam>({ x: 0, y: 0, span: 10 });
@@ -537,7 +638,12 @@ export default function OpsRadar2D({
   const free = useRef(false); // the user zoomed or dragged: don't re-fit until focus changes
   const arrived = useRef(false);
   const raf = useRef(0);
+  const waveTimeRef = useRef(0);
   const hoverIdRef = useRef(hoverId);
+  const lastViewBoxRef = useRef('');
+  const lastLabelRef = useRef(new WeakMap<HTMLElement, { vis: string; tf: string; z: string }>());
+  const lastHubRef = useRef(new WeakMap<HTMLElement, { vis: string; tf: string }>());
+  const lastLeaderRef = useRef(new WeakMap<SVGPathElement, { vis: string; d: string; gx: string; gy: string }>());
 
   const fz = focusSector ? zones.find((z) => z.name.toLowerCase() === focusSector.toLowerCase()) : undefined;
   const fx = fz?.cx ?? null;
@@ -556,6 +662,150 @@ export default function OpsRadar2D({
   const focusSpan = useCallback(() => fit((SCOPE_R.idle + 0.8) * 2, (SCOPE_R.idle + 0.95) * 2), [fit]);
   const camRef = useRef({ overviewCam, focusSpan });
 
+  const paintGround = useCallback(() => {
+    const canvas = groundCanvasRef.current;
+    const { w: W, h: H } = size.current;
+    if (!canvas || canvas.width < 1 || canvas.height < 1 || W < 2 || H < 2) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const c = cam.current;
+    const vw = c.span;
+    const vh = (c.span * H) / W;
+    const v: GroundView = { x0: c.x - vw / 2, y0: c.y - vh / 2, vw, vh, W, H };
+    drawGround(ctx, buildGround(groundRRef.current), v, canvas.width / W, anyRunningRef.current);
+  }, []);
+
+  const paintWave = useCallback(() => {
+    const canvas = waveCanvasRef.current;
+    const { w: W, h: H } = size.current;
+    if (!canvas || canvas.width < 1 || canvas.height < 1) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    if (W < 2 || H < 2 || !anyRunningRef.current || pausedRef.current) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    const c = cam.current;
+    const vw = c.span;
+    const vh = (c.span * H) / W;
+    const v: GroundView = { x0: c.x - vw / 2, y0: c.y - vh / 2, vw, vh, W, H };
+    const radius = groundRRef.current;
+    const r = waveRadius(waveTimeRef.current, radius);
+    drawWave(ctx, v, canvas.width / W, r, radius, 1);
+  }, []);
+
+  const applyOverlay = useCallback(() => {
+    const { w: W, h: H } = size.current;
+    const c = cam.current;
+    const vw = c.span;
+    const vh = (c.span * H) / Math.max(1, W);
+    const x0 = c.x - vw / 2;
+    const y0 = c.y - vh / 2;
+    const k = W / vw;
+    const pos = labelPosRef.current;
+
+    // Read phase: measure side-hub containers and buttons before writing any styles (no layout thrashing).
+    const ring = focusRingRef.current;
+    const hubPos: Partial<Record<'left' | 'right', { x: number; y: number }>> = {};
+    const leaderTargets = new Map<string, { tx: number; ty: number }>();
+    if (ring && W >= 2 && H >= 2) {
+      const centerY = (ring.cz - y0) * k;
+      for (const side of ['left', 'right'] as const) {
+        const box = hubContainerRefs.current[side];
+        if (!box) continue;
+        const sign = side === 'left' ? -1 : 1;
+        const edgeX = (ring.cx + sign * ring.r - x0) * k;
+        const bw = box.offsetWidth;
+        const bh = box.offsetHeight;
+        const hp = placeSideHubBox(side, edgeX, centerY, bw, bh, W, H);
+        hubPos[side] = hp;
+        const boxTop = hp.y - bh / 2 - box.scrollTop;
+        for (const [id, btn] of hubItemRefs.current) {
+          if (hubSides.current.get(id) !== side) continue;
+          const tx = side === 'left' ? hp.x + btn.offsetLeft + btn.offsetWidth : hp.x + btn.offsetLeft;
+          const ty = boxTop + btn.offsetTop + btn.offsetHeight / 2;
+          leaderTargets.set(id, { tx, ty });
+        }
+      }
+    }
+
+    // Write phase: dirty-check every DOM update.
+    const lastLbl = lastLabelRef.current;
+    for (const [id, el] of labelElsRef.current) {
+      const p = pos.get(id);
+      let prev = lastLbl.get(el);
+      if (!prev) {
+        prev = { vis: '', tf: '', z: '' };
+        lastLbl.set(el, prev);
+      }
+      if (!p) {
+        if (prev.vis !== 'hidden') el.style.visibility = prev.vis = 'hidden';
+        continue;
+      }
+      const px = (p[0] - x0) * k;
+      const py = (p[1] - y0) * k;
+      const off = px < -300 || px > W + 300 || py < -200 || py > H + 200;
+      const vis = off ? 'hidden' : 'visible';
+      if (!off) {
+        const tf = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px) translate(-50%, 0)`;
+        if (tf !== prev.tf) el.style.transform = prev.tf = tf;
+        const z = id === hoverIdRef.current ? '100' : '10';
+        if (z !== prev.z) el.style.zIndex = prev.z = z;
+      }
+      if (vis !== prev.vis) el.style.visibility = prev.vis = vis;
+    }
+
+    const lastHub = lastHubRef.current;
+    for (const side of ['left', 'right'] as const) {
+      const box = hubContainerRefs.current[side];
+      const hp = hubPos[side];
+      if (!box || !hp) continue;
+      let prev = lastHub.get(box);
+      if (!prev) {
+        prev = { vis: '', tf: '' };
+        lastHub.set(box, prev);
+      }
+      const tf = `translate(${hp.x.toFixed(1)}px, ${hp.y.toFixed(1)}px) translate(0, -50%)`;
+      if (tf !== prev.tf) box.style.transform = prev.tf = tf;
+      if (prev.vis !== 'visible') box.style.visibility = prev.vis = 'visible';
+    }
+
+    const lastLdr = lastLeaderRef.current;
+    for (const [id, refs] of leaderRefs.current) {
+      const p = pos.get(id);
+      const tgt = leaderTargets.get(id);
+      let prev = lastLdr.get(refs.path);
+      if (!prev) {
+        prev = { vis: '', d: '', gx: '', gy: '' };
+        lastLdr.set(refs.path, prev);
+      }
+      let vis = 'hidden';
+      if (p && tgt) {
+        const gx = (p[0] - x0) * k;
+        const gy = (p[1] - y0) * k;
+        const off = gx < -300 || gx > W + 300 || gy < -200 || gy > H + 200;
+        if (!off) {
+          vis = 'visible';
+          const dx = tgt.tx - gx;
+          const cx1 = gx + dx * 0.45;
+          const cx2 = gx + dx * 0.55;
+          const gxs = gx.toFixed(1);
+          const gys = gy.toFixed(1);
+          const dStr = `M ${gxs} ${gys} C ${cx1.toFixed(1)} ${gys}, ${cx2.toFixed(1)} ${tgt.ty.toFixed(1)}, ${tgt.tx.toFixed(1)} ${tgt.ty.toFixed(1)}`;
+          if (dStr !== prev.d) refs.path.setAttribute('d', (prev.d = dStr));
+          if (gxs !== prev.gx) refs.dot.setAttribute('cx', (prev.gx = gxs));
+          if (gys !== prev.gy) refs.dot.setAttribute('cy', (prev.gy = gys));
+        }
+      }
+      if (vis !== prev.vis) {
+        prev.vis = vis;
+        refs.path.style.visibility = vis;
+        refs.dot.style.visibility = vis;
+      }
+    }
+  }, []);
+
   const apply = useCallback(() => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -565,75 +815,15 @@ export default function OpsRadar2D({
     const vh = (c.span * H) / Math.max(1, W);
     const x0 = c.x - vw / 2;
     const y0 = c.y - vh / 2;
-    svg.setAttribute('viewBox', `${x0.toFixed(4)} ${y0.toFixed(4)} ${vw.toFixed(4)} ${vh.toFixed(4)}`);
-    svg.style.setProperty('--upx', String(vw / Math.max(1, W)));
-    const k = W / vw;
-    const pos = labelPosRef.current;
-    const els = rootRef.current?.querySelectorAll<HTMLElement>('[data-ops-label]') ?? [];
-    for (const el of els) {
-      const id = el.dataset.opsLabel ?? '';
-      const p = pos.get(id);
-      if (!p) {
-        el.style.visibility = 'hidden';
-        continue;
-      }
-      const px = (p[0] - x0) * k;
-      const py = (p[1] - y0) * k;
-      const off = px < -300 || px > W + 300 || py < -200 || py > H + 200;
-      el.style.visibility = off ? 'hidden' : 'visible';
-      el.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px) translate(-50%, 0)`;
-      el.style.zIndex = id === hoverIdRef.current ? '100' : '10';
+    const vb = `${x0.toFixed(4)} ${y0.toFixed(4)} ${vw.toFixed(4)} ${vh.toFixed(4)}`;
+    if (vb !== lastViewBoxRef.current) {
+      lastViewBoxRef.current = vb;
+      svg.setAttribute('viewBox', vb);
     }
-
-    const root = rootRef.current;
-    const rootRect = root ? root.getBoundingClientRect() : null;
-    const ring = focusRingRef.current;
-    if (ring && rootRect) {
-      const centerY = (ring.cz - y0) * k;
-      for (const side of ['left', 'right'] as const) {
-        const box = hubContainerRefs.current[side];
-        if (!box) continue;
-        const sign = side === 'left' ? -1 : 1;
-        const edgeX = (ring.cx + sign * ring.r - x0) * k;
-        const hp = placeSideHubBox(side, edgeX, centerY, box.offsetWidth, box.offsetHeight, rootRect.width, rootRect.height);
-        box.style.transform = `translate(${hp.x.toFixed(1)}px, ${hp.y.toFixed(1)}px) translate(0, -50%)`;
-        box.style.visibility = 'visible';
-      }
-    }
-
-    for (const [id, refs] of leaderRefs.current) {
-      const p = pos.get(id);
-      const btn = hubItemRefs.current.get(id);
-      if (!p || !btn || !rootRect) {
-        refs.path.style.visibility = 'hidden';
-        refs.dot.style.visibility = 'hidden';
-        continue;
-      }
-      const gx = (p[0] - x0) * k;
-      const gy = (p[1] - y0) * k;
-      const off = gx < -300 || gx > W + 300 || gy < -200 || gy > H + 200;
-      if (off) {
-        refs.path.style.visibility = 'hidden';
-        refs.dot.style.visibility = 'hidden';
-        continue;
-      }
-      const br = btn.getBoundingClientRect();
-      const side = hubSides.current.get(id) ?? 'left';
-      const tx = (side === 'left' ? br.right : br.left) - rootRect.left;
-      const ty = br.top + br.height / 2 - rootRect.top;
-      const dx = tx - gx;
-      const cx1 = gx + dx * 0.45;
-      const cx2 = gx + dx * 0.55;
-      refs.path.setAttribute(
-        'd',
-        `M ${gx.toFixed(1)} ${gy.toFixed(1)} C ${cx1.toFixed(1)} ${gy.toFixed(1)}, ${cx2.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`
-      );
-      refs.dot.setAttribute('cx', gx.toFixed(1));
-      refs.dot.setAttribute('cy', gy.toFixed(1));
-      refs.path.style.visibility = 'visible';
-      refs.dot.style.visibility = 'visible';
-    }
-  }, []);
+    applyOverlay();
+    paintGround();
+    paintWave();
+  }, [applyOverlay, paintGround, paintWave]);
 
   const stopGlide = useCallback(() => {
     if (raf.current) cancelAnimationFrame(raf.current);
@@ -693,15 +883,49 @@ export default function OpsRadar2D({
 
   // Latest props/derived values for the event handlers and the camera loop (synced before other effects).
   useLayoutEffect(() => {
+    cbRef.current = { onSelect, onOpenSession, onSector, resetFocus };
     labelPosRef.current = labelPos;
     hoverIdRef.current = hoverId;
     camRef.current = { overviewCam, focusSpan };
     focusRef.current = focusSector;
     parkedRef.current = parked;
     resetRef.current = resetFocus;
+    groundRRef.current = groundR;
+    anyRunningRef.current = anyRunning;
+    focusRingRef.current = focusRing;
   });
 
-  // Container size: measure, then re-fit (snap: a resize glide looks like a wobble).
+  // Collect DOM overlay elements after commit so the camera loop never runs querySelectorAll or inline ref callbacks.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const labels = labelElsRef.current;
+    labels.clear();
+    for (const el of root.querySelectorAll<HTMLElement>('[data-ops-label]')) {
+      const id = el.dataset.opsLabel;
+      if (id) labels.set(id, el);
+    }
+    const leaders = leaderRefs.current;
+    leaders.clear();
+    for (const g of root.querySelectorAll<SVGGElement>('[data-ops-leader]')) {
+      const id = g.dataset.opsLeader;
+      const path = g.querySelector('path');
+      const dot = g.querySelector('circle');
+      if (id && path && dot) leaders.set(id, { path, dot });
+    }
+    const hubs = hubItemRefs.current;
+    hubs.clear();
+    for (const btn of root.querySelectorAll<HTMLButtonElement>('[data-ops-hub]')) {
+      const id = btn.dataset.opsHub;
+      if (id) hubs.set(id, btn);
+    }
+    hubContainerRefs.current = {
+      left: root.querySelector<HTMLDivElement>('[data-ops-hub-side="left"]'),
+      right: root.querySelector<HTMLDivElement>('[data-ops-hub-side="right"]'),
+    };
+  }, [zones, focusedZone, sideHub]);
+
+  // Container size: measure, resize ground/wave canvases, then re-fit (snap: a resize glide looks like a wobble).
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
@@ -709,6 +933,21 @@ export default function OpsRadar2D({
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) return;
       size.current = { w: r.width, h: r.height };
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const gc = groundCanvasRef.current;
+      const gw = Math.max(1, Math.round(r.width * dpr));
+      const gh = Math.max(1, Math.round(r.height * dpr));
+      if (gc && (gc.width !== gw || gc.height !== gh)) {
+        gc.width = gw;
+        gc.height = gh;
+      }
+      const wc = waveCanvasRef.current;
+      const ww = Math.max(1, Math.round(r.width * 0.5));
+      const wh = Math.max(1, Math.round(r.height * 0.5));
+      if (wc && (wc.width !== ww || wc.height !== wh)) {
+        wc.width = ww;
+        wc.height = wh;
+      }
       if (!placed.current) {
         placed.current = true;
         retarget(true);
@@ -723,8 +962,13 @@ export default function OpsRadar2D({
 
   // New or moved labels get their screen position before paint (no flash at the top-left corner).
   useLayoutEffect(() => {
-    apply();
+    applyOverlay();
   });
+
+  // Repaint the static ground canvas when the map radius or running-sparkle activity changes.
+  useEffect(() => {
+    paintGround();
+  }, [groundR, anyRunning, paintGround]);
 
   useEffect(() => () => stopGlide(), [stopGlide]);
 
@@ -857,7 +1101,35 @@ export default function OpsRadar2D({
     };
   }, []);
 
+  const reducedMotion = useSyncExternalStore(subscribeReducedMotion, getReducedMotion, getReducedMotionServer);
   const paused = parked || frozen;
+  useLayoutEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
+
+  // Expanding center wave on its own low-res canvas (~30 fps), only while agents work and not paused.
+  useEffect(() => {
+    if (paused || !anyRunning || reducedMotion) {
+      paintWave();
+      return;
+    }
+    let id = 0;
+    let last = performance.now();
+    let lastDraw = 0;
+    const tick = (t: number) => {
+      const dt = Math.min(0.1, Math.max(0, (t - last) / 1000));
+      last = t;
+      waveTimeRef.current = (waveTimeRef.current + dt) % WAVE_PERIOD;
+      if (t - lastDraw >= 32) {
+        lastDraw = t;
+        paintWave();
+      }
+      id = requestAnimationFrame(tick);
+    };
+    paintWave();
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [paused, anyRunning, groundR, reducedMotion, paintWave]);
 
   return (
     <div
@@ -893,7 +1165,19 @@ export default function OpsRadar2D({
         ))}
       </svg>
 
-      <svg ref={svgRef} className="absolute inset-0 h-full w-full select-none" preserveAspectRatio="xMidYMid meet">
+      {/* Baked ground (land/coast, tactical grid, sparkles, radial fade) and expanding center wave */}
+      <canvas ref={groundCanvasRef} aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" />
+      <canvas ref={waveCanvasRef} aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" />
+
+      <svg
+        ref={svgRef}
+        className="absolute inset-0 h-full w-full select-none"
+        preserveAspectRatio="xMidYMid meet"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (interactive && focusSector) resetFocus();
+        }}
+      >
         <defs>
           {GLOW_COLORS.map((c) => (
             <radialGradient key={c} id={glowId(c)}>
@@ -903,39 +1187,13 @@ export default function OpsRadar2D({
               <stop offset="100%" stopColor={c} stopOpacity="0" />
             </radialGradient>
           ))}
-          <pattern id="ops2d-grid-fine" width="0.25" height="0.25" patternUnits="userSpaceOnUse">
-            <path d="M 0.25 0 L 0 0 0 0.25" fill="none" stroke="#1B4A6E" strokeOpacity="0.32" className="ops2d-hair" />
-          </pattern>
-          <pattern id="ops2d-grid" width="1" height="1" patternUnits="userSpaceOnUse">
-            <rect width="1" height="1" fill="url(#ops2d-grid-fine)" />
-            <path d="M 1 0 L 0 0 0 1" fill="none" stroke="#2D6A9F" strokeOpacity="0.42" className="ops2d-hair" />
-          </pattern>
-          <pattern id="ops2d-grid-major" width="5" height="5" patternUnits="userSpaceOnUse" x="-2.5" y="-2.5">
-            <rect width="5" height="5" fill="url(#ops2d-grid)" />
-            <path d="M 5 0 L 0 0 0 5" fill="none" stroke="#3E8CCB" strokeOpacity="0.4" className="ops2d-hair" />
-          </pattern>
+          <radialGradient id="ops2d-scope" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#38BDF8" stopOpacity="0" />
+            <stop offset="55%" stopColor="#38BDF8" stopOpacity="0.02" />
+            <stop offset="88%" stopColor="#7DD3FC" stopOpacity="0.075" />
+            <stop offset="100%" stopColor="#BAE6FD" stopOpacity="0.14" />
+          </radialGradient>
         </defs>
-
-        {/* Open ground: tactical grid; a click on empty ground leaves the entered sector. */}
-        <circle
-          r={groundR}
-          fill="url(#ops2d-grid-major)"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (focusSector) resetFocus();
-          }}
-        />
-        {/* Slow radar wave from the center while any agent works. */}
-        <circle
-          r={groundR * 0.85}
-          fill="none"
-          stroke="#2E7BBF"
-          strokeWidth={0.5}
-          strokeOpacity={anyRunning ? 0.16 : 0.06}
-          className="ops2d-wave"
-          style={SPIN_ORIGIN}
-          pointerEvents="none"
-        />
 
         {zones.map((z) => {
           const focused = focusSector?.toLowerCase() === z.name.toLowerCase();
@@ -946,11 +1204,8 @@ export default function OpsRadar2D({
               dim={isDim(z.name)}
               focused={focused}
               hovered={hoverSector?.toLowerCase() === z.name.toLowerCase()}
-              onHover={(h) => setHoverSector((cur) => (h ? z.name : cur === z.name ? null : cur))}
-              onSelect={() => {
-                if (focused) resetFocus();
-                else onSector?.(z.name);
-              }}
+              onHover={handleHoverSector}
+              onPick={handlePickSector}
             />
           );
         })}
@@ -967,21 +1222,21 @@ export default function OpsRadar2D({
               interactive={interactive}
               dim={isDim(z.name)}
               inFocus={focused}
-              onSelect={onSelect}
-              onFocusSector={onSector}
+              onSelect={handleSelectGoal}
+              onFocusSector={handleFocusSector}
               setHoverId={setHoverId}
             />
           ));
         })}
 
-        {/* Focused sector sessions: little character tokens on the outer perimeter linked by curved dotted lines */}
+        {/* Focused sector sessions: terminal prompt tokens on the outer perimeter linked by curved dotted lines */}
         {focusedSessions.map((s) => (
           <SessionNode2D
             key={s.moon.id}
             session={s}
             held={hoverMoon?.id === s.moon.id}
             interactive={interactive}
-            onOpen={onOpenSession}
+            onOpen={onOpenSession ? handleOpenSession : undefined}
             onHover={setHoverMoon}
           />
         ))}
@@ -1081,18 +1336,7 @@ export default function OpsRadar2D({
             const stroke = statusColor(status, b.wave);
             const hot = hoverId === b.id || b.locked;
             return (
-              <g
-                key={b.id}
-                ref={(el) => {
-                  if (el) {
-                    const path = el.querySelector('path');
-                    const dot = el.querySelector('circle');
-                    if (path && dot) leaderRefs.current.set(b.id, { path, dot });
-                  } else {
-                    leaderRefs.current.delete(b.id);
-                  }
-                }}
-              >
+              <g key={b.id} data-ops-leader={b.id}>
                 <path
                   fill="none"
                   stroke={stroke}
@@ -1117,9 +1361,8 @@ export default function OpsRadar2D({
           return (
             <div
               key={side}
-              ref={(el) => {
-                hubContainerRefs.current[side] = el;
-              }}
+              data-ops-hub-side={side}
+              onScroll={() => applyOverlay()}
               style={{ visibility: 'hidden' }}
               className={`pointer-events-none absolute left-0 top-0 z-20 flex max-h-[72vh] flex-col gap-1.5 overflow-y-auto py-1 ${
                 side === 'left' ? 'items-end' : 'items-start'
@@ -1143,10 +1386,7 @@ export default function OpsRadar2D({
                 return (
                   <button
                     key={b.id}
-                    ref={(el) => {
-                      if (el) hubItemRefs.current.set(b.id, el);
-                      else hubItemRefs.current.delete(b.id);
-                    }}
+                    data-ops-hub={b.id}
                     type="button"
                     tabIndex={-1}
                     onClick={(e) => {

@@ -64,9 +64,17 @@ pub fn start_bridge(
             match edge {
                 PttEdge::Down => {
                     ptt_rec.start(&ptt_tts);
+                    let tok = ptt_tok.clone();
+                    tauri::async_runtime::spawn(async move {
+                        report_voice_state(port, &tok, "listening").await;
+                    });
                 }
                 PttEdge::Cancel => {
                     ptt_rec.cancel();
+                    let tok = ptt_tok.clone();
+                    tauri::async_runtime::spawn(async move {
+                        report_voice_state(port, &tok, "idle").await;
+                    });
                 }
                 PttEdge::Up => {
                     let Some(rec) = ptt_rec.take_active() else {
@@ -82,13 +90,16 @@ pub fn start_bridge(
                         let resampled = resample_to_16k_public(&samples, rate);
                         if resampled.len() < 4000 {
                             let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
+                            report_voice_state(port, &tok, "idle").await;
                             return;
                         }
                         let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Thinking));
+                        report_voice_state(port, &tok, "thinking").await;
                         if let Some(text) = transcribe_16k(port, &tok, &resampled).await {
                             let gen_id = tts_c.current_generation();
                             stream_ask_and_speak(port, &tok, &text, None, &tts_c, gen_id).await;
                         }
+                        report_voice_state(port, &tok, "idle").await;
                         let _ = tx.try_send(IslandCommand::SetPhase(VoicePhase::Idle));
                     });
                 }
@@ -265,6 +276,17 @@ async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<Is
         }
         _ => {}
     }
+}
+
+async fn report_voice_state(port: u16, token: &str, state: &str) {
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/api/voice/state");
+    let _ = http
+        .post(&url)
+        .header(TOKEN_HEADER, token)
+        .json(&serde_json::json!({ "state": state }))
+        .send()
+        .await;
 }
 
 async fn is_tts_enabled(http: &reqwest::Client, port: u16, token: &str) -> bool {

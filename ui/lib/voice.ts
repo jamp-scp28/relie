@@ -150,8 +150,10 @@ type ServerAudio = { blob: Blob; fallback?: string; usedProvider?: string };
 
 const ttsQueue: SpeakItem[] = [];
 let ttsRunning = false;
+let playbackGen = 0;
 let isPlayingAudio = false;
 let currentAudio: HTMLAudioElement | null = null;
+let stopCurrentPlay: (() => void) | null = null;
 const speakingListeners = new Set<(speaking: boolean) => void>();
 
 const voiceChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('relie-voice') : null;
@@ -237,8 +239,13 @@ export function detectSpeechLang(text: string): 'es' | 'en' | null {
 }
 
 export function stopSpeaking(broadcast = true) {
+  playbackGen++;
   while (ttsQueue.length) ttsQueue.shift()?.resolve();
-  if (currentAudio) {
+  if (stopCurrentPlay) {
+    const stop = stopCurrentPlay;
+    stopCurrentPlay = null;
+    stop();
+  } else if (currentAudio) {
     try {
       currentAudio.pause();
       currentAudio.src = '';
@@ -250,6 +257,38 @@ export function stopSpeaking(broadcast = true) {
   if (broadcast) {
     voiceChannel?.postMessage({ type: 'stop' });
   }
+}
+
+/** Reports the client's current voice phase to the server so background narrations defer while talking. */
+export function reportVoiceState(state: 'idle' | 'listening' | 'thinking' | 'speaking' | 'point_ask', text?: string) {
+  if (typeof fetch === 'undefined') return;
+  fetch('/api/voice/state', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state, text }),
+    keepalive: state === 'idle',
+  }).catch(() => {});
+}
+
+const CLAIMED_SPEAK_KEY = 'relie:spoken-ids';
+
+/**
+ * Claims an SSE `speak` event id across same-origin tabs/windows via synchronous localStorage
+ * so multiple open dashboards don't speak the same notification simultaneously.
+ */
+export function claimSpeakEvent(id?: string): boolean {
+  if (!id || typeof localStorage === 'undefined') return true;
+  try {
+    const raw = localStorage.getItem(CLAIMED_SPEAK_KEY);
+    const ids: string[] = raw ? (JSON.parse(raw) as string[]) : [];
+    if (ids.includes(id)) return false;
+    ids.push(id);
+    if (ids.length > 30) ids.splice(0, ids.length - 30);
+    localStorage.setItem(CLAIMED_SPEAK_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage errors (private mode / quota) and allow playback.
+  }
+  return true;
 }
 
 async function fetchServerTts(
@@ -299,58 +338,96 @@ function prefetch(item: SpeakItem): Promise<ServerAudio> | undefined {
   return item.audio;
 }
 
-async function playBlob(blob: Blob, playbackRate = 1, onStart?: () => void): Promise<void> {
+function withTtsLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request('relie-tts-playback', () => fn()) as Promise<T>;
+  }
+  return fn();
+}
+
+async function playBlob(blob: Blob, playbackRate = 1, gen: number, onStart?: () => void): Promise<void> {
+  if (gen !== playbackGen) return;
   const url = URL.createObjectURL(blob);
   await new Promise<void>((resolve, reject) => {
     const audio = new Audio(url);
+    let settled = false;
     audio.playbackRate = Math.max(0.5, Math.min(2, playbackRate)); // pitch is preserved
-    audio.onplaying = () => {
-      notifySpeaking(true);
-      onStart?.();
-    };
-    currentAudio = audio;
     const done = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
       if (currentAudio === audio) currentAudio = null;
+      if (stopCurrentPlay === cancel) stopCurrentPlay = null;
       URL.revokeObjectURL(url);
       if (err) reject(err);
       else resolve();
     };
+    const cancel = () => {
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+      } catch {}
+      done();
+    };
+    stopCurrentPlay = cancel;
+    currentAudio = audio;
+    audio.onplaying = () => {
+      if (gen !== playbackGen) {
+        cancel();
+        return;
+      }
+      notifySpeaking(true);
+      onStart?.();
+    };
     audio.onended = () => done();
-    audio.onerror = () => done(new Error('Audio playback failed'));
-    audio.play().catch(done);
+    audio.onerror = () => done(settled ? undefined : new Error('Audio playback failed'));
+    audio.play().catch((e) => {
+      if (gen !== playbackGen) done();
+      else done(e);
+    });
   });
 }
 
 async function drainTts() {
   if (ttsRunning) return;
   ttsRunning = true;
+  const gen = playbackGen;
   try {
-    while (ttsQueue.length > 0) {
-      const item = ttsQueue.shift()!;
-      try {
-        if (item.provider === 'off') {
+    await withTtsLock(async () => {
+      while (ttsQueue.length > 0 && gen === playbackGen) {
+        const item = ttsQueue.shift()!;
+        try {
+          if (item.provider === 'off' || gen !== playbackGen) {
+            item.resolve();
+            continue;
+          }
+          const audio = prefetch(item)!;
+          if (ttsQueue[0]) prefetch(ttsQueue[0]);
+          if (ttsQueue[1]) prefetch(ttsQueue[1]);
+          const { blob, fallback, usedProvider } = await audio;
+          if (gen !== playbackGen) {
+            item.resolve();
+            break;
+          }
+          if (fallback) noteFallback(fallback);
+          // Gemini has no server-side speed control; apply the user's rate at playback.
+          const playbackRate = usedProvider === 'gemini' ? item.rate : 1;
+          await playBlob(blob, playbackRate, gen, item.onStart);
+        } catch (err) {
+          if (gen === playbackGen) {
+            // Never break the queue on a single utterance failure.
+            console.error('[voice] TTS utterance failed:', err);
+            notifyTtsError(`Voice failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`);
+          }
+        } finally {
           item.resolve();
-          continue;
         }
-        const audio = prefetch(item)!;
-        if (ttsQueue[0]) prefetch(ttsQueue[0]);
-        if (ttsQueue[1]) prefetch(ttsQueue[1]);
-        const { blob, fallback, usedProvider } = await audio;
-        if (fallback) noteFallback(fallback);
-        // Gemini has no server-side speed control; apply the user's rate at playback.
-        const playbackRate = usedProvider === 'gemini' ? item.rate : 1;
-        await playBlob(blob, playbackRate, item.onStart);
-      } catch (err) {
-        // Never break the queue on a single utterance failure.
-        console.error('[voice] TTS utterance failed:', err);
-        notifyTtsError(`Voice failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`);
-      } finally {
-        item.resolve();
       }
-    }
+    });
   } finally {
-    ttsRunning = false;
-    notifySpeaking(false);
+    if (gen === playbackGen) {
+      ttsRunning = false;
+      notifySpeaking(false);
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 // Run: node --experimental-strip-types lib/voice.check.ts
 import assert from 'node:assert/strict';
-import { detectSpeechLang, resampleTo16k, toPcm16 } from './voice.ts';
+import { claimSpeakEvent, detectSpeechLang, resampleTo16k, toPcm16 } from './voice.ts';
 
 const pcm = new DataView(toPcm16(new Float32Array([0, 1, -1, 2, 0.5])));
 assert.equal(pcm.byteLength, 10);
@@ -12,4 +12,26 @@ assert.ok(Math.abs(down[100] - 0.25) < 1e-5);
 
 assert.equal(detectSpeechLang('Relie voice output is ready.'), 'en');
 assert.equal(detectSpeechLang('La sesión está lista para continuar.'), 'es');
+
+// claimSpeakEvent deduplicates when localStorage is present, and allows when absent (SSR/node)
+const store = new Map<string, string>();
+(globalThis as unknown as { localStorage: Storage }).localStorage = {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => {
+    store.set(k, v);
+  },
+  removeItem: (k: string) => {
+    store.delete(k);
+  },
+  clear: () => store.clear(),
+  key: () => null,
+  get length() {
+    return store.size;
+  },
+};
+assert.equal(claimSpeakEvent('spk-1'), true);
+assert.equal(claimSpeakEvent('spk-1'), false);
+assert.equal(claimSpeakEvent('spk-2'), true);
+assert.equal(claimSpeakEvent(undefined), true);
+
 console.log('voice ok');

@@ -138,6 +138,7 @@ pub struct VoiceDuckReq {
 }
 
 pub async fn voice_duck(State(s): State<AppState>, Json(r): Json<VoiceDuckReq>) -> Answer {
+    talking::set_duck_active(&s, r.active);
     // Ducking starts a voice turn (mic open or reply playing): reload any voice model the idle unloader freed.
     if r.active {
         voice::warm_local_models(&s);
@@ -225,6 +226,7 @@ pub struct VoiceStateReq {
 }
 
 pub async fn voice_state(State(s): State<AppState>, Json(r): Json<VoiceStateReq>) -> Answer {
+    talking::set_client_voice_state(&s, &r.state);
     crate::app::emit(&s, json!({ "type": "voice_state", "state": r.state, "text": r.text }));
     Ok(Json(json!({ "ok": true })))
 }

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BellOff, Loader2, Mic, Moon, Send, Sparkles, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import {
+  reportVoiceState,
   speakText,
   startRecording,
   startThinkingCue,
@@ -111,6 +112,7 @@ export default function VoiceDock({
       if (!q) return;
       setError(null);
       setBusyLabel('Thinking…');
+      reportVoiceState('thinking');
       const stopCue = config.ttsProvider !== 'off' ? startThinkingCue() : () => {};
       const askedAt = performance.now();
       const timing: TurnTiming = { stt: spoken?.sttSecs };
@@ -191,6 +193,7 @@ export default function VoiceDock({
       } finally {
         stopCue();
         setBusyLabel(null);
+        reportVoiceState('idle');
       }
     },
     [config.ttsProvider, config.ttsRate, config.ttsVoice, config.voiceLang, refreshStatus]
@@ -219,6 +222,7 @@ export default function VoiceDock({
       if (stopRecRef.current) return;
       setError(null);
       stopSpeaking();
+      reportVoiceState('listening');
       modeRef.current = mode;
       startedAtRef.current = Date.now();
       setRecordingMode(mode);
@@ -229,6 +233,7 @@ export default function VoiceDock({
       pending.catch((e: Error) => {
         stopRecRef.current = null;
         setRecordingMode(null);
+        reportVoiceState('idle');
         setError(`Microphone: ${e.message}`);
       });
     },
@@ -245,20 +250,29 @@ export default function VoiceDock({
       const releasedAt = performance.now();
 
       const audio = await stop().catch(() => null);
-      if (cancel || !audio || Date.now() - startedAtRef.current < 300) return;
+      if (cancel || !audio || Date.now() - startedAtRef.current < 300) {
+        reportVoiceState('idle');
+        return;
+      }
       if (audio.length < 4000) {
+        reportVoiceState('idle');
         setError('No speech heard');
         return;
       }
 
       setBusyLabel('Transcribing…');
+      reportVoiceState('thinking');
       try {
         const res = await transcribeDetailed(audio, config.voiceLang, config.sttProvider);
         if (res.provider || typeof res.tookSecs === 'number') {
           setLastStt({ provider: res.provider, model: res.model, tookSecs: res.tookSecs });
         }
+        if (mode !== 'talk' || !res.text.trim()) {
+          reportVoiceState('idle');
+        }
         deliverTranscript(res.text, mode, releasedAt);
       } catch (e) {
+        reportVoiceState('idle');
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setBusyLabel(null);

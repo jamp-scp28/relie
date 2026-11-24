@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BellOff, Check, Crosshair, Eye, Loader2, Mic, Moon, Send, Sparkles, X } from 'lucide-react';
 import RobotFace, { type FaceMode } from '@/components/bars/RobotFace';
 import {
+  reportVoiceState,
   speakText,
   startRecording,
   stopSpeaking,
@@ -193,6 +194,7 @@ export default function IslandPage() {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'voice_state') {
           const next = (msg.state as VoicePhase) || 'idle';
+          if (next === 'listening') stopSpeaking(false);
           setPhase(next);
         } else if (msg.type === 'approvals' || msg.type === 'approval') {
           refreshApprovals();
@@ -348,18 +350,21 @@ export default function IslandPage() {
       if (phase === 'down') {
         if (pttStopRef.current) return;
         stopSpeaking();
+        reportVoiceState('listening');
         warmTalking();
         setPhase('listening');
         const pending = startRecording();
         pttStopRef.current = () => pending.then((stop) => stop());
         pending.catch(() => {
           pttStopRef.current = null;
+          reportVoiceState('idle');
           setPhase('idle');
         });
       } else if (phase === 'cancel') {
         const stop = pttStopRef.current;
         pttStopRef.current = null;
         if (stop) void stop().catch(() => {});
+        reportVoiceState('idle');
       } else if (phase === 'up') {
         const stop = pttStopRef.current;
         if (!stop) return;
@@ -367,9 +372,11 @@ export default function IslandPage() {
         void (async () => {
           const audio = await stop().catch(() => null);
           if (!audio || audio.length < 4000) {
+            reportVoiceState('idle');
             setPhase('idle');
             return;
           }
+          reportVoiceState('thinking');
           setPhase('thinking');
           try {
             const cfg = voiceCfgRef.current;
@@ -379,6 +386,7 @@ export default function IslandPage() {
           } catch {
             // ignore transient PTT errors on overlay
           } finally {
+            reportVoiceState('idle');
             setPhase('idle');
           }
         })();
@@ -397,6 +405,7 @@ export default function IslandPage() {
     const q = question.trim();
     if (!q || busy) return;
     stopSpeaking();
+    reportVoiceState('thinking');
     setBusy(true);
     setPhase('thinking');
     setAnswer('');
@@ -412,6 +421,7 @@ export default function IslandPage() {
     try {
       await streamAskAndSpeak(fullPrompt, true);
     } finally {
+      reportVoiceState('idle');
       setPhase('idle');
       setBusy(false);
     }

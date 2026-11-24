@@ -41,7 +41,7 @@ import { type Clock } from '../bars/ClockBar';
 import StudyCard, { type Study } from '../study/StudyCard';
 import SetupWizard from '../settings/SetupWizard';
 import { askNotifyPermission, notify } from '@/lib/notify';
-import { speakText } from '@/lib/voice';
+import { claimSpeakEvent, speakText, stopSpeaking } from '@/lib/voice';
 import { markFinished, markSeen, pruneUnseen } from '@/lib/unseen';
 import { plain } from '@/lib/markdown';
 import { replyNeedsInput } from '@/lib/goalReply';
@@ -437,8 +437,17 @@ export default function CanvasDashboard() {
       } else if (msg.type === 'speak') {
         setVoiceVersion((v) => v + 1);
         const vc = voiceConfigRef.current;
-        if (vc.talkingEnabled && vc.ttsProvider !== 'off' && typeof msg.text === 'string') {
+        if (
+          vc.talkingEnabled &&
+          vc.ttsProvider !== 'off' &&
+          typeof msg.text === 'string' &&
+          claimSpeakEvent(typeof msg.id === 'string' ? msg.id : undefined)
+        ) {
           void speakText(msg.text, { provider: 'auto', rate: vc.ttsRate, lang: vc.voiceLang, voice: vc.ttsVoice });
+        }
+      } else if (msg.type === 'voice_state') {
+        if (msg.state === 'listening') {
+          stopSpeaking(false);
         }
       } else if (msg.type === 'talking') {
         setVoiceVersion((v) => v + 1);

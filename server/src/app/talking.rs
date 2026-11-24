@@ -434,6 +434,7 @@ impl SentenceEmitter {
 /// Streaming interactive turn with the talking agent: emits `StreamEvent::Sentence` as the LLM generates
 /// and `StreamEvent::Done` with final metadata and any executed action.
 pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>) {
+    let _ask_guard = AskGuard::enter(s);
     let prompt_text = user_text.trim();
     if prompt_text.is_empty() {
         let _ = tx.send(StreamEvent::Error("Say or type something first".into()));
@@ -598,6 +599,10 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
 
 /// Gets the talking engine ready before the user finishes speaking.
 pub fn warm(s: &AppState) {
+    {
+        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        v.warm_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+    }
     let (engine, model) = {
         let st = s.settings.read().unwrap();
         resolve_talking_engine_and_model(s, &st)
@@ -658,6 +663,210 @@ enum MissedKind {
 }
 
 static MISSED: Mutex<Vec<Missed>> = Mutex::new(Vec::new());
+
+/// Safety cap so a crashed/disconnected client never blocks background narrations forever.
+const VOICE_ACTIVITY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Wait briefly after voice goes idle before flushing deferred narrations, so client TTS playback
+/// of a just-finished reply has time to start and claim `duck_active`.
+const DEFERRED_SETTLE: std::time::Duration = std::time::Duration::from_millis(1200);
+
+struct VoiceActivity {
+    client_idle: bool,
+    client_at: Option<std::time::Instant>,
+    active_asks: usize,
+    duck_active: bool,
+    duck_at: Option<std::time::Instant>,
+    warm_until: Option<std::time::Instant>,
+    flush_scheduled: bool,
+}
+
+impl VoiceActivity {
+    const fn new() -> Self {
+        Self {
+            client_idle: true,
+            client_at: None,
+            active_asks: 0,
+            duck_active: false,
+            duck_at: None,
+            warm_until: None,
+            flush_scheduled: false,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        if self.active_asks > 0 {
+            return true;
+        }
+        if !self.client_idle && self.client_at.is_some_and(|t| t.elapsed() < VOICE_ACTIVITY_TTL) {
+            return true;
+        }
+        if self.duck_active && self.duck_at.is_some_and(|t| t.elapsed() < VOICE_ACTIVITY_TTL) {
+            return true;
+        }
+        if self.warm_until.is_some_and(|until| std::time::Instant::now() < until) {
+            return true;
+        }
+        false
+    }
+}
+
+static VOICE_ACTIVITY: Mutex<VoiceActivity> = Mutex::new(VoiceActivity::new());
+static SPEAK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone, Debug)]
+struct PendingNarration {
+    at: String,
+    raw_summary: String,
+    fallback_text: String,
+    priority: String,
+    session_id: Option<String>,
+    kind: MissedKind,
+    narrated: Option<Narrated>,
+}
+
+static DEFERRED: Mutex<VecDeque<PendingNarration>> = Mutex::new(VecDeque::new());
+
+struct AskGuard(AppState);
+
+impl AskGuard {
+    fn enter(s: &AppState) -> Self {
+        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        v.active_asks += 1;
+        v.warm_until = None;
+        Self(s.clone())
+    }
+}
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        {
+            let mut v = VOICE_ACTIVITY.lock().unwrap();
+            v.active_asks = v.active_asks.saturating_sub(1);
+        }
+        maybe_schedule_flush(&self.0);
+    }
+}
+
+pub fn is_user_voice_busy() -> bool {
+    VOICE_ACTIVITY.lock().unwrap().is_busy()
+}
+
+pub fn set_client_voice_state(s: &AppState, state: &str) {
+    let idle = state == "idle";
+    {
+        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        v.client_idle = idle;
+        v.client_at = (!idle).then(std::time::Instant::now);
+        if idle {
+            v.warm_until = None;
+        }
+    }
+    if idle {
+        maybe_schedule_flush(s);
+    }
+}
+
+pub fn set_duck_active(s: &AppState, active: bool) {
+    {
+        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        v.duck_active = active;
+        v.duck_at = active.then(std::time::Instant::now);
+    }
+    if !active {
+        maybe_schedule_flush(s);
+    }
+}
+
+fn push_deferred(item: PendingNarration) {
+    let mut d = DEFERRED.lock().unwrap();
+    d.push_back(item);
+    while d.len() > MISSED_CAP {
+        d.pop_front();
+    }
+}
+
+fn push_missed(raw_summary: String, kind: MissedKind, approval_id: Option<String>) {
+    let mut m = MISSED.lock().unwrap();
+    m.push(Missed {
+        at: chrono::Local::now().to_rfc3339(),
+        summary: raw_summary,
+        kind,
+        approval_id,
+    });
+    let excess = m.len().saturating_sub(MISSED_CAP);
+    m.drain(..excess);
+}
+
+fn maybe_schedule_flush(s: &AppState) {
+    if DEFERRED.lock().unwrap().is_empty() {
+        return;
+    }
+    {
+        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        if v.is_busy() || v.flush_scheduled {
+            return;
+        }
+        v.flush_scheduled = true;
+    }
+    let s2 = s.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(DEFERRED_SETTLE).await;
+        {
+            let mut v = VOICE_ACTIVITY.lock().unwrap();
+            v.flush_scheduled = false;
+            if v.is_busy() {
+                return;
+            }
+        }
+        if !s2.settings.read().unwrap().talking_enabled || dnd(&s2) {
+            return;
+        }
+        let items: Vec<PendingNarration> = DEFERRED.lock().unwrap().drain(..).collect();
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            let item = items.into_iter().next().unwrap();
+            deliver_narration(&s2, item).await;
+        } else {
+            let _guard = SPEAK_LOCK.lock().await;
+            if is_user_voice_busy() {
+                let mut d = DEFERRED.lock().unwrap();
+                for item in items {
+                    d.push_back(item);
+                }
+                while d.len() > MISSED_CAP {
+                    d.pop_front();
+                }
+                return;
+            }
+            let missed: Vec<Missed> = items
+                .iter()
+                .map(|it| Missed {
+                    at: it.at.clone(),
+                    summary: it.raw_summary.clone(),
+                    kind: it.kind,
+                    approval_id: it.narrated.as_ref().and_then(|n| n.approval_id.clone()),
+                })
+                .collect();
+            let fallback = digest_fallback(&missed);
+            let list: Vec<String> = missed
+                .iter()
+                .map(|m| format!("- [{}] {}", m.at.get(11..16).unwrap_or(""), m.summary.chars().take(500).collect::<String>()))
+                .collect();
+            let prompt = format!("While you were talking:\n{}", list.join("\n"));
+            if !speak_locked(&s2, SYS_DIGEST, &prompt, fallback, "normal", None, None, true).await {
+                let mut d = DEFERRED.lock().unwrap();
+                for item in items {
+                    d.push_back(item);
+                }
+                while d.len() > MISSED_CAP {
+                    d.pop_front();
+                }
+            }
+        }
+    });
+}
 
 /// Do-not-disturb lives in settings.json (`talkingDnd`), so it survives a restart.
 pub fn dnd(s: &AppState) -> bool {
@@ -727,13 +936,14 @@ fn digest_fallback(missed: &[Missed]) -> String {
 }
 
 async fn speak_digest(s: &AppState, missed: Vec<Missed>) {
+    let _guard = SPEAK_LOCK.lock().await;
     let fallback = digest_fallback(&missed);
     let list: Vec<String> = missed
         .iter()
         .map(|m| format!("- [{}] {}", m.at.get(11..16).unwrap_or(""), m.summary.chars().take(500).collect::<String>()))
         .collect();
     let prompt = format!("Missed events:\n{}", list.join("\n"));
-    speak(s, SYS_DIGEST, &prompt, fallback, "normal", None, None).await;
+    let _ = speak_locked(s, SYS_DIGEST, &prompt, fallback, "normal", None, None, false).await;
 }
 
 /// The ask-turn context for a reply to the last narration, if it was recent. Taken once: one reply per narration.
@@ -840,24 +1050,59 @@ async fn narrate_event(
         return;
     }
     if dnd(s) {
-        let mut m = MISSED.lock().unwrap();
-        m.push(Missed {
-            at: chrono::Local::now().to_rfc3339(),
-            summary: raw_summary.to_string(),
-            kind,
-            approval_id: narrated.and_then(|n| n.approval_id),
-        });
-        let excess = m.len().saturating_sub(MISSED_CAP);
-        m.drain(..excess);
-        drop(m);
+        push_missed(raw_summary.to_string(), kind, narrated.and_then(|n| n.approval_id));
         emit(s, json!({ "type": "talking" }));
         return;
     }
-    speak(s, SYS_EVENT, raw_summary, fallback_text, priority, session_id, narrated).await;
+    let pending = PendingNarration {
+        at: chrono::Local::now().to_rfc3339(),
+        raw_summary: raw_summary.to_string(),
+        fallback_text,
+        priority: priority.to_string(),
+        session_id,
+        kind,
+        narrated,
+    };
+    if is_user_voice_busy() {
+        push_deferred(pending);
+        return;
+    }
+    deliver_narration(s, pending).await;
 }
 
-/// One narration: the talking model words it (the template if that fails), then the UI speaks it.
-async fn speak(
+async fn deliver_narration(s: &AppState, pending: PendingNarration) {
+    let _guard = SPEAK_LOCK.lock().await;
+    if !s.settings.read().unwrap().talking_enabled {
+        return;
+    }
+    if dnd(s) {
+        push_missed(pending.raw_summary, pending.kind, pending.narrated.and_then(|n| n.approval_id));
+        emit(s, json!({ "type": "talking" }));
+        return;
+    }
+    if is_user_voice_busy() {
+        push_deferred(pending);
+        return;
+    }
+    let ok = speak_locked(
+        s,
+        SYS_EVENT,
+        &pending.raw_summary,
+        pending.fallback_text.clone(),
+        &pending.priority,
+        pending.session_id.clone(),
+        pending.narrated.clone(),
+        true,
+    )
+    .await;
+    if !ok {
+        push_deferred(pending);
+    }
+}
+
+/// One narration (caller holds `SPEAK_LOCK`): the talking model words it (the template if that fails),
+/// then the UI speaks it. Returns `false` if deferred because the user started talking mid-turn.
+async fn speak_locked(
     s: &AppState,
     system: &str,
     raw_summary: &str,
@@ -865,7 +1110,8 @@ async fn speak(
     priority: &str,
     session_id: Option<String>,
     narrated: Option<Narrated>,
-) {
+    defer_if_busy: bool,
+) -> bool {
     let (engine, model) = {
         let st = s.settings.read().unwrap();
         resolve_talking_engine_and_model(s, &st)
@@ -877,6 +1123,9 @@ async fn speak(
         }
         _ => (fallback_text, 0.0, None),
     };
+    if defer_if_busy && is_user_voice_busy() {
+        return false;
+    }
     if let Some(mut n) = narrated {
         n.at = std::time::Instant::now();
         *LAST_NARRATED.lock().unwrap() = Some(n);
@@ -909,6 +1158,7 @@ async fn speak(
             "costUsd": cost_usd,
         }),
     );
+    true
 }
 
 /// A session's Next up steps (its latest finished turn's `<next-steps>`), top first.
@@ -1218,6 +1468,58 @@ mod tests {
         assert!(snap.contains("tool=Bash p:Alpha session=sess-a"), "Approval resolved via session/goal_id: {snap}");
 
         p1.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn voice_activity_tracks_client_state_duck_and_ask_guard() {
+        let ws = std::env::temp_dir().join(format!("relie-talk-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let s = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            procs: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            sse: Default::default(),
+            mcp: Default::default(),
+            port: 0,
+            token: "t".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+        };
+
+        // Reset shared static state before assertions.
+        s.settings.write().unwrap().talking_enabled = true;
+        set_client_voice_state(&s, "idle");
+        set_duck_active(&s, false);
+        DEFERRED.lock().unwrap().clear();
+        assert!(!is_user_voice_busy());
+
+        set_client_voice_state(&s, "listening");
+        assert!(is_user_voice_busy(), "listening must mark voice busy");
+
+        // Narrating while busy defers instead of emitting immediately.
+        narrate_event(&s, "Event: test", "Test finished.".into(), "normal", None, MissedKind::Finished, None).await;
+        assert_eq!(DEFERRED.lock().unwrap().len(), 1);
+
+        set_client_voice_state(&s, "idle");
+        assert!(!is_user_voice_busy());
+
+        set_duck_active(&s, true);
+        assert!(is_user_voice_busy(), "duck_active must mark voice busy");
+        set_duck_active(&s, false);
+        assert!(!is_user_voice_busy());
+
+        {
+            let _g = AskGuard::enter(&s);
+            assert!(is_user_voice_busy(), "AskGuard must mark voice busy");
+        }
+        assert!(!is_user_voice_busy());
+
+        DEFERRED.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

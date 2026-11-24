@@ -568,10 +568,18 @@ pub enum OpsCommand {
     ZoomOut,
     ResetView,
     TickGlide(f64),
+    Show,
+    Hide,
+    Toggle,
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpsEvent {
+    Ready { hwnd: isize },
+    Failed(String),
+    VisibilityChanged(bool),
+    Exited,
     FocusSector(Option<String>),
     SelectGoal(String),
     OpenSession(String),
@@ -739,6 +747,7 @@ impl OpsModel {
                 self.tick_glide(dt);
                 Vec::new()
             }
+            OpsCommand::Show | OpsCommand::Hide | OpsCommand::Toggle | OpsCommand::Quit => Vec::new(),
         }
     }
 
@@ -792,6 +801,34 @@ impl OpsModel {
 
     pub fn ground_r(&self) -> f64 {
         self.ground_r
+    }
+
+    pub fn unsorted_count(&self) -> u32 {
+        self.unsorted_count
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.any_running
+    }
+
+    pub fn parked(&self) -> bool {
+        self.parked
+    }
+
+    pub fn viewport(&self) -> (f64, f64) {
+        self.viewport
+    }
+
+    pub fn hover_body_id(&self) -> Option<&str> {
+        self.hover_body_id.as_deref()
+    }
+
+    pub fn hover_moon_id(&self) -> Option<&str> {
+        self.hover_moon_id.as_deref()
+    }
+
+    pub fn hover_sector(&self) -> Option<&str> {
+        self.hover_sector.as_deref()
     }
 
     pub fn focus_hub_ring(&self) -> Option<(f64, f64, f64)> {

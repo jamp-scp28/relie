@@ -291,7 +291,7 @@ pub async fn kokoro_install(s: &super::AppState, variant: Option<String>) -> Res
     infra_kokoro::install(&s.ws, Some(&v)).await.map_err(e502)
 }
 
-/// Loads Parakeet at startup when it will be used (downloaded and STT is "parakeet" or "auto").
+/// Warms Parakeet when it will be used (downloaded and STT is "parakeet" or "auto").
 pub fn warm_local_stt(s: &super::AppState) {
     let (provider, variant) = {
         let st = s.settings.read().unwrap();
@@ -302,8 +302,8 @@ pub fn warm_local_stt(s: &super::AppState) {
     }
 }
 
-/// Loads Kokoro onto the GPU at startup when it will speak (primary or fallback TTS), so the first spoken
-/// reply doesn't pay the model load + DirectML warm-up.
+/// Warms Kokoro when it will speak (primary or fallback TTS), so the first spoken
+/// reply doesn't pay the model load + warm-up.
 pub fn warm_local_tts(s: &super::AppState) {
     let (uses_kokoro, variant) = {
         let st = s.settings.read().unwrap();
@@ -315,20 +315,20 @@ pub fn warm_local_tts(s: &super::AppState) {
     }
 }
 
-/// How long a GPU-resident voice model may sit unused before it's unloaded.
+/// How long a loaded local voice model (GPU or CPU) may sit unused before it's unloaded.
 const GPU_MODEL_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Warms whichever local voice models the settings use (both are no-ops when already loaded, and refresh
 /// their idle clock). Called when a voice interaction starts (push-to-talk, mic duck, a spoken reply on its
-/// way) so a model the idle unloader freed is back on the GPU before it's needed.
+/// way) so a model the idle unloader freed is loaded again before it's needed.
 pub fn warm_local_models(s: &super::AppState) {
     warm_local_stt(s);
     warm_local_tts(s);
 }
 
-/// Every 30 s, unloads Kokoro / Parakeet sessions that live on a GPU and went unused for
-/// [`GPU_MODEL_IDLE`]. A loaded DirectML session holds gigabytes of VRAM and keeps a laptop's discrete GPU
-/// out of its powered-off state, which is what kept fans spinning while Relie sat idle.
+/// Every 30 s, unloads Kokoro / Parakeet sessions (on GPU or CPU) that went unused for
+/// [`GPU_MODEL_IDLE`]. A loaded ONNX/DirectML session holds significant RAM and VRAM and keeps a laptop's
+/// discrete GPU out of its powered-off state while Relie sits idle.
 pub fn start_gpu_model_unloader() {
     tokio::spawn(async {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -337,10 +337,10 @@ pub fn start_gpu_model_unloader() {
             tick.tick().await;
             let _ = tokio::task::spawn_blocking(|| {
                 if infra_kokoro::unload_if_idle(GPU_MODEL_IDLE) {
-                    eprintln!("[relie] Kokoro unloaded from the GPU after {} min idle", GPU_MODEL_IDLE.as_secs() / 60);
+                    eprintln!("[relie] Kokoro unloaded (GPU/CPU) after {} min idle", GPU_MODEL_IDLE.as_secs() / 60);
                 }
                 if infra_parakeet::unload_if_idle(GPU_MODEL_IDLE) {
-                    eprintln!("[relie] Parakeet unloaded from the GPU after {} min idle", GPU_MODEL_IDLE.as_secs() / 60);
+                    eprintln!("[relie] Parakeet unloaded (GPU/CPU) after {} min idle", GPU_MODEL_IDLE.as_secs() / 60);
                 }
             })
             .await;

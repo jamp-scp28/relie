@@ -5,6 +5,7 @@
 //! so the HTTP/SSE client can pass payloads straight through. Rendering only builds elements and emits
 //! [`IslandEvent`]s; all state changes go through [`crate::IslandModel`].
 
+use crate::selectable::selectable_text;
 use crate::{IslandEvent, IslandView, VoicePhase};
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, FontWeight, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
@@ -305,7 +306,7 @@ pub fn approval_card(a: &PendingApproval, more: usize, cx: &mut Context<IslandVi
     let body: String = a.label().chars().take(CHARS_PER_LINE * 2).collect();
     card(0xFBBF24)
         .child(header(title, 0xFCD34D))
-        .child(div().text_size(px(12.0)).text_color(rgb(0xE2E8F0)).child(body))
+        .child(div().text_size(px(12.0)).text_color(rgb(0xE2E8F0)).child(selectable_text(body)))
         .child(
             button_row()
                 .child(button("approval-deny", "Deny", None, cx, move |v| v.answer_approval(&deny_id, false)))
@@ -432,7 +433,7 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
                     .bg(alpha(0xFFFFFF, 0.04))
                     .text_size(px(12.0))
                     .text_color(rgb(0xE2E8F0))
-                    .child(if p.answer.is_empty() { "Thinking…".to_string() } else { p.answer.clone() }),
+                    .child(selectable_text(if p.answer.is_empty() { "Thinking…".to_string() } else { p.answer.clone() })),
             )
         })
 }

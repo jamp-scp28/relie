@@ -15,6 +15,7 @@ use crate::console::model::{
     ParkedIdea, PermissionMode, ProposalKind, SessionApproval, SessionDetailState,
     SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
 };
+use crate::selectable::{selectable_styled, selectable_text, SelectableText};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
     MouseButton, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
@@ -889,12 +890,13 @@ pub fn parse_inline_markdown(text: &str) -> (String, Vec<(Range<usize>, Highligh
     (out, runs)
 }
 
-fn render_inline_text(text: &str) -> StyledText {
+fn render_inline_text(text: &str) -> SelectableText {
     let (plain, runs) = parse_inline_markdown(text);
     if runs.is_empty() {
-        StyledText::new(plain)
+        selectable_text(plain)
     } else {
-        StyledText::new(plain).with_highlights(runs)
+        let styled = StyledText::new(plain.clone()).with_highlights(runs);
+        selectable_styled(plain, styled)
     }
 }
 
@@ -1857,92 +1859,97 @@ fn render_session_stream(
         .min_h(px(0.0))
         .overflow_y_scroll()
         .when_some(session_scroll, |d, handle| d.track_scroll(handle))
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .when(detail.loading && detail.turns.is_empty(), |d| {
-            d.child(render_inline_notice("Loading session transcript…", ACCENT_SKY))
-        })
-        .when_some(detail.error.as_ref(), |d, err| {
-            d.child(render_inline_notice(err.clone(), ACCENT_ROSE))
-        })
-        .when(empty_transcript, |d| {
-            d.child(
-                div()
-                    .py(px(28.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
+        .child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .when(detail.loading && detail.turns.is_empty(), |d| {
+                    d.child(render_inline_notice("Loading session transcript…", ACCENT_SKY))
+                })
+                .when_some(detail.error.as_ref(), |d, err| {
+                    d.child(render_inline_notice(err.clone(), ACCENT_ROSE))
+                })
+                .when(empty_transcript, |d| {
+                    d.child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("No conversation turns yet."),
+                            .py(px(28.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("No conversation turns yet."),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child("Send a prompt below to instruct this agent."),
+                            ),
                     )
-                    .child(
-                        div()
-                            .font_family(mono_font())
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child("Send a prompt below to instruct this agent."),
-                    ),
-            )
-        })
-        .children({
-            const INITIAL_VISIBLE_TURNS: usize = 30;
-            let total = detail.turns.len();
-            let hidden = if detail.show_all_turns {
-                0
-            } else {
-                total.saturating_sub(INITIAL_VISIBLE_TURNS)
-            };
-            let mut items: Vec<gpui::AnyElement> = Vec::new();
-            if hidden > 0 {
-                let s = sink.clone();
-                items.push(
-                    div()
-                        .id("session-show-earlier-turns")
-                        .w_full()
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(alpha(BG_ELEVATED, 0.72))
-                        .border_1()
-                        .border_color(alpha(ACCENT_SKY, 0.25))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(alpha(ACCENT_SKY, 0.14)))
-                        .text_size(px(11.0))
-                        .font_family(mono_font())
-                        .text_color(rgb(ACCENT_SKY))
-                        .child(format!("Show {hidden} earlier turns"))
-                        .on_click(move |_: &ClickEvent, _w, _cx| {
-                            s.emit(ConsoleEvent::SessionUi(SessionUiAction::ShowAllTurns));
-                        })
-                        .into_any_element(),
-                );
-            }
-            items.extend(
-                detail.turns[hidden..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, turn)| render_turn_card(hidden + i, turn).into_any_element()),
-            );
-            items
-        })
-        .when_some(detail.pending_prompt.as_ref(), |d, pending| {
-            d.child(render_pending_prompt_card(pending))
-        })
-        .when(show_logs, |d| d.child(render_live_logs_box(detail, running, sink)))
-        .children(
-            approvals
-                .iter()
-                .enumerate()
-                .map(|(idx, a)| render_approval_card(idx, a, sink)),
+                })
+                .children({
+                    const INITIAL_VISIBLE_TURNS: usize = 30;
+                    let total = detail.turns.len();
+                    let hidden = if detail.show_all_turns {
+                        0
+                    } else {
+                        total.saturating_sub(INITIAL_VISIBLE_TURNS)
+                    };
+                    let mut items: Vec<gpui::AnyElement> = Vec::new();
+                    if hidden > 0 {
+                        let s = sink.clone();
+                        items.push(
+                            div()
+                                .id("session-show-earlier-turns")
+                                .flex_shrink_0()
+                                .w_full()
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(alpha(BG_ELEVATED, 0.72))
+                                .border_1()
+                                .border_color(alpha(ACCENT_SKY, 0.25))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(alpha(ACCENT_SKY, 0.14)))
+                                .text_size(px(11.0))
+                                .font_family(mono_font())
+                                .text_color(rgb(ACCENT_SKY))
+                                .child(format!("Show {hidden} earlier turns"))
+                                .on_click(move |_: &ClickEvent, _w, _cx| {
+                                    s.emit(ConsoleEvent::SessionUi(SessionUiAction::ShowAllTurns));
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    items.extend(
+                        detail.turns[hidden..]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, turn)| render_turn_card(hidden + i, turn).into_any_element()),
+                    );
+                    items
+                })
+                .when_some(detail.pending_prompt.as_ref(), |d, pending| {
+                    d.child(render_pending_prompt_card(pending))
+                })
+                .when(show_logs, |d| d.child(render_live_logs_box(detail, running, sink)))
+                .children(
+                    approvals
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, a)| render_approval_card(idx, a, sink)),
+                ),
         )
 }
 
@@ -1997,7 +2004,7 @@ fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div>
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(rgb(TEXT_PRIMARY))
-                        .child(body),
+                        .child(selectable_text(body)),
                 )
                 .when(is_long, |d| {
                     let lines = turn.text.lines().count();
@@ -2053,7 +2060,7 @@ fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div>
                     .text_size(px(11.5))
                     .line_height(px(17.0))
                     .text_color(rgb(0xFECDD3))
-                    .child(turn.text.clone()),
+                    .child(selectable_text(turn.text.clone())),
             ),
         TurnRole::Agent => {
             let blocks = cached_message_blocks(&turn.text);
@@ -2260,7 +2267,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
                     .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(rgb(0xCBD5E1))
-                    .child(content.clone()),
+                    .child(selectable_text(content.clone())),
             ),
         MessageBlock::Paragraph(p) => div()
             .text_size(px(12.0))
@@ -2291,7 +2298,7 @@ fn render_pending_prompt_card(text: &str) -> gpui::Div {
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(alpha(TEXT_PRIMARY, 0.85))
-                .child(preview),
+                .child(selectable_text(preview)),
         )
         .child(
             div()
@@ -2410,6 +2417,7 @@ fn render_live_logs_box(detail: &SessionDetailState, running: bool, sink: &Conso
     let s_toggle = sink.clone();
 
     div()
+        .flex_shrink_0()
         .mr(px(24.0))
         .rounded(px(12.0))
         .bg(alpha(BG_WELL, 0.88))
@@ -2549,7 +2557,7 @@ fn render_live_logs_box(detail: &SessionDetailState, running: bool, sink: &Conso
                                 .text_size(px(11.5))
                                 .line_height(px(16.0))
                                 .text_color(rgb(TEXT_BODY))
-                                .child(bullet),
+                                .child(selectable_text(bullet)),
                         )
                 }))
                 .when(!detail.files_changed.is_empty(), |d| {
@@ -2605,7 +2613,7 @@ fn render_live_logs_box(detail: &SessionDetailState, running: bool, sink: &Conso
                         div()
                             .w_full()
                             .text_color(rgb(color))
-                            .child(line.clone())
+                            .child(selectable_text(line.clone()))
                     })),
             )
         })
@@ -2857,7 +2865,7 @@ fn render_tool_approval_card(
                 .text_size(px(11.0))
                 .line_height(px(16.0))
                 .text_color(rgb(TEXT_PRIMARY))
-                .child(approval.label().to_string()),
+                .child(selectable_text(approval.label().to_string())),
         )
         .child(
             div()
@@ -3061,6 +3069,7 @@ fn render_session_composer(
                             d.track_focus(&handle).on_mouse_down(
                                 MouseButton::Left,
                                 move |_, window, cx| {
+                                    crate::selectable::clear(window, cx);
                                     window.focus(&handle);
                                     cx.stop_propagation();
                                     window.refresh();
@@ -3545,7 +3554,7 @@ fn render_gates_section(gates: &[&GoalProposal], sink: &ConsoleSink) -> gpui::Di
                             .text_size(px(11.0))
                             .line_height(px(16.0))
                             .text_color(rgb(0xFDE68A))
-                            .child(body),
+                            .child(selectable_text(body)),
                     )
                 })
                 .child(
@@ -3634,7 +3643,7 @@ fn render_done_review_section(
                             .text_size(px(11.5))
                             .line_height(px(17.0))
                             .text_color(rgb(TEXT_BODY))
-                            .child(p.text.clone()),
+                            .child(selectable_text(p.text.clone())),
                     )
                 })
                 .child(
@@ -4145,6 +4154,7 @@ fn render_goal_chat_form(
                     d.track_focus(&handle).on_mouse_down(
                         MouseButton::Left,
                         move |_, window, cx| {
+                            crate::selectable::clear(window, cx);
                             window.focus(&handle);
                             s_focus.emit(ConsoleEvent::GoalUi(GoalUiAction::CloseModelDropdown));
                             cx.stop_propagation();

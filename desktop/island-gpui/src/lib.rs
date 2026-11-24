@@ -23,6 +23,7 @@ pub mod omnibar_view;
 pub mod ops_ground;
 pub mod ops_model;
 pub mod ops_view;
+pub mod selectable;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};
@@ -694,7 +695,9 @@ impl IslandView {
                 }
             }
             Some(KeyAction::Copy) => {
-                if let Some(p) = &self.model.point_ask {
+                if let Some(text) = selectable::selected_text(_window, cx) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                } else if let Some(p) = &self.model.point_ask {
                     if !p.question.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(p.question.clone()));
                     }
@@ -752,6 +755,7 @@ impl IslandView {
 
 impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        selectable::begin_frame(window, cx);
         let now = Instant::now();
         self.sync_size(cx);
         if self.wants_focus && self.model.visible {
@@ -808,6 +812,36 @@ impl Render for IslandView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_view, ev: &MouseDownEvent, window, cx| {
+                    if selectable::on_mouse_down(ev, window, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|_view, ev: &MouseMoveEvent, window, cx| {
+                if selectable::on_mouse_move(ev, window, cx) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_view, ev: &MouseUpEvent, window, cx| {
+                    if selectable::on_mouse_up(ev, window, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_view, ev: &MouseDownEvent, window, cx| {
+                    if let Some(text) = selectable::copy_on_right_click(ev, window, cx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()

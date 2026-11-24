@@ -26,12 +26,12 @@ use crate::console::model::{
 };
 use crate::console::session::{self, ComposerKey, GoalChatKey};
 use crate::console::settings::{self, render_settings_panel, render_setup_wizard};
-use crate::{win32, DICTATION_HOLD};
+use crate::{selectable, win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString,
-    Subscription, Task, Window,
+    div, prelude::*, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, FocusHandle,
+    FontWeight, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -199,6 +199,7 @@ pub struct ConsoleView {
     wants_focus: bool,
     wants_composer_focus: bool,
     wants_goal_chat_focus: bool,
+    pending_scroll_to_bottom: bool,
     dictation_down: Option<Instant>,
     toasts: Vec<ToastEntry>,
     next_toast_id: u64,
@@ -285,6 +286,7 @@ impl ConsoleView {
             wants_focus: visible,
             wants_composer_focus: visible && initial_is_session,
             wants_goal_chat_focus: false,
+            pending_scroll_to_bottom: initial_is_session,
             dictation_down: None,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -355,11 +357,19 @@ impl ConsoleView {
     }
 
     fn is_session_near_bottom(&self) -> bool {
+        if self.pending_scroll_to_bottom {
+            return true;
+        }
         let max_y = self.session_scroll.max_offset().height;
         if max_y <= px(0.0) {
             return true;
         }
         (max_y + self.session_scroll.offset().y) <= px(80.0)
+    }
+
+    fn schedule_scroll_to_bottom(&mut self) {
+        self.pending_scroll_to_bottom = true;
+        self.session_scroll.scroll_to_bottom();
     }
 
     fn focus_active_target(&mut self, window: &mut Window) {
@@ -419,6 +429,9 @@ impl ConsoleView {
             _ => None,
         };
         let effect = self.model.apply(cmd);
+        if prev_target != self.model.target {
+            selectable::clear(window, cx);
+        }
         self.sync_scope_for_target();
         if self.is_session_open() {
             if let Some(detail) = self.model.session.as_ref() {
@@ -434,7 +447,7 @@ impl ConsoleView {
                     || started_turn
                     || (is_stream_update && (was_near_bottom || (new_turns && prev_turns == 0)))
                 {
-                    self.session_scroll.scroll_to_bottom();
+                    self.schedule_scroll_to_bottom();
                 }
             }
         }
@@ -541,7 +554,7 @@ impl ConsoleView {
                     detail.files_changed.clear();
                     detail.active_step = None;
                     detail.logs.clear();
-                    self.session_scroll.scroll_to_bottom();
+                    self.schedule_scroll_to_bottom();
                 }
                 cx.notify();
             }
@@ -551,7 +564,7 @@ impl ConsoleView {
                 self.model.navigate(target.clone());
                 self.sync_scope_for_target();
                 if matches!(self.model.target, ConsoleTarget::Session(_)) {
-                    self.session_scroll.scroll_to_bottom();
+                    self.schedule_scroll_to_bottom();
                 }
                 self.focus_active_target(window);
                 cx.notify();
@@ -573,7 +586,7 @@ impl ConsoleView {
         }
         self.sync_scope_for_target();
         if matches!(self.model.target, ConsoleTarget::Session(_)) {
-            self.session_scroll.scroll_to_bottom();
+            self.schedule_scroll_to_bottom();
         }
         self.host.emit(ConsoleEvent::TargetChanged(target));
         self.focus_active_target(window);
@@ -589,7 +602,7 @@ impl ConsoleView {
         if self.model.go_back() {
             self.sync_scope_for_target();
             if matches!(self.model.target, ConsoleTarget::Session(_)) {
-                self.session_scroll.scroll_to_bottom();
+                self.schedule_scroll_to_bottom();
             }
             self.focus_active_target(window);
             self.host
@@ -743,6 +756,22 @@ impl ConsoleView {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        if key == "escape" && !m.control && !m.alt && !m.shift && selectable::clear(window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if m.control && !m.alt && !m.shift && key == "c" {
+            if let Some(text) = selectable::selected_text(window, cx) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.push_toast(ToastKind::Info, "Copied to clipboard".to_string(), cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
 
         if is_dictation_key(ks) {
@@ -1634,6 +1663,17 @@ fn header_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::
 
 impl Render for ConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        selectable::begin_frame(window, cx);
+        if self.model.visible
+            && self.is_session_open()
+            && std::mem::take(&mut self.pending_scroll_to_bottom)
+        {
+            let scroll = self.session_scroll.clone();
+            window.on_next_frame(move |window, _cx| {
+                scroll.scroll_to_bottom();
+                window.refresh();
+            });
+        }
         if self.model.visible {
             let goal_chat_open = self.is_goal_chat_open();
             let session_open = self.is_session_open();
@@ -1666,7 +1706,36 @@ impl Render for ConsoleView {
             // Any click inside the Console keeps the keyboard here (composer, hub inputs).
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _: &MouseDownEvent, window, _cx| window.focus(&view.focus)),
+                cx.listener(|view, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&view.focus);
+                    if selectable::on_mouse_down(ev, window, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|_view, ev: &MouseMoveEvent, window, cx| {
+                if selectable::on_mouse_move(ev, window, cx) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_view, ev: &MouseUpEvent, window, cx| {
+                    if selectable::on_mouse_up(ev, window, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, ev: &MouseDownEvent, window, cx| {
+                    if let Some(text) = selectable::copy_on_right_click(ev, window, cx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        view.push_toast(ToastKind::Info, "Copied to clipboard".to_string(), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
             )
             .relative()
             .size_full()

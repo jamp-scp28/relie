@@ -73,3 +73,9 @@ assert.equal(w2.wave, 2);
 assert.equal(w2.cleanText, 'Wire UI in ui/components/Bar.tsx');
 
 console.log('priorities ok');
+
+// A batch-plan step keeps its whole text (it becomes the worker's prompt), across lines too.
+const longStep = `[Wave 2] ${'Wire the API into the panel and verify with tsc. '.repeat(12)}\nSecond line of context.`;
+const parsedLong = parseStepCategory(longStep);
+assert.equal(parsedLong.wave, 2);
+assert.ok(parsedLong.cleanText.endsWith('Second line of context.') && parsedLong.cleanText.length > 500);

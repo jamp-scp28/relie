@@ -3548,12 +3548,14 @@ export default function CockpitRadarView({
                             sourceSessionId: steps[0]?.session || currentTarget.sessionId,
                             goalId: currentTarget.goalId ?? steps[0]?.goal ?? null,
                             tasks: steps.map((p) => {
-                              const parsed = parseStepCategory(plain(p.text));
+                              // The worker's prompt is the step's full text: `plain()` caps at 80 chars by default,
+                              // so it's only used for the short title (commit messages, task lists).
+                              const parsed = parseStepCategory(p.text);
                               const sourceSess = p.session ? sessions[p.session] : undefined;
-                              const sourceText = sourceSess?.last ? plain(sourceSess.last) : '';
+                              const sourceText = sourceSess?.last ? plain(sourceSess.last, 801) : '';
                               return {
                                 proposalId: p.id,
-                                title: parsed.cleanText,
+                                title: plain(parsed.cleanText, 160),
                                 prompt: parsed.cleanText,
                                 extraContext: proposalDetails[p.id] ?? '',
                                 wave: parsed.wave ?? 1,
@@ -3597,7 +3599,7 @@ export default function CockpitRadarView({
 
                 <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
                   {currentTarget.proposalsList.map((prop, idx) => {
-                    const parsed = parseStepCategory(plain(prop.text));
+                    const parsed = parseStepCategory(plain(prop.text, Number.MAX_SAFE_INTEGER));
                     const isGate = prop.kind === 'gate';
                     const isDone = prop.kind === 'done';
                     const isReview = prop.kind === 'review';

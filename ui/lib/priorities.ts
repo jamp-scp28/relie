@@ -64,7 +64,7 @@ export interface ParsedStepCategory {
 
 export function parseStepCategory(raw: string): ParsedStepCategory {
   const trimmed = raw.trim();
-  const match = trimmed.match(/^\[([a-zA-Z0-9\-_ ]+)\]\s*(.*)$/);
+  const match = trimmed.match(/^\[([a-zA-Z0-9\-_ ]+)\]\s*([\s\S]*)$/);
   if (match) {
     const rawTag = match[1].trim().toLowerCase();
     const cleanText = match[2].replace(/^[:-]\s*/, '').trim() || trimmed;

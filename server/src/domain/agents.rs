@@ -133,7 +133,7 @@ When you end this turn (a project is never finished), close your reply with a <n
 Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
-/// (reply without the block, the steps). The last block counts; at most 10 steps of 500 chars.
+/// (reply without the block, the steps). The last block counts; at most 10 steps of 2000 chars (a step is a self-contained prompt for the agent that runs it, so it is kept whole).
 pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
     let (Some(start), Some(end)) = (reply.rfind("<next-steps>"), reply.rfind("</next-steps>")) else {
         return (reply.to_string(), Vec::new());
@@ -155,7 +155,7 @@ pub fn split_next_steps(reply: &str) -> (String, Vec<String>) {
         })
         .filter(|l| !l.is_empty())
         .take(10)
-        .map(|l| l.chars().take(500).collect())
+        .map(|l| l.chars().take(2000).collect())
         .collect();
     let clean = format!("{}{}", &reply[..start], &reply[end + "</next-steps>".len()..]);
     (clean.trim().to_string(), steps)
@@ -748,6 +748,9 @@ mod tests {
         assert_eq!(steps, ["Send the email to the shelter", "Build the reports page"]);
         assert_eq!(split_next_steps("No block here.").1.len(), 0);
         assert_eq!(split_next_steps("</next-steps> odd <next-steps>").0, "</next-steps> odd <next-steps>", "malformed stays as is");
+        let long = format!("[Wave 1] {}", "Wire the parser into sessions.rs and verify. ".repeat(30));
+        let (_, steps) = split_next_steps(&format!("<next-steps>\n- {long}\n</next-steps>"));
+        assert_eq!(steps, [long.trim()], "a long batch-plan step reaches the worker whole");
     }
 
     #[test]

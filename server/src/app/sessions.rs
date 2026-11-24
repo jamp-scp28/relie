@@ -970,13 +970,20 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
             }
         }
     }
+    // Only a running turn pops the queue (its teardown, in start_turn's task). Queuing onto an idle session would
+    // leave the order there forever, so then it runs now instead. Checked and pushed while holding `procs`, so a
+    // teardown (which removes its procs entry before popping the queue) either sees the push or we see it gone.
     if queue.unwrap_or(false) {
-        let mut q = s.queues.lock().unwrap();
-        q.entry(id.to_string()).or_default().push_back(prompt.clone());
-        let list: Vec<String> = q.get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default();
-        drop(q);
-        emit(s, json!({ "type": "queue", "session": id, "queue": list }));
-        return Ok(json!({ "ok": true, "queued": true, "prompt": prompt, "queue": list }));
+        let procs = s.procs.lock().unwrap();
+        if procs.contains_key(id) {
+            let mut q = s.queues.lock().unwrap();
+            q.entry(id.to_string()).or_default().push_back(prompt.clone());
+            let list: Vec<String> = q.get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default();
+            drop(q);
+            drop(procs);
+            emit(s, json!({ "type": "queue", "session": id, "queue": list }));
+            return Ok(json!({ "ok": true, "queued": true, "prompt": prompt, "queue": list }));
+        }
     }
 
     // Midway redirection: the new order jumps the queue and the current turn is stopped; the turn's own teardown
@@ -1807,6 +1814,19 @@ mod tests {
         assert!(matches!(rx.await, Ok(crate::app::StopReason::Redirect)));
         let q: Vec<String> = s.queues.lock().unwrap()["sess-r"].iter().cloned().collect();
         assert_eq!(q, ["use Postgres instead", "queued later"], "the redirect runs next, the queue keeps its order");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn queue_waits_behind_a_running_turn_without_stopping_it() {
+        let (s, ws) = test_app_state("queue-busy");
+        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-q", "Q", "claude", None, "now").unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        s.procs.lock().unwrap().insert("sess-q".into(), Some(tx));
+        let out = send(&s, "sess-q", "then bump the version".into(), None, Some(true)).await.unwrap();
+        assert_eq!(out["queued"], true);
+        assert_eq!(get_queue(&s, "sess-q"), ["then bump the version"]);
+        assert!(rx.try_recv().is_err(), "queuing must not stop the running turn");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

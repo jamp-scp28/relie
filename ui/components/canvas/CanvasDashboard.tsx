@@ -35,7 +35,7 @@ import NotesButton, { toggleNotesModal } from './NotesButton';
 import DetailDrawer from '../drawer/DetailDrawer';
 import SessionPanel from '../drawer/panels/SessionPanel';
 import { type Approval } from '../drawer/AgentQuestion';
-import Omnibar, { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
+import { addToOmnibar, focusOmnibar } from '../bars/Omnibar';
 import VoiceDock, { type VoiceConfig } from '../bars/VoiceDock';
 import { type Clock } from '../bars/ClockBar';
 import StudyCard, { type Study } from '../study/StudyCard';
@@ -115,8 +115,6 @@ export default function CanvasDashboard() {
   // Primary workspace view mode: 'office' (Bento project desks) vs 'cockpit' (Universe Radar hyperfocus view)
   const [viewMode, setViewMode] = useState<'office' | 'cockpit'>('cockpit');
   const [hyperfocus, setHyperfocus] = useState(false);
-  // Omnibar Command Modal (triggered with Ctrl+K, Cmd+K, /, or clicking the top bar trigger)
-  const [omnibarOpen, setOmnibarOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -134,17 +132,7 @@ export default function CanvasDashboard() {
 
   const openOmnibarModal = useCallback((prefill?: string) => {
     if (prefill) addToOmnibar(prefill);
-    setOmnibarOpen(true);
-  }, []);
-
-  useEffect(() => {
-    const onAddOrFocus = () => setOmnibarOpen(true);
-    window.addEventListener('relie:omnibar-add', onAddOrFocus);
-    window.addEventListener('relie:omnibar-focus', onAddOrFocus);
-    return () => {
-      window.removeEventListener('relie:omnibar-add', onAddOrFocus);
-      window.removeEventListener('relie:omnibar-focus', onAddOrFocus);
-    };
+    else focusOmnibar();
   }, []);
 
   const switchViewMode = useCallback((nextMode: 'office' | 'cockpit') => {
@@ -507,7 +495,6 @@ export default function CanvasDashboard() {
         if (session?.goalId != null) setTasksVersion((v) => v + 1);
         // A new session sends you back to the home cockpit instead of opening its desk;
         // the toast links to it if you do want to look.
-        setOmnibarOpen(false);
         setSelectedId(null);
         setFocusedProject(null);
         setFocusedSessionId(null);
@@ -536,18 +523,11 @@ export default function CanvasDashboard() {
   );
 
   // Hotkeys:
-  // - Ctrl+K / Cmd+K or / opens Omnibar modal
   // - Ctrl+B / Cmd+B or B opens Brain Console modal
   // - Escape closes modal/desk
   // - C toggles Office/Cockpit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
-        e.preventDefault();
-        setOmnibarOpen((v) => !v);
-        return;
-      }
-
       if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
         e.preventDefault();
         setSelectedId((cur) => (cur ? null : 'projects'));
@@ -562,19 +542,7 @@ export default function CanvasDashboard() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if (e.key === 'Escape' && omnibarOpen) {
-        e.preventDefault();
-        setOmnibarOpen(false);
-        return;
-      }
-
       if (inInput) return;
-
-      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        setOmnibarOpen(true);
-        return;
-      }
 
       if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
@@ -600,7 +568,7 @@ export default function CanvasDashboard() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [omnibarOpen, selectedId, focusedProject, focusedSessionId, viewMode, switchViewMode, backToDetails]);
+  }, [selectedId, focusedProject, focusedSessionId, viewMode, switchViewMode, backToDetails]);
 
   // Active approvals: decisions waiting on user input, excluding those belonging to archived projects
   const activeApprovals = useMemo(() => {
@@ -851,7 +819,6 @@ export default function CanvasDashboard() {
       type="button"
       onClick={() => {
         addToOmnibar(`p:${focusedProject} `);
-        focusOmnibar();
       }}
       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-apricot-soft border border-apricot-line text-[10px] font-semibold text-apricot hover:bg-sun/40 shrink-0 cursor-pointer"
     >
@@ -874,58 +841,6 @@ export default function CanvasDashboard() {
       {study && (
         <div className="fixed top-6 left-1/2 -translate-x-1/2 z-40">
           <StudyCard study={study} onClose={() => setStudy(null)} />
-        </div>
-      )}
-
-      {/* ================================================================= */}
-      {/* OMNIBAR COMMAND MODAL (Hotkeys: Ctrl+K, Cmd+K, or /)              */}
-      {/* ================================================================= */}
-      {omnibarOpen && (
-        <div
-          onClick={() => setOmnibarOpen(false)}
-          className="cockpit-theme fixed inset-0 z-50 bg-black/35 backdrop-blur-md flex items-start justify-center pt-[13vh] px-4 animate-backdropIn"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl rounded-[28px] p-4 cockpit-glass border border-white/14 animate-dialogIn space-y-2.5 text-ink"
-          >
-            <div className="flex items-center justify-between px-2 text-[11px] font-mono text-white/75">
-              <span className="flex items-center gap-1.5">
-                <Command className="w-3.5 h-3.5 text-sky-300" />
-                <span className="font-light tracking-[0.2em] text-white uppercase">RELIE OMNIBAR</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => setOmnibarOpen(false)}
-                className="inline-flex items-center gap-1 text-white/65 hover:text-white cursor-pointer"
-              >
-                <kbd className="px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/12 text-[10px]">Esc</kbd>
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <Omnibar
-              autoFocus
-              onSubmitted={() => setOmnibarOpen(false)}
-              onClose={() => setOmnibarOpen(false)}
-              // The open desk's or cockpit sector's project is prefilled as a visible p: tag; removing it sends unscoped.
-              defaultProject={(() => {
-                if (focusedProject) return focusedProject !== GENERAL ? focusedProject : null;
-                if (viewMode === 'cockpit' && cockpitSector) {
-                  const lower = cockpitSector.toLowerCase();
-                  const isOtherCatchAll = lower === 'other' && !allProjectsList.some((p) => p.toLowerCase() === 'other');
-                  if (lower !== 'general' && !isOtherCatchAll) return cockpitSector;
-                }
-                return null;
-              })()}
-              onRun={(prompt) => actions.create(prompt)}
-              engine={engine}
-              onEngineChange={changeEngine}
-              model={engine === 'claude' ? claudeModel : agyModel}
-              onModelChange={changeModel}
-              voiceLang={voiceConfig.voiceLang}
-              sttProvider={voiceConfig.sttProvider}
-            />
-          </div>
         </div>
       )}
 
@@ -962,7 +877,7 @@ export default function CanvasDashboard() {
                 engine={engine}
                 actions={actions}
                 onOpenSession={openSessionById}
-                mapCovered={!!selectedId || omnibarOpen}
+                mapCovered={!!selectedId}
                 onFocusProject={openProjectDesk}
                 onRefreshProjects={refreshHubs}
                 hyperfocus={hyperfocus}
@@ -1018,8 +933,8 @@ export default function CanvasDashboard() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setOmnibarOpen(true)}
-                            title="Open Omnibar Modal (Hotkey: Ctrl+K)"
+                            onClick={() => focusOmnibar()}
+                            title="Open Omnibar (Hotkey: Ctrl+K)"
                             className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-paper/85 hover:bg-card border border-line hover:border-azure-line text-[11px] font-mono font-semibold text-ink transition cursor-pointer"
                           >
                             <Command className="w-3 h-3 text-apricot" />

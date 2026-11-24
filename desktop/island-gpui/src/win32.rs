@@ -17,6 +17,12 @@ pub const MIN_H: f32 = 72.0;
 pub const MAX_H: f32 = 520.0;
 /// Gap kept from the work-area edges on first placement.
 pub const EDGE_MARGIN: i32 = 12;
+/// Omnibar width and vertical bounds (logical pixels).
+pub const OMNIBAR_W: f32 = 640.0;
+pub const OMNIBAR_MIN_H: f32 = 84.0;
+pub const OMNIBAR_MAX_H: f32 = 520.0;
+/// Gap from the top of the work area for centered-top overlays (e.g. Omnibar).
+pub const OMNIBAR_TOP_MARGIN: f32 = 48.0;
 
 /// A rectangle in physical (device) pixels, `right`/`bottom` exclusive like Win32 `RECT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +80,21 @@ pub fn initial_rect(work_area: Rect, w: i32, h: i32, margin: i32) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// Clamps a requested logical size to the omnibar's allowed range.
+pub fn clamp_omnibar_logical(width: f32, height: f32) -> (f32, f32) {
+    (width.clamp(MIN_W, OMNIBAR_W), height.clamp(OMNIBAR_MIN_H, OMNIBAR_MAX_H))
+}
+
+/// Centered horizontally at `top_margin` physical pixels below the top of `work_area`.
+pub fn centered_top_rect(work_area: Rect, w: i32, h: i32, top_margin: i32) -> Rect {
+    let w = w.max(1);
+    let h = h.max(1);
+    let x = work_area.left + ((work_area.width() - w) / 2).max(0);
+    let max_y = (work_area.bottom - h).max(work_area.top);
+    let y = (work_area.top + top_margin).clamp(work_area.top, max_y);
+    Rect::new(x, y, w, h)
+}
+
 #[cfg(windows)]
 pub use imp::*;
 #[cfg(not(windows))]
@@ -81,7 +102,10 @@ pub use stub::*;
 
 #[cfg(windows)]
 mod imp {
-    use super::{anchored_rect, clamp_logical, initial_rect, to_physical, Rect, EDGE_MARGIN};
+    use super::{
+        anchored_rect, centered_top_rect, clamp_logical, clamp_omnibar_logical, initial_rect, to_physical, Rect,
+        EDGE_MARGIN,
+    };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{
@@ -159,10 +183,7 @@ mod imp {
         ((outer.width() - client.right).max(0), (outer.height() - client.bottom).max(0))
     }
 
-    /// Makes the window behave like the WebView2 island: always on top, out of the taskbar and Alt+Tab,
-    /// not activated by clicks (keeps focus in the user's app) and invisible to screen capture
-    /// (so screenshots for Point & Ask never contain Relie's own face).
-    pub fn apply_overlay_styles(hwnd: Hwnd) {
+    fn apply_overlay_styles_inner(hwnd: Hwnd, activatable: bool) {
         unsafe {
             let h = hwnd.raw();
             // GPUI's popup windows are created as WS_OVERLAPPED, which Windows turns into WS_CAPTION: an
@@ -171,7 +192,12 @@ mod imp {
             let frame = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
             SetWindowLongPtrW(h, GWL_STYLE, ((style & !frame) | WS_POPUP.0) as isize);
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            let ex = (ex | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0;
+            let mut ex = (ex | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+            if activatable {
+                ex &= !WS_EX_NOACTIVATE.0;
+            } else {
+                ex |= WS_EX_NOACTIVATE.0;
+            }
             SetWindowLongPtrW(h, GWL_EXSTYLE, ex as isize);
             let _ = SetWindowPos(
                 h,
@@ -200,6 +226,19 @@ mod imp {
                 core::mem::size_of_val(&corners) as u32,
             );
         }
+    }
+
+    /// Makes the window behave like the WebView2 island: always on top, out of the taskbar and Alt+Tab,
+    /// not activated by clicks (keeps focus in the user's app) and invisible to screen capture
+    /// (so screenshots for Point & Ask never contain Relie's own face).
+    pub fn apply_overlay_styles(hwnd: Hwnd) {
+        apply_overlay_styles_inner(hwnd, false);
+    }
+
+    /// Overlay styles for an activating top-level window (e.g. Omnibar): always on top, out of the
+    /// taskbar and Alt+Tab, frameless, excluded from capture, and allowed to take keyboard focus.
+    pub fn apply_activating_overlay_styles(hwnd: Hwnd) {
+        apply_overlay_styles_inner(hwnd, true);
     }
 
     /// Re-asserts `HWND_TOPMOST` (fullscreen apps and other topmost windows can push the island down).
@@ -237,6 +276,26 @@ mod imp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+            } else {
+                let _ = ShowWindow(hwnd.raw(), SW_HIDE);
+            }
+        }
+    }
+
+    /// Shows (activating and bringing to foreground) or hides an activating overlay window.
+    pub fn set_visible_activating(hwnd: Hwnd, visible: bool) {
+        unsafe {
+            if visible {
+                let _ = SetWindowPos(
+                    hwnd.raw(),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd.raw());
             } else {
                 let _ = ShowWindow(hwnd.raw(), SW_HIDE);
             }
@@ -286,6 +345,34 @@ mod imp {
         }
     }
 
+    /// Moves the window to the centered-top position of its monitor's work area at the given logical size.
+    pub fn place_centered_top(hwnd: Hwnd, width: f32, height: f32, top_margin: f32) {
+        let (width, height) = clamp_omnibar_logical(width, height);
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        if let Some(wa) = work_area(hwnd) {
+            set_rect(hwnd, centered_top_rect(wa, w, h, to_physical(top_margin, scale)));
+        }
+    }
+
+    /// Resizes the client area to `width` x `height` logical pixels while keeping the window centered-top.
+    /// Returns false when the size was already current (no Win32 call made).
+    pub fn resize_centered_top(hwnd: Hwnd, width: f32, height: f32, top_margin: f32) -> bool {
+        let (width, height) = clamp_omnibar_logical(width, height);
+        let scale = scale_factor(hwnd);
+        let (fw, fh) = frame_extra(hwnd);
+        let (w, h) = (to_physical(width, scale) + fw, to_physical(height, scale) + fh);
+        let Some(old) = window_rect(hwnd) else { return false };
+        if old.width() == w && old.height() == h {
+            return false;
+        }
+        if let Some(wa) = work_area(hwnd) {
+            set_rect(hwnd, centered_top_rect(wa, w, h, to_physical(top_margin, scale)));
+        }
+        true
+    }
+
     /// Starts a native OS window drag (equivalent to `data-tauri-drag-region`).
     pub fn start_drag(hwnd: Hwnd) {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -328,9 +415,11 @@ mod stub {
         None
     }
     pub fn apply_overlay_styles(_: Hwnd) {}
+    pub fn apply_activating_overlay_styles(_: Hwnd) {}
     pub fn reassert_topmost(_: Hwnd) {}
     pub fn set_activatable(_: Hwnd, _: bool) {}
     pub fn set_visible(_: Hwnd, _: bool) {}
+    pub fn set_visible_activating(_: Hwnd, _: bool) {}
     pub fn is_visible(_: Hwnd) -> bool {
         true
     }
@@ -338,6 +427,10 @@ mod stub {
         false
     }
     pub fn place_bottom_right(_: Hwnd, _: f32, _: f32) {}
+    pub fn place_centered_top(_: Hwnd, _: f32, _: f32, _: f32) {}
+    pub fn resize_centered_top(_: Hwnd, _: f32, _: f32, _: f32) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -403,5 +496,22 @@ mod tests {
         assert_eq!(clamp_logical(280.0, 300.0), (280.0, 300.0));
         assert_eq!(to_physical(84.0, 1.5), 126);
         assert_eq!(to_physical(0.0, 2.0), 1);
+    }
+
+    #[test]
+    fn centered_top_rect_centers_horizontally_and_keeps_top_margin() {
+        assert_eq!(centered_top_rect(WORK, 640, 84, 48), Rect::new(640, 48, 640, 84));
+        let offset_monitor = Rect { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        assert_eq!(centered_top_rect(offset_monitor, 640, 200, 48), Rect::new(2560, 48, 640, 200));
+        // Tiny work area clamps to work-area bounds without overflowing.
+        let tiny = Rect::new(0, 0, 300, 100);
+        assert_eq!(centered_top_rect(tiny, 640, 200, 48), Rect::new(0, 0, 640, 200));
+    }
+
+    #[test]
+    fn omnibar_logical_sizes_are_clamped() {
+        assert_eq!(clamp_omnibar_logical(10.0, 10.0), (MIN_W, OMNIBAR_MIN_H));
+        assert_eq!(clamp_omnibar_logical(9999.0, 9999.0), (OMNIBAR_W, OMNIBAR_MAX_H));
+        assert_eq!(clamp_omnibar_logical(640.0, 220.0), (640.0, 220.0));
     }
 }

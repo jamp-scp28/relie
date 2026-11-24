@@ -3,3 +3,4 @@
 
 pub mod island_audio;
 pub mod omnibar_bridge;
+pub mod ops_bridge;

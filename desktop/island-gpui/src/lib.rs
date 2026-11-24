@@ -30,6 +30,7 @@ pub use face::FaceMode;
 pub use omnibar_view::{OmnibarCommand, OmnibarEvent, OmnibarView};
 pub use ops_model::{OpsCommand, OpsEvent, OpsModel};
 pub use ops_view::OpsView;
+pub use console::{ConsoleCommand, ConsoleEvent, ConsoleOptions, ConsoleTarget, ConsoleView};
 
 use async_channel::{Receiver, Sender};
 use cards::KeyAction;
@@ -937,6 +938,33 @@ impl OpsHandle {
     }
 }
 
+/// Handle to a running native Brain Console window: send commands, receive events.
+pub struct ConsoleHandle {
+    commands: Sender<ConsoleCommand>,
+    pub events: Receiver<ConsoleEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConsoleHandle {
+    /// Non-blocking; false if the console has exited.
+    pub fn send(&self, cmd: ConsoleCommand) -> bool {
+        self.commands.try_send(cmd).is_ok()
+    }
+
+    /// A cloneable sender for other threads (bridge, tray, ops, omnibar jumps).
+    pub fn sender(&self) -> Sender<ConsoleCommand> {
+        self.commands.clone()
+    }
+
+    /// Asks the console to quit and waits for its thread if this handle owns it.
+    pub fn shutdown(mut self) {
+        let _ = self.commands.try_send(ConsoleCommand::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Starts the island on its own thread with its own GPUI event loop, next to the host's (Tauri) loop.
 /// On Windows GPUI treats the thread that creates the platform as its UI thread, so this does not need
 /// the process main thread.
@@ -960,20 +988,24 @@ pub fn spawn_omnibar(options: OmnibarOptions) -> std::io::Result<OmnibarHandle> 
     Ok(OmnibarHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
 }
 
-/// Starts the island, omnibar, and 2D ops radar on a single shared GPUI [`Application`] thread.
+/// Starts the island, omnibar, 2D ops radar, and Brain Console on a single shared GPUI
+/// [`Application`] thread.
 ///
 /// [`IslandHandle`] owns the thread; calling `island.shutdown()` quits the shared GPUI loop.
 pub fn spawn_shared(
     island: IslandOptions,
     omnibar: OmnibarOptions,
     ops: OpsOptions,
-) -> std::io::Result<(IslandHandle, OmnibarHandle, OpsHandle)> {
+    console: ConsoleOptions,
+) -> std::io::Result<(IslandHandle, OmnibarHandle, OpsHandle, ConsoleHandle)> {
     let (island_cmd_tx, island_cmd_rx) = async_channel::unbounded();
     let (island_ev_tx, island_ev_rx) = async_channel::unbounded();
     let (omni_cmd_tx, omni_cmd_rx) = async_channel::unbounded();
     let (omni_ev_tx, omni_ev_rx) = async_channel::unbounded();
     let (ops_cmd_tx, ops_cmd_rx) = async_channel::unbounded();
     let (ops_ev_tx, ops_ev_rx) = async_channel::unbounded();
+    let (console_cmd_tx, console_cmd_rx) = async_channel::unbounded();
+    let (console_ev_tx, console_ev_rx) = async_channel::unbounded();
     let thread = std::thread::Builder::new()
         .name("relie-gpui".into())
         .spawn(move || {
@@ -987,12 +1019,16 @@ pub fn spawn_shared(
                 ops,
                 ops_cmd_rx,
                 ops_ev_tx,
+                console,
+                console_cmd_rx,
+                console_ev_tx,
             )
         })?;
     Ok((
         IslandHandle { commands: island_cmd_tx, events: island_ev_rx, thread: Some(thread) },
         OmnibarHandle { commands: omni_cmd_tx, events: omni_ev_rx, thread: None },
         OpsHandle { commands: ops_cmd_tx, events: ops_ev_rx, thread: None },
+        ConsoleHandle { commands: console_cmd_tx, events: console_ev_rx, thread: None },
     ))
 }
 
@@ -1123,7 +1159,33 @@ pub fn run_ops(options: OpsOptions, commands: Receiver<OpsCommand>, events: Send
     let _ = exit_events.try_send(OpsEvent::Exited);
 }
 
-/// Runs the island, omnibar, and 2D ops radar in a single shared GPUI [`Application`] loop.
+/// Window options for the native Brain Console (replaces the WebView2 `/drawer` window).
+/// Created hidden; [`ConsoleView`] shows it (activating) when it is opened.
+pub fn console_window_options(options: &ConsoleOptions) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(160.0), px(100.0)),
+            size: size(px(options.width.max(480.0)), px(options.height.max(360.0))),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Relie Console".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: options.start_visible,
+        show: options.start_visible,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_background: WindowBackgroundAppearance::Opaque,
+        window_decorations: Some(WindowDecorations::Server),
+        ..Default::default()
+    }
+}
+
+/// Runs the island, omnibar, 2D ops radar, and Brain Console in a single shared GPUI
+/// [`Application`] loop.
 #[allow(clippy::too_many_arguments)]
 pub fn run_shared(
     island: IslandOptions,
@@ -1135,10 +1197,14 @@ pub fn run_shared(
     ops: OpsOptions,
     ops_commands: Receiver<OpsCommand>,
     ops_events: Sender<OpsEvent>,
+    console: ConsoleOptions,
+    console_commands: Receiver<ConsoleCommand>,
+    console_events: Sender<ConsoleEvent>,
 ) {
     let island_exit = island_events.clone();
     let omnibar_exit = omnibar_events.clone();
     let ops_exit = ops_events.clone();
+    let console_exit = console_events.clone();
     Application::new().run(move |cx: &mut App| {
         let ev = island_events.clone();
         let visible = island.start_visible;
@@ -1171,10 +1237,23 @@ pub fn run_shared(
         if let Err(e) = opened_ops {
             let _ = ops_events.try_send(OpsEvent::Failed(e.to_string()));
         }
+
+        let console_ev = console_events.clone();
+        let console_visible = console.start_visible;
+        let initial_target = console.initial_target.clone();
+        let opened_console = cx.open_window(console_window_options(&console), move |window, cx| {
+            cx.new(|cx| {
+                ConsoleView::new(window, cx, console_commands, console_ev, initial_target, console_visible, false)
+            })
+        });
+        if let Err(e) = opened_console {
+            let _ = console_events.try_send(ConsoleEvent::Failed(e.to_string()));
+        }
     });
     let _ = island_exit.try_send(IslandEvent::Exited);
     let _ = omnibar_exit.try_send(OmnibarEvent::Exited);
     let _ = ops_exit.try_send(OpsEvent::Exited);
+    let _ = console_exit.try_send(ConsoleEvent::Exited);
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
 import Integrations from '../../settings/Integrations';
 import LocalModelCard from '../../settings/LocalModelCard';
+import ThemeSelect from '../../settings/ThemeSelect';
 import TtsVoiceSelect from '../../settings/TtsVoiceSelect';
+import ViewModeToggle, { type ViewMode } from '../../settings/ViewModeToggle';
 import { useModels, refreshAgyModels } from '../../../lib/models';
 import {
   speakText,
@@ -81,9 +83,26 @@ const NUMBERS: { key: keyof Settings; label: string; group: string }[] = [
 
 const h = 'text-[11px] uppercase tracking-wider font-bold text-apricot';
 
-export default function SettingsPanel({ version }: { version: unknown }) {
+export default function SettingsPanel({
+  version,
+  viewMode,
+  onChangeViewMode,
+}: {
+  version: unknown;
+  viewMode?: ViewMode;
+  onChangeViewMode?: (m: ViewMode) => void;
+}) {
   const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const [modelsNote, setModelsNote] = useState<string | null>(null);
+  const [localViewMode, setLocalViewMode] = useState<ViewMode>(() => {
+    if (typeof window === 'undefined') return 'cockpit';
+    try {
+      const saved = localStorage.getItem('relie_view_mode');
+      return saved === 'office' || saved === 'cockpit' ? saved : 'cockpit';
+    } catch {
+      return 'cockpit';
+    }
+  });
   const info = useApi<SettingsInfo | null>('/api/settings', version, null);
   // unsaved changes, on top of the saved settings
   const [edits, setEdits] = useState<Partial<Settings>>({});
@@ -138,6 +157,13 @@ export default function SettingsPanel({ version }: { version: unknown }) {
       <section className="space-y-2">
         <h3 className={h}>Preferences</h3>
         <ThemeSelect />
+        <ViewModeToggle
+          viewMode={viewMode ?? localViewMode}
+          onChangeViewMode={(m) => {
+            setLocalViewMode(m);
+            onChangeViewMode?.(m);
+          }}
+        />
         {groups.map((g) => (
           <div key={g}>
             <p className="text-[11px] font-semibold text-ink mb-1">{g}</p>
@@ -574,28 +600,5 @@ function VoiceKeysCard({ version }: { version: unknown }) {
           : 'No direct key set — Auto uses the AGY CLI (~7–9s/clip). Add a free Groq/Gemini key for faster STT.'}
       </p>
     </div>
-  );
-}
-
-/** Color theme: applies instantly, remembered on this device (app/layout.tsx re-applies it before first paint). */
-function ThemeSelect() {
-  const [theme, setTheme] = useState(() => (typeof document === 'undefined' ? '' : document.documentElement.dataset.theme ?? ''));
-  const pick = (t: string) => {
-    setTheme(t);
-    if (t) document.documentElement.dataset.theme = t;
-    else delete document.documentElement.dataset.theme;
-    try {
-      localStorage.setItem('relie-theme', t);
-    } catch {}
-  };
-  return (
-    <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-muted">
-      Theme
-      <select value={theme} onChange={(e) => pick(e.target.value)} className="bg-paper border border-line rounded px-1 text-xs text-ink">
-        <option value="">Beige (default)</option>
-        <option value="navy">Midnight Navy</option>
-        <option value="soft-blue">Midnight Day (Soft Blue)</option>
-      </select>
-    </label>
   );
 }

@@ -146,7 +146,7 @@ export default function SettingsPanel({
     );
   }, [query]);
 
-  if (!info) return <p className="text-xs text-muted">Loading…</p>;
+  if (!info) return <p className="p-5 text-xs text-muted">Loading…</p>;
 
   const draft: Settings = { ...info.settings, ...edits };
   const setDraft = (next: Settings) => {
@@ -239,9 +239,9 @@ export default function SettingsPanel({
     changed || msg !== null || ['general', 'agents', 'voice', 'learn'].includes(activeTab);
 
   return (
-    <div className="flex flex-col min-h-full">
-      {/* Sticky Search + 6 Tabs */}
-      <div className="sticky top-0 z-20 -mx-5 -mt-5 mb-4 px-5 pt-3 pb-2.5 bg-paper/95 backdrop-blur-md border-b border-line space-y-2.5">
+    <div className="flex flex-col flex-1 min-h-0">
+      {/* Fixed Search + 6 Tabs */}
+      <div className="shrink-0 px-5 pt-4 pb-3 bg-white/[0.03] border-b border-line space-y-2.5">
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -299,7 +299,7 @@ export default function SettingsPanel({
       </div>
 
       {/* Main Body */}
-      <div className="flex-1 space-y-5 pb-4">
+      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
         {query.trim() ? (
           <section className="space-y-2">
             <p className="text-[11px] text-muted">
@@ -881,9 +881,9 @@ export default function SettingsPanel({
         )}
       </div>
 
-      {/* Sticky Discard / Save Preferences Bar */}
+      {/* Fixed Discard / Save Preferences Bar */}
       {showStickySaveBar && (
-        <div className="sticky bottom-0 z-20 -mx-5 -mb-5 mt-auto px-5 py-2.5 bg-paper/95 backdrop-blur-md border-t border-line flex items-center justify-between gap-2">
+        <div className="shrink-0 px-5 py-3 bg-white/[0.03] border-t border-line flex items-center justify-between gap-2">
           <div className="min-w-0 text-[11px]">
             {msg ? (
               <span className={msg.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>

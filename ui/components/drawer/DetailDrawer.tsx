@@ -229,7 +229,13 @@ export default function DetailDrawer({
             )}
 
             {/* Right Content Pane */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-transparent">
+            <div
+              className={
+                id === 'settings'
+                  ? 'flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent'
+                  : 'flex-1 min-h-0 overflow-y-auto p-5 bg-transparent'
+              }
+            >
               {id === 'projects' && <ProjectsPanel version={data.rev} onCloseDrawer={onClose} />}
               {id === 'jobs' && <JobsPanel version={data.rev} onAsk={ask} />}
               {id === 'plugins' && <PluginsPanel version={data.rev} onAsk={ask} />}

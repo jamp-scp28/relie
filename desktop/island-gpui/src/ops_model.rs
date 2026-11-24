@@ -1,0 +1,1372 @@
+//! Pure Rust operations map layout, camera, and hit-testing model (`OpsModel`).
+//!
+//! Ported from `ui/components/canvas/opsLayout.ts` and the camera/interaction state of
+//! `ui/components/canvas/OpsRadar2D.tsx` so a native GPUI canvas view can render the
+//! 2D operations radar without a WebView2 bundle.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+// ───────────────────────────── colors & status ─────────────────────────────
+
+pub const RUN_BLUE: u32 = 0x38BDF8;
+pub const NEED_AMBER: u32 = 0xFB923C;
+pub const DONE_GREEN: u32 = 0x34D399;
+pub const WAVE_RUN: u32 = 0xF43F5E;
+pub const WAVE_DONE: u32 = 0xC084FC;
+pub const OPEN_SLATE: u32 = 0x94A3B8;
+pub const ERROR_RED: u32 = 0xF87171;
+pub const IDLE_BLUE: u32 = 0x93C5FD;
+pub const EMPTY_SLATE: u32 = 0x64748B;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Run,
+    Now,
+    Done,
+    Open,
+    Error,
+}
+
+pub fn status_color(status: Status, is_wave: bool) -> u32 {
+    if is_wave {
+        match status {
+            Status::Run => return WAVE_RUN,
+            Status::Done => return WAVE_DONE,
+            _ => {}
+        }
+    }
+    match status {
+        Status::Run => RUN_BLUE,
+        Status::Now => NEED_AMBER,
+        Status::Done => DONE_GREEN,
+        Status::Open => OPEN_SLATE,
+        Status::Error => ERROR_RED,
+    }
+}
+
+pub fn status_of(b: &CosmicBody) -> Status {
+    if b.ring == CosmicRing::Now {
+        Status::Now
+    } else if b.running {
+        Status::Run
+    } else if b.unseen > 0 {
+        Status::Done
+    } else if b.moons.iter().any(|m| m.error) {
+        Status::Error
+    } else {
+        Status::Open
+    }
+}
+
+/// `"now"`, `"4m"`, `"2h"`, `"3d"`: compact age for plates and tags.
+pub fn ago(ms: u64, now: u64) -> String {
+    let m = (now.saturating_sub(ms) as f64 / 60_000.0).round() as u64;
+    if m < 1 {
+        return "now".to_string();
+    }
+    if m < 60 {
+        return format!("{m}m");
+    }
+    let h = (m as f64 / 60.0).round() as u64;
+    if h < 24 {
+        format!("{h}h")
+    } else {
+        format!("{}d", (h as f64 / 24.0).round() as u64)
+    }
+}
+
+// ───────────────────────────── cosmic data types ─────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CosmicRing {
+    Now,
+    Run,
+    #[default]
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CosmicMoon {
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    pub error: bool,
+    pub unseen: bool,
+    /// True when this session belongs to a parallel wave/batch task.
+    #[serde(default)]
+    pub wave: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CosmicBody {
+    pub id: String,
+    /// Short label under the planet (project name, or the title).
+    #[serde(default)]
+    pub label: String,
+    /// Full title, shown on hover.
+    pub title: String,
+    pub ring: CosmicRing,
+    /// Project sector the goal sits in (same name as in `sectors`).
+    pub sector: String,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default)]
+    pub radius: f64,
+    #[serde(default)]
+    pub color: String,
+    pub running: bool,
+    #[serde(default)]
+    pub unseen: u32,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub queue_rank: Option<u32>,
+    #[serde(default)]
+    pub moons: Vec<CosmicMoon>,
+    /// When its newest unseen chat finished (ms epoch).
+    #[serde(default)]
+    pub done_at: Option<u64>,
+    /// True when this goal/node represents a parallel wave/batch run.
+    #[serde(default)]
+    pub wave: bool,
+}
+
+// ───────────────────────────── zones & layout ─────────────────────────────
+
+pub const TILE_SIZE: f64 = 3.2;
+pub const GAP: f64 = 0.65;
+pub const SCOPE_R_NOW: f64 = 0.35;
+pub const SCOPE_R_RUN: f64 = 0.68;
+pub const SCOPE_R_IDLE: f64 = 1.05;
+pub const MAX_SESSIONS_PER_GOAL: usize = 3;
+
+pub fn scope_r(ring: CosmicRing) -> f64 {
+    match ring {
+        CosmicRing::Now => SCOPE_R_NOW,
+        CosmicRing::Run => SCOPE_R_RUN,
+        CosmicRing::Idle => SCOPE_R_IDLE,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Zone {
+    pub name: String,
+    pub cx: f64,
+    pub cz: f64,
+    pub bodies: Vec<CosmicBody>,
+    pub working: usize,
+    pub needs: usize,
+    pub done: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ZoneLayout {
+    pub zones: Vec<Zone>,
+    pub w: f64,
+    pub d: f64,
+}
+
+/// Dynamic column allocation that smoothly distributes 1 to 50+ projects into an expansive, balanced field.
+pub fn columns_for(n: usize) -> usize {
+    if n <= 1 {
+        1
+    } else if n <= 4 {
+        2
+    } else if n <= 9 {
+        3
+    } else if n <= 16 {
+        4
+    } else if n <= 25 {
+        5
+    } else if n <= 30 {
+        6
+    } else {
+        ((n as f64 * 1.35).sqrt().ceil() as usize).max(4)
+    }
+}
+
+pub fn layout_zones(sectors: &[String], bodies: &[CosmicBody]) -> ZoneLayout {
+    let mut seen_lower = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for s in sectors {
+        let k = s.to_lowercase();
+        if seen_lower.insert(k) {
+            names.push(s.clone());
+        }
+    }
+    let known = seen_lower;
+    if bodies.iter().any(|b| !known.contains(&b.sector.to_lowercase())) {
+        names.push("Other".to_string());
+    }
+
+    let count = names.len();
+    let cols = columns_for(count);
+    let rows = if count == 0 { 1 } else { count.div_ceil(cols) };
+    let w = cols as f64 * TILE_SIZE + (cols.saturating_sub(1)) as f64 * GAP;
+    let d = rows as f64 * TILE_SIZE + (rows.saturating_sub(1)) as f64 * GAP;
+
+    let zones = names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let col = i % cols;
+            let row = i / cols;
+            let in_row = if row == rows - 1 { count - row * cols } else { cols };
+            let row_w = in_row as f64 * TILE_SIZE + (in_row.saturating_sub(1)) as f64 * GAP;
+            let cx = -row_w / 2.0 + TILE_SIZE / 2.0 + col as f64 * (TILE_SIZE + GAP);
+            let cz = -d / 2.0 + TILE_SIZE / 2.0 + row as f64 * (TILE_SIZE + GAP);
+
+            let is_fallback_other = name == "Other" && !known.contains("other");
+            let name_lower = name.to_lowercase();
+            let mine: Vec<CosmicBody> = bodies
+                .iter()
+                .filter(|b| {
+                    if is_fallback_other {
+                        !known.contains(&b.sector.to_lowercase())
+                    } else {
+                        b.sector.to_lowercase() == name_lower
+                    }
+                })
+                .cloned()
+                .collect();
+
+            let working = mine.iter().filter(|b| status_of(b) == Status::Run).count();
+            let needs = mine.iter().filter(|b| status_of(b) == Status::Now).count();
+            let done = mine.iter().filter(|b| status_of(b) == Status::Done).count();
+
+            Zone {
+                name,
+                cx,
+                cz,
+                bodies: mine,
+                working,
+                needs,
+                done,
+            }
+        })
+        .collect();
+
+    ZoneLayout { zones, w, d }
+}
+
+/// Where each goal sits inside its zone's scope: centered concentrically per ring.
+pub fn place_bodies(zone: &Zone) -> HashMap<String, [f64; 3]> {
+    let mut out = HashMap::new();
+    let rings = [
+        (CosmicRing::Now, -90.0_f64),
+        (CosmicRing::Run, -60.0_f64),
+        (CosmicRing::Idle, -75.0_f64),
+    ];
+    for (ring, offset) in rings {
+        let mut list: Vec<&CosmicBody> = zone.bodies.iter().filter(|b| b.ring == ring).collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        let n = list.len();
+        for (i, b) in list.into_iter().enumerate() {
+            let deg = if n == 1 && ring == CosmicRing::Now {
+                0.0
+            } else {
+                offset + (360.0 / n as f64) * i as f64
+            };
+            let r = if n == 1 && ring == CosmicRing::Now { 0.0 } else { scope_r(ring) };
+            let a = deg.to_radians();
+            out.insert(b.id.clone(), [zone.cx + a.cos() * r, 0.02, zone.cz + a.sin() * r]);
+        }
+    }
+    out
+}
+
+pub fn zone_tint(z: &Zone) -> u32 {
+    if z.needs > 0 {
+        return NEED_AMBER;
+    }
+    if z.working > 0 {
+        return if z.bodies.iter().any(|b| status_of(b) == Status::Run && b.wave) {
+            WAVE_RUN
+        } else {
+            RUN_BLUE
+        };
+    }
+    if z.done > 0 {
+        return if z.bodies.iter().any(|b| status_of(b) == Status::Done && b.wave) {
+            WAVE_DONE
+        } else {
+            DONE_GREEN
+        };
+    }
+    if z.bodies.is_empty() {
+        EMPTY_SLATE
+    } else {
+        IDLE_BLUE
+    }
+}
+
+// ───────────────────────────── sessions & side hubs ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedSession {
+    pub moon: CosmicMoon,
+    pub body: CosmicBody,
+    pub goal_x: f64,
+    pub goal_z: f64,
+    pub x: f64,
+    pub z: f64,
+    pub cx: f64,
+    pub cz: f64,
+    pub angle: f64,
+}
+
+fn normalize_angle(a: f64) -> f64 {
+    let mut x = (a + PI) % (PI * 2.0);
+    if x < 0.0 {
+        x += PI * 2.0;
+    }
+    x - PI
+}
+
+/// Places up to the latest 3 session nodes per goal for a focused sector on the outer perimeter around
+/// the sector ring, near the side of their parent goal, with curved Bezier control points for dotted links.
+pub fn place_sessions(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> Vec<PlacedSession> {
+    struct Raw<'a> {
+        moon: CosmicMoon,
+        body: &'a CosmicBody,
+        gx: f64,
+        gz: f64,
+        desired: f64,
+    }
+
+    let mut raw: Vec<Raw<'_>> = Vec::new();
+    let mut sorted_bodies: Vec<&CosmicBody> = zone.bodies.iter().collect();
+    sorted_bodies.sort_by(|a, b| a.id.cmp(&b.id));
+
+    for body in sorted_bodies {
+        let moons = &body.moons[..body.moons.len().min(MAX_SESSIONS_PER_GOAL)];
+        if moons.is_empty() {
+            continue;
+        }
+        let [gx, _, gz] = body_pos.get(&body.id).copied().unwrap_or([zone.cx, 0.02, zone.cz]);
+        let dx = gx - zone.cx;
+        let dz = gz - zone.cz;
+        let base_angle = if dx.hypot(dz) < 0.02 { -PI / 6.0 } else { dz.atan2(dx) };
+        let n = moons.len();
+        for (idx, moon) in moons.iter().enumerate() {
+            let spread = (idx as f64 - (n as f64 - 1.0) / 2.0) * 0.24;
+            raw.push(Raw {
+                moon: moon.clone(),
+                body,
+                gx,
+                gz,
+                desired: base_angle + spread,
+            });
+        }
+    }
+
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    raw.sort_by(|a, b| {
+        normalize_angle(a.desired)
+            .total_cmp(&normalize_angle(b.desired))
+            .then_with(|| a.body.id.cmp(&b.body.id))
+            .then_with(|| a.moon.id.cmp(&b.moon.id))
+    });
+
+    let n = raw.len();
+    let min_gap = (0.32_f64).min((PI * 2.0) / n as f64);
+    let mut angles: Vec<f64> = raw.iter().map(|r| normalize_angle(r.desired)).collect();
+
+    for i in 1..n {
+        if angles[i] - angles[i - 1] < min_gap {
+            angles[i] = angles[i - 1] + min_gap;
+        }
+    }
+    if n > 1 && angles[n - 1] - angles[0] > PI * 2.0 - min_gap {
+        let step = (PI * 2.0) / n as f64;
+        let start = angles[0];
+        for (i, angle) in angles.iter_mut().enumerate() {
+            *angle = start + i as f64 * step;
+        }
+    }
+
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let angle = angles[i];
+            let r = if n > 14 {
+                SCOPE_R_IDLE + if i % 2 == 0 { 0.44 } else { 0.72 }
+            } else {
+                SCOPE_R_IDLE + 0.46
+            };
+            let x = zone.cx + angle.cos() * r;
+            let z = zone.cz + angle.sin() * r;
+            let mx = (item.gx + x) / 2.0;
+            let mz = (item.gz + z) / 2.0;
+            let vx = x - item.gx;
+            let vz = z - item.gz;
+            let len = {
+                let h = vx.hypot(vz);
+                if h == 0.0 { 1.0 } else { h }
+            };
+            let mut px = -vz / len;
+            let mut pz = vx / len;
+            if px * (mx - zone.cx) + pz * (mz - zone.cz) < 0.0 {
+                px = -px;
+                pz = -pz;
+            }
+            let bend = (0.28_f64).min(len * 0.22);
+            PlacedSession {
+                moon: item.moon,
+                body: item.body.clone(),
+                goal_x: item.gx,
+                goal_z: item.gz,
+                x,
+                z,
+                cx: mx + px * bend,
+                cz: mz + pz * bend,
+                angle,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SideHubGoals {
+    pub left: Vec<CosmicBody>,
+    pub right: Vec<CosmicBody>,
+}
+
+/// Splits a focused zone's goals into left and right side-hub lists, sorted top-to-bottom.
+pub fn split_side_hub_goals(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> SideHubGoals {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut center = Vec::new();
+
+    for b in &zone.bodies {
+        let gx = body_pos.get(&b.id).map(|p| p[0]).unwrap_or(zone.cx);
+        if gx < zone.cx - 0.02 {
+            left.push(b.clone());
+        } else if gx > zone.cx + 0.02 {
+            right.push(b.clone());
+        } else {
+            center.push(b.clone());
+        }
+    }
+    for b in center {
+        if right.len() <= left.len() {
+            right.push(b);
+        } else {
+            left.push(b);
+        }
+    }
+
+    let by_z = |a: &CosmicBody, b: &CosmicBody| {
+        let az = body_pos.get(&a.id).map(|p| p[2]).unwrap_or(zone.cz);
+        let bz = body_pos.get(&b.id).map(|p| p[2]).unwrap_or(zone.cz);
+        az.total_cmp(&bz).then_with(|| a.id.cmp(&b.id))
+    };
+    left.sort_by(by_z);
+    right.sort_by(by_z);
+
+    SideHubGoals { left, right }
+}
+
+/// World-space radius outside the focused sector's session ring where the side title hubs anchor.
+pub fn focus_hub_radius(session_count: usize) -> f64 {
+    if session_count == 0 {
+        SCOPE_R_IDLE + 0.30
+    } else {
+        SCOPE_R_IDLE + if session_count > 14 { 0.84 } else { 0.58 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Clamps a side-hub container's screen-space `(x, y)` next to the focused sector ring, clear of edge HUDs.
+pub fn place_side_hub_box(
+    side: Side,
+    ring_edge_x: f64,
+    ring_center_y: f64,
+    box_w: f64,
+    box_h: f64,
+    view_w: f64,
+    view_h: f64,
+) -> (f64, f64) {
+    let pad_left: f64 = 68.0;
+    let pad_right: f64 = 16.0;
+    let gap: f64 = 16.0;
+    let raw_x = match side {
+        Side::Left => ring_edge_x - gap - box_w,
+        Side::Right => ring_edge_x + gap,
+    };
+    let max_x = pad_left.max(view_w - box_w - pad_right);
+    let x = raw_x.clamp(pad_left, max_x);
+
+    let pad_top = 64.0;
+    let pad_bottom = 76.0;
+    let half_h = box_h / 2.0;
+    let min_y = pad_top + half_h;
+    let max_y = view_h - pad_bottom - half_h;
+    let y = if min_y <= max_y {
+        ring_center_y.clamp(min_y, max_y)
+    } else {
+        view_h / 2.0
+    };
+
+    (x, y)
+}
+
+// ───────────────────────────── camera, commands, events ─────────────────────────────
+
+pub const GLIDE_RATE: f64 = 6.5;
+pub const DRAG_PX: f64 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cam {
+    pub x: f64,
+    pub y: f64,
+    /// Visible world width.
+    pub span: f64,
+}
+
+impl Default for Cam {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, span: 10.0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HitTarget {
+    Session { id: String, body_id: String, sector: String },
+    Body { id: String, sector: String },
+    Intake,
+    Zone(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpsCommand {
+    SetData {
+        bodies: Vec<CosmicBody>,
+        sectors: Vec<String>,
+        unsorted_count: u32,
+        any_running: bool,
+    },
+    SetFocusSector(Option<String>),
+    SetParked(bool),
+    Resize {
+        width: f64,
+        height: f64,
+    },
+    ZoomIn,
+    ZoomOut,
+    ResetView,
+    TickGlide(f64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpsEvent {
+    FocusSector(Option<String>),
+    SelectGoal(String),
+    OpenSession(String),
+    ClickIntake,
+    HoverChanged {
+        body_id: Option<String>,
+        moon_id: Option<String>,
+        sector: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DragState {
+    start_x: f64,
+    start_y: f64,
+    cam_x: f64,
+    cam_y: f64,
+    moved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpsModel {
+    bodies: Vec<CosmicBody>,
+    sectors: Vec<String>,
+    focus_sector: Option<String>,
+    unsorted_count: u32,
+    any_running: bool,
+    parked: bool,
+
+    layout: ZoneLayout,
+    body_pos: HashMap<String, [f64; 3]>,
+    focused_sessions: Vec<PlacedSession>,
+    side_hub: SideHubGoals,
+    intake_y: f64,
+    ground_r: f64,
+
+    viewport: (f64, f64),
+    cam: Cam,
+    goal_cam: Cam,
+    placed: bool,
+    free: bool,
+    arrived: bool,
+    gliding: bool,
+    drag: Option<DragState>,
+
+    hover_body_id: Option<String>,
+    hover_moon_id: Option<String>,
+    hover_sector: Option<String>,
+}
+
+impl Default for OpsModel {
+    fn default() -> Self {
+        let mut m = Self {
+            bodies: Vec::new(),
+            sectors: Vec::new(),
+            focus_sector: None,
+            unsorted_count: 0,
+            any_running: false,
+            parked: false,
+            layout: ZoneLayout::default(),
+            body_pos: HashMap::new(),
+            focused_sessions: Vec::new(),
+            side_hub: SideHubGoals::default(),
+            intake_y: 1.2,
+            ground_r: 30.0,
+            viewport: (1.0, 1.0),
+            cam: Cam::default(),
+            goal_cam: Cam::default(),
+            placed: false,
+            free: false,
+            arrived: false,
+            gliding: false,
+            drag: None,
+            hover_body_id: None,
+            hover_moon_id: None,
+            hover_sector: None,
+        };
+        m.rebuild_layout();
+        m
+    }
+}
+
+impl OpsModel {
+    pub fn apply(&mut self, cmd: OpsCommand) -> Vec<OpsEvent> {
+        match cmd {
+            OpsCommand::SetData {
+                bodies,
+                sectors,
+                unsorted_count,
+                any_running,
+            } => {
+                let old_w = self.layout.w;
+                let old_d = self.layout.d;
+                self.bodies = bodies;
+                self.sectors = sectors;
+                self.unsorted_count = unsorted_count;
+                self.any_running = any_running;
+                self.rebuild_layout();
+                if self.placed && !self.free && (self.layout.w != old_w || self.layout.d != old_d) {
+                    self.retarget(false);
+                }
+                Vec::new()
+            }
+            OpsCommand::SetFocusSector(sector) => {
+                self.focus_sector = sector;
+                self.rebuild_focus_derived();
+                self.free = false;
+                self.retarget(!self.placed);
+                Vec::new()
+            }
+            OpsCommand::SetParked(parked) => {
+                self.parked = parked;
+                if parked {
+                    self.drag = None;
+                    return self.clear_hover();
+                }
+                Vec::new()
+            }
+            OpsCommand::Resize { width, height } => {
+                if width < 2.0 || height < 2.0 {
+                    return Vec::new();
+                }
+                self.viewport = (width, height);
+                if !self.placed {
+                    self.placed = true;
+                    self.retarget(true);
+                } else if !self.free {
+                    self.retarget(true);
+                }
+                Vec::new()
+            }
+            OpsCommand::ZoomIn => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.stop_glide();
+                self.free = true;
+                self.arrived = true;
+                let (w, h) = self.viewport;
+                self.zoom_at(1.0 / 1.4, w / 2.0, h / 2.0)
+            }
+            OpsCommand::ZoomOut => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.stop_glide();
+                self.free = true;
+                self.arrived = true;
+                let (w, h) = self.viewport;
+                self.zoom_at(1.4, w / 2.0, h / 2.0)
+            }
+            OpsCommand::ResetView => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.free = false;
+                if self.focus_sector.is_some() {
+                    self.set_focus_and_emit(None)
+                } else {
+                    self.retarget(false);
+                    Vec::new()
+                }
+            }
+            OpsCommand::TickGlide(dt) => {
+                self.tick_glide(dt);
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn zones(&self) -> &[Zone] {
+        &self.layout.zones
+    }
+
+    pub fn layout(&self) -> &ZoneLayout {
+        &self.layout
+    }
+
+    pub fn body_positions(&self) -> &HashMap<String, [f64; 3]> {
+        &self.body_pos
+    }
+
+    pub fn focused_zone(&self) -> Option<&Zone> {
+        let focus = self.focus_sector.as_deref()?;
+        self.layout
+            .zones
+            .iter()
+            .find(|z| z.name.eq_ignore_ascii_case(focus) || z.name.to_lowercase() == focus.to_lowercase())
+    }
+
+    pub fn focused_sessions(&self) -> &[PlacedSession] {
+        &self.focused_sessions
+    }
+
+    pub fn side_hub(&self) -> &SideHubGoals {
+        &self.side_hub
+    }
+
+    pub fn focus_sector(&self) -> Option<&str> {
+        self.focus_sector.as_deref()
+    }
+
+    pub fn cam(&self) -> Cam {
+        self.cam
+    }
+
+    pub fn goal_cam(&self) -> Cam {
+        self.goal_cam
+    }
+
+    pub fn is_gliding(&self) -> bool {
+        self.gliding
+    }
+
+    pub fn intake_y(&self) -> f64 {
+        self.intake_y
+    }
+
+    pub fn ground_r(&self) -> f64 {
+        self.ground_r
+    }
+
+    pub fn focus_hub_ring(&self) -> Option<(f64, f64, f64)> {
+        self.focused_zone()
+            .map(|z| (z.cx, z.cz, focus_hub_radius(self.focused_sessions.len())))
+    }
+
+    pub fn is_dim(&self, sector: &str) -> bool {
+        match self.focus_sector.as_deref() {
+            Some(f) => f.to_lowercase() != sector.to_lowercase(),
+            None => false,
+        }
+    }
+
+    pub fn fit(&self, bw: f64, bh: f64) -> f64 {
+        let aspect = self.viewport.0 / self.viewport.1.max(1.0);
+        bw.max(bh * aspect)
+    }
+
+    pub fn overview_cam(&self) -> Cam {
+        let top = -self.layout.d / 2.0 - 0.5;
+        let bottom = self.intake_y + 0.7;
+        Cam {
+            x: 0.0,
+            y: (top + bottom) / 2.0,
+            span: self.fit((self.layout.w + 0.8) * 1.12, (bottom - top) * 1.12),
+        }
+    }
+
+    pub fn focus_span(&self) -> f64 {
+        self.fit((SCOPE_R_IDLE + 0.8) * 2.0, (SCOPE_R_IDLE + 0.95) * 2.0)
+    }
+
+    pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let (w, h) = self.viewport;
+        let vw = self.cam.span;
+        let vh = (self.cam.span * h) / w.max(1.0);
+        let x0 = self.cam.x - vw / 2.0;
+        let y0 = self.cam.y - vh / 2.0;
+        let k = w / vw;
+        ((wx - x0) * k, (wy - y0) * k)
+    }
+
+    pub fn screen_to_world(&self, sx: f64, sy: f64) -> (f64, f64) {
+        let (w, h) = self.viewport;
+        let vw = self.cam.span;
+        let vh = (self.cam.span * h) / w.max(1.0);
+        let x0 = self.cam.x - vw / 2.0;
+        let y0 = self.cam.y - vh / 2.0;
+        (x0 + (sx / w.max(1.0)) * vw, y0 + (sy / h.max(1.0)) * vh)
+    }
+
+    pub fn tick_glide(&mut self, dt_secs: f64) -> bool {
+        if !self.gliding {
+            return false;
+        }
+        let dt = dt_secs.clamp(0.0, 0.05);
+        let f = 1.0 - (-GLIDE_RATE * dt).exp();
+        let g = self.goal_cam;
+        self.cam.x += (g.x - self.cam.x) * f;
+        self.cam.y += (g.y - self.cam.y) * f;
+        self.cam.span = (self.cam.span.ln() + (g.span.ln() - self.cam.span.ln()) * f).exp();
+
+        let done = (g.x - self.cam.x).abs() < g.span * 0.002
+            && (g.y - self.cam.y).abs() < g.span * 0.002
+            && (g.span / self.cam.span - 1.0).abs() < 0.003;
+        if done {
+            self.cam = g;
+            self.gliding = false;
+            self.arrived = true;
+        }
+        self.gliding
+    }
+
+    pub fn wheel(&mut self, delta_y: f64, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        if self.parked {
+            return Vec::new();
+        }
+        self.stop_glide();
+        self.free = true;
+        self.arrived = true;
+        self.zoom_at((delta_y * 0.0015).exp(), sx, sy)
+    }
+
+    pub fn zoom_at(&mut self, factor: f64, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        let (w, h) = self.viewport;
+        let ov = self.overview_cam().span;
+        let fs = self.focus_span();
+        let span = (self.cam.span * factor).clamp(fs * 0.45, ov * 1.6);
+        let vh = (self.cam.span * h) / w.max(1.0);
+        let wx = self.cam.x - self.cam.span / 2.0 + (sx / w.max(1.0)) * self.cam.span;
+        let wy = self.cam.y - vh / 2.0 + (sy / h.max(1.0)) * vh;
+        let r = span / self.cam.span;
+        self.cam = Cam {
+            x: wx - (wx - self.cam.x) * r,
+            y: wy - (wy - self.cam.y) * r,
+            span,
+        };
+        if self.focus_sector.is_some() && factor > 1.0 && self.arrived && span > fs * 1.9 {
+            return self.set_focus_and_emit(None);
+        }
+        Vec::new()
+    }
+
+    pub fn pointer_down(&mut self, sx: f64, sy: f64) {
+        if self.parked {
+            return;
+        }
+        self.drag = Some(DragState {
+            start_x: sx,
+            start_y: sy,
+            cam_x: self.cam.x,
+            cam_y: self.cam.y,
+            moved: false,
+        });
+    }
+
+    pub fn pointer_move(&mut self, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        if self.parked {
+            return Vec::new();
+        }
+        if let Some(mut g) = self.drag {
+            let dx = sx - g.start_x;
+            let dy = sy - g.start_y;
+            let mut events = Vec::new();
+            if !g.moved {
+                if dx.hypot(dy) < DRAG_PX {
+                    return Vec::new();
+                }
+                g.moved = true;
+                self.stop_glide();
+                self.free = true;
+                self.arrived = true;
+                events.extend(self.clear_hover());
+            }
+            let k = self.cam.span / self.viewport.0.max(1.0);
+            self.cam.x = g.cam_x - dx * k;
+            self.cam.y = g.cam_y - dy * k;
+            self.drag = Some(g);
+            return events;
+        }
+
+        self.update_hover(sx, sy)
+    }
+
+    pub fn pointer_up(&mut self, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        let Some(g) = self.drag.take() else {
+            return Vec::new();
+        };
+        if g.moved || self.parked {
+            return Vec::new();
+        }
+        self.click_at(sx, sy)
+    }
+
+    /// Hit-tests screen coordinates `(sx, sy)` against sessions, goal bodies, the intake pad, and zones.
+    pub fn hit_test(&self, sx: f64, sy: f64) -> Option<HitTarget> {
+        let (wx, wz) = self.screen_to_world(sx, sy);
+
+        // 1. Focused session nodes (highest priority, drawn on top)
+        for s in &self.focused_sessions {
+            if (wx - s.x).hypot(wz - s.z) <= 0.135 {
+                return Some(HitTarget::Session {
+                    id: s.moon.id.clone(),
+                    body_id: s.body.id.clone(),
+                    sector: s.body.sector.clone(),
+                });
+            }
+        }
+
+        // 2. Goal bodies
+        let focus_name = self.focused_zone().map(|z| z.name.as_str());
+        for z in &self.layout.zones {
+            let in_focus = focus_name.is_some_and(|f| f == z.name);
+            for b in &z.bodies {
+                let Some(&[bx, _, bz]) = self.body_pos.get(&b.id) else {
+                    continue;
+                };
+                let s = match status_of(b) {
+                    Status::Now => 0.055,
+                    Status::Open => 0.045,
+                    _ => 0.05,
+                };
+                let hit_r = if in_focus { s * 2.1 } else { 0.19 };
+                if (wx - bx).hypot(wz - bz) <= hit_r {
+                    return Some(HitTarget::Body {
+                        id: b.id.clone(),
+                        sector: z.name.clone(),
+                    });
+                }
+            }
+        }
+
+        // 3. Intake pad (only interactive when unsorted_count > 0)
+        if self.unsorted_count > 0 && wx.hypot(wz - self.intake_y) <= 0.3 {
+            return Some(HitTarget::Intake);
+        }
+
+        // 4. Sector zone floor circles
+        let zone_r = SCOPE_R_IDLE + 0.35;
+        for z in &self.layout.zones {
+            if (wx - z.cx).hypot(wz - z.cz) <= zone_r {
+                return Some(HitTarget::Zone(z.name.clone()));
+            }
+        }
+
+        None
+    }
+
+    fn click_at(&mut self, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        let Some(hit) = self.hit_test(sx, sy) else {
+            return Vec::new();
+        };
+        match hit {
+            HitTarget::Session { id, .. } => vec![OpsEvent::OpenSession(id)],
+            HitTarget::Body { id, sector } => {
+                let in_focus = self
+                    .focus_sector
+                    .as_deref()
+                    .is_some_and(|f| f.to_lowercase() == sector.to_lowercase());
+                if in_focus {
+                    vec![OpsEvent::SelectGoal(id)]
+                } else {
+                    self.set_focus_and_emit(Some(sector))
+                }
+            }
+            HitTarget::Intake => vec![OpsEvent::ClickIntake],
+            HitTarget::Zone(name) => {
+                let focused = self
+                    .focus_sector
+                    .as_deref()
+                    .is_some_and(|f| f.to_lowercase() == name.to_lowercase());
+                if focused {
+                    self.set_focus_and_emit(None)
+                } else {
+                    self.set_focus_and_emit(Some(name))
+                }
+            }
+        }
+    }
+
+    fn update_hover(&mut self, sx: f64, sy: f64) -> Vec<OpsEvent> {
+        let hit = self.hit_test(sx, sy);
+        let (next_body, next_moon, next_sector) = match hit {
+            Some(HitTarget::Session { id, .. }) => (None, Some(id), None),
+            Some(HitTarget::Body { id, sector }) => {
+                let in_focus = self
+                    .focus_sector
+                    .as_deref()
+                    .is_some_and(|f| f.to_lowercase() == sector.to_lowercase());
+                if in_focus {
+                    (Some(id), None, Some(sector))
+                } else {
+                    (None, None, Some(sector))
+                }
+            }
+            Some(HitTarget::Zone(name)) => (None, None, Some(name)),
+            Some(HitTarget::Intake) | None => (None, None, None),
+        };
+
+        if next_body != self.hover_body_id
+            || next_moon != self.hover_moon_id
+            || next_sector != self.hover_sector
+        {
+            self.hover_body_id = next_body.clone();
+            self.hover_moon_id = next_moon.clone();
+            self.hover_sector = next_sector.clone();
+            vec![OpsEvent::HoverChanged {
+                body_id: next_body,
+                moon_id: next_moon,
+                sector: next_sector,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn clear_hover(&mut self) -> Vec<OpsEvent> {
+        if self.hover_body_id.is_some() || self.hover_moon_id.is_some() || self.hover_sector.is_some() {
+            self.hover_body_id = None;
+            self.hover_moon_id = None;
+            self.hover_sector = None;
+            vec![OpsEvent::HoverChanged {
+                body_id: None,
+                moon_id: None,
+                sector: None,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_focus_and_emit(&mut self, sector: Option<String>) -> Vec<OpsEvent> {
+        self.focus_sector = sector.clone();
+        self.rebuild_focus_derived();
+        self.free = false;
+        self.retarget(!self.placed);
+        vec![OpsEvent::FocusSector(sector)]
+    }
+
+    fn rebuild_layout(&mut self) {
+        self.layout = layout_zones(&self.sectors, &self.bodies);
+        let mut positions = HashMap::new();
+        for z in &self.layout.zones {
+            positions.extend(place_bodies(z));
+        }
+        self.body_pos = positions;
+        self.intake_y = self.layout.d / 2.0 + 1.2;
+        self.ground_r = 30.0_f64.max(self.layout.w.max(self.layout.d) * 1.6);
+        self.rebuild_focus_derived();
+    }
+
+    fn rebuild_focus_derived(&mut self) {
+        if let Some(fz) = self.focused_zone().cloned() {
+            self.focused_sessions = place_sessions(&fz, &self.body_pos);
+            self.side_hub = split_side_hub_goals(&fz, &self.body_pos);
+        } else {
+            self.focused_sessions.clear();
+            self.side_hub = SideHubGoals::default();
+        }
+    }
+
+    fn stop_glide(&mut self) {
+        self.gliding = false;
+    }
+
+    fn retarget(&mut self, snap: bool) {
+        self.goal_cam = match self.focused_zone() {
+            Some(fz) => Cam {
+                x: fz.cx,
+                y: fz.cz,
+                span: self.focus_span(),
+            },
+            None => self.overview_cam(),
+        };
+        self.arrived = false;
+        if snap {
+            self.stop_glide();
+            self.cam = self.goal_cam;
+            self.arrived = true;
+        } else {
+            self.gliding = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moon(id: &str, running: bool, error: bool, unseen: bool, wave: bool) -> CosmicMoon {
+        CosmicMoon {
+            id: id.into(),
+            title: id.into(),
+            running,
+            error,
+            unseen,
+            wave,
+        }
+    }
+
+    fn body(id: &str, sector: &str, ring: CosmicRing) -> CosmicBody {
+        CosmicBody {
+            id: id.into(),
+            label: id.into(),
+            title: id.into(),
+            ring,
+            sector: sector.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_and_colors_match_ts() {
+        let mut b = body("g1", "Relie", CosmicRing::Now);
+        b.running = true;
+        assert_eq!(status_of(&b), Status::Now);
+        assert_eq!(status_color(Status::Now, true), NEED_AMBER);
+
+        b.ring = CosmicRing::Run;
+        assert_eq!(status_of(&b), Status::Run);
+        assert_eq!(status_color(Status::Run, false), RUN_BLUE);
+        assert_eq!(status_color(Status::Run, true), WAVE_RUN);
+
+        b.running = false;
+        b.unseen = 2;
+        assert_eq!(status_of(&b), Status::Done);
+        assert_eq!(status_color(Status::Done, false), DONE_GREEN);
+        assert_eq!(status_color(Status::Done, true), WAVE_DONE);
+
+        b.unseen = 0;
+        b.moons.push(moon("m1", false, true, false, false));
+        assert_eq!(status_of(&b), Status::Error);
+        assert_eq!(status_color(Status::Error, false), ERROR_RED);
+
+        b.moons.clear();
+        assert_eq!(status_of(&b), Status::Open);
+        assert_eq!(status_color(Status::Open, false), OPEN_SLATE);
+    }
+
+    #[test]
+    fn ago_formatting() {
+        let now = 10_000_000_000;
+        assert_eq!(ago(now, now), "now");
+        assert_eq!(ago(now - 20_000, now), "now");
+        assert_eq!(ago(now - 4 * 60_000, now), "4m");
+        assert_eq!(ago(now - 2 * 3_600_000, now), "2h");
+        assert_eq!(ago(now - 3 * 86_400_000, now), "3d");
+    }
+
+    #[test]
+    fn columns_for_matches_breakpoints() {
+        assert_eq!(columns_for(0), 1);
+        assert_eq!(columns_for(1), 1);
+        assert_eq!(columns_for(2), 2);
+        assert_eq!(columns_for(4), 2);
+        assert_eq!(columns_for(5), 3);
+        assert_eq!(columns_for(9), 3);
+        assert_eq!(columns_for(12), 4);
+        assert_eq!(columns_for(20), 5);
+        assert_eq!(columns_for(30), 6);
+        assert_eq!(columns_for(36), 7);
+    }
+
+    #[test]
+    fn layout_zones_dedups_and_centers_partial_last_row() {
+        let sectors = vec!["Relie".into(), "relie".into(), "Lumigna".into(), "Flowmap".into()];
+        let mut b1 = body("g1", "RELIE", CosmicRing::Run);
+        b1.running = true;
+        let mut b2 = body("g2", "UnknownSec", CosmicRing::Now);
+        b2.unseen = 1;
+        let b3 = body("g3", "Lumigna", CosmicRing::Idle);
+
+        let l = layout_zones(&sectors, &[b1, b2, b3]);
+        // 3 unique sectors + "Other" = 4 zones -> 2x2 grid
+        assert_eq!(l.zones.len(), 4);
+        assert_eq!(l.zones[0].name, "Relie");
+        assert_eq!(l.zones[0].working, 1);
+        assert_eq!(l.zones[3].name, "Other");
+        assert_eq!(l.zones[3].needs, 1);
+        assert!((l.w - (2.0 * TILE_SIZE + GAP)).abs() < 1e-9);
+        assert!((l.d - (2.0 * TILE_SIZE + GAP)).abs() < 1e-9);
+
+        // 3 zones -> 2 cols, 2 rows; last row has 1 item centered at cx = 0
+        let l3 = layout_zones(&["A".into(), "B".into(), "C".into()], &[]);
+        assert_eq!(l3.zones.len(), 3);
+        assert!(l3.zones[2].cx.abs() < 1e-9);
+    }
+
+    #[test]
+    fn place_bodies_centers_single_now_and_distributes_rings() {
+        let mut z = Zone {
+            name: "Relie".into(),
+            cx: 1.5,
+            cz: -2.0,
+            ..Default::default()
+        };
+        z.bodies.push(body("b1", "Relie", CosmicRing::Now));
+        z.bodies.push(body("b2", "Relie", CosmicRing::Idle));
+        z.bodies.push(body("b3", "Relie", CosmicRing::Idle));
+
+        let pos = place_bodies(&z);
+        assert_eq!(pos["b1"], [1.5, 0.02, -2.0]);
+        let p2 = pos["b2"];
+        let p3 = pos["b3"];
+        let d2 = (p2[0] - z.cx).hypot(p2[2] - z.cz);
+        let d3 = (p3[0] - z.cx).hypot(p3[2] - z.cz);
+        assert!((d2 - SCOPE_R_IDLE).abs() < 1e-9);
+        assert!((d3 - SCOPE_R_IDLE).abs() < 1e-9);
+        // Opposite sides of the idle ring
+        assert!(((p2[0] - z.cx) + (p3[0] - z.cx)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn place_sessions_caps_at_three_and_separates_angles() {
+        let mut b = body("g1", "Relie", CosmicRing::Idle);
+        b.moons = (0..5).map(|i| moon(&format!("m{i}"), true, false, false, false)).collect();
+        let z = Zone {
+            name: "Relie".into(),
+            cx: 0.0,
+            cz: 0.0,
+            bodies: vec![b],
+            ..Default::default()
+        };
+        let pos = place_bodies(&z);
+        let placed = place_sessions(&z, &pos);
+        assert_eq!(placed.len(), MAX_SESSIONS_PER_GOAL);
+        for i in 1..placed.len() {
+            assert!(placed[i].angle - placed[i - 1].angle >= 0.239);
+        }
+    }
+
+    #[test]
+    fn side_hubs_and_boxes() {
+        let mut z = Zone {
+            name: "Relie".into(),
+            cx: 0.0,
+            cz: 0.0,
+            ..Default::default()
+        };
+        z.bodies.push(body("a", "Relie", CosmicRing::Now));
+        z.bodies.push(body("b", "Relie", CosmicRing::Idle));
+        z.bodies.push(body("c", "Relie", CosmicRing::Idle));
+        let pos = place_bodies(&z);
+        let hub = split_side_hub_goals(&z, &pos);
+        assert_eq!(hub.left.len() + hub.right.len(), 3);
+        assert!((focus_hub_radius(0) - (SCOPE_R_IDLE + 0.30)).abs() < 1e-9);
+        assert!((focus_hub_radius(15) - (SCOPE_R_IDLE + 0.84)).abs() < 1e-9);
+
+        let (x, y) = place_side_hub_box(Side::Left, 10.0, 10.0, 200.0, 100.0, 1280.0, 800.0);
+        assert_eq!(x, 68.0);
+        assert_eq!(y, 64.0 + 50.0);
+    }
+
+    #[test]
+    fn camera_pan_zoom_glide_and_hit_testing() {
+        let mut m = OpsModel::default();
+        let mut g1 = body("g1", "Relie", CosmicRing::Now);
+        g1.running = true;
+        g1.moons.push(moon("s1", true, false, false, false));
+
+        m.apply(OpsCommand::SetData {
+            bodies: vec![g1],
+            sectors: vec!["Relie".into(), "Lumigna".into()],
+            unsorted_count: 1,
+            any_running: true,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1000.0,
+            height: 800.0,
+        });
+
+        // World <-> screen round-trip
+        let (sx, sy) = m.world_to_screen(0.5, -0.25);
+        let (wx, wy) = m.screen_to_world(sx, sy);
+        assert!((wx - 0.5).abs() < 1e-9 && (wy - (-0.25)).abs() < 1e-9);
+
+        // Clicking an unfocused zone focuses it and starts gliding
+        let z0 = m.zones()[0].clone();
+        let (zx, zy) = m.world_to_screen(z0.cx, z0.cz);
+        m.pointer_down(zx, zy);
+        let ev = m.pointer_up(zx, zy);
+        assert_eq!(ev, vec![OpsEvent::FocusSector(Some("Relie".into()))]);
+        assert!(m.is_gliding());
+
+        // Glide to completion
+        for _ in 0..200 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        assert!(!m.is_gliding());
+        assert!((m.cam().x - z0.cx).abs() < 1e-6);
+
+        // Focused body hit -> SelectGoal
+        let &[bx, _, bz] = m.body_positions().get("g1").unwrap();
+        let (bsx, bsy) = m.world_to_screen(bx, bz);
+        m.pointer_down(bsx, bsy);
+        assert_eq!(m.pointer_up(bsx, bsy), vec![OpsEvent::SelectGoal("g1".into())]);
+
+        // Focused session hit -> OpenSession
+        let sess = m.focused_sessions()[0].clone();
+        let (ssx, ssy) = m.world_to_screen(sess.x, sess.z);
+        m.pointer_down(ssx, ssy);
+        assert_eq!(m.pointer_up(ssx, ssy), vec![OpsEvent::OpenSession("s1".into())]);
+
+        // Dragging past DRAG_PX pans camera and does not click
+        let before_x = m.cam().x;
+        m.pointer_down(500.0, 400.0);
+        m.pointer_move(550.0, 400.0);
+        assert!(m.cam().x < before_x);
+        assert!(m.pointer_up(550.0, 400.0).is_empty());
+
+        // Zooming way out while focused resets focus
+        let out_ev = m.wheel(2000.0, 500.0, 400.0);
+        assert_eq!(out_ev, vec![OpsEvent::FocusSector(None)]);
+    }
+}

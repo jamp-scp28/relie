@@ -19,11 +19,13 @@ pub mod face;
 pub mod omnibar_model;
 pub mod omnibar_view;
 pub mod ops_ground;
+pub mod ops_model;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};
 pub use face::FaceMode;
 pub use omnibar_view::{OmnibarCommand, OmnibarEvent, OmnibarView};
+pub use ops_model::{OpsCommand, OpsEvent, OpsModel};
 
 use async_channel::{Receiver, Sender};
 use cards::KeyAction;

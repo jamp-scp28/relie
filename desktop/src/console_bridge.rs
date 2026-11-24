@@ -775,9 +775,9 @@ pub fn parse_proposals(v: &Value) -> Vec<ConsoleProposalRow> {
                         session_id: non_empty_str(p, "sessionId").or_else(|| non_empty_str(p, "session")),
                         goal_id: p
                             .get("goalId")
-                            .or_else(|| p.get("goal"))
-                            .or_else(|| p.get("group"))
-                            .and_then(Value::as_i64),
+                            .and_then(Value::as_i64)
+                            .or_else(|| p.get("goal").and_then(Value::as_i64))
+                            .or_else(|| p.get("group").and_then(Value::as_i64)),
                         project: non_empty_str(p, "project"),
                         kind: str_field(p, "kind").unwrap_or_else(|| "step".into()),
                         title: str_field(p, "title").or_else(|| str_field(p, "text")).unwrap_or_default(),

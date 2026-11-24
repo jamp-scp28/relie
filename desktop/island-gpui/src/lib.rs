@@ -18,6 +18,7 @@ pub mod cards;
 pub mod face;
 pub mod omnibar_model;
 pub mod omnibar_view;
+pub mod ops_ground;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};

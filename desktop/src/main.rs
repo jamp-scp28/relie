@@ -3,6 +3,11 @@
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Shared with the lib target; the binary only uses part of their API.
+#[allow(dead_code)]
+mod console_bridge;
+#[allow(dead_code)]
+mod console_map;
 mod island_audio;
 mod island_bridge;
 mod islandclient;
@@ -21,6 +26,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use island_gpui::ConsoleTarget;
 
 /// System-wide unified voice & Point & Ask hotkey:
 /// - Hold (>= 240ms) anywhere in Windows: push-to-talk with the voice agent (zero focus steal).
@@ -38,6 +44,9 @@ static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = Onc
 static OMNIBAR_CMD: OnceLock<async_channel::Sender<island_gpui::OmnibarCommand>> = OnceLock::new();
 static OMNIBAR_OPENER: OnceLock<omnibar_bridge::OmnibarOpener> = OnceLock::new();
 static OPS_CMD: OnceLock<async_channel::Sender<island_gpui::OpsCommand>> = OnceLock::new();
+static GPUI_CONSOLE_HWND: AtomicIsize = AtomicIsize::new(0);
+static CONSOLE_CMD: OnceLock<async_channel::Sender<island_gpui::ConsoleCommand>> = OnceLock::new();
+static CONSOLE_BRIDGE: OnceLock<async_channel::Sender<console_bridge::ConsoleBridgeEvent>> = OnceLock::new();
 static SERVER_INFO: OnceLock<(u16, String)> = OnceLock::new();
 
 fn toggle_omnibar() {
@@ -441,31 +450,19 @@ fn set_idle(w: &WebviewWindow, idle: bool) {
     let _ = (w, idle);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DrawerTarget {
-    Default,
-    Tab(String),
-    Session(String),
-    Goal(String),
+/// Ops radar selection id -> Console target: `goal-<n>` opens the Goal view, anything else is a
+/// session id.
+fn console_target_from_ops_selection(id: String) -> ConsoleTarget {
+    match id.strip_prefix("goal-") {
+        Some(goal) => console_target_for_goal(goal),
+        None => ConsoleTarget::Session(id),
+    }
 }
 
-impl DrawerTarget {
-    fn from_ops_selection(id: String) -> Self {
-        if let Some(goal_id) = id.strip_prefix("goal-") {
-            Self::Goal(goal_id.to_string())
-        } else {
-            Self::Session(id)
-        }
-    }
-
-    fn path(&self) -> String {
-        match self {
-            Self::Default => "/drawer".to_string(),
-            Self::Tab(tab) => format!("/drawer?tab={}", ops_bridge::encode_segment(tab)),
-            Self::Session(id) => format!("/drawer?session={}", ops_bridge::encode_segment(id)),
-            Self::Goal(id) => format!("/drawer?goal={}", ops_bridge::encode_segment(id)),
-        }
-    }
+/// Goal id as text (Omnibar jump, Ops selection) -> Goal view; an unparsable id falls back to the
+/// default hub instead of a blank goal page.
+fn console_target_for_goal(id: &str) -> ConsoleTarget {
+    id.trim().parse::<i64>().map(ConsoleTarget::Goal).unwrap_or_default()
 }
 
 fn attach_origin_guards<'a>(
@@ -517,52 +514,22 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     attach_origin_guards(builder, *port).build()
 }
 
-fn open_drawer(app: &AppHandle, target: DrawerTarget) {
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let Some((port, token)) = SERVER_INFO.get().cloned() else {
-            return;
-        };
-        let drawer_path = target.path();
-        if let Some(w) = app_handle.get_webview_window("drawer") {
-            set_idle(&w, false);
-            if let Ok(url) = format!("http://127.0.0.1:{port}{drawer_path}").parse() {
-                let _ = w.navigate(url);
-            }
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-            sync_overlays_topmost(&app_handle, false);
-            return;
+/// Shows the native Console on `target` and tells the bridge to load that target's data
+/// (host-sent `Open` commands don't echo a `TargetChanged` back from the view).
+fn open_console(app: &AppHandle, target: ConsoleTarget) {
+    let Some(tx) = CONSOLE_CMD.get() else {
+        log_island("console not running; cannot open target");
+        return;
+    };
+    if let Some(bridge_tx) = CONSOLE_BRIDGE.get() {
+        if let Some(ev) =
+            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
+        {
+            let _ = bridge_tx.try_send(ev);
         }
-        let encoded_next = ops_bridge::encode_segment(&drawer_path);
-        let auth_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next={encoded_next}")
-            .parse()
-            .expect("drawer auth url");
-        let builder = WebviewWindowBuilder::new(&app_handle, "drawer", WebviewUrl::External(auth_url))
-            .title("Relie Drawer")
-            .inner_size(1040.0, 760.0)
-            .background_color(tauri::window::Color(2, 4, 10, 255))
-            .additional_browser_args(BROWSER_ARGS)
-            .on_document_title_changed(|window, title| {
-                if title == "Relie Drawer|close" {
-                    let _ = window.set_title("Relie Drawer");
-                    let _ = window.hide();
-                    if let Some(wv) = window.app_handle().get_webview_window("drawer") {
-                        set_idle(&wv, true);
-                    }
-                }
-            });
-        match attach_origin_guards(builder, port).build() {
-            Ok(w) => {
-                let _ = w.set_focus();
-                sync_overlays_topmost(&app_handle, false);
-            }
-            Err(e) => {
-                log_island(&format!("drawer window build failed: {e}"));
-            }
-        }
-    });
+    }
+    let _ = tx.try_send(island_gpui::ConsoleCommand::Open(target));
+    sync_overlays_topmost(app, false);
 }
 
 fn show(app: &AppHandle) {
@@ -591,7 +558,7 @@ fn show(app: &AppHandle) {
 
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Relie", true, None::<&str>)?;
-    let drawer = MenuItem::with_id(app, "open_drawer", "Open Drawer", true, None::<&str>)?;
+    let console = MenuItem::with_id(app, "open_console", "Open Console", true, None::<&str>)?;
     let island = MenuItem::with_id(app, "toggle_island", "Toggle Floating Island", true, None::<&str>)?;
     let omnibar = MenuItem::with_id(app, "toggle_omnibar", "Toggle Omnibar", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
@@ -599,11 +566,11 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().expect("app icon"))
         .tooltip("Relie")
-        .menu(&Menu::with_items(app, &[&open, &drawer, &island, &omnibar, &autostart, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &console, &island, &omnibar, &autostart, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show(app),
-            "open_drawer" => open_drawer(app, DrawerTarget::Default),
+            "open_console" => open_console(app, ConsoleTarget::default()),
             "toggle_island" => {
                 if let Some(tx) = ISLAND_CMD.get() {
                     let _ = tx.try_send(island_gpui::IslandCommand::Toggle);
@@ -630,6 +597,9 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 if let Some(tx) = OPS_CMD.get() {
                     let _ = tx.try_send(island_gpui::OpsCommand::Quit);
+                }
+                if let Some(tx) = CONSOLE_CMD.get() {
+                    let _ = tx.try_send(island_gpui::ConsoleCommand::Quit);
                 }
                 app.exit(0);
             }
@@ -861,11 +831,12 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 OmnibarEvent::DictationStop => Some(bridge::OmnibarEvent::DictationStop),
                 OmnibarEvent::DictationCancel => Some(bridge::OmnibarEvent::DictationCancel),
                 OmnibarEvent::Jump(target) => {
-                    if OPS_CMD.get().is_some() {
-                        match target.kind {
-                            view::JumpKind::Session => open_drawer(&app, DrawerTarget::Session(target.id)),
-                            view::JumpKind::Goal => open_drawer(&app, DrawerTarget::Goal(target.id)),
-                        }
+                    if CONSOLE_CMD.get().is_some() {
+                        let console_target = match target.kind {
+                            view::JumpKind::Session => ConsoleTarget::Session(target.id),
+                            view::JumpKind::Goal => console_target_for_goal(&target.id),
+                        };
+                        open_console(&app, console_target);
                     } else {
                         // Raise Relie while the omnibar still owns the foreground (Windows refuses
                         // SetForegroundWindow once focus went back to another app), then hide the omnibar.
@@ -978,22 +949,154 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                     }
                 }
                 OpsEvent::OpenSession(id) => {
-                    open_drawer(&app, DrawerTarget::Session(id));
+                    open_console(&app, ConsoleTarget::Session(id));
                 }
                 OpsEvent::SelectGoal(id) => {
-                    open_drawer(&app, DrawerTarget::from_ops_selection(id));
+                    open_console(&app, console_target_from_ops_selection(id));
                 }
                 OpsEvent::ClickIntake => {
-                    open_drawer(&app, DrawerTarget::Tab("projects".into()));
+                    open_console(&app, ConsoleTarget::Hub(island_gpui::console::ConsoleTab::Projects));
                 }
                 OpsEvent::OpenDrawer => {
-                    open_drawer(&app, DrawerTarget::Default);
+                    open_console(&app, ConsoleTarget::default());
                 }
                 OpsEvent::Ready { .. }
                 | OpsEvent::Failed(_)
                 | OpsEvent::Exited
                 | OpsEvent::FocusSector(_)
                 | OpsEvent::HoverChanged { .. } => {}
+            }
+        }
+    });
+
+    true
+}
+
+/// Caches the bridge slices the Console only accepts as one complete `SetGoalDetail`, and rebuilds
+/// that command for the focused goal whenever one of them changes.
+#[derive(Default)]
+struct GoalDetailCache {
+    focused: Option<i64>,
+    goals: Vec<console_bridge::ConsoleGoalRow>,
+    proposals: Vec<console_bridge::ConsoleProposalRow>,
+    events: Vec<console_bridge::ConsoleGoalEvent>,
+    parked: Vec<console_bridge::ConsoleParkedRow>,
+    sessions: Vec<console_bridge::ConsoleSessionRow>,
+    batches: Vec<console_bridge::ConsoleBatchRow>,
+}
+
+impl GoalDetailCache {
+    /// Tracks which goal the Console shows (its own navigation or a host `Open`/`Navigate`).
+    fn focus(&mut self, target: &ConsoleTarget) -> Option<island_gpui::ConsoleCommand> {
+        self.focused = target.goal_id();
+        self.detail()
+    }
+
+    /// Records a bridge slice; returns a fresh `SetGoalDetail` when a goal is focused.
+    fn absorb(&mut self, cmd: &console_bridge::ConsoleBridgeCommand) -> Option<island_gpui::ConsoleCommand> {
+        use console_bridge::ConsoleBridgeCommand as B;
+        match cmd {
+            B::SetGoals(v) => self.goals = v.clone(),
+            B::SetProposals(v) => self.proposals = v.clone(),
+            B::SetParked(v) => self.parked = v.clone(),
+            B::SetSessions(v) => self.sessions = v.clone(),
+            B::SetBatches(v) => {
+                self.batches.retain(|b| !v.iter().any(|n| n.id == b.id));
+                self.batches.extend(v.iter().cloned());
+            }
+            B::SetGoalEvents { goal_id, events } => {
+                self.events.retain(|e| e.goal_id != *goal_id);
+                self.events.extend(events.iter().cloned());
+            }
+            _ => return None,
+        }
+        self.detail()
+    }
+
+    fn detail(&self) -> Option<island_gpui::ConsoleCommand> {
+        let goal_id = self.focused?;
+        Some(console_map::goal_detail_command(
+            goal_id,
+            &self.goals,
+            &self.proposals,
+            &self.events,
+            &self.parked,
+            &self.sessions,
+            &self.batches,
+        ))
+    }
+}
+
+/// Wires the native Console window to `console_bridge` through `console_map`.
+fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -> bool {
+    use island_gpui::{ConsoleCommand, ConsoleEvent};
+    use std::sync::Arc;
+
+    let hwnd = match handle.events.recv_blocking() {
+        Ok(ConsoleEvent::Ready { hwnd }) => hwnd,
+        Ok(ConsoleEvent::Failed(err)) => {
+            log_island(&format!("console init failed: {err}"));
+            return false;
+        }
+        Ok(ev) => {
+            log_island(&format!("console unexpected startup event {ev:?}"));
+            return false;
+        }
+        Err(e) => {
+            log_island(&format!("console event channel closed ({e})"));
+            return false;
+        }
+    };
+
+    log_island(&format!("console ready hwnd=0x{hwnd:x}"));
+    GPUI_CONSOLE_HWND.store(hwnd, Ordering::Release);
+    let host_cmd_tx = handle.sender();
+
+    let (bridge_cmd_tx, bridge_cmd_rx) = async_channel::unbounded();
+    let (bridge_ev_tx, bridge_ev_rx) = async_channel::unbounded();
+    console_bridge::start_bridge(port, token, bridge_cmd_tx, bridge_ev_rx);
+    let _ = CONSOLE_BRIDGE.set(bridge_ev_tx.clone());
+    let _ = CONSOLE_CMD.set(host_cmd_tx.clone());
+
+    let cache = Arc::new(Mutex::new(GoalDetailCache::default()));
+
+    // bridge -> Console
+    let bridge_cache = cache.clone();
+    let to_console = host_cmd_tx.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Ok(cmd) = bridge_cmd_rx.recv().await {
+            let detail = bridge_cache.lock().unwrap().absorb(&cmd);
+            let mut out = console_map::bridge_event_to_console(cmd);
+            out.extend(detail);
+            for c in out {
+                if let ConsoleCommand::Open(t) | ConsoleCommand::Navigate(t) = &c {
+                    bridge_cache.lock().unwrap().focused = t.goal_id();
+                }
+                if to_console.send(c).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    // Console -> bridge
+    let host_events = handle.events;
+    tauri::async_runtime::spawn(async move {
+        while let Ok(ev) = host_events.recv().await {
+            if let ConsoleEvent::TargetChanged(t) = &ev {
+                let detail = cache.lock().unwrap().focus(t);
+                if let Some(d) = detail {
+                    let _ = host_cmd_tx.try_send(d);
+                }
+            }
+            let exited = matches!(ev, ConsoleEvent::Exited);
+            if let Some(out) = console_map::console_command_to_bridge(ev) {
+                if bridge_ev_tx.send(out).await.is_err() {
+                    break;
+                }
+            }
+            if exited {
+                break;
             }
         }
     });
@@ -1027,8 +1130,9 @@ fn main() {
                     width: 1440.0,
                     height: 900.0,
                 },
+                island_gpui::ConsoleOptions::default(),
             ) {
-                Ok((handle, omnibar_handle, ops_handle)) => {
+                Ok((handle, omnibar_handle, ops_handle, console_handle)) => {
                     match handle.events.recv_blocking() {
                         Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
                             log_island(&format!("ready hwnd=0x{hwnd:x}"));
@@ -1057,6 +1161,7 @@ fn main() {
                             log_island(&format!("event channel closed ({e}), falling back to WebView2"));
                         }
                     }
+                    start_console(port, token.clone(), console_handle);
                     start_omnibar(app.handle().clone(), port, token.clone(), omnibar_handle);
                     if start_ops(app.handle().clone(), port, token.clone(), ops_handle) {
                         use_webview_main = false;
@@ -1130,17 +1235,10 @@ fn main() {
         // Quit is in the tray menu.
         .on_window_event(|w, e| {
             let label = w.label();
-            if label != "main" && label != "drawer" {
+            if label != "main" {
                 return;
             }
             match e {
-                WindowEvent::CloseRequested { api, .. } if label == "drawer" => {
-                    api.prevent_close();
-                    let _ = w.hide();
-                    if let Some(wv) = w.app_handle().get_webview_window(label) {
-                        set_idle(&wv, true);
-                    }
-                }
                 // Minimized, or restored from the taskbar (which doesn't go through show()).
                 WindowEvent::Resized(_) => {
                     if let Some(wv) = w.app_handle().get_webview_window(label) {
@@ -1169,25 +1267,45 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::DrawerTarget;
-
-    #[test]
-    fn drawer_target_routes_goals_sessions_and_tabs() {
-        assert_eq!(DrawerTarget::Default.path(), "/drawer");
-        assert_eq!(DrawerTarget::Tab("projects".into()).path(), "/drawer?tab=projects");
-        assert_eq!(DrawerTarget::Session("sess-123".into()).path(), "/drawer?session=sess-123");
-        assert_eq!(DrawerTarget::Goal("58".into()).path(), "/drawer?goal=58");
-    }
+    use super::{console_target_for_goal, console_target_from_ops_selection, GoalDetailCache};
+    use crate::console_bridge::{parse_goals, ConsoleBridgeCommand};
+    use island_gpui::console::ConsoleTab;
+    use island_gpui::{ConsoleCommand, ConsoleTarget};
 
     #[test]
     fn ops_selection_routes_goal_ids_to_goal_view() {
+        assert_eq!(console_target_from_ops_selection("goal-58".into()), ConsoleTarget::Goal(58));
         assert_eq!(
-            DrawerTarget::from_ops_selection("goal-58".into()),
-            DrawerTarget::Goal("58".into())
+            console_target_from_ops_selection("sess-42".into()),
+            ConsoleTarget::Session("sess-42".into())
         );
         assert_eq!(
-            DrawerTarget::from_ops_selection("sess-42".into()),
-            DrawerTarget::Session("sess-42".into())
+            console_target_from_ops_selection("goal-x".into()),
+            ConsoleTarget::Hub(ConsoleTab::default())
         );
+    }
+
+    #[test]
+    fn omnibar_goal_jump_parses_ids() {
+        assert_eq!(console_target_for_goal(" 7 "), ConsoleTarget::Goal(7));
+        assert_eq!(console_target_for_goal("nope"), ConsoleTarget::default());
+    }
+
+    #[test]
+    fn goal_cache_rebuilds_detail_for_focused_goal_only() {
+        let mut c = GoalDetailCache::default();
+        let rows = parse_goals(&serde_json::json!({ "goals": [{ "id": 58, "title": "drawer" }] }));
+        assert_eq!(rows.len(), 1);
+        let goals = ConsoleBridgeCommand::SetGoals(rows);
+        assert!(c.absorb(&goals).is_none(), "no goal focused yet");
+        match c.focus(&ConsoleTarget::Goal(58)) {
+            Some(ConsoleCommand::SetGoalDetail { goal_id, goal, .. }) => {
+                assert_eq!(goal_id, 58);
+                assert_eq!(goal.map(|g| g.id), Some(58));
+            }
+            other => panic!("expected SetGoalDetail, got {other:?}"),
+        }
+        assert!(c.absorb(&ConsoleBridgeCommand::Note("hi".into())).is_none());
+        assert!(c.focus(&ConsoleTarget::Session("s".into())).is_none());
     }
 }

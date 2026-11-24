@@ -241,7 +241,14 @@ export default function DetailDrawer({
               {id === 'learn' && <LearnPanel version={data.rev} onAsk={ask} />}
               {id === 'routines' && <RoutinesPanel version={data.rev} onAsk={ask} />}
               {id === 'memories' && <MemoriesPanel version={data.rev} onAsk={ask} />}
-              {id === 'settings' && <SettingsPanel version={data.rev} viewMode={viewMode} onChangeViewMode={onChangeViewMode} />}
+              {id === 'settings' && (
+                <SettingsPanel
+                  version={data.rev}
+                  viewMode={viewMode}
+                  onChangeViewMode={onChangeViewMode}
+                  onNavigateHub={onSelectHub}
+                />
+              )}
               {id === 'core-brain' && (
                 <div className="space-y-4">
                   <div className="cockpit-glass-card rounded-2xl p-4 space-y-2.5">

@@ -8,7 +8,8 @@
 //!   links and @mention grants, so plugins aren't served here a second time.
 //! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and the O(1) plugin meta-tools
 //!   (`plugin_discover` + `plugin_run`), read fresh from the plugin folders so a new plugin needs no change here.
-use super::{approvals, calc, clock, emit, goals, guide, plugins, routines, screen, sessions, AppState};
+use super::{approvals, calc, clock, emit, goals, guide, learned_skills, plugins, routines, screen, sessions, AppState};
+use crate::infra::db;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +209,66 @@ snooze (push the next pause), skip (skip this pause).",
             }, "required": ["expression"] })
         },
     },
+    Builtin {
+        name: "memory_save",
+        talk_only: false,
+        description: "Remember a durable fact, preference or decision across sessions. Saving the same key again (in the same \
+scope) updates it. Omit project for a global memory.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "key": { "type": "string", "description": "Short stable name, e.g. 'editor' or 'deploy-target'." },
+                "content": { "type": "string", "description": "The fact itself, one or two sentences." },
+                "kind": { "type": "string", "description": "Optional category: memory (default), preference, decision, fact." },
+                "project": { "type": "string", "description": "Optional project to scope it to; omit for global." },
+                "session": { "type": "string", "description": "Optional session ID (sess-...) the memory came from." }
+            }, "required": ["key", "content"] })
+        },
+    },
+    Builtin {
+        name: "memory_delete",
+        talk_only: false,
+        description: "Forget a saved memory, by id or by key (plus its project when it is project-scoped).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "id": { "type": "integer", "description": "Memory id (from memory_list)." },
+                "key": { "type": "string", "description": "Memory key, used when id is not given." },
+                "project": { "type": "string", "description": "Project scope of the key; omit for a global memory." }
+            }})
+        },
+    },
+    Builtin {
+        name: "memory_list",
+        talk_only: false,
+        description: "List saved memories. With project: that project's memories plus the global ones; without: all.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "project": { "type": "string", "description": "Optional project filter." }
+            }})
+        },
+    },
+    Builtin {
+        name: "skill_save",
+        talk_only: false,
+        description: "Save (or update) a learned skill: a reusable how-to that later agents see in their briefing. \
+Stored as learned-skills/<slug>/SKILL.md.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "description": "Skill name; slugified for the folder." },
+                "description": { "type": "string", "description": "One line: when to use this skill." },
+                "body": { "type": "string", "description": "Markdown instructions (the steps)." }
+            }, "required": ["name", "description", "body"] })
+        },
+    },
+    Builtin {
+        name: "skill_delete",
+        talk_only: false,
+        description: "Delete a learned skill by name.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "description": "Skill name (or its slug)." }
+            }, "required": ["name"] })
+        },
+    },
 ];
 
 /// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
@@ -382,6 +443,54 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 let formatted = calc::format_number(val);
                 Ok(json!({ "expression": expr, "result": formatted, "numeric": val }))
             }
+            "memory_save" => {
+                let (key, content) = (need(args, "key")?, need(args, "content")?);
+                let (project, session) = (opt_text(args, "project"), opt_text(args, "session"));
+                let now = chrono::Utc::now().to_rfc3339();
+                let mem = {
+                    let c = s.db.lock().unwrap();
+                    db::upsert_memory(&c, &key, &content, &text(args, "kind"), project.as_deref(), session.as_deref(), &now)
+                        .map_err(|e| e.to_string())?
+                };
+                emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "save", "key": mem.key, "project": mem.project }));
+                Ok(json!({ "ok": true, "memory": mem }))
+            }
+            "memory_delete" => {
+                let project = opt_text(args, "project");
+                let deleted = {
+                    let c = s.db.lock().unwrap();
+                    match (args["id"].as_i64(), opt_text(args, "key")) {
+                        (Some(id), _) => db::delete_memory(&c, id),
+                        (None, Some(key)) => db::delete_memory_by_key(&c, &key, project.as_deref()),
+                        (None, None) => return Err("id or key is required".into()),
+                    }
+                    .map_err(|e| e.to_string())?
+                };
+                if deleted {
+                    emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "delete", "project": project }));
+                }
+                Ok(json!({ "ok": true, "deleted": deleted }))
+            }
+            "memory_list" => {
+                let c = s.db.lock().unwrap();
+                let list = db::list_memories(&c, opt_text(args, "project").as_deref()).map_err(|e| e.to_string())?;
+                Ok(json!({ "memories": list }))
+            }
+            "skill_save" => {
+                let skill =
+                    learned_skills::save_learned_skill(&s.ws, &need(args, "name")?, &need(args, "description")?, &need(args, "body")?)
+                        .map_err(e)?;
+                emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "save", "name": skill.name }));
+                Ok(json!({ "ok": true, "skill": skill }))
+            }
+            "skill_delete" => {
+                let name = need(args, "name")?;
+                let deleted = learned_skills::delete_learned_skill(&s.ws, &name).map_err(e)?;
+                if deleted {
+                    emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "delete", "name": name }));
+                }
+                Ok(json!({ "ok": true, "deleted": deleted }))
+            }
             _ => Err(format!("Unknown tool: {name}")),
         };
     }
@@ -456,6 +565,56 @@ mod tests {
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn memory_and_skill_tools_persist_and_announce_changes() {
+        let mut s = state();
+        s.ws = s.ws.join("mem-skill");
+        std::fs::create_dir_all(&s.ws).unwrap();
+        db::ensure_memories_table(&s.db.lock().unwrap()).unwrap();
+        let mut rx = s.events.subscribe();
+        let names: Vec<_> = list(&s, Audience::Agent).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        for n in ["memory_save", "memory_delete", "memory_list", "skill_save", "skill_delete"] {
+            assert!(names.contains(&n.to_string()), "{n} must reach agents");
+        }
+        let changed = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
+            let v: Value = serde_json::from_str(&rx.try_recv().expect("an event")).unwrap();
+            assert_eq!(v["type"], "memories_changed");
+            v
+        };
+
+        assert_eq!(call(&s, Audience::Agent, "memory_save", &json!({ "key": "editor" })).await.unwrap_err(), "content is required");
+        let saved = call(&s, Audience::Agent, "memory_save", &json!({ "key": "editor", "content": "neovim", "project": "Relie" }))
+            .await
+            .unwrap();
+        assert_eq!(saved["memory"]["content"], "neovim");
+        assert_eq!(changed(&mut rx)["what"], "memory");
+        call(&s, Audience::Agent, "memory_save", &json!({ "key": "tz", "content": "UTC-5" })).await.unwrap();
+        changed(&mut rx);
+        let listed = call(&s, Audience::Agent, "memory_list", &json!({ "project": "Relie" })).await.unwrap();
+        assert_eq!(listed["memories"].as_array().unwrap().len(), 2);
+
+        let gone = call(&s, Audience::Agent, "memory_delete", &json!({ "key": "editor", "project": "Relie" })).await.unwrap();
+        assert_eq!(gone["deleted"], true);
+        changed(&mut rx);
+        let id = call(&s, Audience::Agent, "memory_list", &json!({})).await.unwrap()["memories"][0]["id"].as_i64().unwrap();
+        assert_eq!(call(&s, Audience::Agent, "memory_delete", &json!({ "id": id })).await.unwrap()["deleted"], true);
+        changed(&mut rx);
+        assert_eq!(call(&s, Audience::Agent, "memory_delete", &json!({ "id": id })).await.unwrap()["deleted"], false);
+        assert!(rx.try_recv().is_err(), "no event when nothing was deleted");
+        assert!(call(&s, Audience::Agent, "memory_delete", &json!({})).await.is_err());
+
+        let sk = call(&s, Audience::Agent, "skill_save", &json!({ "name": "Fix Lock", "description": "Resolve lockfiles", "body": "Run it." }))
+            .await
+            .unwrap();
+        assert_eq!(sk["skill"]["name"], "fix-lock");
+        assert!(s.ws.join("learned-skills/fix-lock/SKILL.md").is_file());
+        assert_eq!(changed(&mut rx)["what"], "skill");
+        assert_eq!(call(&s, Audience::Agent, "skill_delete", &json!({ "name": "Fix Lock" })).await.unwrap()["deleted"], true);
+        changed(&mut rx);
+        assert!(!s.ws.join("learned-skills/fix-lock").exists());
+        let _ = std::fs::remove_dir_all(&s.ws);
     }
 
     #[tokio::test]

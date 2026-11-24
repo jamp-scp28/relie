@@ -95,8 +95,6 @@ fn router_with_ui(state: AppState, ui: std::path::PathBuf) -> Router {
         .nest("/api", api())
         .route("/drive/callback", get(integrations::drive_callback))
         .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
-        .route_service("/drawer", tower_http::services::ServeFile::new(ui.join("drawer.html")))
-        .route_service("/drawer/", tower_http::services::ServeFile::new(ui.join("drawer.html")))
         .route_service("/island", tower_http::services::ServeFile::new(ui.join("island.html")))
         .route_service("/overlay", tower_http::services::ServeFile::new(ui.join("overlay.html")))
         .fallback_service(tower_http::services::ServeDir::new(ui))
@@ -257,57 +255,4 @@ fn api() -> Router<AppState> {
         .route("/settings/voice-keys", get(settings::voice_keys).post(settings::voice_key_save))
         .route("/settings/voice-keys/{provider}", delete(settings::voice_key_delete))
         .route("/telegram/status", get(telegram_setup::status))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn drawer_route_serves_html_even_when_drawer_rsc_dir_exists() {
-        let dir = std::env::temp_dir().join(format!("relie-http-drawer-test-{}", std::process::id()));
-        let rsc_dir = dir.join("drawer").join("__next.drawer");
-        std::fs::create_dir_all(&rsc_dir).unwrap();
-        std::fs::write(dir.join("drawer.html"), "<!doctype html><div>drawer-page</div>").unwrap();
-        std::fs::write(rsc_dir.join("__PAGE__.txt"), "rsc-page").unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let state = AppState {
-            ws: dir.clone(),
-            db: Arc::new(Mutex::new(conn)),
-            procs: Default::default(),
-            queues: Default::default(),
-            events: tokio::sync::broadcast::channel(8).0,
-            sse: Default::default(),
-            mcp: Default::default(),
-            port,
-            token: "test-token".into(),
-            settings: Default::default(),
-            approvals: Default::default(),
-        };
-        let app = router_with_ui(state, dir.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let base = format!("http://127.0.0.1:{port}");
-
-        for path in ["/drawer", "/drawer?tab=projects", "/drawer/"] {
-            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::OK, "path {path} should return 200");
-            assert!(resp.text().await.unwrap().contains("drawer-page"));
-        }
-
-        let rsc = client.get(format!("{base}/drawer/__next.drawer/__PAGE__.txt")).send().await.unwrap();
-        assert_eq!(rsc.status(), reqwest::StatusCode::OK);
-        assert_eq!(rsc.text().await.unwrap(), "rsc-page");
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

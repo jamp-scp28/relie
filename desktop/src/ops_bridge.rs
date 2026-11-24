@@ -15,9 +15,10 @@
 //! own (`cargo test -p relie-desktop --lib`).
 
 use async_channel::{Receiver, Sender};
+use island_gpui::ops_model::{CosmicBody, CosmicMoon, CosmicRing};
 use island_gpui::PendingApproval;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -636,6 +637,246 @@ pub fn start_bridge(port: u16, token: String, cmd_tx: Sender<OpsCommand>, events
 }
 
 // ---------------------------------------------------------------------------------------------
+// Bridge -> OpsView radar snapshot builder
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpsData {
+    pub bodies: Vec<CosmicBody>,
+    pub sectors: Vec<String>,
+    pub unsorted_count: u32,
+    pub any_running: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpsRadarState {
+    pub goals: Vec<OpsGoalRow>,
+    pub sessions: Vec<OpsSessionRow>,
+    pub projects: OpsProjects,
+    pub approvals: Vec<PendingApproval>,
+}
+
+impl OpsRadarState {
+    pub fn apply(&mut self, cmd: OpsCommand) -> bool {
+        match cmd {
+            OpsCommand::SetGoals(g) => {
+                self.goals = g;
+                true
+            }
+            OpsCommand::SetSessions(s) => {
+                self.sessions = s;
+                true
+            }
+            OpsCommand::SetProjects(p) => {
+                self.projects = p;
+                true
+            }
+            OpsCommand::SetApprovals(a) => {
+                self.approvals = a;
+                true
+            }
+            OpsCommand::SseEvent(_)
+            | OpsCommand::SessionCreated { .. }
+            | OpsCommand::MessageSent { .. }
+            | OpsCommand::Note(_)
+            | OpsCommand::Error(_) => false,
+        }
+    }
+
+    pub fn build_ops_data(&self) -> OpsData {
+        let archived: HashSet<String> = self
+            .projects
+            .archived
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let is_archived = |project: Option<&str>| -> bool {
+            project
+                .map(|p| archived.contains(&p.trim().to_ascii_lowercase()))
+                .unwrap_or(false)
+        };
+
+        let approval_sessions: HashSet<&str> = self
+            .approvals
+            .iter()
+            .filter_map(|a| a.session_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let sectors: Vec<String> = self
+            .projects
+            .projects
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut bodies = Vec::new();
+        let mut unsorted_count = 0u32;
+
+        for g in &self.goals {
+            if g.kind == "group" || g.status == "done" || g.status == "dropped" {
+                continue;
+            }
+            if is_archived(g.project.as_deref()) {
+                continue;
+            }
+
+            let mut own: Vec<&OpsSessionRow> = self
+                .sessions
+                .iter()
+                .filter(|s| s.goal_id == Some(g.id) && s.status != "closed")
+                .collect();
+            own.sort_by(|a, b| {
+                let score = |s: &OpsSessionRow| match s.status.as_str() {
+                    "running" => 3u8,
+                    "error" => 1,
+                    _ => 0,
+                };
+                score(b)
+                    .cmp(&score(a))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+
+            let moons: Vec<CosmicMoon> = own
+                .iter()
+                .take(6)
+                .map(|s| CosmicMoon {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    running: s.status == "running",
+                    error: s.status == "error",
+                    unseen: false,
+                    wave: false,
+                })
+                .collect();
+
+            let has_approval = own.iter().any(|s| approval_sessions.contains(s.id.as_str()));
+            let running = g.status == "working"
+                || g.live_sessions > 0
+                || moons.iter().any(|m| m.running);
+            let needs_you = has_approval
+                || matches!(g.status.as_str(), "waiting" | "blocked" | "reopened")
+                || g.gates > 0
+                || g.open_proposals > 0;
+
+            let ring = if needs_you {
+                CosmicRing::Now
+            } else if running {
+                CosmicRing::Run
+            } else {
+                CosmicRing::Idle
+            };
+
+            let project = g
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let sector = project.clone().unwrap_or_else(|| "Other".to_string());
+            let label = project.unwrap_or_else(|| g.title.clone());
+
+            bodies.push(CosmicBody {
+                id: format!("goal-{}", g.id),
+                label,
+                title: g.title.clone(),
+                ring,
+                sector,
+                angle: 0.0,
+                radius: 0.0,
+                color: ring_hex(ring).to_string(),
+                running,
+                unseen: 0,
+                locked: false,
+                queue_rank: None,
+                moons,
+                done_at: None,
+                wave: false,
+            });
+        }
+
+        for s in &self.sessions {
+            if s.goal_id.is_some() || s.status == "closed" {
+                continue;
+            }
+            if is_archived(s.project.as_deref()) {
+                continue;
+            }
+
+            let has_approval = approval_sessions.contains(s.id.as_str());
+            let running = s.status == "running";
+            let project = s
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string);
+
+            if !has_approval && !running && project.is_none() {
+                unsorted_count = unsorted_count.saturating_add(1);
+                continue;
+            }
+
+            let ring = if has_approval {
+                CosmicRing::Now
+            } else if running {
+                CosmicRing::Run
+            } else {
+                CosmicRing::Idle
+            };
+            let sector = project.clone().unwrap_or_else(|| "Other".to_string());
+            let label = project.unwrap_or_else(|| s.title.clone());
+
+            bodies.push(CosmicBody {
+                id: s.id.clone(),
+                label,
+                title: s.title.clone(),
+                ring,
+                sector,
+                angle: 0.0,
+                radius: 0.0,
+                color: ring_hex(ring).to_string(),
+                running,
+                unseen: 0,
+                locked: false,
+                queue_rank: None,
+                moons: vec![CosmicMoon {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    running,
+                    error: s.status == "error",
+                    unseen: false,
+                    wave: false,
+                }],
+                done_at: None,
+                wave: false,
+            });
+        }
+
+        let any_running = bodies.iter().any(|b| b.running)
+            || self.sessions.iter().any(|s| s.status == "running");
+
+        OpsData {
+            bodies,
+            sectors,
+            unsorted_count,
+            any_running,
+        }
+    }
+}
+
+fn ring_hex(ring: CosmicRing) -> &'static str {
+    match ring {
+        CosmicRing::Now => "#FB923C",
+        CosmicRing::Run => "#38BDF8",
+        CosmicRing::Idle => "#94A3B8",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
@@ -812,5 +1053,84 @@ mod tests {
         assert!(seen[6].starts_with("POST /api/sessions/s2/messages t0k"));
         assert!(seen[7].starts_with("POST /api/sessions/s2/goal t0k"));
         assert!(seen[7].contains("\"goalId\":55"));
+    }
+
+    #[test]
+    fn radar_state_maps_goals_sessions_and_unsorted() {
+        let mut state = OpsRadarState::default();
+        assert!(state.apply(OpsCommand::SetProjects(OpsProjects {
+            projects: vec!["Engineering".into()],
+            archived: vec!["Old".into()],
+            activity: HashMap::new(),
+        })));
+        assert!(state.apply(OpsCommand::SetGoals(vec![
+            OpsGoalRow {
+                id: 55,
+                title: "gpui".into(),
+                status: "working".into(),
+                kind: "goal".into(),
+                project: Some("Engineering".into()),
+                autopilot: false,
+                sessions: 1,
+                live_sessions: 1,
+                open_proposals: 0,
+                gates: 0,
+                tasks: 0,
+                parked: 0,
+                last_event_at: None,
+                created_at: String::new(),
+                closed_at: None,
+            },
+            OpsGoalRow {
+                id: 5,
+                title: "Loose".into(),
+                status: "open".into(),
+                kind: "group".into(),
+                project: None,
+                autopilot: false,
+                sessions: 0,
+                live_sessions: 0,
+                open_proposals: 0,
+                gates: 0,
+                tasks: 0,
+                parked: 0,
+                last_event_at: None,
+                created_at: String::new(),
+                closed_at: None,
+            },
+        ])));
+        assert!(state.apply(OpsCommand::SetSessions(vec![
+            OpsSessionRow {
+                id: "s1".into(),
+                title: "Run".into(),
+                engine: "claude".into(),
+                status: "running".into(),
+                project: Some("Engineering".into()),
+                goal_id: Some(55),
+                last: None,
+                created_at: String::new(),
+                updated_at: "2026-11-24T12:00:00Z".into(),
+            },
+            OpsSessionRow {
+                id: "s-unsorted".into(),
+                title: "Idle".into(),
+                engine: "claude".into(),
+                status: "idle".into(),
+                project: None,
+                goal_id: None,
+                last: None,
+                created_at: String::new(),
+                updated_at: "2026-11-24T11:00:00Z".into(),
+            },
+        ])));
+
+        let data = state.build_ops_data();
+        assert_eq!(data.sectors, vec!["Engineering"]);
+        assert_eq!(data.bodies.len(), 1);
+        assert_eq!(data.bodies[0].id, "goal-55");
+        assert_eq!(data.bodies[0].ring, CosmicRing::Run);
+        assert_eq!(data.bodies[0].moons.len(), 1);
+        assert_eq!(data.unsorted_count, 1);
+        assert!(data.any_running);
     }
 }

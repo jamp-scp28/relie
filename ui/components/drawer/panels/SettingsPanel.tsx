@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { useApi, input } from '../shared';
 import Checks from '../../settings/Checks';
 import Integrations from '../../settings/Integrations';
+import VoiceKeysCard from '../../settings/VoiceKeysCard';
 import { useModels, refreshAgyModels } from '../../../lib/models';
 import {
   OPENAI_TTS_VOICES,
@@ -21,8 +22,6 @@ const ALL_TTS_PROVIDERS: { id: ServerTts; label: string }[] = [
   { id: 'openai', label: 'OpenAI Neural TTS (API key)' },
 ];
 
-type VoiceKeyProvider = 'groq' | 'gemini' | 'openai' | 'anthropic';
-type VoiceKeysStatus = Record<VoiceKeyProvider, { configured: boolean; source: 'saved' | 'env' | null }>;
 
 const DIRECT_STT_MODELS: Partial<Record<SttProvider, { id: string; label: string }[]>> = {
   parakeet: [{ id: 'parakeet-tdt-0.6b-v3', label: 'parakeet-tdt-0.6b-v3 (25 languages, auto-detect)' }],
@@ -710,140 +709,6 @@ function TtsVoiceSelect({
           {voices.length} system voice{voices.length === 1 ? '' : 's'} found. Add more in Windows Settings → Time &amp; language → Speech, or pick OpenAI Neural TTS.
         </p>
       )}
-    </div>
-  );
-}
-
-/** Direct REST API keys for fast online STT/Talking (DPAPI-encrypted in workspace/secrets). */
-function VoiceKeysCard({ version }: { version: unknown }) {
-  const [keys, setKeys] = useState<VoiceKeysStatus | null>(null);
-  const [provider, setProvider] = useState<VoiceKeyProvider>('groq');
-  const [apiKey, setApiKey] = useState('');
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const load = React.useCallback(() => {
-    fetch('/api/settings/voice-keys')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d) setKeys(d as VoiceKeysStatus);
-      })
-      .catch(() => {});
-  }, []);
-
-  React.useEffect(load, [load, version]);
-
-  const saveKey = async () => {
-    setBusy(true);
-    setNote(null);
-    try {
-      const res = await fetch('/api/settings/voice-keys', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, apiKey }),
-      });
-      if (!res.ok) throw new Error(await res.text());
-      setKeys((await res.json()) as VoiceKeysStatus);
-      setApiKey('');
-      setNote({ ok: true, text: `Saved ${provider} key (DPAPI encrypted).` });
-    } catch (e) {
-      setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const clearKey = async (p: VoiceKeyProvider) => {
-    setBusy(true);
-    setNote(null);
-    try {
-      const res = await fetch(`/api/settings/voice-keys/${p}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error(await res.text());
-      setKeys((await res.json()) as VoiceKeysStatus);
-      setNote({ ok: true, text: `Removed saved ${p} key.` });
-    } catch (e) {
-      setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="col-span-2 rounded-lg border border-line bg-card p-2 space-y-1.5 text-[11px]">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium text-ink">Direct API Keys (Fast online STT / Talking)</span>
-        <div className="flex items-center gap-1.5 text-[10px]">
-          {(['groq', 'gemini', 'openai', 'anthropic'] as VoiceKeyProvider[]).map((p) => {
-            const st = keys?.[p];
-            return (
-              <span
-                key={p}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 border ${
-                  st?.configured
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700'
-                    : 'border-line bg-paper text-muted'
-                }`}
-              >
-                {p}
-                {st?.configured ? ` (${st.source})` : ''}
-                {st?.source === 'saved' && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void clearKey(p)}
-                    title={`Forget saved ${p} key`}
-                    className="ml-0.5 hover:text-red-700 cursor-pointer"
-                  >
-                    ×
-                  </button>
-                )}
-              </span>
-            );
-          })}
-        </div>
-      </div>
-      <div className="flex gap-1.5">
-        <select
-          value={provider}
-          onChange={(e) => setProvider(e.target.value as VoiceKeyProvider)}
-          className="bg-paper border border-line rounded px-1.5 py-1 text-xs text-ink"
-        >
-          <option value="groq">Groq</option>
-          <option value="gemini">Gemini</option>
-          <option value="openai">OpenAI</option>
-          <option value="anthropic">Anthropic (Claude)</option>
-        </select>
-        <input
-          type="password"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={
-            provider === 'groq'
-              ? 'gsk_… (GROQ_API_KEY)'
-              : provider === 'gemini'
-                ? 'AIza… (GEMINI_API_KEY)'
-                : provider === 'anthropic'
-                  ? 'sk-ant-… (ANTHROPIC_API_KEY)'
-                  : 'sk-… (OPENAI_API_KEY)'
-          }
-          autoComplete="off"
-          className="flex-1 min-w-0 bg-paper border border-line rounded px-2 py-1 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure"
-        />
-        <button
-          type="button"
-          disabled={busy || !apiKey.trim()}
-          onClick={() => void saveKey()}
-          className="shrink-0 text-[11px] font-semibold rounded px-2.5 py-1 border border-line bg-paper hover:bg-card text-ink disabled:opacity-40 cursor-pointer"
-        >
-          Save
-        </button>
-      </div>
-      {note && <p className={`text-[10px] ${note.ok ? 'text-emerald-700' : 'text-red-700'}`}>{note.text}</p>}
-      <p className="text-[10px] text-muted">
-        {keys?.groq?.configured || keys?.gemini?.configured || keys?.openai?.configured
-          ? 'Direct API key ready for fast (<1s) online STT when STT provider is Auto or that provider.'
-          : 'No direct key set — Auto uses the AGY CLI (~7–9s/clip). Add a free Groq/Gemini key for faster STT.'}
-      </p>
     </div>
   );
 }

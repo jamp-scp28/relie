@@ -22,6 +22,7 @@ pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};
 pub use face::FaceMode;
+pub use omnibar_view::{OmnibarCommand, OmnibarEvent, OmnibarView};
 
 use async_channel::{Receiver, Sender};
 use cards::KeyAction;
@@ -845,6 +846,42 @@ impl IslandHandle {
     }
 }
 
+/// Options for [`spawn_omnibar`] and [`spawn_shared`].
+#[derive(Debug, Clone, Default)]
+pub struct OmnibarOptions {
+    /// Show the omnibar immediately on startup (normally `false`, opened by hotkey/tray).
+    pub start_visible: bool,
+    /// Optional default project (`p:<name>`) pre-populated in the input.
+    pub default_project: Option<String>,
+}
+
+/// Handle to a running omnibar window: send commands, receive events.
+pub struct OmnibarHandle {
+    commands: Sender<OmnibarCommand>,
+    pub events: Receiver<OmnibarEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OmnibarHandle {
+    /// Non-blocking; false if the omnibar has exited.
+    pub fn send(&self, cmd: OmnibarCommand) -> bool {
+        self.commands.try_send(cmd).is_ok()
+    }
+
+    /// A cloneable sender for other threads (hotkey, tray, bridge).
+    pub fn sender(&self) -> Sender<OmnibarCommand> {
+        self.commands.clone()
+    }
+
+    /// Asks the omnibar to quit and waits for its thread if this handle owns it.
+    pub fn shutdown(mut self) {
+        let _ = self.commands.try_send(OmnibarCommand::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Starts the island on its own thread with its own GPUI event loop, next to the host's (Tauri) loop.
 /// On Windows GPUI treats the thread that creates the platform as its UI thread, so this does not need
 /// the process main thread.
@@ -857,20 +894,42 @@ pub fn spawn_island(options: IslandOptions) -> std::io::Result<IslandHandle> {
     Ok(IslandHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
 }
 
-/// Window options for the pill: transparent popup (tool window), created hidden and unfocused;
-/// [`win32::apply_overlay_styles`] then strips the frame and shows it.
+/// Starts the omnibar on its own thread with its own GPUI event loop.
+/// Prefer [`spawn_shared`] when running both the island and the omnibar in the same process.
+pub fn spawn_omnibar(options: OmnibarOptions) -> std::io::Result<OmnibarHandle> {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let thread = std::thread::Builder::new()
+        .name("relie-omnibar".into())
+        .spawn(move || run_omnibar(options, cmd_rx, ev_tx))?;
+    Ok(OmnibarHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
+}
+
+/// Starts both the island and the omnibar on a single shared GPUI [`Application`] thread.
 ///
-/// `titlebar` is deliberately `Some` with `appears_transparent: false`: with no titlebar GPUI insets the
-/// client area by an invisible resize border (~9px left/right/bottom) that would block clicks around the
-/// pill. Once the style is `WS_POPUP` the default non-client calculation leaves no frame at all.
-pub fn window_options() -> WindowOptions {
+/// [`IslandHandle`] owns the thread; calling `island.shutdown()` quits the shared GPUI loop.
+pub fn spawn_shared(island: IslandOptions, omnibar: OmnibarOptions) -> std::io::Result<(IslandHandle, OmnibarHandle)> {
+    let (island_cmd_tx, island_cmd_rx) = async_channel::unbounded();
+    let (island_ev_tx, island_ev_rx) = async_channel::unbounded();
+    let (omni_cmd_tx, omni_cmd_rx) = async_channel::unbounded();
+    let (omni_ev_tx, omni_ev_rx) = async_channel::unbounded();
+    let thread = std::thread::Builder::new()
+        .name("relie-gpui".into())
+        .spawn(move || run_shared(island, island_cmd_rx, island_ev_tx, omnibar, omni_cmd_rx, omni_ev_tx))?;
+    Ok((
+        IslandHandle { commands: island_cmd_tx, events: island_ev_rx, thread: Some(thread) },
+        OmnibarHandle { commands: omni_cmd_tx, events: omni_ev_rx, thread: None },
+    ))
+}
+
+fn overlay_window_options(title: &'static str, width: f32, height: f32) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
-            size: size(px(win32::COLLAPSED_W), px(win32::COLLAPSED_H)),
+            size: size(px(width), px(height)),
         })),
         titlebar: Some(TitlebarOptions {
-            title: Some("Relie Island".into()),
+            title: Some(title.into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
@@ -884,6 +943,23 @@ pub fn window_options() -> WindowOptions {
         window_decorations: Some(WindowDecorations::Server),
         ..Default::default()
     }
+}
+
+/// Window options for the pill: transparent popup (tool window), created hidden and unfocused;
+/// [`win32::apply_overlay_styles`] then strips the frame and shows it.
+///
+/// `titlebar` is deliberately `Some` with `appears_transparent: false`: with no titlebar GPUI insets the
+/// client area by an invisible resize border (~9px left/right/bottom) that would block clicks around the
+/// pill. Once the style is `WS_POPUP` the default non-client calculation leaves no frame at all.
+pub fn window_options() -> WindowOptions {
+    overlay_window_options("Relie Island", win32::COLLAPSED_W, win32::COLLAPSED_H)
+}
+
+/// Window options for the omnibar: transparent popup (tool window), created hidden and unfocused;
+/// [`win32::apply_activating_overlay_styles`] then strips the frame and configures it as a
+/// centered-top activating overlay.
+pub fn omnibar_window_options() -> WindowOptions {
+    overlay_window_options("Relie Omnibar", win32::OMNIBAR_W, win32::OMNIBAR_MIN_H)
 }
 
 /// Runs the island's GPUI loop on the current thread until `IslandCommand::Quit`.
@@ -901,6 +977,63 @@ pub fn run_island(options: IslandOptions, commands: Receiver<IslandCommand>, eve
         }
     });
     let _ = exit_events.try_send(IslandEvent::Exited);
+}
+
+/// Runs the omnibar's GPUI loop on the current thread until `OmnibarCommand::Quit`.
+pub fn run_omnibar(options: OmnibarOptions, commands: Receiver<OmnibarCommand>, events: Sender<OmnibarEvent>) {
+    let exit_events = events.clone();
+    Application::new().run(move |cx: &mut App| {
+        let ev = events.clone();
+        let visible = options.start_visible;
+        let default_project = options.default_project;
+        let opened = cx.open_window(omnibar_window_options(), move |window, cx| {
+            cx.new(|cx| OmnibarView::new(window, cx, commands, ev, default_project.as_deref(), visible, true))
+        });
+        if let Err(e) = opened {
+            let _ = events.try_send(OmnibarEvent::Failed(e.to_string()));
+            cx.quit();
+        }
+    });
+    let _ = exit_events.try_send(OmnibarEvent::Exited);
+}
+
+/// Runs both the island and the omnibar in a single shared GPUI [`Application`] loop.
+pub fn run_shared(
+    island: IslandOptions,
+    island_commands: Receiver<IslandCommand>,
+    island_events: Sender<IslandEvent>,
+    omnibar: OmnibarOptions,
+    omnibar_commands: Receiver<OmnibarCommand>,
+    omnibar_events: Sender<OmnibarEvent>,
+) {
+    let island_exit = island_events.clone();
+    let omnibar_exit = omnibar_events.clone();
+    Application::new().run(move |cx: &mut App| {
+        let ev = island_events.clone();
+        let visible = island.start_visible;
+        let opened_island = cx.open_window(window_options(), move |window, cx| {
+            cx.new(|cx| IslandView::new(window, cx, island_commands, ev, visible))
+        });
+        if let Err(e) = opened_island {
+            let _ = island_events.try_send(IslandEvent::Failed(e.to_string()));
+            cx.quit();
+            return;
+        }
+
+        let omni_ev = omnibar_events.clone();
+        let omni_visible = omnibar.start_visible;
+        let default_project = omnibar.default_project;
+        let opened_omni = cx.open_window(omnibar_window_options(), move |window, cx| {
+            cx.new(|cx| {
+                OmnibarView::new(window, cx, omnibar_commands, omni_ev, default_project.as_deref(), omni_visible, false)
+            })
+        });
+        if let Err(e) = opened_omni {
+            let _ = omnibar_events.try_send(OmnibarEvent::Failed(e.to_string()));
+        }
+    });
+    let _ = island_exit.try_send(IslandEvent::Exited);
+    let _ = omnibar_exit.try_send(OmnibarEvent::Exited);
 }
 
 #[cfg(test)]

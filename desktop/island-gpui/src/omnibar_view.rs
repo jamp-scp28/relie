@@ -11,7 +11,7 @@
 //! image's reference, the dictation transcript, toasts). Everything but drawing lives in the pure
 //! [`OmnibarModel`], which is unit-tested.
 
-use crate::DICTATION_HOLD;
+use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, rgb, ClickEvent, ClipboardEntry, ClipboardItem, Context, FocusHandle, FontWeight, Hsla,
@@ -164,11 +164,19 @@ pub enum OmnibarCommand {
     /// The submit failed: keep the text and show the error.
     SubmitFailed(String),
     Toast { kind: ToastKind, text: String },
+    Show,
+    Hide,
+    Toggle,
+    Quit,
 }
 
 /// Omnibar → host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OmnibarEvent {
+    /// The window exists; `hwnd` lets the host track/focus it.
+    Ready { hwnd: isize },
+    /// GPUI could not create the window.
+    Failed(String),
     /// Enter / Send. `project` is the detected `p:` tag (the server re-extracts it from `text` too).
     Submit { text: String, project: Option<String>, engine: Engine, model: String },
     EngineChanged(Engine),
@@ -188,6 +196,9 @@ pub enum OmnibarEvent {
     Jump(JumpTarget),
     /// Escape with nothing else to close.
     Close,
+    VisibilityChanged(bool),
+    /// The GPUI loop ended.
+    Exited,
 }
 
 // ---- Model ----
@@ -582,6 +593,9 @@ impl OmnibarModel {
                 }
                 self.toast(kind, text, now);
             }
+            OmnibarCommand::Show | OmnibarCommand::Hide | OmnibarCommand::Toggle | OmnibarCommand::Quit => {
+                return false;
+            }
         }
         true
     }
@@ -813,6 +827,10 @@ impl OmnibarModel {
 pub struct OmnibarView {
     pub model: OmnibarModel,
     events: Sender<OmnibarEvent>,
+    hwnd: Option<win32::Hwnd>,
+    visible: bool,
+    quit_app_on_close: bool,
+    last_size: (f32, f32),
     focus: FocusHandle,
     caret_on: bool,
     wants_focus: bool,
@@ -844,7 +862,27 @@ impl OmnibarView {
         commands: Receiver<OmnibarCommand>,
         events: Sender<OmnibarEvent>,
         default_project: Option<&str>,
+        visible: bool,
+        quit_app_on_close: bool,
     ) -> Self {
+        let model = OmnibarModel::new(default_project);
+        let initial_size = win32::clamp_omnibar_logical(win32::OMNIBAR_W, model.desired_height());
+        let hwnd = win32::hwnd_of(window);
+        if let Some(h) = hwnd {
+            let ready_events = events.clone();
+            let (w, height) = initial_size;
+            cx.spawn_in(window, async move |this, cx| {
+                win32::apply_activating_overlay_styles(h);
+                win32::place_centered_top(h, w, height, win32::OMNIBAR_TOP_MARGIN);
+                if visible {
+                    win32::set_visible_activating(h, true);
+                    let _ = this.update_in(cx, |_, window, _| window.refresh());
+                }
+                let _ = ready_events.try_send(OmnibarEvent::Ready { hwnd: h.as_isize() });
+            })
+            .detach();
+        }
+
         let command_loop = cx.spawn_in(window, async move |this, cx| {
             while let Ok(cmd) = commands.recv().await {
                 if this.update_in(cx, |view, window, cx| view.handle_command(cmd, window, cx)).is_err() {
@@ -857,7 +895,7 @@ impl OmnibarView {
             let ok = this
                 .update_in(cx, |view, window, cx| {
                     let mut dirty = view.model.expire_toast(Instant::now());
-                    if view.focus.is_focused(window) {
+                    if view.visible && view.focus.is_focused(window) {
                         view.caret_on = !view.caret_on;
                         dirty = true;
                     }
@@ -872,11 +910,15 @@ impl OmnibarView {
             cx.background_executor().timer(Duration::from_millis(530)).await;
         });
         Self {
-            model: OmnibarModel::new(default_project),
+            model,
             events,
+            hwnd,
+            visible,
+            quit_app_on_close,
+            last_size: initial_size,
             focus: cx.focus_handle(),
             caret_on: true,
-            wants_focus: true,
+            wants_focus: visible,
             dictation_down: None,
             requested_links: HashSet::new(),
             _tasks: vec![command_loop, ticker],
@@ -887,12 +929,68 @@ impl OmnibarView {
         let _ = self.events.try_send(ev);
     }
 
+    fn run_win32(&self, cx: &mut Context<Self>, f: impl FnOnce(win32::Hwnd) + 'static) {
+        if let Some(h) = self.hwnd {
+            cx.foreground_executor().spawn(async move { f(h) }).detach();
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = visible;
+        self.wants_focus = visible;
+        self.run_win32(cx, move |h| win32::set_visible_activating(h, visible));
+        if visible {
+            window.refresh();
+        }
+        self.emit(OmnibarEvent::VisibilityChanged(visible));
+        cx.notify();
+    }
+
+    fn sync_window(&mut self, cx: &mut Context<Self>) {
+        let size = win32::clamp_omnibar_logical(win32::OMNIBAR_W, self.model.desired_height());
+        if self.last_size != size {
+            self.last_size = size;
+            self.run_win32(cx, move |h| {
+                win32::resize_centered_top(h, size.0, size.1, win32::OMNIBAR_TOP_MARGIN);
+            });
+        }
+    }
+
     fn handle_command(&mut self, cmd: OmnibarCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(cmd, OmnibarCommand::Focus) {
-            self.focus.focus(window);
+        match cmd {
+            OmnibarCommand::Show => {
+                self.set_visible(true, window, cx);
+                return;
+            }
+            OmnibarCommand::Hide => {
+                self.set_visible(false, window, cx);
+                return;
+            }
+            OmnibarCommand::Toggle => {
+                self.set_visible(!self.visible, window, cx);
+                return;
+            }
+            OmnibarCommand::Quit => {
+                window.remove_window();
+                if self.quit_app_on_close {
+                    cx.quit();
+                }
+                return;
+            }
+            OmnibarCommand::Focus => {
+                self.wants_focus = true;
+                self.focus.focus(window);
+                if !self.visible {
+                    self.set_visible(true, window, cx);
+                } else {
+                    self.run_win32(cx, |h| win32::set_visible_activating(h, true));
+                }
+            }
+            _ => {}
         }
         if self.model.apply(cmd, Instant::now()) {
             self.after_edit();
+            self.sync_window(cx);
             cx.notify();
         }
     }
@@ -944,7 +1042,7 @@ impl OmnibarView {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         if ev.is_held && is_dictation_key(ks) {
             // OS auto-repeat while Ctrl+D is held would toggle the mic straight back off.
@@ -956,7 +1054,10 @@ impl OmnibarView {
             OmniAction::Ignored => return,
             OmniAction::Edited => self.after_edit(),
             OmniAction::Submit => self.submit(),
-            OmniAction::Close => self.emit(OmnibarEvent::Close),
+            OmniAction::Close => {
+                self.set_visible(false, window, cx);
+                self.emit(OmnibarEvent::Close);
+            }
             OmniAction::ToggleDictation => {
                 self.dictation_down = Some(Instant::now());
                 self.toggle_dictation();
@@ -1444,6 +1545,7 @@ impl Render for OmnibarView {
         if std::mem::take(&mut self.wants_focus) {
             self.focus.focus(window);
         }
+        self.sync_window(cx);
         let focused = self.focus.is_focused(window);
         let picker = self.picker_panel(cx);
         let bar = div()

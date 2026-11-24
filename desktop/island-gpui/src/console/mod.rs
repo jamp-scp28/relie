@@ -1,0 +1,23 @@
+//! Native GPUI Brain Console (replaces the WebView2 `/drawer` window).
+//!
+//! - [`model`]: pure-Rust state machine, navigation, typed session/goal/hub/settings state,
+//!   [`ConsoleCommand`], [`ConsoleEvent`], and [`ConsoleSink`] (zero GPUI imports).
+//! - [`view`]: root GPUI [`ConsoleView`] window and sidebar/header shell.
+//! - [`session`]: session transcript/composer and goal/batch orchestration views.
+//! - [`hubs_work`]: work hub panels (Projects, Jobs, Launchpad, Library, Links, History, Learn,
+//!   Routines, Memories).
+//! - [`hubs_system`]: system hub panels (Plugins, MCPs, Core Info).
+//! - [`settings`]: Settings tabs and Setup Wizard.
+
+pub mod hubs_system;
+pub mod hubs_work;
+pub mod model;
+pub mod session;
+pub mod settings;
+pub mod view;
+
+pub use model::{
+    ConsoleCommand, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab,
+    ConsoleTarget, HubGroup,
+};
+pub use view::{ConsoleOptions, ConsoleView};

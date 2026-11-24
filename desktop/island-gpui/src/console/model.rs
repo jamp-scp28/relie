@@ -8,6 +8,7 @@
 //! [`ConsoleEvent`]s out through a cloneable [`ConsoleSink`].
 
 use async_channel::{Receiver, Sender};
+use crate::text_input::TextBuffer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -487,7 +488,7 @@ pub struct SessionDetailState {
     pub queue: Vec<String>,
     pub approvals: Vec<SessionApproval>,
     pub permissions: Option<SessionPermissions>,
-    pub composer: String,
+    pub composer: TextBuffer,
     pub pending_prompt: Option<String>,
     pub permissions_open: bool,
     pub loading: bool,
@@ -733,7 +734,7 @@ impl BatchDraft {
 /// Inline "New Chat" form on a goal: the message, agent and model, sent only on Start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GoalChatDraft {
-    pub text: String,
+    pub text: TextBuffer,
     pub engine: ConsoleEngine,
     /// Empty = the engine's default model from Settings.
     pub model: String,
@@ -757,16 +758,18 @@ pub enum PasteTarget {
 
 /// Appends a piece (e.g. an image reference or dictation transcript) to a prompt buffer with a
 /// separating space, matching the web UI's `withPiece`.
-pub fn append_prompt_piece(buf: &mut String, piece: &str) {
+pub fn append_prompt_piece(buf: &mut TextBuffer, piece: &str) {
     let p = piece.trim();
     if p.is_empty() {
         return;
     }
-    if !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
-        buf.push(' ');
+    if !buf.text.is_empty() && !buf.text.ends_with(char::is_whitespace) {
+        buf.text.push(' ');
     }
-    buf.push_str(p);
-    buf.push(' ');
+    buf.text.push_str(p);
+    buf.text.push(' ');
+    buf.cursor = buf.len();
+    buf.anchor = None;
 }
 
 /// Session-view UI edits that stay inside the Console (no backend call).
@@ -2688,7 +2691,7 @@ mod tests {
             reference: "[image: downloads/attachments/a.png]".into(),
         });
         assert_eq!(
-            m.goal.as_ref().unwrap().new_chat.as_ref().unwrap().text,
+            m.goal.as_ref().unwrap().new_chat.as_ref().unwrap().text.as_str(),
             "build the ui [image: downloads/attachments/a.png] "
         );
 
@@ -2699,7 +2702,7 @@ mod tests {
             reference: "[image: downloads/attachments/b.png]".into(),
         });
         assert_eq!(
-            m.session.as_ref().unwrap().composer,
+            m.session.as_ref().unwrap().composer.as_str(),
             "check logs [image: downloads/attachments/b.png] "
         );
     }

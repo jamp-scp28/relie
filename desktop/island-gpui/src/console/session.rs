@@ -16,6 +16,9 @@ use crate::console::model::{
     SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
 };
 use crate::selectable::{selectable_styled, selectable_text, SelectableText};
+use crate::text_input::{
+    render_text_buffer, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
     MouseButton, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
@@ -352,61 +355,38 @@ pub fn build_composer_event(
 }
 
 /// What a key press did to the session composer (see [`apply_composer_key`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerKey {
     /// Not a composer key: let the shell handle it (Esc, Ctrl+digits, Ctrl+Tab...).
     Ignored,
-    /// The draft changed (or the key was consumed without a change, e.g. Backspace on empty).
+    /// The draft, cursor, or selection changed.
     Edited,
     /// Plain Enter: send (or redirect when the agent is running).
     Submit,
+    /// Ctrl+C with selected text.
+    Copy(String),
+    /// Ctrl+X with selected text (already removed from buffer).
+    Cut(String),
+    /// Ctrl+V: caller handles image/text paste at cursor.
+    Paste,
 }
 
-/// Applies one key press to the composer draft `buf`.
-///
-/// Enter submits; Shift+Enter / Ctrl+Enter insert a newline; Backspace deletes a char
-/// (Ctrl+Backspace a word); printable characters are appended. Other Ctrl/Alt chords are left to
-/// the shell so hub shortcuts keep working while the composer has text.
+/// Applies one key press to the composer draft `buf` via the shared [`TextBuffer`] editor.
 pub fn apply_composer_key(
-    buf: &mut String,
+    buf: &mut TextBuffer,
     key: &str,
     key_char: Option<&str>,
     ctrl: bool,
     alt: bool,
     shift: bool,
 ) -> ComposerKey {
-    match key {
-        "enter" | "return" | "numpad_enter" if alt => ComposerKey::Ignored,
-        "enter" | "return" | "numpad_enter" if ctrl || shift => {
-            buf.push('\n');
-            ComposerKey::Edited
-        }
-        "enter" | "return" | "numpad_enter" => ComposerKey::Submit,
-        "backspace" if alt => ComposerKey::Ignored,
-        "backspace" if ctrl => {
-            let trimmed = buf.trim_end().len();
-            buf.truncate(trimmed);
-            let cut = buf.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-            buf.truncate(cut);
-            ComposerKey::Edited
-        }
-        "backspace" => {
-            buf.pop();
-            ComposerKey::Edited
-        }
-        // AltGr on Windows/international keyboards arrives as ctrl+alt with key_char; allow that.
-        _ if ctrl != alt => ComposerKey::Ignored,
-        "space" => {
-            buf.push(' ');
-            ComposerKey::Edited
-        }
-        _ => match key_char {
-            Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => {
-                buf.push_str(ch);
-                ComposerKey::Edited
-            }
-            _ => ComposerKey::Ignored,
-        },
+    match buf.handle_key(key, key_char, ctrl, alt, shift, TextKeyConfig::chat()) {
+        TextKeyAction::Ignored => ComposerKey::Ignored,
+        TextKeyAction::Edited => ComposerKey::Edited,
+        TextKeyAction::Submit => ComposerKey::Submit,
+        TextKeyAction::Copy(s) => ComposerKey::Copy(s),
+        TextKeyAction::Cut(s) => ComposerKey::Cut(s),
+        TextKeyAction::Paste => ComposerKey::Paste,
     }
 }
 
@@ -1132,20 +1112,6 @@ pub struct ComposerFocus<'a> {
     pub composer: Option<(&'a gpui::FocusHandle, bool)>,
     pub goal_chat: Option<(&'a gpui::FocusHandle, bool)>,
     pub session_scroll: Option<&'a ScrollHandle>,
-}
-
-fn composer_display_text(text: &str, placeholder: &str, focused: bool) -> String {
-    if text.is_empty() {
-        if focused {
-            format!("▏{placeholder}")
-        } else {
-            placeholder.to_string()
-        }
-    } else if focused {
-        format!("{text}▏")
-    } else {
-        text.to_string()
-    }
 }
 
 /// Unified GPUI entry point rendering either the Session Console or the Goal Inspector
@@ -2926,9 +2892,9 @@ fn render_session_composer(
     };
 
     let sid = detail.session_id.clone();
-    let composer_text = detail.composer.clone();
-    let char_count = detail.composer.chars().count();
-    let line_count = detail.composer.lines().count().max(1);
+    let composer_text = detail.composer.as_str().to_string();
+    let char_count = detail.composer.len();
+    let line_count = detail.composer.line_count();
     let mic_accent = match dictation {
         ConsoleDictation::Recording => Some(ACCENT_ROSE),
         ConsoleDictation::Transcribing => Some(ACCENT_VIOLET),
@@ -3076,7 +3042,22 @@ fn render_session_composer(
                                 },
                             )
                         })
-                        .child(composer_display_text(&detail.composer, placeholder, focused)),
+                        .child(render_text_buffer(
+                            &detail.composer,
+                            placeholder,
+                            TextInputRenderStyle {
+                                focused,
+                                caret_visible: true,
+                                line_height: 18.0,
+                                text_color: TEXT_PRIMARY,
+                                placeholder_color: if dictation == ConsoleDictation::Recording {
+                                    ACCENT_SKY
+                                } else {
+                                    TEXT_FAINT
+                                },
+                                caret_color: ACCENT_SKY,
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -3800,10 +3781,13 @@ pub enum GoalChatKey {
     Cancel,
     /// Enter: start the chat with this event.
     Start(ConsoleEvent),
+    Copy(String),
+    Cut(String),
+    Paste,
 }
 
 /// Applies one key press to an open New Chat form: typing edits the message, Enter starts the
-/// chat with the picked agent and model, Esc closes the form.
+/// chat with the picked agent and model, Esc clears selection first then closes the form.
 pub fn apply_goal_chat_key(
     goal_id: i64,
     draft: &mut GoalChatDraft,
@@ -3814,12 +3798,18 @@ pub fn apply_goal_chat_key(
     shift: bool,
 ) -> GoalChatKey {
     if key == "escape" {
+        if draft.text.clear_selection() {
+            return GoalChatKey::Edited;
+        }
         return GoalChatKey::Cancel;
     }
     match apply_composer_key(&mut draft.text, key, key_char, ctrl, alt, shift) {
         ComposerKey::Ignored => GoalChatKey::Ignored,
         ComposerKey::Edited => GoalChatKey::Edited,
         ComposerKey::Submit => GoalChatKey::Start(build_goal_chat_event(goal_id, draft)),
+        ComposerKey::Copy(s) => GoalChatKey::Copy(s),
+        ComposerKey::Cut(s) => GoalChatKey::Cut(s),
+        ComposerKey::Paste => GoalChatKey::Paste,
     }
 }
 
@@ -4162,7 +4152,22 @@ fn render_goal_chat_form(
                         },
                     )
                 })
-                .child(composer_display_text(&draft.text, placeholder, focused)),
+                .child(render_text_buffer(
+                    &draft.text,
+                    placeholder,
+                    TextInputRenderStyle {
+                        focused,
+                        caret_visible: true,
+                        line_height: 18.0,
+                        text_color: TEXT_PRIMARY,
+                        placeholder_color: if dictation == ConsoleDictation::Recording {
+                            ACCENT_SKY
+                        } else {
+                            TEXT_FAINT
+                        },
+                        caret_color: ACCENT_SKY,
+                    },
+                )),
         )
         .child(render_agent_model_picker(
             model,
@@ -5183,30 +5188,39 @@ mod tests {
 
     #[test]
     fn composer_keys_type_submit_and_leave_shortcuts_alone() {
-        let mut buf = String::new();
-        let k = |b: &mut String, key: &str, ch: Option<&str>, ctrl, alt, shift| {
+        let mut buf = TextBuffer::default();
+        let k = |b: &mut TextBuffer, key: &str, ch: Option<&str>, ctrl, alt, shift| {
             apply_composer_key(b, key, ch, ctrl, alt, shift)
         };
         assert_eq!(k(&mut buf, "h", Some("h"), false, false, false), ComposerKey::Edited);
         assert_eq!(k(&mut buf, "i", Some("I"), false, false, true), ComposerKey::Edited);
         assert_eq!(k(&mut buf, "space", Some(" "), false, false, false), ComposerKey::Edited);
-        assert_eq!(buf, "hI ");
+        assert_eq!(buf.as_str(), "hI ");
         assert_eq!(k(&mut buf, "enter", None, false, false, true), ComposerKey::Edited);
-        assert_eq!(buf, "hI \n");
+        assert_eq!(buf.as_str(), "hI \n");
         assert_eq!(k(&mut buf, "enter", None, false, false, false), ComposerKey::Submit);
         assert_eq!(k(&mut buf, "backspace", None, false, false, false), ComposerKey::Edited);
-        assert_eq!(buf, "hI ");
+        assert_eq!(buf.as_str(), "hI ");
 
-        let mut words = "run the tests".to_string();
+        let mut words = TextBuffer::from("run the tests");
         assert_eq!(k(&mut words, "backspace", None, true, false, false), ComposerKey::Edited);
-        assert_eq!(words, "run the ");
+        assert_eq!(words.as_str(), "run the ");
+
+        // Ctrl+A selects all and Backspace removes it; Ctrl+Left jumps by word.
+        let mut sel = TextBuffer::from("alpha beta gamma");
+        assert_eq!(k(&mut sel, "left", None, true, false, false), ComposerKey::Edited);
+        assert_eq!(sel.cursor, 11);
+        assert_eq!(k(&mut sel, "a", Some("a"), true, false, false), ComposerKey::Edited);
+        assert_eq!(sel.selected_text().as_deref(), Some("alpha beta gamma"));
+        assert_eq!(k(&mut sel, "backspace", None, false, false, false), ComposerKey::Edited);
+        assert!(sel.is_empty());
 
         // Shell shortcuts and Esc pass through untouched.
-        let mut keep = "draft".to_string();
+        let mut keep = TextBuffer::from("draft");
         assert_eq!(k(&mut keep, "1", Some("1"), true, false, false), ComposerKey::Ignored);
         assert_eq!(k(&mut keep, "tab", None, true, false, false), ComposerKey::Ignored);
         assert_eq!(k(&mut keep, "escape", None, false, false, false), ComposerKey::Ignored);
-        assert_eq!(keep, "draft");
+        assert_eq!(keep.as_str(), "draft");
     }
 
     #[test]
@@ -5798,10 +5812,24 @@ mod tests {
     }
 
     #[test]
-    fn composer_display_text_shows_caret_when_focused() {
-        assert_eq!(composer_display_text("", "Type here", false), "Type here");
-        assert_eq!(composer_display_text("", "Type here", true), "▏Type here");
-        assert_eq!(composer_display_text("hi", "Type here", false), "hi");
-        assert_eq!(composer_display_text("hi", "Type here", true), "hi▏");
+    fn goal_chat_escape_clears_selection_before_cancel() {
+        let mut draft = GoalChatDraft {
+            text: TextBuffer::from("hello world"),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_goal_chat_key(1, &mut draft, "a", Some("a"), true, false, false),
+            GoalChatKey::Edited
+        );
+        assert_eq!(draft.text.selected_text().as_deref(), Some("hello world"));
+        assert_eq!(
+            apply_goal_chat_key(1, &mut draft, "escape", None, false, false, false),
+            GoalChatKey::Edited
+        );
+        assert_eq!(draft.text.selection(), None);
+        assert_eq!(
+            apply_goal_chat_key(1, &mut draft, "escape", None, false, false, false),
+            GoalChatKey::Cancel
+        );
     }
 }

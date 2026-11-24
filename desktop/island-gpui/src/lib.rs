@@ -24,6 +24,7 @@ pub mod ops_ground;
 pub mod ops_model;
 pub mod ops_view;
 pub mod selectable;
+pub mod text_input;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};
@@ -606,7 +607,7 @@ impl IslandView {
 
     pub(crate) fn submit_point_ask(&mut self) {
         let Some(p) = &mut self.model.point_ask else { return };
-        if let KeyAction::Submit(question) = p.handle_key("enter", None, false, false) {
+        if let KeyAction::Submit(question) = p.handle_key("enter", None, false, false, false) {
             let context = p.context.clone();
             self.emit(IslandEvent::PointAskSubmit { question, context });
         }
@@ -673,7 +674,13 @@ impl IslandView {
             return;
         }
         let action = self.model.point_ask.as_mut().map(|p| {
-            p.handle_key(&ks.key, ks.key_char.as_deref(), ks.modifiers.control, ks.modifiers.alt)
+            p.handle_key(
+                &ks.key,
+                ks.key_char.as_deref(),
+                ks.modifiers.control,
+                ks.modifiers.alt,
+                ks.modifiers.shift,
+            )
         });
         match action {
             Some(KeyAction::Submit(question)) => {
@@ -698,10 +705,16 @@ impl IslandView {
                 if let Some(text) = selectable::selected_text(_window, cx) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 } else if let Some(p) = &self.model.point_ask {
-                    if !p.question.is_empty() {
+                    if let Some(sel) = p.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    } else if !p.question.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(p.question.clone()));
                     }
                 }
+            }
+            Some(KeyAction::Cut(text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.caret_on = true;
             }
             Some(KeyAction::Edited) => self.caret_on = true,
             Some(KeyAction::Ignored) | None => return,

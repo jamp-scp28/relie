@@ -6,6 +6,9 @@
 //! [`IslandEvent`]s; all state changes go through [`crate::IslandModel`].
 
 use crate::selectable::selectable_text;
+use crate::text_input::{
+    render_text_buffer, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+};
 use crate::{IslandEvent, IslandView, VoicePhase};
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, FontWeight, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
@@ -62,6 +65,8 @@ pub struct PointAsk {
     pub question: String,
     /// Caret position in characters (`0..=question.chars().count()`).
     pub cursor: usize,
+    /// Selection anchor in characters (Shift+arrows, Ctrl+A).
+    pub anchor: Option<usize>,
     pub answer: String,
     pub busy: bool,
 }
@@ -76,90 +81,87 @@ pub enum KeyAction {
     ToggleDictation,
     Paste,
     Copy,
+    Cut(String),
 }
 
 /// Longest question accepted from the keyboard.
 pub const MAX_QUESTION: usize = 500;
 
-fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
-}
-
 impl PointAsk {
+    fn key_config() -> TextKeyConfig {
+        TextKeyConfig::single_line().with_max_len(MAX_QUESTION)
+    }
+
+    fn as_buffer(&self) -> TextBuffer {
+        let len = self.question.chars().count();
+        TextBuffer {
+            text: self.question.clone(),
+            cursor: self.cursor.min(len),
+            anchor: self.anchor.map(|a| a.min(len)),
+        }
+    }
+
+    fn sync_from(&mut self, buf: TextBuffer) {
+        self.question = buf.text;
+        self.cursor = buf.cursor;
+        self.anchor = buf.anchor;
+    }
+
     pub fn set_question(&mut self, q: String) {
         self.cursor = q.chars().count();
+        self.anchor = None;
         self.question = q;
     }
 
-    /// Inserts `text` (stripping control chars like `\r`/`\n` into spaces) at the current cursor.
-    pub fn insert_str(&mut self, text: &str) -> bool {
-        let clean: String = text
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-            .filter(|c| !c.is_control())
-            .collect();
-        if clean.is_empty() {
-            return false;
-        }
-        let len = self.question.chars().count();
-        let avail = MAX_QUESTION.saturating_sub(len);
-        if avail == 0 {
-            return false;
-        }
-        let to_insert: String = clean.chars().take(avail).collect();
-        let added = to_insert.chars().count();
-        if added == 0 {
-            return false;
-        }
-        let byte_idx = char_to_byte_idx(&self.question, self.cursor.min(len));
-        self.question.insert_str(byte_idx, &to_insert);
-        self.cursor = self.cursor.min(len) + added;
-        true
+    pub fn selected_text(&self) -> Option<String> {
+        self.as_buffer().selected_text()
     }
 
-    /// Line editor (no IME/selection): printable chars insert at cursor, Left/Right/Home/End move cursor,
-    /// Backspace/Delete edit around cursor, Ctrl+C/V copy/paste, Enter submits, Escape closes, Ctrl+D dictates.
-    pub fn handle_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool) -> KeyAction {
-        let len = self.question.chars().count();
-        self.cursor = self.cursor.min(len);
-        match key {
-            "escape" => return KeyAction::Close,
-            "d" | "D" if ctrl && !alt => return KeyAction::ToggleDictation,
-            "v" | "V" if ctrl && !alt => return KeyAction::Paste,
-            "c" | "C" if ctrl && !alt => return KeyAction::Copy,
-            "left" if !ctrl && !alt => {
-                return if self.cursor > 0 {
-                    self.cursor -= 1;
-                    KeyAction::Edited
-                } else {
-                    KeyAction::Ignored
-                };
+    /// Inserts `text` (stripping control chars like `\r`/`\n` into spaces) at the current cursor,
+    /// replacing any active selection.
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        let mut buf = self.as_buffer();
+        let changed = buf.insert_str(text, Self::key_config());
+        self.sync_from(buf);
+        changed
+    }
+
+    /// Single-line editor backed by [`TextBuffer`]: supports Ctrl+A, Ctrl+Left/Right,
+    /// Shift+arrows, Home/End, Backspace/Delete (with Ctrl word delete), Ctrl+C/X/V,
+    /// Enter submits, Escape clears selection then closes, Ctrl+D dictates.
+    pub fn handle_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    ) -> KeyAction {
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "d" && ctrl && !alt && !shift {
+            return KeyAction::ToggleDictation;
+        }
+        if key_lower == "c" && ctrl && !alt && !shift {
+            return KeyAction::Copy;
+        }
+        if key_lower == "escape" && !ctrl && !alt && !shift {
+            let mut buf = self.as_buffer();
+            if buf.clear_selection() {
+                self.sync_from(buf);
+                return KeyAction::Edited;
             }
-            "right" if !ctrl && !alt => {
-                return if self.cursor < len {
-                    self.cursor += 1;
-                    KeyAction::Edited
-                } else {
-                    KeyAction::Ignored
-                };
-            }
-            "home" if !ctrl && !alt => {
-                return if self.cursor > 0 {
-                    self.cursor = 0;
-                    KeyAction::Edited
-                } else {
-                    KeyAction::Ignored
-                };
-            }
-            "end" if !ctrl && !alt => {
-                return if self.cursor < len {
-                    self.cursor = len;
-                    KeyAction::Edited
-                } else {
-                    KeyAction::Ignored
-                };
-            }
-            "enter" => {
+            return KeyAction::Close;
+        }
+        let mut buf = self.as_buffer();
+        let action = buf.handle_key(key, key_char, ctrl, alt, shift, Self::key_config());
+        self.sync_from(buf);
+        match action {
+            TextKeyAction::Ignored => KeyAction::Ignored,
+            TextKeyAction::Edited => KeyAction::Edited,
+            TextKeyAction::Paste => KeyAction::Paste,
+            TextKeyAction::Copy(_) => KeyAction::Copy,
+            TextKeyAction::Cut(s) => KeyAction::Cut(s),
+            TextKeyAction::Submit => {
                 let q = self.question.trim();
                 if q.is_empty() || self.busy {
                     return KeyAction::Ignored;
@@ -167,44 +169,11 @@ impl PointAsk {
                 let q = q.to_string();
                 self.question.clear();
                 self.cursor = 0;
+                self.anchor = None;
                 self.busy = true;
                 self.answer.clear();
-                return KeyAction::Submit(q);
+                KeyAction::Submit(q)
             }
-            "backspace" => {
-                if self.cursor == 0 {
-                    return KeyAction::Ignored;
-                }
-                let end = char_to_byte_idx(&self.question, self.cursor);
-                let start = char_to_byte_idx(&self.question, self.cursor - 1);
-                self.question.drain(start..end);
-                self.cursor -= 1;
-                return KeyAction::Edited;
-            }
-            "delete" => {
-                if self.cursor >= len {
-                    return KeyAction::Ignored;
-                }
-                let start = char_to_byte_idx(&self.question, self.cursor);
-                let end = char_to_byte_idx(&self.question, self.cursor + 1);
-                self.question.drain(start..end);
-                return KeyAction::Edited;
-            }
-            // GPUI on Windows maps VK_SPACE via parse_immutable with key_char = None.
-            "space" if ctrl == alt => {
-                return if self.insert_str(" ") { KeyAction::Edited } else { KeyAction::Ignored };
-            }
-            _ => {}
-        }
-        // Ctrl/Alt chords are shortcuts, not text (AltGr arrives as ctrl+alt with a key_char, so allow that).
-        if ctrl != alt {
-            return KeyAction::Ignored;
-        }
-        match key_char {
-            Some(c) if !c.is_empty() && !c.chars().any(char::is_control) => {
-                if self.insert_str(c) { KeyAction::Edited } else { KeyAction::Ignored }
-            }
-            _ => KeyAction::Ignored,
         }
     }
 }
@@ -359,18 +328,28 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
         Some(t) if !t.is_empty() => format!("Point & Ask · {}", t.chars().take(28).collect::<String>()),
         _ => "Point & Ask".to_string(),
     };
-    let caret = if caret_on && !p.busy { "▏" } else { " " };
-    let (display_text, color) = if phase == VoicePhase::Listening {
-        ("● Listening… release Ctrl+D, or tap again".to_string(), 0x60A5FA)
+    let (placeholder, placeholder_color) = if phase == VoicePhase::Listening {
+        ("● Listening… release Ctrl+D, or tap again", 0x60A5FA)
     } else if phase == VoicePhase::Thinking && !p.busy {
-        ("Transcribing…".to_string(), 0x818CF8)
-    } else if p.question.is_empty() {
-        (format!("Ask or press Ctrl+D to talk…{caret}"), 0x64748B)
+        ("Transcribing…", 0x818CF8)
     } else {
-        let len = p.question.chars().count();
-        let split = char_to_byte_idx(&p.question, p.cursor.min(len));
-        let (before, after) = p.question.split_at(split);
-        (format!("{before}{caret}{after}"), 0xF8FAFC)
+        ("Ask or press Ctrl+D to talk…", 0x64748B)
+    };
+    let input_content = if phase == VoicePhase::Listening || (phase == VoicePhase::Thinking && !p.busy) {
+        div().text_color(rgb(placeholder_color)).child(placeholder)
+    } else {
+        render_text_buffer(
+            &p.as_buffer(),
+            placeholder,
+            TextInputRenderStyle {
+                focused: !p.busy,
+                caret_visible: caret_on,
+                line_height: 16.0,
+                text_color: 0xF8FAFC,
+                placeholder_color,
+                caret_color: 0x22D3EE,
+            },
+        )
     };
     card(0x60A5FA)
         .child(
@@ -411,14 +390,13 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
                         .border_1()
                         .border_color(alpha(0x22D3EE, if p.question.is_empty() { 0.15 } else { 0.5 }))
                         .text_size(px(12.0))
-                        .text_color(rgb(color))
                         .overflow_hidden()
                         .cursor_text()
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| {
                             view.focus_input(window);
                             cx.notify();
                         }))
-                        .child(display_text),
+                        .child(input_content),
                 )
                 .child(button("point-ask-send", if p.busy { "…" } else { "Ask" }, Some(0x22D3EE), cx, |v| {
                     v.submit_point_ask()
@@ -504,31 +482,31 @@ mod tests {
     #[test]
     fn point_ask_typing_and_submit() {
         let mut p = PointAsk::default();
-        assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Ignored, "empty question");
+        assert_eq!(p.handle_key("enter", None, false, false, false), KeyAction::Ignored, "empty question");
         for c in ["h", "i"] {
-            assert_eq!(p.handle_key(c, Some(c), false, false), KeyAction::Edited);
+            assert_eq!(p.handle_key(c, Some(c), false, false, false), KeyAction::Edited);
         }
-        assert_eq!(p.handle_key("space", None, false, false), KeyAction::Edited);
-        assert_eq!(p.handle_key("?", Some("?"), false, false), KeyAction::Edited);
-        assert_eq!(p.handle_key("backspace", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("space", None, false, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("?", Some("?"), false, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("backspace", None, false, false, false), KeyAction::Edited);
         assert_eq!(p.question, "hi ");
-        assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Submit("hi".into()));
+        assert_eq!(p.handle_key("enter", None, false, false, false), KeyAction::Submit("hi".into()));
         assert!(p.question.is_empty(), "question clears on submit");
         assert!(p.busy);
-        assert_eq!(p.handle_key("enter", None, false, false), KeyAction::Ignored, "no double submit");
+        assert_eq!(p.handle_key("enter", None, false, false, false), KeyAction::Ignored, "no double submit");
     }
 
     #[test]
     fn point_ask_shortcuts_and_altgr() {
         let mut p = PointAsk::default();
-        assert_eq!(p.handle_key("escape", None, false, false), KeyAction::Close);
-        assert_eq!(p.handle_key("d", Some("d"), true, false), KeyAction::ToggleDictation);
-        assert_eq!(p.handle_key("v", Some("v"), true, false), KeyAction::Paste);
-        assert_eq!(p.handle_key("c", Some("c"), true, false), KeyAction::Copy);
-        assert_eq!(p.handle_key("k", Some("k"), true, false), KeyAction::Ignored, "ctrl chords are not text");
+        assert_eq!(p.handle_key("escape", None, false, false, false), KeyAction::Close);
+        assert_eq!(p.handle_key("d", Some("d"), true, false, false), KeyAction::ToggleDictation);
+        assert_eq!(p.handle_key("v", Some("v"), true, false, false), KeyAction::Paste);
+        assert_eq!(p.handle_key("c", Some("c"), true, false, false), KeyAction::Copy);
+        assert_eq!(p.handle_key("k", Some("k"), true, false, false), KeyAction::Ignored, "ctrl chords are not text");
         // AltGr+Q on a Spanish layout types '@'.
-        assert_eq!(p.handle_key("q", Some("@"), true, true), KeyAction::Edited);
-        assert_eq!(p.handle_key("tab", Some("\t"), false, false), KeyAction::Ignored);
+        assert_eq!(p.handle_key("q", Some("@"), true, true, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("tab", Some("\t"), false, false, false), KeyAction::Ignored);
         assert_eq!(p.question, "@");
     }
 
@@ -538,21 +516,26 @@ mod tests {
         assert!(p.insert_str("ab\ncd"));
         assert_eq!(p.question, "ab cd");
         assert_eq!(p.cursor, 5);
-        assert_eq!(p.handle_key("left", None, false, false), KeyAction::Edited);
-        assert_eq!(p.handle_key("left", None, false, false), KeyAction::Edited);
-        assert_eq!(p.handle_key("delete", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("left", None, false, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("left", None, false, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("delete", None, false, false, false), KeyAction::Edited);
         assert_eq!(p.question, "ab d");
-        assert_eq!(p.handle_key("home", None, false, false), KeyAction::Edited);
-        assert_eq!(p.handle_key("z", Some("z"), false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("home", None, false, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("z", Some("z"), false, false, false), KeyAction::Edited);
         assert_eq!(p.question, "zab d");
-        assert_eq!(p.handle_key("end", None, false, false), KeyAction::Edited);
+        assert_eq!(p.handle_key("end", None, false, false, false), KeyAction::Edited);
         assert_eq!(p.cursor, 5);
+        // Ctrl+A selects all and Backspace clears it.
+        assert_eq!(p.handle_key("a", Some("a"), true, false, false), KeyAction::Edited);
+        assert_eq!(p.selected_text().as_deref(), Some("zab d"));
+        assert_eq!(p.handle_key("backspace", None, false, false, false), KeyAction::Edited);
+        assert!(p.question.is_empty());
     }
 
     #[test]
     fn point_ask_length_is_capped() {
         let mut p = PointAsk { question: "x".repeat(MAX_QUESTION), ..Default::default() };
-        assert_eq!(p.handle_key("y", Some("y"), false, false), KeyAction::Ignored);
+        assert_eq!(p.handle_key("y", Some("y"), false, false, false), KeyAction::Ignored);
     }
 
     #[test]

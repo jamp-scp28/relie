@@ -24,6 +24,9 @@ use crate::console::model::{
     ClaudeTestState, ConsoleEngine, ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab,
     ConsoleTarget, ModelChoice, PermissionMode, SettingsState, SettingsTab, SettingsValues,
 };
+use crate::text_input::{
+    render_text_buffer, ActiveCursor, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, App, ClickEvent, FontWeight, Hsla, SharedString, Window,
 };
@@ -154,6 +157,8 @@ pub struct SettingsUiState {
     pub workspace_input: String,
     pub voice_key_inputs: Vec<(String, String)>,
     pub focused: SettingsField,
+    pub cursor: ActiveCursor,
+    pub pending_clipboard: Option<String>,
     pub open_model_dropdown: Option<ConsoleEngine>,
     pub wizard_step: WizardStep,
     pub wizard_finished: bool,
@@ -242,57 +247,110 @@ impl SettingsUiState {
         key_char: Option<&str>,
         ctrl: bool,
         alt: bool,
+        shift: bool,
         sink: &ConsoleSink,
     ) -> bool {
         let key_lower = key.to_ascii_lowercase();
-        if ctrl && !alt && key_lower == "s" {
+        if ctrl && !alt && !shift && key_lower == "s" {
             return self.save(sink);
         }
         if key_lower == "escape" && self.open_model_dropdown.take().is_some() {
             return true;
         }
-        // Ctrl/Alt chords are shortcuts (AltGr arrives as ctrl+alt with a key_char).
-        if ctrl != alt {
-            return false;
-        }
         match self.focused.clone() {
             SettingsField::None => false,
-            SettingsField::Workspace => match key_lower.as_str() {
-                "escape" => {
-                    self.focused = SettingsField::None;
-                    true
-                }
-                "enter" | "return" | "numpad_enter" => {
-                    self.submit_workspace(sink);
-                    true
-                }
-                _ => apply_text_key(&mut self.workspace_input, &key_lower, key_char),
-            },
-            SettingsField::VoiceKey(provider) => match key_lower.as_str() {
-                "escape" => {
-                    self.focused = SettingsField::None;
-                    true
-                }
-                "enter" | "return" | "numpad_enter" => {
-                    self.submit_voice_key(&provider, sink);
-                    true
-                }
-                _ => apply_text_key(self.voice_key_mut(&provider), &key_lower, key_char),
-            },
-            SettingsField::TtsVoice => match key_lower.as_str() {
-                "escape" | "enter" | "return" | "numpad_enter" => {
-                    self.focused = SettingsField::None;
-                    true
-                }
-                _ => {
-                    let mut voice = self.draft().tts_voice;
-                    let changed = apply_text_key(&mut voice, &key_lower, key_char);
-                    if changed {
-                        self.edit(|d| d.tts_voice = voice);
+            SettingsField::Workspace => {
+                if key_lower == "escape" && !ctrl && !alt && !shift {
+                    if self.cursor.edit(&mut self.workspace_input, |b| b.clear_selection()) {
+                        return true;
                     }
-                    changed
+                    self.focused = SettingsField::None;
+                    self.cursor.reset();
+                    return true;
                 }
-            },
+                let action = self.cursor.edit(&mut self.workspace_input, |b| {
+                    b.handle_key(&key_lower, key_char, ctrl, alt, shift, TextKeyConfig::single_line())
+                });
+                match action {
+                    TextKeyAction::Submit => {
+                        self.submit_workspace(sink);
+                        self.cursor.reset();
+                        true
+                    }
+                    TextKeyAction::Edited => true,
+                    TextKeyAction::Copy(s) | TextKeyAction::Cut(s) => {
+                        self.pending_clipboard = Some(s);
+                        true
+                    }
+                    TextKeyAction::Paste | TextKeyAction::Ignored => false,
+                }
+            }
+            SettingsField::VoiceKey(provider) => {
+                if key_lower == "escape" && !ctrl && !alt && !shift {
+                    let mut cursor = self.cursor;
+                    let cleared = cursor.edit(self.voice_key_mut(&provider), |b| b.clear_selection());
+                    self.cursor = cursor;
+                    if cleared {
+                        return true;
+                    }
+                    self.focused = SettingsField::None;
+                    self.cursor.reset();
+                    return true;
+                }
+                let mut cursor = self.cursor;
+                let action = cursor.edit(self.voice_key_mut(&provider), |b| {
+                    b.handle_key(&key_lower, key_char, ctrl, alt, shift, TextKeyConfig::single_line())
+                });
+                self.cursor = cursor;
+                match action {
+                    TextKeyAction::Submit => {
+                        self.submit_voice_key(&provider, sink);
+                        self.cursor.reset();
+                        true
+                    }
+                    TextKeyAction::Edited => true,
+                    TextKeyAction::Copy(s) | TextKeyAction::Cut(s) => {
+                        self.pending_clipboard = Some(s);
+                        true
+                    }
+                    TextKeyAction::Paste | TextKeyAction::Ignored => false,
+                }
+            }
+            SettingsField::TtsVoice => {
+                let mut voice = self.draft().tts_voice;
+                if key_lower == "escape" && !ctrl && !alt && !shift {
+                    if self.cursor.edit(&mut voice, |b| b.clear_selection()) {
+                        return true;
+                    }
+                    self.focused = SettingsField::None;
+                    self.cursor.reset();
+                    return true;
+                }
+                let action = self.cursor.edit(&mut voice, |b| {
+                    b.handle_key(&key_lower, key_char, ctrl, alt, shift, TextKeyConfig::single_line())
+                });
+                match action {
+                    TextKeyAction::Submit => {
+                        self.focused = SettingsField::None;
+                        self.cursor.reset();
+                        true
+                    }
+                    TextKeyAction::Edited => {
+                        self.edit(|d| d.tts_voice = voice);
+                        true
+                    }
+                    TextKeyAction::Copy(s) => {
+                        self.pending_clipboard = Some(s);
+                        true
+                    }
+                    TextKeyAction::Cut(s) => {
+                        self.edit(|d| d.tts_voice = voice);
+                        self.pending_clipboard = Some(s);
+                        true
+                    }
+                    TextKeyAction::Paste | TextKeyAction::Ignored => false,
+                }
+            }
         }
     }
 
@@ -306,43 +364,37 @@ impl SettingsUiState {
         if clean.is_empty() {
             return false;
         }
+        let cfg = TextKeyConfig::single_line();
         match self.focused.clone() {
             SettingsField::None => false,
             SettingsField::Workspace => {
-                self.workspace_input.push_str(&clean);
-                true
+                self.cursor.edit(&mut self.workspace_input, |b| b.insert_str(&clean, cfg))
             }
             SettingsField::VoiceKey(provider) => {
-                self.voice_key_mut(&provider).push_str(&clean);
-                true
+                let mut cursor = self.cursor;
+                let ok = cursor.edit(self.voice_key_mut(&provider), |b| b.insert_str(&clean, cfg));
+                self.cursor = cursor;
+                ok
             }
             SettingsField::TtsVoice => {
-                self.edit(|d| d.tts_voice.push_str(&clean));
-                true
+                let mut voice = self.draft().tts_voice;
+                let ok = self.cursor.edit(&mut voice, |b| b.insert_str(&clean, cfg));
+                if ok {
+                    self.edit(|d| d.tts_voice = voice);
+                }
+                ok
             }
         }
-    }
-}
-
-fn apply_text_key(buf: &mut String, key: &str, key_char: Option<&str>) -> bool {
-    match key {
-        "backspace" => buf.pop().is_some(),
-        "space" => {
-            buf.push(' ');
-            true
-        }
-        _ => match key_char {
-            Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => {
-                buf.push_str(ch);
-                true
-            }
-            _ => false,
-        },
     }
 }
 
 thread_local! {
     static UI_STATE: RefCell<SettingsUiState> = RefCell::new(SettingsUiState::default());
+}
+
+/// Drains any clipboard text produced by `Ctrl+C`/`Ctrl+X` inside a Settings text field.
+pub fn take_clipboard() -> Option<String> {
+    UI_STATE.with(|cell| cell.borrow_mut().pending_clipboard.take())
 }
 
 fn with_ui<R>(f: impl FnOnce(&mut SettingsUiState) -> R) -> R {
@@ -360,12 +412,13 @@ pub fn handle_key(
     key_char: Option<&str>,
     ctrl: bool,
     alt: bool,
+    shift: bool,
     model: &ConsoleModel,
     sink: &ConsoleSink,
 ) -> bool {
     with_ui(|s| {
         s.sync(&model.settings);
-        s.handle_key(key, key_char, ctrl, alt, sink)
+        s.handle_key(key, key_char, ctrl, alt, shift, sink)
     })
 }
 
@@ -572,12 +625,23 @@ fn text_input(
     } else {
         value.to_string()
     };
-    let display = match (shown.is_empty(), focused) {
-        (true, true) => format!("▏{placeholder}"),
-        (true, false) => placeholder.to_string(),
-        (false, true) => format!("{shown}▏"),
-        (false, false) => shown,
+    let buf = if focused {
+        UI_STATE.with(|cell| cell.borrow().cursor.buffer_for(&shown))
+    } else {
+        crate::text_input::TextBuffer::new(shown)
     };
+    let display = render_text_buffer(
+        &buf,
+        placeholder,
+        TextInputRenderStyle {
+            focused,
+            caret_visible: true,
+            line_height: 16.0,
+            text_color: TEXT_PRIMARY,
+            placeholder_color: TEXT_FAINT,
+            caret_color: ACCENT_SKY,
+        },
+    );
     div()
         .id(id.into())
         .flex_1()
@@ -595,15 +659,15 @@ fn text_input(
         })
         .font_family("Consolas")
         .text_size(px(12.0))
-        .text_color(rgb(if value.is_empty() {
-            TEXT_FAINT
-        } else {
-            TEXT_PRIMARY
-        }))
         .cursor_text()
         .overflow_hidden()
         .child(display)
-        .on_click(ui_click(move |s| s.focused = field.clone()))
+        .on_click(ui_click(move |s| {
+            if s.focused != field {
+                s.cursor.reset();
+            }
+            s.focused = field.clone();
+        }))
 }
 
 /// `label  [−] value [+]` row for a bounded integer setting.
@@ -2002,7 +2066,7 @@ mod tests {
 
         ui.edit(|d| d.engine = ConsoleEngine::Agy);
         assert!(ui.is_dirty());
-        assert!(ui.handle_key("s", Some("s"), true, false, &sink));
+        assert!(ui.handle_key("s", Some("s"), true, false, false, &sink));
         match rx.try_recv().unwrap() {
             ConsoleEvent::SaveSettings(v) => assert_eq!(v.engine, ConsoleEngine::Agy),
             other => panic!("unexpected {other:?}"),
@@ -2020,9 +2084,9 @@ mod tests {
         let mut ui = SettingsUiState::default();
         ui.focused = SettingsField::Workspace;
         for c in ["C", ":", "/", "w"] {
-            assert!(ui.handle_key(c, Some(c), false, false, &sink));
+            assert!(ui.handle_key(c, Some(c), false, false, false, &sink));
         }
-        assert!(ui.handle_key("enter", None, false, false, &sink));
+        assert!(ui.handle_key("enter", None, false, false, false, &sink));
         assert_eq!(
             rx.try_recv().unwrap(),
             ConsoleEvent::SetWorkspace { path: "C:/w".into() }
@@ -2030,8 +2094,8 @@ mod tests {
         assert_eq!(ui.focused, SettingsField::None);
 
         ui.focused = SettingsField::VoiceKey("groq".into());
-        assert!(ui.handle_key("k", Some("k"), false, false, &sink));
-        assert!(ui.handle_key("enter", None, false, false, &sink));
+        assert!(ui.handle_key("k", Some("k"), false, false, false, &sink));
+        assert!(ui.handle_key("enter", None, false, false, false, &sink));
         assert_eq!(
             rx.try_recv().unwrap(),
             ConsoleEvent::SaveVoiceKey {
@@ -2047,7 +2111,7 @@ mod tests {
         let (sink, _rx) = ConsoleSink::channel();
         let mut ui = SettingsUiState::default();
         ui.open_model_dropdown = Some(ConsoleEngine::Agy);
-        assert!(ui.handle_key("escape", None, false, false, &sink));
+        assert!(ui.handle_key("escape", None, false, false, false, &sink));
         assert_eq!(ui.open_model_dropdown, None);
 
         ui.focused = SettingsField::Workspace;

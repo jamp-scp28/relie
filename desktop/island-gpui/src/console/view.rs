@@ -798,28 +798,6 @@ impl ConsoleView {
         // The session composer gets first pick of typing keys; shell chords fall through.
         if let ConsoleTarget::Session(id) = &self.model.target {
             let id = id.clone();
-            if m.control && !m.alt && !m.shift && key == "v" {
-                let item = cx.read_from_clipboard();
-                if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
-                    self.host.emit(ConsoleEvent::PasteImage {
-                        target: PasteTarget::Session(id),
-                        mime: img.mime,
-                        bytes: img.bytes,
-                    });
-                    self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if let Some(text) = item.and_then(|i| i.text()) {
-                    if let Some(detail) = self.model.session.as_mut().filter(|d| d.session_id == id) {
-                        detail.composer.push_str(&text.replace("\r\n", "\n"));
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
             let running = self.model.sessions.get(&id).is_some_and(|s| s.is_running())
                 || self
                     .model
@@ -838,15 +816,59 @@ impl ConsoleView {
                 ) {
                     ComposerKey::Ignored => {}
                     ComposerKey::Edited => {
+                        selectable::clear(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
+                    ComposerKey::Copy(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.push_toast(ToastKind::Info, "Copied to clipboard".to_string(), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    ComposerKey::Cut(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    ComposerKey::Paste => {
+                        let item = cx.read_from_clipboard();
+                        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+                            self.host.emit(ConsoleEvent::PasteImage {
+                                target: PasteTarget::Session(id),
+                                mime: img.mime,
+                                bytes: img.bytes,
+                            });
+                            self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(text) = item.and_then(|i| i.text()) {
+                            if let Some(detail) =
+                                self.model.session.as_mut().filter(|d| d.session_id == id)
+                            {
+                                detail.composer.insert_str(
+                                    &text,
+                                    crate::text_input::TextKeyConfig::chat(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
                     ComposerKey::Submit => {
                         cx.stop_propagation();
-                        if let Some(ev) =
-                            session::build_composer_event(&id, &detail.composer, running, false)
-                        {
+                        if let Some(ev) = session::build_composer_event(
+                            &id,
+                            detail.composer.as_str(),
+                            running,
+                            false,
+                        ) {
                             // Through the panel sink so the draft clears exactly like a button send.
                             self.sink.emit(ev);
                         }
@@ -869,41 +891,6 @@ impl ConsoleView {
                 cx.stop_propagation();
                 return;
             }
-            if m.control && !m.alt && !m.shift && key == "v" {
-                let has_new_chat = self
-                    .model
-                    .goal
-                    .as_ref()
-                    .is_some_and(|d| d.goal_id == gid && d.new_chat.is_some());
-                if has_new_chat {
-                    let item = cx.read_from_clipboard();
-                    if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
-                        self.host.emit(ConsoleEvent::PasteImage {
-                            target: PasteTarget::GoalChat(gid),
-                            mime: img.mime,
-                            bytes: img.bytes,
-                        });
-                        self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(text) = item.and_then(|i| i.text()) {
-                        if let Some(draft) = self
-                            .model
-                            .goal
-                            .as_mut()
-                            .filter(|d| d.goal_id == gid)
-                            .and_then(|d| d.new_chat.as_mut())
-                        {
-                            draft.text.push_str(&text.replace("\r\n", "\n"));
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-            }
             if let Some(draft) = self
                 .model
                 .goal
@@ -922,9 +909,54 @@ impl ConsoleView {
                 ) {
                     GoalChatKey::Ignored => {}
                     GoalChatKey::Edited => {
+                        selectable::clear(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                         return;
+                    }
+                    GoalChatKey::Copy(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.push_toast(ToastKind::Info, "Copied to clipboard".to_string(), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    GoalChatKey::Cut(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    GoalChatKey::Paste => {
+                        let item = cx.read_from_clipboard();
+                        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+                            self.host.emit(ConsoleEvent::PasteImage {
+                                target: PasteTarget::GoalChat(gid),
+                                mime: img.mime,
+                                bytes: img.bytes,
+                            });
+                            self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(text) = item.and_then(|i| i.text()) {
+                            if let Some(draft) = self
+                                .model
+                                .goal
+                                .as_mut()
+                                .filter(|d| d.goal_id == gid)
+                                .and_then(|d| d.new_chat.as_mut())
+                            {
+                                draft.text.insert_str(
+                                    &text,
+                                    crate::text_input::TextKeyConfig::chat(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                        }
                     }
                     GoalChatKey::Cancel => {
                         cx.stop_propagation();
@@ -958,9 +990,13 @@ impl ConsoleView {
                     ks.key_char.as_deref(),
                     m.control,
                     m.alt,
+                    m.shift,
                     &self.model,
                     &self.sink,
                 ) {
+                    if let Some(clip) = settings::take_clipboard() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                    }
                     cx.stop_propagation();
                     window.refresh();
                     return;
@@ -982,9 +1018,13 @@ impl ConsoleView {
                     ks.key_char.as_deref(),
                     m.control,
                     m.alt,
+                    m.shift,
                     &self.model,
                     &self.sink,
                 ) {
+                    if let Some(clip) = hubs_system::take_clipboard() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                    }
                     cx.stop_propagation();
                     window.refresh();
                     return;

@@ -1096,10 +1096,9 @@ fn hint(key: &'static str, what: &'static str) -> gpui::Div {
     div().flex().items_center().gap(px(4.0)).child(keycap(key)).child(div().text_color(rgb(DIM)).child(what))
 }
 
-const CARET: &str = "▏";
+const CARET: &str = crate::text_input::CARET;
 
-/// One logical line as text plus highlight runs: the caret glyph spliced in at `cursor` (always drawn, only its
-/// color blinks, so the text never shifts) and the selected characters on an accent background.
+/// One logical line as text plus highlight runs: delegates to [`crate::text_input::styled_line`].
 fn styled_line(
     line: &str,
     line_start: usize,
@@ -1107,31 +1106,7 @@ fn styled_line(
     sel: Option<(usize, usize)>,
     caret_color: Option<Hsla>,
 ) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
-    let mut out = String::with_capacity(line.len() + 4);
-    let mut runs = Vec::new();
-    let caret_style = HighlightStyle { color: Some(caret_color.unwrap_or(alpha(0, 0.0))), ..Default::default() };
-    let sel_style = HighlightStyle { background_color: Some(alpha(ACCENT, 0.32)), color: Some(rgb(0xFFFFFF).into()), ..Default::default() };
-    let n = line.chars().count();
-    for (k, ch) in line.chars().chain(std::iter::once('\0')).enumerate() {
-        let at = line_start + k;
-        if at == cursor && caret_color.is_some() {
-            let b = out.len();
-            out.push_str(CARET);
-            runs.push((b..out.len(), caret_style.clone()));
-        }
-        if k == n {
-            break;
-        }
-        let b = out.len();
-        out.push(ch);
-        if sel.is_some_and(|(a, z)| at >= a && at < z) {
-            runs.push((b..out.len(), sel_style.clone()));
-        }
-    }
-    if out.is_empty() {
-        out.push(' ');
-    }
-    (out, runs)
+    crate::text_input::styled_line(line, line_start, cursor, sel, caret_color, alpha(ACCENT, 0.32))
 }
 
 impl OmnibarView {

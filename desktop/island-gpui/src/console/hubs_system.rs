@@ -19,6 +19,10 @@ use crate::console::model::{
     ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab, ConsoleTarget, GoalKind, JobKind,
     JobRow, McpServerRow, MemoryRow, PluginRow, PluginSkillRow, PluginsSubTab, RoutineRow,
 };
+use crate::text_input::{
+    render_text_buffer, ActiveCursor, TextBuffer, TextInputRenderStyle, TextKeyAction,
+    TextKeyConfig,
+};
 use gpui::{
     div, prelude::*, px, relative, rgb, AnyElement, ClickEvent, FontWeight, Hsla, SharedString,
 };
@@ -1656,6 +1660,9 @@ pub struct SystemHubsUiState {
     pub mcps: McpsUiState,
     pub memories: MemoriesUiState,
     pub routines: RoutinesUiState,
+    pub cursor: ActiveCursor,
+    pub last_field_tag: String,
+    pub pending_clipboard: Option<String>,
     pub pending_actions: Vec<SystemHubAction>,
 }
 
@@ -1668,6 +1675,34 @@ impl SystemHubsUiState {
         std::mem::take(&mut self.pending_actions)
     }
 
+    fn sync_cursor_field(&mut self, tag: String) {
+        if self.last_field_tag != tag {
+            self.last_field_tag = tag;
+            self.cursor.reset();
+        }
+    }
+
+    fn apply_editor_key(
+        cursor: &mut ActiveCursor,
+        pending_clipboard: &mut Option<String>,
+        buf: &mut String,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        cfg: TextKeyConfig,
+    ) -> bool {
+        match cursor.edit(buf, |b| b.handle_key(key, key_char, ctrl, alt, shift, cfg)) {
+            TextKeyAction::Edited => true,
+            TextKeyAction::Copy(s) | TextKeyAction::Cut(s) => {
+                *pending_clipboard = Some(s);
+                true
+            }
+            TextKeyAction::Ignored | TextKeyAction::Submit | TextKeyAction::Paste => false,
+        }
+    }
+
     /// Handles keyboard input for the active Automation/System hub tab.
     /// Returns `true` when the key was consumed by an active input field or modal.
     pub fn handle_key(
@@ -1677,25 +1712,43 @@ impl SystemHubsUiState {
         key_char: Option<&str>,
         ctrl: bool,
         alt: bool,
+        shift: bool,
         model: &ConsoleModel,
         sink: &ConsoleSink,
     ) -> bool {
-        if ctrl != alt {
-            return false;
-        }
         match tab {
-            ConsoleTab::Jobs => self.handle_jobs_key(key, key_char, sink),
-            ConsoleTab::Plugins => self.handle_plugins_key(key, key_char, model, sink),
-            ConsoleTab::Mcps => self.handle_mcps_key(key, key_char, model, sink),
-            ConsoleTab::Memories => self.handle_memories_key(key, key_char, model, sink),
-            ConsoleTab::Routines => self.handle_routines_key(key, key_char),
+            ConsoleTab::Jobs => self.handle_jobs_key(key, key_char, ctrl, alt, shift, sink),
+            ConsoleTab::Plugins => {
+                self.handle_plugins_key(key, key_char, ctrl, alt, shift, model, sink)
+            }
+            ConsoleTab::Mcps => self.handle_mcps_key(key, key_char, ctrl, alt, shift, model, sink),
+            ConsoleTab::Memories => {
+                self.handle_memories_key(key, key_char, ctrl, alt, shift, model, sink)
+            }
+            ConsoleTab::Routines => self.handle_routines_key(key, key_char, ctrl, alt, shift),
             _ => false,
         }
     }
 
-    fn handle_jobs_key(&mut self, key: &str, key_char: Option<&str>, sink: &ConsoleSink) -> bool {
-        if key == "escape" {
+    fn handle_jobs_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        sink: &ConsoleSink,
+    ) -> bool {
+        let tag = format!("jobs:{:?}", self.jobs.active_field);
+        self.sync_cursor_field(tag);
+        if key == "escape" && !ctrl && !alt && !shift {
+            if let Some(buf) = self.jobs.active_text_mut() {
+                if self.cursor.edit(buf, |b| b.clear_selection()) {
+                    return true;
+                }
+            }
             if self.jobs.active_field.take().is_some() {
+                self.cursor.reset();
                 return true;
             }
             if self.jobs.form_open {
@@ -1705,28 +1758,54 @@ impl SystemHubsUiState {
             }
             return false;
         }
-        if key == "enter" && self.jobs.form_open && self.jobs.active_field.is_some() {
+        if key == "enter" && !ctrl && !alt && !shift && self.jobs.form_open && self.jobs.active_field.is_some() {
             if let Ok(action) = self.jobs.submit(sink) {
                 self.push_action(action);
             }
+            self.cursor.reset();
             return true;
         }
-        let numeric_only = self.jobs.active_field == Some(JobField::EveryMin);
+        let cfg = if self.jobs.active_field == Some(JobField::EveryMin) {
+            TextKeyConfig::numeric()
+        } else {
+            TextKeyConfig::single_line()
+        };
         let Some(buf) = self.jobs.active_text_mut() else {
             return false;
         };
-        apply_text_key(buf, key, key_char, numeric_only)
+        Self::apply_editor_key(
+            &mut self.cursor,
+            &mut self.pending_clipboard,
+            buf,
+            key,
+            key_char,
+            ctrl,
+            alt,
+            shift,
+            cfg,
+        )
     }
 
     fn handle_plugins_key(
         &mut self,
         key: &str,
         key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
         model: &ConsoleModel,
         sink: &ConsoleSink,
     ) -> bool {
-        if key == "escape" {
+        let tag = format!("plugins:{:?}", self.plugins.active_field);
+        self.sync_cursor_field(tag);
+        if key == "escape" && !ctrl && !alt && !shift {
+            if let Some(buf) = self.plugins.active_text_mut() {
+                if self.cursor.edit(buf, |b| b.clear_selection()) {
+                    return true;
+                }
+            }
             if self.plugins.active_field.take().is_some() {
+                self.cursor.reset();
                 return true;
             }
             if self.plugins.install.open {
@@ -1739,7 +1818,7 @@ impl SystemHubsUiState {
             }
             return false;
         }
-        if key == "enter" {
+        if key == "enter" && !ctrl && !alt && !shift {
             match self.plugins.active_field.clone() {
                 Some(PluginField::InstallTarget | PluginField::InstallCustomName) => {
                     if let Ok(action) = self.plugins.begin_inspect() {
@@ -1772,7 +1851,17 @@ impl SystemHubsUiState {
         let Some(buf) = self.plugins.active_text_mut() else {
             return false;
         };
-        let edited = apply_text_key(buf, key, key_char, false);
+        let edited = Self::apply_editor_key(
+            &mut self.cursor,
+            &mut self.pending_clipboard,
+            buf,
+            key,
+            key_char,
+            ctrl,
+            alt,
+            shift,
+            TextKeyConfig::single_line(),
+        );
         if edited && self.plugins.active_field == Some(PluginField::InstallTarget) {
             self.plugins.install.inspect = PluginInspectState::Idle;
         }
@@ -1783,11 +1872,22 @@ impl SystemHubsUiState {
         &mut self,
         key: &str,
         key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
         model: &ConsoleModel,
         sink: &ConsoleSink,
     ) -> bool {
-        if key == "escape" {
+        let tag = format!("mcps:{:?}", self.mcps.active_field);
+        self.sync_cursor_field(tag);
+        if key == "escape" && !ctrl && !alt && !shift {
+            if let Some(buf) = self.mcps.active_text_mut() {
+                if self.cursor.edit(buf, |b| b.clear_selection()) {
+                    return true;
+                }
+            }
             if self.mcps.active_field.take().is_some() {
+                self.cursor.reset();
                 return true;
             }
             if self.mcps.form_open {
@@ -1796,38 +1896,60 @@ impl SystemHubsUiState {
             }
             return false;
         }
-        if key == "enter" && self.mcps.form_open {
-            match self.mcps.active_field {
-                Some(McpField::EnvLines | McpField::HeaderLines) => {
-                    if let Some(buf) = self.mcps.active_text_mut() {
-                        buf.push('\n');
-                        return true;
-                    }
+        let is_multiline = matches!(
+            self.mcps.active_field,
+            Some(McpField::EnvLines | McpField::HeaderLines)
+        );
+        if key == "enter" && !ctrl && !alt && !shift && self.mcps.form_open && !is_multiline {
+            if self.mcps.active_field.is_some() {
+                if let Ok(action) = self.mcps.submit(&model.system.mcps.servers, sink) {
+                    self.push_action(action);
                 }
-                Some(_) => {
-                    if let Ok(action) = self.mcps.submit(&model.system.mcps.servers, sink) {
-                        self.push_action(action);
-                    }
-                    return true;
-                }
-                None => {}
+                self.cursor.reset();
+                return true;
             }
         }
+        let cfg = if is_multiline {
+            TextKeyConfig::multiline_field()
+        } else {
+            TextKeyConfig::single_line()
+        };
         let Some(buf) = self.mcps.active_text_mut() else {
             return false;
         };
-        apply_text_key(buf, key, key_char, false)
+        Self::apply_editor_key(
+            &mut self.cursor,
+            &mut self.pending_clipboard,
+            buf,
+            key,
+            key_char,
+            ctrl,
+            alt,
+            shift,
+            cfg,
+        )
     }
 
     fn handle_memories_key(
         &mut self,
         key: &str,
         key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
         model: &ConsoleModel,
         sink: &ConsoleSink,
     ) -> bool {
-        if key == "escape" {
+        let tag = format!("memories:{:?}", self.memories.active_field);
+        self.sync_cursor_field(tag);
+        if key == "escape" && !ctrl && !alt && !shift {
+            if let Some(buf) = self.memories.active_text_mut() {
+                if self.cursor.edit(buf, |b| b.clear_selection()) {
+                    return true;
+                }
+            }
             if self.memories.active_field.take().is_some() {
+                self.cursor.reset();
                 return true;
             }
             if self.memories.editing_id.is_some() {
@@ -1840,10 +1962,11 @@ impl SystemHubsUiState {
             }
             return false;
         }
-        if key == "enter" {
+        if key == "enter" && !ctrl && !alt && !shift {
             match self.memories.active_field {
                 Some(MemoryField::CreateKey | MemoryField::CreateProject | MemoryField::CreateContent) => {
                     let _ = self.memories.submit_create(sink);
+                    self.cursor.reset();
                     return true;
                 }
                 Some(MemoryField::EditKey | MemoryField::EditProject | MemoryField::EditContent) => {
@@ -1854,6 +1977,7 @@ impl SystemHubsUiState {
                             }
                         }
                     }
+                    self.cursor.reset();
                     return true;
                 }
                 _ => {}
@@ -1862,31 +1986,77 @@ impl SystemHubsUiState {
         let Some(buf) = self.memories.active_text_mut() else {
             return false;
         };
-        apply_text_key(buf, key, key_char, false)
+        Self::apply_editor_key(
+            &mut self.cursor,
+            &mut self.pending_clipboard,
+            buf,
+            key,
+            key_char,
+            ctrl,
+            alt,
+            shift,
+            TextKeyConfig::single_line(),
+        )
     }
 
-    fn handle_routines_key(&mut self, key: &str, key_char: Option<&str>) -> bool {
+    fn handle_routines_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    ) -> bool {
         if !self.routines.search_focused {
             return false;
         }
-        if key == "escape" {
+        self.sync_cursor_field("routines:search".to_string());
+        if key == "escape" && !ctrl && !alt && !shift {
+            if self.cursor.edit(&mut self.routines.search, |b| b.clear_selection()) {
+                return true;
+            }
             self.routines.search_focused = false;
+            self.cursor.reset();
             return true;
         }
-        apply_text_key(&mut self.routines.search, key, key_char, false)
+        Self::apply_editor_key(
+            &mut self.cursor,
+            &mut self.pending_clipboard,
+            &mut self.routines.search,
+            key,
+            key_char,
+            ctrl,
+            alt,
+            shift,
+            TextKeyConfig::single_line(),
+        )
     }
 
     /// Pastes text into the active Automation/System hub text input, if one is focused.
     pub fn paste_text(&mut self, tab: ConsoleTab, text: &str) -> bool {
-        let clean: String = text
-            .replace("\r\n", "\n")
-            .chars()
-            .filter(|c| *c != '\r' && !c.is_control() || *c == '\n')
-            .collect();
-        if clean.is_empty() {
-            return false;
-        }
-        let numeric_only = tab == ConsoleTab::Jobs && self.jobs.active_field == Some(JobField::EveryMin);
+        let cfg = match tab {
+            ConsoleTab::Jobs if self.jobs.active_field == Some(JobField::EveryMin) => {
+                TextKeyConfig::numeric()
+            }
+            ConsoleTab::Mcps
+                if matches!(
+                    self.mcps.active_field,
+                    Some(McpField::EnvLines | McpField::HeaderLines)
+                ) =>
+            {
+                TextKeyConfig::multiline_field()
+            }
+            _ => TextKeyConfig::single_line(),
+        };
+        let tag = match tab {
+            ConsoleTab::Jobs => format!("jobs:{:?}", self.jobs.active_field),
+            ConsoleTab::Plugins => format!("plugins:{:?}", self.plugins.active_field),
+            ConsoleTab::Mcps => format!("mcps:{:?}", self.mcps.active_field),
+            ConsoleTab::Memories => format!("memories:{:?}", self.memories.active_field),
+            ConsoleTab::Routines => "routines:search".to_string(),
+            _ => String::new(),
+        };
+        self.sync_cursor_field(tag);
         let buf = match tab {
             ConsoleTab::Jobs => self.jobs.active_text_mut(),
             ConsoleTab::Plugins => self.plugins.active_text_mut(),
@@ -1896,21 +2066,17 @@ impl SystemHubsUiState {
             _ => None,
         };
         let Some(buf) = buf else { return false };
-        if numeric_only {
-            let digits: String = clean.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() {
-                return false;
-            }
-            buf.push_str(&digits);
-        } else {
-            buf.push_str(&clean);
-        }
-        true
+        self.cursor.edit(buf, |b| b.insert_str(text, cfg))
     }
 }
 
 thread_local! {
     static UI_STATE: RefCell<SystemHubsUiState> = RefCell::new(SystemHubsUiState::default());
+}
+
+/// Drains any clipboard text produced by `Ctrl+C`/`Ctrl+X` inside a System Hub text field.
+pub fn take_clipboard() -> Option<String> {
+    UI_STATE.with(|cell| cell.borrow_mut().pending_clipboard.take())
 }
 
 fn with_ui_state<R>(f: impl FnOnce(&mut SystemHubsUiState) -> R) -> R {
@@ -1957,10 +2123,11 @@ pub fn handle_key(
     key_char: Option<&str>,
     ctrl: bool,
     alt: bool,
+    shift: bool,
     model: &ConsoleModel,
     sink: &ConsoleSink,
 ) -> bool {
-    with_ui_state(|ui| ui.handle_key(tab, key, key_char, ctrl, alt, model, sink))
+    with_ui_state(|ui| ui.handle_key(tab, key, key_char, ctrl, alt, shift, model, sink))
 }
 
 /// Pastes clipboard text into whichever Automation/System hub input is focused.
@@ -2170,30 +2337,28 @@ fn text_input_box(
     masked: bool,
     on_focus: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Div {
-    let display = if value.is_empty() {
-        if focused {
-            format!("▏{placeholder}")
-        } else {
-            placeholder.to_string()
-        }
-    } else if masked {
-        let stars = "•".repeat(value.chars().count().min(32));
-        if focused {
-            format!("{stars}▏")
-        } else {
-            stars
-        }
-    } else if focused {
-        format!("{value}▏")
+    let shown = if masked {
+        "•".repeat(value.chars().count().min(32))
     } else {
         value.to_string()
     };
-
-    let text_col = if value.is_empty() {
-        TEXT_FAINT
+    let buf = if focused {
+        UI_STATE.with(|cell| cell.borrow().cursor.buffer_for(&shown))
     } else {
-        TEXT_PRIMARY
+        TextBuffer::new(shown)
     };
+    let display = render_text_buffer(
+        &buf,
+        placeholder,
+        TextInputRenderStyle {
+            focused,
+            caret_visible: true,
+            line_height: 16.0,
+            text_color: TEXT_PRIMARY,
+            placeholder_color: TEXT_FAINT,
+            caret_color: ACCENT_SKY,
+        },
+    );
 
     let field = div()
         .id(id.into())
@@ -2210,9 +2375,8 @@ fn text_input_box(
             alpha(BORDER_SUBTLE, 0.22)
         })
         .text_size(px(12.0))
-        .text_color(rgb(text_col))
         .when(mono, |d| d.font_family("Consolas"))
-        .cursor_pointer()
+        .cursor_text()
         .overflow_hidden()
         .child(display)
         .on_click(on_focus);
@@ -5581,26 +5745,6 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-fn apply_text_key(buf: &mut String, key: &str, key_char: Option<&str>, numeric_only: bool) -> bool {
-    match key {
-        "backspace" => buf.pop().is_some(),
-        "space" if !numeric_only => {
-            buf.push(' ');
-            true
-        }
-        _ => match key_char {
-            Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => {
-                if numeric_only && !ch.chars().all(|c| c.is_ascii_digit()) {
-                    return false;
-                }
-                buf.push_str(ch);
-                true
-            }
-            _ => false,
-        },
-    }
-}
-
 // ───────────────────────────── unit tests ─────────────────────────────
 
 #[cfg(test)]
@@ -6172,14 +6316,14 @@ mod tests {
         // Typing into Memories create form + Enter submits
         ui.memories.form_open = true;
         ui.memories.active_field = Some(MemoryField::CreateKey);
-        assert!(ui.handle_key(ConsoleTab::Memories, "k", Some("k"), false, false, &model, &sink));
-        assert!(ui.handle_key(ConsoleTab::Memories, "1", Some("1"), false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Memories, "k", Some("k"), false, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Memories, "1", Some("1"), false, false, false, &model, &sink));
         assert_eq!(ui.memories.draft.key, "k1");
 
         ui.memories.active_field = Some(MemoryField::CreateContent);
-        assert!(ui.handle_key(ConsoleTab::Memories, "o", Some("o"), false, false, &model, &sink));
-        assert!(ui.handle_key(ConsoleTab::Memories, "k", Some("k"), false, false, &model, &sink));
-        assert!(ui.handle_key(ConsoleTab::Memories, "enter", None, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Memories, "o", Some("o"), false, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Memories, "k", Some("k"), false, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Memories, "enter", None, false, false, false, &model, &sink));
         assert_eq!(
             rx.try_recv().unwrap(),
             ConsoleEvent::SaveMemory {
@@ -6194,15 +6338,15 @@ mod tests {
         ui.jobs.form_open = true;
         ui.jobs.draft.every_min.clear();
         ui.jobs.active_field = Some(JobField::EveryMin);
-        assert!(!ui.handle_key(ConsoleTab::Jobs, "a", Some("a"), false, false, &model, &sink));
-        assert!(ui.handle_key(ConsoleTab::Jobs, "5", Some("5"), false, false, &model, &sink));
+        assert!(!ui.handle_key(ConsoleTab::Jobs, "a", Some("a"), false, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Jobs, "5", Some("5"), false, false, false, &model, &sink));
         assert_eq!(ui.jobs.draft.every_min, "5");
 
         // Escape clears focus first, then closes form
-        assert!(ui.handle_key(ConsoleTab::Jobs, "escape", None, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Jobs, "escape", None, false, false, false, &model, &sink));
         assert!(ui.jobs.active_field.is_none());
         assert!(ui.jobs.form_open);
-        assert!(ui.handle_key(ConsoleTab::Jobs, "escape", None, false, false, &model, &sink));
+        assert!(ui.handle_key(ConsoleTab::Jobs, "escape", None, false, false, false, &model, &sink));
         assert!(!ui.jobs.form_open);
     }
 

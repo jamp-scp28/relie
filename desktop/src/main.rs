@@ -35,6 +35,7 @@ static ISLAND_CMD: OnceLock<async_channel::Sender<island_gpui::IslandCommand>> =
 static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = OnceLock::new();
 static OMNIBAR_CMD: OnceLock<async_channel::Sender<island_gpui::OmnibarCommand>> = OnceLock::new();
 static OMNIBAR_OPENER: OnceLock<omnibar_bridge::OmnibarOpener> = OnceLock::new();
+static SERVER_INFO: OnceLock<(u16, String)> = OnceLock::new();
 
 fn toggle_omnibar() {
     if let Some(tx) = OMNIBAR_CMD.get() {
@@ -257,8 +258,7 @@ fn resize_island_anchored(w: &WebviewWindow, width: f64, height: f64) {
     }
 }
 
-/// Re-asserts topmost ordering for both overlays, keeping `island` (Relie face) above `overlay`
-/// and any other non-foreground topmost windows.
+/// Re-asserts topmost ordering for `island` (Relie face) above any other non-foreground topmost windows.
 fn sync_overlays_topmost(app: &AppHandle, force: bool) {
     #[cfg(windows)]
     let island_hwnd = {
@@ -273,30 +273,12 @@ fn sync_overlays_topmost(app: &AppHandle, force: bool) {
     };
 
     #[cfg(windows)]
-    let overlay_reasserted = app
-        .get_webview_window("overlay")
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| {
-            enforce_topmost_hwnd(
-                windows::Win32::Foundation::HWND(h.0),
-                force,
-                island_hwnd,
-            )
-        })
-        .unwrap_or(false);
-    #[cfg(not(windows))]
-    let overlay_reasserted = app
-        .get_webview_window("overlay")
-        .map(|w| enforce_topmost(&w, force))
-        .unwrap_or(false);
-
-    #[cfg(windows)]
     if let Some(hwnd) = island_hwnd {
-        enforce_topmost_hwnd(hwnd, force || overlay_reasserted, None);
+        enforce_topmost_hwnd(hwnd, force, None);
         return;
     }
     if let Some(w) = app.get_webview_window("island") {
-        enforce_topmost(&w, force || overlay_reasserted);
+        enforce_topmost(&w, force);
     }
 }
 
@@ -456,6 +438,48 @@ fn set_idle(w: &WebviewWindow, idle: bool) {
     let _ = (w, idle);
 }
 
+fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let (port, token) = SERVER_INFO.get().expect("server started");
+    let origin = format!("http://127.0.0.1:{port}");
+    let ours = move |url: &tauri::Url| url.origin().ascii_serialization() == origin;
+    let ours2 = ours.clone();
+    // The auth link turns the token into a cookie, then redirects to the UI.
+    let url = format!("http://127.0.0.1:{port}/api/auth?t={token}").parse().expect("auth url");
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+        .title("Relie")
+        .inner_size(1440.0, 900.0)
+        .maximized(true)
+        // Paint the window and webview in the 3D stage's clear color (#02040A), so a frame the GPU drops
+        // shows the scene's own dark instead of a black (or white) flash.
+        .background_color(tauri::window::Color(2, 4, 10, 255))
+        // Windows: when the window sat idle (screen off, lock, another window on top), Chromium's occlusion
+        // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
+        // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
+        // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
+        .additional_browser_args(BROWSER_ARGS)
+        // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
+        // web goes to the default browser.
+        .on_new_window(move |url, _| {
+            if ours(&url) {
+                NewWindowResponse::Allow
+            } else {
+                if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
+                    let _ = relie_server::open_url(url.as_str());
+                }
+                NewWindowResponse::Deny
+            }
+        })
+        .on_navigation(move |url| {
+            ours2(url) || {
+                if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
+                    let _ = relie_server::open_url(url.as_str());
+                }
+                false
+            }
+        })
+        .build()
+}
+
 fn show(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         set_idle(&w, false);
@@ -463,6 +487,15 @@ fn show(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
         sync_overlays_topmost(app, false);
+    } else {
+        match create_main_window(app) {
+            Ok(w) => {
+                let _ = w.show();
+                let _ = w.set_focus();
+                sync_overlays_topmost(app, false);
+            }
+            Err(e) => eprintln!("failed to recreate main window: {e}"),
+        }
     }
 }
 
@@ -709,7 +742,12 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 | OmnibarEvent::ImagePasted { .. }
                 | OmnibarEvent::Close => None,
                 OmnibarEvent::Submit { text, project, engine, .. } => {
-                    if let Some(r) = island_gpui::omnibar_model::parse_reminder(&text, local_now_utc()) {
+                    // parse_reminder accepts any text (no date means today), so only an explicit /remind is a
+                    // reminder; everything else starts an agent.
+                    let reminder = island_gpui::omnibar_model::is_remind_command(&text)
+                        .then(|| island_gpui::omnibar_model::parse_reminder(&text, local_now_utc()))
+                        .flatten();
+                    if let Some(r) = reminder {
                         Some(bridge::OmnibarEvent::Remind { title: r.title, due: r.due, due_time: r.due_time })
                     } else {
                         Some(bridge::OmnibarEvent::Submit {
@@ -735,11 +773,40 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 OmnibarEvent::DictationToggle => Some(bridge::OmnibarEvent::DictationToggle),
                 OmnibarEvent::DictationStop => Some(bridge::OmnibarEvent::DictationStop),
                 OmnibarEvent::DictationCancel => Some(bridge::OmnibarEvent::DictationCancel),
-                OmnibarEvent::Jump(_) => {
+                OmnibarEvent::Jump(target) => {
+                    // Raise Relie while the omnibar still owns the foreground (Windows refuses
+                    // SetForegroundWindow once focus went back to another app), then hide the omnibar.
+                    let existed = app.get_webview_window("main").is_some();
+                    show(&app);
+                    let kind = match target.kind {
+                        view::JumpKind::Goal => "goal",
+                        view::JumpKind::Session => "session",
+                    };
+                    let token = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or_default();
+                    let detail = serde_json::json!({ "kind": kind, "id": target.id, "token": token.to_string() });
+                    let script = format!("window.dispatchEvent(new CustomEvent('relie:jump', {{ detail: {detail} }}))");
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval(&script);
+                    }
+                    if !existed {
+                        // A freshly created window is still loading: repeat until the page listens (it ignores
+                        // a token it already handled).
+                        let app2 = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            for _ in 0..16 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                if let Some(w) = app2.get_webview_window("main") {
+                                    let _ = w.eval(&script);
+                                }
+                            }
+                        });
+                    }
                     if let Some(tx) = OMNIBAR_CMD.get() {
                         let _ = tx.try_send(OmnibarCommand::Hide);
                     }
-                    show(&app);
                     None
                 }
             };
@@ -763,45 +830,9 @@ fn main() {
         .setup(|app| {
             point_at_bundle(app.handle())?;
             let (port, token, server) = tauri::async_runtime::block_on(relie_server::start());
+            let _ = SERVER_INFO.set((port, token.clone()));
             tauri::async_runtime::spawn(server);
-            let origin = format!("http://127.0.0.1:{port}");
-            let ours = move |url: &tauri::Url| url.origin().ascii_serialization() == origin;
-            let ours2 = ours.clone();
-            // The auth link turns the token into a cookie, then redirects to the UI.
-            let url = format!("http://127.0.0.1:{port}/api/auth?t={token}").parse().expect("auth url");
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("Relie")
-                .inner_size(1440.0, 900.0)
-                .maximized(true)
-                // Paint the window and webview in the 3D stage's clear color (#02040A), so a frame the GPU drops
-                // shows the scene's own dark instead of a black (or white) flash.
-                .background_color(tauri::window::Color(2, 4, 10, 255))
-                // Windows: when the window sat idle (screen off, lock, another window on top), Chromium's occlusion
-                // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
-                // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
-                // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
-                .additional_browser_args(BROWSER_ARGS)
-                // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
-                // web goes to the default browser.
-                .on_new_window(move |url, _| {
-                    if ours(&url) {
-                        NewWindowResponse::Allow
-                    } else {
-                        if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
-                            let _ = relie_server::open_url(url.as_str());
-                        }
-                        NewWindowResponse::Deny
-                    }
-                })
-                .on_navigation(move |url| {
-                    ours2(url) || {
-                        if tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err() {
-                            let _ = relie_server::open_url(url.as_str());
-                        }
-                        false
-                    }
-                })
-                .build()?;
+            create_main_window(app.handle())?;
 
             // Floating Robot Face overlay + Omnibar: prefer native GPUI windows (DX11) on a shared loop,
             // fall back to WebView2 for the island if GPUI fails.
@@ -883,30 +914,6 @@ fn main() {
                 exclude_from_capture(&island_w);
             }
 
-            // Click-through Walkthrough Overlay (full primary monitor, permanently ignores cursor events)
-            let overlay_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next=/overlay").parse().expect("overlay url");
-            let mut overlay_builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::External(overlay_url))
-                .title("Relie Overlay")
-                .additional_browser_args(BROWSER_ARGS)
-                .decorations(false)
-                .transparent(true)
-                .shadow(false)
-                .background_color(tauri::window::Color(0, 0, 0, 0))
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .focused(false);
-            if let Ok(Some(mon)) = app.primary_monitor() {
-                let scale = mon.scale_factor();
-                let x = mon.position().x as f64 / scale;
-                let y = mon.position().y as f64 / scale;
-                let w = mon.size().width as f64 / scale;
-                let h = mon.size().height as f64 / scale;
-                overlay_builder = overlay_builder.inner_size(w, h).position(x, y);
-            }
-            let overlay_w = overlay_builder.build()?;
-            let _ = overlay_w.set_ignore_cursor_events(true);
-            exclude_from_capture(&overlay_w);
             sync_overlays_topmost(app.handle(), true);
             spawn_topmost_monitor(app.handle().clone());
 
@@ -925,19 +932,13 @@ fn main() {
             }
             Ok(())
         })
-        // closing the window keeps Relie (agents, reminders, Telegram) running in the tray; Quit is in the tray menu
+        // Closing `main` unloads its WebView2 process while Relie (server, island, omnibar, tray) stays running;
+        // Quit is in the tray menu.
         .on_window_event(|w, e| {
             if w.label() != "main" {
                 return;
             }
             match e {
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    let _ = w.hide();
-                    if let Some(wv) = w.app_handle().get_webview_window("main") {
-                        set_idle(&wv, true);
-                    }
-                }
                 // Minimized, or restored from the taskbar (which doesn't go through show()).
                 WindowEvent::Resized(_) => {
                     if let Some(wv) = w.app_handle().get_webview_window("main") {
@@ -953,6 +954,13 @@ fn main() {
                 _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("run Relie");
+        .build(tauri::generate_context!())
+        .expect("build Relie")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

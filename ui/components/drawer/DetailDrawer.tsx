@@ -58,6 +58,7 @@ export default function DetailDrawer({
   onClose,
 }: DetailDrawerProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const open = !!(selectedNode || sessionId);
   const [goalOverride, setGoalOverride] = useState<{ sessionId: string; goalId: number } | null>(null);
   const resolvedGoalId =
@@ -73,7 +74,10 @@ export default function DetailDrawer({
       const inInput =
         el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
       if (inInput) return;
-      if (document.querySelectorAll('[role="dialog"]').length > 1) return;
+      // Only when the console is the topmost dialog: overlays left open behind it (Mission matrix,
+      // notes) come earlier in the DOM and must not block G; dialogs opened inside it come after it.
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+      if (dialogs[dialogs.length - 1] !== rootRef.current) return;
       e.preventDefault();
       onBackToDetails(sessionId, resolvedGoalId);
     };
@@ -134,6 +138,7 @@ export default function DetailDrawer({
 
   return (
     <div
+      ref={rootRef}
       onClick={onClose}
       role="dialog"
       aria-modal="true"

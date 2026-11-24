@@ -485,6 +485,33 @@ export default function CanvasDashboard() {
     [sessions, viewMode, switchViewMode]
   );
 
+  // The native omnibar's "Jump to": the desktop shell raises this window and dispatches `relie:jump`.
+  useEffect(() => {
+    const onJump = (e: Event) => {
+      const { kind, id, token } = (e as CustomEvent<{ kind?: string; id?: string; token?: string }>).detail ?? {};
+      if (!id) return;
+      // The shell repeats the event while a freshly opened window loads; handle each jump once.
+      const w = window as Window & { __relieJumpToken?: string };
+      if (token) {
+        if (w.__relieJumpToken === token) return;
+        w.__relieJumpToken = token;
+      }
+      if (kind === 'session') {
+        setSelectedId(id);
+        return;
+      }
+      const goalId = Number(id);
+      if (!Number.isFinite(goalId)) return;
+      setSelectedId(null);
+      setFocusedProject(null);
+      setFocusedSessionId(null);
+      if (viewMode !== 'cockpit') switchViewMode('cockpit');
+      setCockpitFocusTarget({ goalId, sessionId: '', seq: Date.now() });
+    };
+    window.addEventListener('relie:jump', onJump);
+    return () => window.removeEventListener('relie:jump', onJump);
+  }, [viewMode, switchViewMode]);
+
   const actions = useMemo<SessionActions>(
     () => ({
       create: async (prompt) => {

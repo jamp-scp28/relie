@@ -14,8 +14,9 @@
 use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, rgb, ClickEvent, ClipboardEntry, ClipboardItem, Context, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Task, Window,
+    div, ease_out_quint, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, Animation, AnimationExt, BoxShadow,
+    ClickEvent, ClipboardEntry, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, SharedString, StyledText, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -214,6 +215,19 @@ const CHARS_PER_LINE: usize = 72;
 /// 24px line height, 1 line = 28px, 4 lines = 100px (same as the textarea).
 pub const LINE_H: f32 = 24.0;
 pub const MAX_LINES: usize = 4;
+/// Transparent margin around the cards, so their shadows are not cut by the window edge.
+const PAD_X: f32 = 20.0;
+const PAD_TOP: f32 = 8.0;
+const PAD_BOTTOM: f32 = 28.0;
+/// Bar height minus the input: border 2 + padding 20 + gap 8 + toolbar 32 + gap 8 + footer.
+const FOOTER_H: f32 = 24.0;
+const BAR_CHROME: f32 = 2.0 + 20.0 + 8.0 + 32.0 + 8.0 + FOOTER_H;
+const PANEL_GAP: f32 = 8.0;
+/// Panel border 2 + padding 12.
+const PANEL_CHROME: f32 = 14.0;
+const SECTION_H: f32 = 24.0;
+const SECTION_GAP: f32 = 4.0;
+const ROW_H: f32 = 32.0;
 
 fn char_to_byte(s: &str, idx: usize) -> usize {
     s.char_indices().nth(idx).map(|(i, _)| i).unwrap_or(s.len())
@@ -341,7 +355,10 @@ pub enum OmniAction {
     ToggleDictation,
     CancelDictation,
     Paste,
+    /// Copy the selection (or the whole text when nothing is selected).
     Copy,
+    /// Copy the selection to the clipboard and delete it.
+    Cut(String),
     Jump(JumpTarget),
 }
 
@@ -351,6 +368,8 @@ pub struct OmnibarModel {
     pub text: String,
     /// Caret in characters (`0..=text.chars().count()`).
     pub cursor: usize,
+    /// Other end of the selection (Shift+arrows, Ctrl+A); the selection is `anchor..cursor`.
+    pub anchor: Option<usize>,
     pub engine: Engine,
     pub model: String,
     pub models_claude: Vec<ModelOption>,
@@ -388,6 +407,7 @@ impl OmnibarModel {
 
     pub fn set_text(&mut self, text: String) {
         self.cursor = text.chars().count();
+        self.anchor = None;
         self.text = text;
         self.pick = 0;
         self.jump_pick = None;
@@ -462,7 +482,33 @@ impl OmnibarModel {
         self.jumps.iter().filter(|j| contains_ci(&j.title, q)).take(MAX_JUMPS).collect()
     }
 
-    /// Inserts text at the caret; `multiline` keeps newlines (paste), otherwise they become spaces.
+    /// The selected character range, ordered and non-empty.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?.min(self.len());
+        let c = self.cursor.min(self.len());
+        (a != c).then(|| (a.min(c), a.max(c)))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection()?;
+        Some(self.text.chars().skip(a).take(b - a).collect())
+    }
+
+    /// Deletes the selection; true when there was one.
+    fn delete_selection(&mut self) -> bool {
+        match self.selection() {
+            Some((a, b)) => {
+                self.delete_range(a, b);
+                true
+            }
+            None => {
+                self.anchor = None;
+                false
+            }
+        }
+    }
+
+    /// Inserts text at the caret (replacing the selection); `multiline` keeps newlines (paste), otherwise they become spaces.
     pub fn insert_str(&mut self, text: &str, multiline: bool) -> bool {
         let clean: String = text
             .replace("\r\n", "\n")
@@ -474,12 +520,16 @@ impl OmnibarModel {
             })
             .filter(|c| *c == '\n' || !c.is_control())
             .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        let replaced = self.delete_selection();
         let len = self.len();
         let avail = MAX_TEXT.saturating_sub(len);
         let ins: String = clean.chars().take(avail).collect();
         let added = ins.chars().count();
         if added == 0 {
-            return false;
+            return replaced;
         }
         let at = self.cursor.min(len);
         self.text.insert_str(char_to_byte(&self.text, at), &ins);
@@ -622,23 +672,39 @@ impl OmnibarModel {
         let (a, b) = (char_to_byte(&self.text, from), char_to_byte(&self.text, to));
         self.text.drain(a..b);
         self.cursor = from;
+        self.anchor = None;
         self.pick = 0;
         self.jump_pick = None;
     }
 
-    /// Text editor keys (no IME/selection). `Ctrl+D`, `Ctrl+V`, `Ctrl+C` are returned for the view to run.
+    /// Moves the caret; with `extend` (Shift held) the selection grows from where the caret was.
+    fn move_to(&mut self, to: usize, extend: bool) -> OmniAction {
+        if extend {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = to;
+        OmniAction::Edited
+    }
+
+    /// Text editor keys (no IME). `Ctrl+D`, `Ctrl+V`, `Ctrl+C`, `Ctrl+X` are returned for the view to run.
     pub fn handle_key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> OmniAction {
         use OmniAction::*;
         let len = self.len();
         self.cursor = self.cursor.min(len);
         let pills = self.suggestions().1.len();
         let jumps = self.jump_rows().len();
+        let sel = self.selection();
         match key {
             "escape" => {
                 if self.dictation == Dictation::Recording {
                     return CancelDictation;
                 }
                 if self.picker.take().is_some() {
+                    return Edited;
+                }
+                if self.anchor.take().is_some() && sel.is_some() {
                     return Edited;
                 }
                 if pills > 0 {
@@ -653,6 +719,19 @@ impl OmnibarModel {
             "d" | "D" if ctrl && !alt => return ToggleDictation,
             "v" | "V" if ctrl && !alt => return Paste,
             "c" | "C" if ctrl && !alt => return Copy,
+            "a" | "A" if ctrl && !alt => {
+                if len == 0 {
+                    return Ignored;
+                }
+                self.anchor = Some(0);
+                self.cursor = len;
+                return Edited;
+            }
+            "x" | "X" if ctrl && !alt => {
+                let Some(cut) = self.selected_text() else { return Ignored };
+                self.delete_selection();
+                return Cut(cut);
+            }
             "enter" if ctrl || shift => {
                 return if self.insert_str("\n", true) { Edited } else { Ignored };
             }
@@ -673,6 +752,7 @@ impl OmnibarModel {
             }
             "up" | "down" => {
                 let down = key == "down";
+                self.anchor = None;
                 if pills > 0 {
                     self.pick = (self.pick + if down { 1 } else { pills - 1 }) % pills;
                     return Edited;
@@ -690,26 +770,32 @@ impl OmnibarModel {
                     };
                     return Edited;
                 }
-                return Ignored;
+                return if sel.is_some() { Edited } else { Ignored };
             }
             "left" if !alt => {
+                if let (Some((a, _)), false) = (sel, shift) {
+                    return self.move_to(a, false);
+                }
                 if self.cursor == 0 {
                     return Ignored;
                 }
-                self.cursor = if ctrl { self.word_start(self.cursor) } else { self.cursor - 1 };
-                return Edited;
+                let to = if ctrl { self.word_start(self.cursor) } else { self.cursor - 1 };
+                return self.move_to(to, shift);
             }
             "right" if !alt => {
+                if let (Some((_, b)), false) = (sel, shift) {
+                    return self.move_to(b, false);
+                }
                 if self.cursor >= len {
                     return Ignored;
                 }
-                self.cursor = if ctrl { self.word_end(self.cursor) } else { self.cursor + 1 };
-                return Edited;
+                let to = if ctrl { self.word_end(self.cursor) } else { self.cursor + 1 };
+                return self.move_to(to, shift);
             }
             "home" if !alt => {
                 let (_, col) = self.caret_line_col();
                 let to = if ctrl { 0 } else { self.cursor - col };
-                return if to != self.cursor { self.cursor = to; Edited } else { Ignored };
+                return if to != self.cursor || sel.is_some() { self.move_to(to, shift) } else { Ignored };
             }
             "end" if !alt => {
                 let to = if ctrl {
@@ -718,9 +804,12 @@ impl OmnibarModel {
                     let rest: String = self.text.chars().skip(self.cursor).collect();
                     self.cursor + rest.find('\n').map_or(rest.chars().count(), |b| rest[..b].chars().count())
                 };
-                return if to != self.cursor { self.cursor = to; Edited } else { Ignored };
+                return if to != self.cursor || sel.is_some() { self.move_to(to, shift) } else { Ignored };
             }
             "backspace" => {
+                if self.delete_selection() {
+                    return Edited;
+                }
                 if self.cursor == 0 {
                     return Ignored;
                 }
@@ -729,6 +818,9 @@ impl OmnibarModel {
                 return Edited;
             }
             "delete" => {
+                if self.delete_selection() {
+                    return Edited;
+                }
                 if self.cursor >= len {
                     return Ignored;
                 }
@@ -780,9 +872,39 @@ impl OmnibarModel {
         i
     }
 
-    /// Visual lines of the input (logical lines, each wrapping every [`CHARS_PER_LINE`] chars).
+    /// Visual rows of the input: each logical line word-wrapped at [`CHARS_PER_LINE`] chars. Each row is
+    /// `(first char index, char count, last row of its logical line)`. The view draws exactly these rows, so
+    /// height, scrolling and the caret's row all agree with what is on screen.
+    pub fn visual_rows(&self) -> Vec<(usize, usize, bool)> {
+        let mut rows = Vec::new();
+        let mut base = 0usize;
+        for line in self.text.split('\n') {
+            let chars: Vec<char> = line.chars().collect();
+            let n = chars.len();
+            let mut start = 0usize;
+            while n - start > CHARS_PER_LINE {
+                let limit = start + CHARS_PER_LINE;
+                // Break after the last space that fits; a single overlong word is cut hard.
+                let end = (start + 1..=limit).rev().find(|&i| chars[i - 1] == ' ').unwrap_or(limit);
+                rows.push((base + start, end - start, false));
+                start = end;
+            }
+            rows.push((base + start, n - start, true));
+            base += n + 1;
+        }
+        rows
+    }
+
+    /// Index into [`Self::visual_rows`] of the row holding the caret.
+    fn caret_row(&self, rows: &[(usize, usize, bool)]) -> usize {
+        rows.iter()
+            .position(|&(s, len, last)| self.cursor >= s && (self.cursor < s + len || (last && self.cursor == s + len)))
+            .unwrap_or(rows.len().saturating_sub(1))
+    }
+
+    /// Visual lines of the input (see [`Self::visual_rows`]).
     pub fn visual_lines(&self) -> usize {
-        self.text.split('\n').map(|l| l.chars().count().div_ceil(CHARS_PER_LINE).max(1)).sum()
+        self.visual_rows().len()
     }
 
     /// 28px for one line, growing to 100px at 4 lines; more lines scroll inside.
@@ -790,33 +912,45 @@ impl OmnibarModel {
         4.0 + LINE_H * self.visual_lines().clamp(1, MAX_LINES) as f32
     }
 
-    /// Logical lines to draw: at most [`MAX_LINES`], the window ending at the caret's line once it overflows.
+    /// Visual rows to draw: at most [`MAX_LINES`], the window ending at the caret's row once it overflows,
+    /// so typing past the 4th row (wrapped or not) scrolls the text up and the caret stays in view.
     pub fn visible_line_range(&self) -> (usize, usize) {
-        let total = self.text.split('\n').count();
+        let rows = self.visual_rows();
+        let total = rows.len();
         if total <= MAX_LINES {
             return (0, total);
         }
-        let (line, _) = self.caret_line_col();
-        let end = (line + 1).max(MAX_LINES).min(total);
+        let end = (self.caret_row(&rows) + 1).max(MAX_LINES).min(total);
         (end - MAX_LINES, end)
     }
 
-    /// Total height the window needs (bar + open picker + pills + jump rows + toast).
-    pub fn desired_height(&self) -> f32 {
-        let mut h = 12.0 + self.input_height() + 8.0 + 32.0;
-        h += match self.picker {
-            Some(Picker::Project) => 28.0 + 26.0 * self.projects.len().clamp(1, 8) as f32,
-            Some(Picker::Engine) => 28.0 + 26.0 * 2.0,
-            Some(Picker::Model) => 28.0 + 26.0 * self.model_list().len().max(1) as f32,
-            None => 0.0,
-        };
-        let pills = self.suggestions().1.len();
-        if pills > 0 {
-            h += 8.0 + 24.0 * pills.div_ceil(4) as f32;
+    /// Rows per section of the panel under the bar: an open picker alone, otherwise completions then jumps.
+    pub fn panel_sections(&self) -> Vec<usize> {
+        if let Some(p) = self.picker {
+            return vec![match p {
+                Picker::Project => self.projects.len().clamp(1, 8),
+                Picker::Engine => 2,
+                Picker::Model => self.model_rows(),
+            }];
         }
-        h += 30.0 * self.jump_rows().len() as f32;
-        if self.toast.is_some() {
-            h += 20.0;
+        [self.suggestions().1.len(), self.jump_rows().len()].into_iter().filter(|n| *n > 0).collect()
+    }
+
+    fn model_rows(&self) -> usize {
+        let list = self.model_list();
+        let custom = !self.model.is_empty() && !list.iter().any(|m| m.id == self.model);
+        (list.len() + custom as usize).max(1)
+    }
+
+    /// Total height the window needs: shadow padding, the bar (input, toolbar, footer) and the panel below it.
+    pub fn desired_height(&self) -> f32 {
+        let mut h = PAD_TOP + BAR_CHROME + self.input_height() + PAD_BOTTOM;
+        let sections = self.panel_sections();
+        if !sections.is_empty() {
+            h += PANEL_GAP
+                + PANEL_CHROME
+                + sections.iter().map(|n| SECTION_H + ROW_H * *n as f32).sum::<f32>()
+                + SECTION_GAP * (sections.len() - 1) as f32;
         }
         h
     }
@@ -834,6 +968,8 @@ pub struct OmnibarView {
     focus: FocusHandle,
     caret_on: bool,
     wants_focus: bool,
+    /// Bumped on every show so the entrance animation replays.
+    open_seq: usize,
     /// When Ctrl+D went down (hold-to-talk vs tap).
     dictation_down: Option<Instant>,
     /// Links whose files were already requested.
@@ -843,7 +979,12 @@ pub struct OmnibarView {
 
 const ACCENT: u32 = 0x22D3EE;
 const AZURE: u32 = 0x60A5FA;
+const VIOLET: u32 = 0x818CF8;
 const SUN: u32 = 0xFBBF24;
+const INK: u32 = 0x0B1120;
+const TEXT: u32 = 0xF1F5F9;
+const MUTED: u32 = 0x94A3B8;
+const DIM: u32 = 0x64748B;
 
 fn alpha(hex: u32, a: f32) -> Hsla {
     let mut c: Hsla = rgb(hex).into();
@@ -853,6 +994,69 @@ fn alpha(hex: u32, a: f32) -> Hsla {
 
 fn is_dictation_key(ks: &gpui::Keystroke) -> bool {
     ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("d")
+}
+
+fn shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow { color, offset: point(px(0.0), px(y)), blur_radius: px(blur), spread_radius: px(spread) }
+}
+
+/// A small key cap: `↵`, `Esc`, `Ctrl+D`.
+fn keycap(label: &'static str) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(16.0))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .bg(alpha(0xFFFFFF, 0.05))
+        .border_1()
+        .border_color(alpha(0xFFFFFF, 0.1))
+        .text_size(px(10.0))
+        .text_color(rgb(MUTED))
+        .child(label)
+}
+
+fn hint(key: &'static str, what: &'static str) -> gpui::Div {
+    div().flex().items_center().gap(px(4.0)).child(keycap(key)).child(div().text_color(rgb(DIM)).child(what))
+}
+
+const CARET: &str = "▏";
+
+/// One logical line as text plus highlight runs: the caret glyph spliced in at `cursor` (always drawn, only its
+/// color blinks, so the text never shifts) and the selected characters on an accent background.
+fn styled_line(
+    line: &str,
+    line_start: usize,
+    cursor: usize,
+    sel: Option<(usize, usize)>,
+    caret_color: Option<Hsla>,
+) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mut out = String::with_capacity(line.len() + 4);
+    let mut runs = Vec::new();
+    let caret_style = HighlightStyle { color: Some(caret_color.unwrap_or(alpha(0, 0.0))), ..Default::default() };
+    let sel_style = HighlightStyle { background_color: Some(alpha(ACCENT, 0.32)), color: Some(rgb(0xFFFFFF).into()), ..Default::default() };
+    let n = line.chars().count();
+    for (k, ch) in line.chars().chain(std::iter::once('\0')).enumerate() {
+        let at = line_start + k;
+        if at == cursor && caret_color.is_some() {
+            let b = out.len();
+            out.push_str(CARET);
+            runs.push((b..out.len(), caret_style.clone()));
+        }
+        if k == n {
+            break;
+        }
+        let b = out.len();
+        out.push(ch);
+        if sel.is_some_and(|(a, z)| at >= a && at < z) {
+            runs.push((b..out.len(), sel_style.clone()));
+        }
+    }
+    if out.is_empty() {
+        out.push(' ');
+    }
+    (out, runs)
 }
 
 impl OmnibarView {
@@ -919,6 +1123,7 @@ impl OmnibarView {
             focus: cx.focus_handle(),
             caret_on: true,
             wants_focus: visible,
+            open_seq: 0,
             dictation_down: None,
             requested_links: HashSet::new(),
             _tasks: vec![command_loop, ticker],
@@ -936,11 +1141,38 @@ impl OmnibarView {
     }
 
     fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if visible == self.visible {
+            if visible {
+                // Already open (e.g. the hotkey again from another app): just take the focus back.
+                self.wants_focus = true;
+                self.run_win32(cx, |h| win32::set_visible_activating(h, true));
+                cx.notify();
+            }
+            return;
+        }
         self.visible = visible;
         self.wants_focus = visible;
-        self.run_win32(cx, move |h| win32::set_visible_activating(h, visible));
         if visible {
+            self.open_seq += 1;
+            self.caret_on = true;
+            // Size first, then show: the window never appears at the previous size and jumps.
+            self.sync_window(cx);
+            self.run_win32(cx, |h| win32::set_visible_activating(h, true));
             window.refresh();
+        } else {
+            self.model.picker = None;
+            self.model.jump_pick = None;
+            // Present one empty frame before hiding, so the next show never flashes the old content.
+            if let Some(h) = self.hwnd {
+                let this = cx.weak_entity();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, cx| {
+                        if this.read_with(cx, |v, _| !v.visible).unwrap_or(true) {
+                            win32::set_visible_activating(h, false);
+                        }
+                    });
+                });
+            }
         }
         self.emit(OmnibarEvent::VisibilityChanged(visible));
         cx.notify();
@@ -978,13 +1210,8 @@ impl OmnibarView {
                 return;
             }
             OmnibarCommand::Focus => {
-                self.wants_focus = true;
                 self.focus.focus(window);
-                if !self.visible {
-                    self.set_visible(true, window, cx);
-                } else {
-                    self.run_win32(cx, |h| win32::set_visible_activating(h, true));
-                }
+                self.set_visible(true, window, cx);
             }
             _ => {}
         }
@@ -1065,12 +1292,18 @@ impl OmnibarView {
             OmniAction::CancelDictation => self.emit(OmnibarEvent::DictationCancel),
             OmniAction::Paste => self.paste(cx),
             OmniAction::Copy => {
-                if !self.model.text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.model.text.clone()));
+                let text = self.model.selected_text().unwrap_or_else(|| self.model.text.clone());
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+            }
+            OmniAction::Cut(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.after_edit();
             }
             OmniAction::Jump(j) => self.emit(OmnibarEvent::Jump(j)),
         }
+        self.sync_window(cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -1097,9 +1330,9 @@ impl OmnibarView {
     ) -> gpui::Stateful<gpui::Div> {
         let base = div()
             .id(id.into())
-            .size(px(28.0))
+            .size(px(30.0))
             .flex_none()
-            .rounded_full()
+            .rounded(px(9.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1107,160 +1340,331 @@ impl OmnibarView {
             .cursor_pointer()
             .child(glyph.into());
         let styled = match active {
-            Some(c) => base.bg(alpha(c, 0.18)).text_color(rgb(c)).border_1().border_color(alpha(c, 0.5)),
-            None => base.text_color(rgb(0x94A3B8)).hover(|s| s.bg(alpha(0xFFFFFF, 0.08)).text_color(rgb(0xF1F5F9))),
+            Some(c) => base.bg(alpha(c, 0.16)).text_color(rgb(c)).border_1().border_color(alpha(c, 0.45)),
+            None => base.text_color(rgb(MUTED)).hover(|s| s.bg(alpha(0xFFFFFF, 0.07)).text_color(rgb(TEXT))),
         };
         styled.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(
             move |view, _: &ClickEvent, window, cx| {
                 on_click(view, window, cx);
+                view.sync_window(cx);
                 cx.notify();
             },
         ))
     }
 
-    fn picker_row(
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
-        selected: bool,
+    /// A toolbar pill: glyph + label, highlighted in `color` while its picker is open.
+    fn toolbar_pill(
+        id: &'static str,
+        glyph: &'static str,
+        label: String,
         color: u32,
+        open: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         div()
-            .id(id.into())
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
+            .id(id)
+            .flex_none()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(9.0))
             .flex()
             .items_center()
-            .justify_between()
-            .text_size(px(12.0))
+            .gap(px(6.0))
+            .text_size(px(11.5))
             .cursor_pointer()
-            .when(selected, |d| d.bg(alpha(color, 0.15)).text_color(rgb(color)).font_weight(FontWeight::SEMIBOLD))
-            .when(!selected, |d| d.text_color(rgb(0xE2E8F0)).hover(|s| s.bg(alpha(0xFFFFFF, 0.06))))
-            .child(div().truncate().child(label.into()))
-            .when(selected, |d| d.child("✓"))
+            .border_1()
+            .when(open, |d| d.bg(alpha(color, 0.14)).border_color(alpha(color, 0.45)).text_color(rgb(color)))
+            .when(!open, |d| {
+                d.border_color(alpha(0xFFFFFF, 0.06))
+                    .bg(alpha(0xFFFFFF, 0.025))
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.bg(alpha(0xFFFFFF, 0.07)).text_color(rgb(TEXT)))
+            })
+            .child(div().text_color(rgb(color)).child(glyph))
+            .child(div().max_w(px(150.0)).truncate().child(label))
+            .child(div().text_size(px(8.0)).text_color(rgb(DIM)).child(if open { "▲" } else { "▼" }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 on_click(view, window, cx);
-                view.after_edit();
+                view.sync_window(cx);
                 cx.notify();
             }))
     }
 
-    fn picker_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let picker = self.model.picker?;
-        let panel = div()
-            .w_full()
-            .p(px(4.0))
-            .rounded(px(10.0))
-            .bg(alpha(0x020617, 0.97))
-            .border_1()
-            .border_color(alpha(0xFFFFFF, 0.1))
+    /// A row of the results panel: icon tile, label, hint, and an `↵` cap when highlighted.
+    fn result_row(
+        id: SharedString,
+        glyph: &'static str,
+        label: String,
+        hint: String,
+        selected: bool,
+        color: u32,
+        mono: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .h(px(ROW_H))
+            .px(px(8.0))
+            .rounded(px(9.0))
             .flex()
-            .flex_col();
-        let title = |t: &str| {
-            div()
-                .px(px(8.0))
-                .h(px(20.0))
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x64748B))
-                .child(t.to_uppercase())
-        };
-        Some(match picker {
-            Picker::Project => {
-                let current = self.model.detected_project().map(str::to_string);
-                let mut p = panel.child(title("Project"));
-                if self.model.projects.is_empty() {
-                    p = p.child(
-                        div().px(px(8.0)).py(px(4.0)).text_size(px(11.0)).text_color(rgb(0x64748B)).child("No projects yet. Type p:Name in prompt."),
-                    );
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(alpha(color, 0.12)))
+            .when(!selected, |d| d.hover(|s| s.bg(alpha(0xFFFFFF, 0.045))))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .bg(alpha(color, if selected { 0.22 } else { 0.12 }))
+                    .text_color(rgb(color))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(if selected { rgb(0xFFFFFF) } else { rgb(0xE2E8F0) })
+                    .when(mono, |d| d.font_family("Cascadia Mono").text_size(px(12.0)))
+                    .child(label),
+            )
+            .when(!hint.is_empty(), |d| d.child(div().flex_none().max_w(px(220.0)).truncate().text_size(px(10.5)).text_color(rgb(DIM)).child(hint)))
+            .when(selected, |d| d.child(keycap("↵")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                on_click(view, window, cx);
+                view.focus.focus(window);
+                view.after_edit();
+                view.sync_window(cx);
+                cx.notify();
+            }))
+    }
+
+    fn section(title: &'static str, right: &'static str) -> gpui::Div {
+        div()
+            .h(px(SECTION_H))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(DIM))
+            .child(title)
+            .child(div().font_weight(FontWeight::NORMAL).child(right))
+    }
+
+    /// Sections under the bar, matching [`OmnibarModel::panel_sections`]: an open picker alone, otherwise
+    /// completions, then goals/sessions to jump to.
+    fn panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let m = &self.model;
+        let mut sections: Vec<gpui::Div> = Vec::new();
+        if let Some(picker) = m.picker {
+            let mut col = div().flex().flex_col();
+            match picker {
+                Picker::Project => {
+                    col = col.child(Self::section("Project", "scopes the agent"));
+                    let current = m.detected_project().map(str::to_string);
+                    if m.projects.is_empty() {
+                        col = col.child(Self::result_row("proj-none".into(), "▣", "No projects yet".into(), "type p:Name".into(), false, DIM, false, cx, |_, _, _| {}));
+                    }
+                    for (i, name) in m.projects.iter().take(8).enumerate() {
+                        let n = name.clone();
+                        let sel = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name));
+                        col = col.child(Self::result_row(
+                            format!("proj-{i}").into(),
+                            "▣",
+                            name.clone(),
+                            if sel { "current".into() } else { String::new() },
+                            sel,
+                            ACCENT,
+                            false,
+                            cx,
+                            move |v, _, _| v.model.pick_project(&n),
+                        ));
+                    }
                 }
-                for (i, name) in self.model.projects.iter().take(8).enumerate() {
-                    let n = name.clone();
-                    let sel = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name));
-                    p = p.child(Self::picker_row(format!("proj-{i}"), name.clone(), sel, ACCENT, cx, move |v, _, _| {
-                        v.model.pick_project(&n)
-                    }));
+                Picker::Engine => {
+                    col = col.child(Self::section("Engine", "runs the agent"));
+                    for (i, e) in [Engine::Claude, Engine::Agy].into_iter().enumerate() {
+                        let color = if e == Engine::Claude { SUN } else { AZURE };
+                        col = col.child(Self::result_row(
+                            format!("engine-{i}").into(),
+                            e.icon(),
+                            e.label().into(),
+                            if m.engine == e { "active".into() } else { String::new() },
+                            m.engine == e,
+                            color,
+                            false,
+                            cx,
+                            move |v, _, _| {
+                                v.model.picker = None;
+                                if v.model.engine != e {
+                                    v.model.engine = e;
+                                    v.emit(OmnibarEvent::EngineChanged(e));
+                                }
+                            },
+                        ));
+                    }
                 }
-                p
+                Picker::Model => {
+                    let heading = if m.engine == Engine::Claude { "Claude model" } else { "Antigravity model" };
+                    col = col.child(Self::section(heading, ""));
+                    let list = m.model_list().to_vec();
+                    for (i, opt) in list.iter().enumerate() {
+                        let id = opt.id.clone();
+                        let sel = m.model == opt.id;
+                        col = col.child(Self::result_row(
+                            format!("model-{i}").into(),
+                            "◈",
+                            opt.label.clone(),
+                            if sel { "active".into() } else { String::new() },
+                            sel,
+                            AZURE,
+                            false,
+                            cx,
+                            move |v, _, _| {
+                                v.model.picker = None;
+                                if v.model.model != id {
+                                    v.model.model = id.clone();
+                                    v.emit(OmnibarEvent::ModelChanged(id.clone()));
+                                }
+                            },
+                        ));
+                    }
+                    let custom = !m.model.is_empty() && !list.iter().any(|o| o.id == m.model);
+                    if custom {
+                        col = col.child(Self::result_row("model-custom".into(), "◈", m.model.clone(), "custom".into(), true, AZURE, false, cx, |v, _, _| v.model.picker = None));
+                    } else if list.is_empty() {
+                        col = col.child(Self::result_row("model-none".into(), "◈", "Default model".into(), String::new(), false, DIM, false, cx, |v, _, _| v.model.picker = None));
+                    }
+                }
             }
-            Picker::Engine => {
-                let mut p = panel.child(title("Engine"));
-                for (i, e) in [Engine::Claude, Engine::Agy].into_iter().enumerate() {
-                    let color = if e == Engine::Claude { SUN } else { AZURE };
-                    p = p.child(Self::picker_row(
-                        format!("engine-{i}"),
-                        format!("{} {}", e.icon(), e.label()),
-                        self.model.engine == e,
+            sections.push(col);
+        } else {
+            let (_, items, _) = m.suggestions();
+            if !items.is_empty() {
+                let pick = m.pick.min(items.len() - 1);
+                let mut col = div().flex().flex_col().child(Self::section("Complete", "Tab / ↵ to insert"));
+                for (i, it) in items.iter().enumerate() {
+                    let (glyph, color) = if it.hint == "project" {
+                        ("▣", ACCENT)
+                    } else if it.label.starts_with('/') {
+                        ("/", VIOLET)
+                    } else if it.label.starts_with('@') {
+                        ("@", AZURE)
+                    } else {
+                        ("▤", MUTED)
+                    };
+                    col = col.child(Self::result_row(
+                        format!("pill-{i}").into(),
+                        glyph,
+                        it.label.clone(),
+                        it.hint.clone(),
+                        i == pick,
                         color,
+                        true,
                         cx,
                         move |v, _, _| {
-                            v.model.picker = None;
-                            if v.model.engine != e {
-                                v.model.engine = e;
-                                v.emit(OmnibarEvent::EngineChanged(e));
-                            }
+                            v.model.choose(i);
                         },
                     ));
                 }
-                p
+                sections.push(col);
             }
-            Picker::Model => {
-                let heading = if self.model.engine == Engine::Claude { "Claude Model" } else { "Antigravity Model" };
-                let mut p = panel.child(title(heading));
-                let list = self.model.model_list().to_vec();
-                for (i, m) in list.iter().enumerate() {
-                    let id = m.id.clone();
-                    p = p.child(Self::picker_row(format!("model-{i}"), m.label.clone(), self.model.model == m.id, AZURE, cx, move |v, _, _| {
-                        v.model.picker = None;
-                        if v.model.model != id {
-                            v.model.model = id.clone();
-                            v.emit(OmnibarEvent::ModelChanged(id.clone()));
-                        }
-                    }));
+            let rows: Vec<JumpTarget> = m.jump_rows().into_iter().cloned().collect();
+            if !rows.is_empty() {
+                let mut col = div().flex().flex_col().child(Self::section("Jump to", "↑↓ to select"));
+                for (i, j) in rows.into_iter().enumerate() {
+                    let (glyph, color) = match j.kind {
+                        JumpKind::Goal => ("◎", SUN),
+                        JumpKind::Session => ("▶", ACCENT),
+                    };
+                    let meta = [j.status.as_deref(), j.project.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let target = j.clone();
+                    col = col.child(Self::result_row(
+                        format!("jump-{i}").into(),
+                        glyph,
+                        j.title.clone(),
+                        meta,
+                        m.jump_pick == Some(i),
+                        color,
+                        false,
+                        cx,
+                        move |v, _, _| {
+                            v.model.jump_pick = None;
+                            v.emit(OmnibarEvent::Jump(target.clone()));
+                        },
+                    ));
                 }
-                if !self.model.model.is_empty() && !list.iter().any(|m| m.id == self.model.model) {
-                    p = p.child(Self::picker_row("model-custom", self.model.model.clone(), true, AZURE, cx, |v, _, _| v.model.picker = None));
-                }
-                p
+                sections.push(col);
             }
-        })
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .w_full()
+                .p(px(6.0))
+                .rounded(px(16.0))
+                .bg(alpha(INK, 0.97))
+                .border_1()
+                .border_color(alpha(0xFFFFFF, 0.08))
+                .shadow(vec![shadow(alpha(0x000000, 0.5), 10.0, 22.0, -6.0)])
+                .flex()
+                .flex_col()
+                .gap(px(SECTION_GAP))
+                .children(sections),
+        )
     }
 
     fn input_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let m = &self.model;
-        let caret = if self.caret_on && !m.sending { "▏" } else { "" };
+        let caret = (!m.sending).then(|| if self.caret_on { rgb(ACCENT).into() } else { alpha(ACCENT, 0.0) });
         let placeholder = match m.dictation {
-            Dictation::Recording => Some(("● Listening… release Ctrl+D, or tap again".to_string(), 0x60A5FA)),
-            Dictation::Transcribing => Some(("Transcribing…".to_string(), 0x818CF8)),
-            Dictation::Off if m.text.is_empty() => {
-                Some((format!("{caret}Ask Relie… p:Project · @folder · /command · Ctrl+D to talk"), 0x64748B))
-            }
+            Dictation::Recording => Some(("Listening… release Ctrl+D, or tap it again", AZURE)),
+            Dictation::Transcribing => Some(("Transcribing…", VIOLET)),
+            Dictation::Off if m.text.is_empty() => Some(("Ask Relie anything…   p:project · @folder · /command", DIM)),
             Dictation::Off => None,
         };
         let body = match placeholder {
-            Some((text, color)) => div().text_color(rgb(color)).child(text),
+            Some((text, color)) => {
+                let (mut s, mut runs) = styled_line("", 0, 0, None, caret);
+                if s == " " {
+                    s.clear();
+                    runs.clear();
+                }
+                let b = s.len();
+                s.push_str(text);
+                runs.push((b..s.len(), HighlightStyle { color: Some(rgb(color).into()), ..Default::default() }));
+                div().child(StyledText::new(s).with_highlights(runs))
+            }
             None => {
-                // Draw only the visible window of lines; the caret is spliced into its line.
+                // Draw only the visible window of visual rows; the caret and selection are styled runs of each
+                // row. Rows are bottom-anchored so if the font ever wraps a row once more, the top is clipped
+                // instead of the caret's row.
+                let rows = m.visual_rows();
+                let caret_row = m.caret_row(&rows);
                 let (from, to) = m.visible_line_range();
-                let mut offset = 0usize;
-                let mut col = div().flex().flex_col().text_color(rgb(0xF8FAFC));
-                for (i, line) in m.text.split('\n').enumerate() {
-                    let n = line.chars().count();
-                    if i >= from && i < to {
-                        let shown = if m.cursor >= offset && m.cursor <= offset + n {
-                            let b = char_to_byte(line, m.cursor - offset);
-                            format!("{}{caret}{}", &line[..b], &line[b..])
-                        } else {
-                            line.to_string()
-                        };
-                        // An empty line still takes its height.
-                        col = col.child(div().min_h(px(LINE_H)).child(if shown.is_empty() { " ".to_string() } else { shown }));
-                    }
-                    offset += n + 1;
+                let sel = m.selection();
+                let chars: Vec<char> = m.text.chars().collect();
+                let mut col = div().size_full().flex().flex_col().justify_end().text_color(rgb(0xF8FAFC));
+                for (i, &(start, len, _)) in rows.iter().enumerate().take(to).skip(from) {
+                    let row: String = chars[start..start + len].iter().collect();
+                    let cursor = if i == caret_row { m.cursor } else { usize::MAX };
+                    let (s, runs) = styled_line(&row, start, cursor, sel, caret);
+                    col = col.child(div().flex_none().min_h(px(LINE_H)).child(StyledText::new(s).with_highlights(runs)));
                 }
                 col
             }
@@ -1270,19 +1674,39 @@ impl OmnibarView {
             .flex_1()
             .min_w(px(0.0))
             .h(px(m.input_height()))
-            .px(px(4.0))
+            .px(px(2.0))
             .py(px(2.0))
             .overflow_hidden()
-            .text_size(px(13.0))
+            .text_size(px(15.0))
             .line_height(px(LINE_H))
             .cursor_text()
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, window, cx| {
                 view.focus.focus(window);
                 view.model.picker = None;
+                view.model.anchor = None;
                 view.caret_on = true;
+                view.sync_window(cx);
                 cx.notify();
             }))
             .child(body)
+    }
+
+    fn brand_badge(&self) -> impl IntoElement {
+        let busy = self.model.sending;
+        div()
+            .flex_none()
+            .mt(px(1.0))
+            .size(px(26.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(linear_gradient(135.0, linear_color_stop(rgb(ACCENT), 0.0), linear_color_stop(rgb(VIOLET), 1.0)))
+            .shadow(vec![shadow(alpha(ACCENT, 0.35), 0.0, 12.0, -2.0)])
+            .text_size(px(13.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(INK))
+            .child(if busy { "…" } else { "✦" })
     }
 
     fn project_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1290,36 +1714,39 @@ impl OmnibarView {
         Some(
             div()
                 .flex_none()
-                .h(px(22.0))
-                .pl(px(8.0))
-                .pr(px(2.0))
-                .rounded_full()
+                .h(px(28.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded(px(9.0))
                 .flex()
                 .items_center()
-                .gap(px(2.0))
-                .bg(alpha(ACCENT, 0.12))
+                .gap(px(6.0))
+                .bg(alpha(ACCENT, 0.1))
                 .border_1()
-                .border_color(alpha(ACCENT, 0.4))
-                .text_size(px(11.0))
+                .border_color(alpha(ACCENT, 0.35))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0x67E8F9))
-                .child(div().max_w(px(140.0)).truncate().child(format!("p:{name}")))
+                .child("▣")
+                .child(div().max_w(px(150.0)).truncate().child(name))
                 .child(
                     div()
                         .id("chip-remove")
-                        .size(px(16.0))
-                        .rounded_full()
+                        .size(px(18.0))
+                        .rounded(px(5.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(px(9.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(alpha(ACCENT, 0.25)))
                         .child("✕")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                             view.model.remove_project();
                             view.focus.focus(window);
                             view.after_edit();
+                            view.sync_window(cx);
                             cx.notify();
                         })),
                 ),
@@ -1332,62 +1759,50 @@ impl OmnibarView {
         let engine = m.engine;
         let recording = m.dictation == Dictation::Recording;
         let can_send = !m.text.trim().is_empty() && !m.sending;
-        let mut left = div().flex().items_center().gap(px(4.0)).min_w(px(0.0)).child(Self::icon_button(
-            "pick-project",
-            "▣",
-            (picker == Some(Picker::Project)).then_some(ACCENT),
-            cx,
-            |v, _, _| {
+        let project: gpui::AnyElement = match self.project_chip(cx) {
+            Some(chip) => chip.into_any_element(),
+            None => Self::toolbar_pill("pick-project", "▣", "Project".into(), ACCENT, picker == Some(Picker::Project), cx, |v, _, _| {
                 v.model.toggle_picker(Picker::Project);
                 if v.model.picker == Some(Picker::Project) {
                     v.emit(OmnibarEvent::ReloadProjects);
                 }
-            },
-        ));
-        if let Some(chip) = self.project_chip(cx) {
-            left = left.child(chip);
-        }
-        let model_label: String = m.active_model_label().chars().take(18).collect();
+            })
+            .into_any_element(),
+        };
+        let left = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .child(project)
+            .child(Self::toolbar_pill(
+                "pick-engine",
+                engine.icon(),
+                if engine == Engine::Claude { "Claude".into() } else { "Antigravity".into() },
+                if engine == Engine::Claude { SUN } else { AZURE },
+                picker == Some(Picker::Engine),
+                cx,
+                |v, _, _| v.model.toggle_picker(Picker::Engine),
+            ));
+        let model_label: String = m.active_model_label().chars().take(22).collect();
+        let left = if model_label.is_empty() {
+            left
+        } else {
+            left.child(Self::toolbar_pill("pick-model", "◈", model_label, AZURE, picker == Some(Picker::Model), cx, |v, _, _| {
+                v.model.toggle_picker(Picker::Model)
+            }))
+        };
         let right = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.0))
-            .child(Self::icon_button(
-                "pick-engine",
-                engine.icon(),
-                Some(if engine == Engine::Claude { SUN } else { AZURE }).filter(|_| picker == Some(Picker::Engine)),
-                cx,
-                |v, _, _| v.model.toggle_picker(Picker::Engine),
-            ))
-            .child(
-                div()
-                    .id("pick-model")
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .cursor_pointer()
-                    .when(picker == Some(Picker::Model), |d| d.bg(alpha(AZURE, 0.18)).text_color(rgb(AZURE)))
-                    .when(picker != Some(Picker::Model), |d| {
-                        d.text_color(rgb(0x94A3B8)).hover(|s| s.bg(alpha(0xFFFFFF, 0.08)).text_color(rgb(0xF1F5F9)))
-                    })
-                    .child("◈")
-                    .when(!model_label.is_empty(), |d| d.child(model_label))
-                    .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
-                        view.model.toggle_picker(Picker::Model);
-                        cx.notify();
-                    })),
-            )
+            .gap(px(6.0))
             .child(Self::icon_button(
                 "mic",
                 if recording { "●" } else { "🎙" },
                 match m.dictation {
                     Dictation::Recording => Some(0xF87171),
-                    Dictation::Transcribing => Some(0x818CF8),
+                    Dictation::Transcribing => Some(VIOLET),
                     Dictation::Off => None,
                 },
                 cx,
@@ -1399,144 +1814,71 @@ impl OmnibarView {
             .child(
                 div()
                     .id("send")
-                    .size(px(32.0))
-                    .rounded_full()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(9.0))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0x0F172A))
-                    .bg(if can_send { rgb(SUN).into() } else { alpha(SUN, 0.4) })
-                    .when(can_send, |d| d.cursor_pointer().hover(|s| s.bg(alpha(SUN, 0.85))))
-                    .child(if m.sending { "…" } else { "↵" })
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(can_send, |d| {
+                        d.text_color(rgb(INK))
+                            .bg(linear_gradient(135.0, linear_color_stop(rgb(0xFDE68A), 0.0), linear_color_stop(rgb(SUN), 1.0)))
+                            .shadow(vec![shadow(alpha(SUN, 0.35), 0.0, 14.0, -3.0)])
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                    })
+                    .when(!can_send, |d| d.text_color(rgb(DIM)).bg(alpha(0xFFFFFF, 0.05)))
+                    .child(if m.sending { "Sending…" } else { "Send" })
+                    .when(!m.sending, |d| d.child("↵"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
                         view.submit();
                         cx.notify();
                     })),
             );
-        div().flex().items_center().justify_between().gap(px(6.0)).h(px(32.0)).child(left).child(right)
+        div().flex().items_center().justify_between().gap(px(8.0)).h(px(32.0)).child(left).child(right)
     }
 
-    fn pills(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (_, items, _) = self.model.suggestions();
-        if items.is_empty() {
-            return None;
-        }
-        let pick = self.model.pick.min(items.len() - 1);
-        let mut row = div()
-            .w_full()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(10.0))
-            .bg(alpha(0x020617, 0.95))
-            .border_1()
-            .border_color(alpha(0xFFFFFF, 0.1))
+    /// Bottom strip of the bar: the latest toast, otherwise the key hints.
+    fn footer(&self) -> impl IntoElement {
+        let base = div()
+            .h(px(FOOTER_H))
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(alpha(0xFFFFFF, 0.06))
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(6.0));
-        for (i, it) in items.iter().enumerate() {
-            let glyph = if it.hint == "project" {
-                "▣"
-            } else if it.label.starts_with('/') {
-                "/"
-            } else if it.label.starts_with('@') {
-                "@"
+            .justify_between()
+            .gap(px(10.0))
+            .text_size(px(10.5));
+        if let Some(t) = self.model.toast.as_ref() {
+            let (color, glyph) = match t.kind {
+                ToastKind::Info => (0x93C5FD, "•"),
+                ToastKind::Success => (0x6EE7B7, "✓"),
+                ToastKind::Error => (0xFCA5A5, "!"),
+            };
+            let text = if self.model.uploading > 0 && t.kind == ToastKind::Info {
+                format!("{} ({} uploading)", t.text, self.model.uploading)
             } else {
-                "▤"
+                t.text.clone()
             };
-            let selected = i == pick;
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("pill-{i}")))
-                    .max_w(px(320.0))
-                    .px(px(8.0))
-                    .h(px(20.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .font_family("Cascadia Mono")
-                    .border_1()
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_color(rgb(AZURE)).bg(alpha(AZURE, 0.15)).text_color(rgb(AZURE)))
-                    .when(!selected, |d| {
-                        d.border_color(alpha(0xFFFFFF, 0.1)).text_color(rgb(0xCBD5E1)).hover(|s| s.border_color(rgb(AZURE)).text_color(rgb(AZURE)))
-                    })
-                    .child(div().flex_none().text_color(rgb(AZURE)).child(glyph))
-                    .child(div().truncate().child(it.label.clone()))
-                    .child(div().flex_none().text_size(px(9.0)).text_color(rgb(0x64748B)).child(it.hint.clone()))
-                    // Keep the input focused (the web pill's preventDefault on mousedown).
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        view.model.choose(i);
-                        view.focus.focus(window);
-                        view.after_edit();
-                        cx.notify();
-                    })),
+            return base.child(
+                div().flex().items_center().gap(px(6.0)).min_w(px(0.0)).text_color(rgb(color)).child(glyph).child(div().truncate().child(text)),
             );
         }
-        Some(row)
-    }
-
-    fn jump_rows(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let rows: Vec<JumpTarget> = self.model.jump_rows().into_iter().cloned().collect();
-        if rows.is_empty() {
-            return None;
-        }
-        let mut col = div().w_full().flex().flex_col().gap(px(2.0));
-        for (i, j) in rows.into_iter().enumerate() {
-            let selected = self.model.jump_pick == Some(i);
-            let (glyph, kind, color) = match j.kind {
-                JumpKind::Goal => ("◎", "goal", SUN),
-                JumpKind::Session => ("▶", "session", ACCENT),
-            };
-            let meta = [j.status.as_deref(), j.project.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            let target = j.clone();
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("jump-{i}")))
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .bg(if selected { alpha(color, 0.15) } else { alpha(0x020617, 0.9) })
-                    .border_1()
-                    .border_color(if selected { alpha(color, 0.6) } else { alpha(0xFFFFFF, 0.08) })
-                    .hover(move |s| s.border_color(alpha(color, 0.6)))
-                    .child(div().flex_none().text_color(rgb(color)).child(glyph))
-                    .child(div().flex_1().min_w(px(0.0)).truncate().text_color(rgb(0xF1F5F9)).child(j.title.clone()))
-                    .when(!meta.is_empty(), |d| d.child(div().flex_none().text_size(px(10.0)).text_color(rgb(0x64748B)).child(meta)))
-                    .child(div().flex_none().text_size(px(10.0)).text_color(alpha(color, 0.8)).child(format!("Jump to {kind} ↵")))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _w, cx| {
-                        view.model.jump_pick = None;
-                        view.emit(OmnibarEvent::Jump(target.clone()));
-                        cx.notify();
-                    })),
-            );
-        }
-        Some(col)
-    }
-
-    fn toast_line(&self) -> Option<impl IntoElement> {
-        let t = self.model.toast.as_ref()?;
-        let color = match t.kind {
-            ToastKind::Info => 0x93C5FD,
-            ToastKind::Success => 0x6EE7B7,
-            ToastKind::Error => 0xFCA5A5,
-        };
-        let text = if self.model.uploading > 0 && t.kind == ToastKind::Info {
-            format!("{} ({} uploading)", t.text, self.model.uploading)
-        } else {
-            t.text.clone()
-        };
-        Some(div().px(px(12.0)).h(px(18.0)).text_size(px(11.0)).text_color(rgb(color)).truncate().child(text))
+        let lead = if self.model.selection().is_some() { "Ctrl+C copy · Ctrl+X cut" } else { "Relie" };
+        base.child(div().text_color(rgb(DIM)).font_weight(FontWeight::MEDIUM).child(lead)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(hint("↵", "send"))
+                .child(hint("⇧↵", "new line"))
+                .child(hint("Ctrl+D", "talk"))
+                .child(hint("Esc", "close")),
+        )
     }
 }
 
@@ -1545,43 +1887,53 @@ impl Render for OmnibarView {
         if std::mem::take(&mut self.wants_focus) {
             self.focus.focus(window);
         }
-        self.sync_window(cx);
-        let focused = self.focus.is_focused(window);
-        let picker = self.picker_panel(cx);
-        let bar = div()
-            .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(18.0))
-            .bg(alpha(0x0F172A, 0.94))
-            .border_1()
-            .border_color(if focused { alpha(ACCENT, 0.45) } else { alpha(0xFFFFFF, 0.12) })
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(div().flex().items_start().child(self.input_box(cx)))
-            .child(self.toolbar(cx));
-        let pills = self.pills(cx);
-        let jumps = self.jump_rows(cx);
-        let toast = self.toast_line();
-
-        div()
+        let root = div()
             .id("omnibar-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
             .size_full()
+            .font_family("Segoe UI");
+        if !self.visible {
+            // Hidden (or about to be): an empty transparent frame, so a later show never flashes stale content.
+            return root;
+        }
+        self.sync_window(cx);
+        let focused = self.focus.is_focused(window);
+        let mut glow = vec![shadow(alpha(0x000000, 0.55), 12.0, 26.0, -6.0)];
+        if focused {
+            glow.push(shadow(alpha(ACCENT, 0.16), 0.0, 20.0, -4.0));
+        }
+        let bar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(18.0))
+            .bg(linear_gradient(180.0, linear_color_stop(alpha(0x131C31, 0.97), 0.0), linear_color_stop(alpha(INK, 0.97), 1.0)))
+            .border_1()
+            .border_color(if focused { alpha(ACCENT, 0.4) } else { alpha(0xFFFFFF, 0.1) })
+            .shadow(glow)
             .flex()
             .flex_col()
-            .justify_end()
-            .gap(px(6.0))
-            .p(px(4.0))
-            .font_family("Segoe UI")
-            .children(picker)
-            .children(jumps)
-            .children(pills)
+            .gap(px(8.0))
+            .child(div().flex().items_start().gap(px(10.0)).child(self.brand_badge()).child(self.input_box(cx)))
+            .child(self.toolbar(cx))
+            .child(self.footer());
+        let panel = self.panel(cx);
+        let content = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(PANEL_GAP))
             .child(bar)
-            .children(toast)
+            .children(panel)
+            .with_animation(
+                SharedString::from(format!("omnibar-open-{}", self.open_seq)),
+                Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).top(px(-10.0 * (1.0 - t))),
+            );
+        root.flex().flex_col().pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).px(px(PAD_X)).child(content)
     }
 }
 
@@ -1694,6 +2046,22 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_paragraph_scrolls_to_caret() {
+        // One long logical line (no newlines) that wraps into 7 rows: the window must follow the caret.
+        let mut m = model("");
+        m.insert_str(&"word ".repeat(100), false);
+        let rows = m.visual_rows();
+        assert!(rows.len() >= 7, "wraps into many rows, got {}", rows.len());
+        assert!(rows.iter().all(|r| r.1 <= CHARS_PER_LINE));
+        assert_eq!(m.input_height(), 100.0, "caps at 4 rows");
+        let total = rows.len();
+        assert_eq!(m.visible_line_range(), (total - MAX_LINES, total), "caret at end: last 4 rows shown");
+        m.handle_key("home", None, true, false, false);
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.visible_line_range(), (0, MAX_LINES), "caret at start: first 4 rows shown");
+    }
+
+    #[test]
     fn multiline_growth_and_caret_moves() {
         let mut m = model("one");
         assert_eq!(m.input_height(), 28.0);
@@ -1753,14 +2121,54 @@ mod tests {
     }
 
     #[test]
+    fn select_all_cut_and_replace() {
+        let mut m = model("hello world");
+        assert_eq!(m.handle_key("a", Some("a"), true, false, false), OmniAction::Edited, "ctrl+a");
+        assert_eq!(m.selected_text().as_deref(), Some("hello world"));
+        m.handle_key("x", Some("x"), false, false, false);
+        assert_eq!(m.text, "x", "typing replaces the selection");
+        let mut m = model("hello world");
+        m.handle_key("left", None, true, false, true);
+        assert_eq!(m.selected_text().as_deref(), Some("world"), "ctrl+shift+left selects a word");
+        assert_eq!(m.handle_key("x", Some("x"), true, false, false), OmniAction::Cut("world".into()));
+        assert_eq!(m.text, "hello ");
+        let mut m = model("abc");
+        m.handle_key("home", None, false, false, true);
+        assert_eq!(m.selection(), Some((0, 3)), "shift+home");
+        m.handle_key("left", None, false, false, false);
+        assert_eq!((m.selection(), m.cursor), (None, 0), "left collapses to the start");
+        m.handle_key("a", None, true, false, false);
+        assert_eq!(m.handle_key("backspace", None, false, false, false), OmniAction::Edited);
+        assert!(m.text.is_empty());
+        let mut m = model("abc");
+        m.handle_key("a", None, true, false, false);
+        assert_eq!(m.handle_key("escape", None, false, false, false), OmniAction::Edited, "esc clears selection first");
+        assert_eq!(m.handle_key("escape", None, false, false, false), OmniAction::Close);
+    }
+
+    #[test]
+    fn styled_line_caret_and_selection_runs() {
+        let caret = Some(rgb(ACCENT).into());
+        let (s, runs) = styled_line("abc", 0, 1, Some((1, 3)), caret);
+        assert_eq!(s, format!("a{CARET}bc"));
+        assert_eq!(runs.len(), 3, "caret + two selected chars");
+        assert_eq!(runs[0].0, 1..1 + CARET.len());
+        let (s, runs) = styled_line("", 0, 5, None, caret);
+        assert_eq!((s.as_str(), runs.len()), (" ", 0), "caret on another line: empty line keeps its height");
+    }
+
+    #[test]
     fn desired_height_grows_with_panels() {
         let mut m = model("p:");
         let base = OmnibarModel::default().desired_height();
         m.projects = vec!["A".into(), "B".into()];
         assert!(m.desired_height() > base, "pills add height");
+        m.projects = (0..6).map(|i| format!("P{i}")).collect();
+        let with_pills = m.desired_height();
         m.picker = Some(Picker::Engine);
-        let with_picker = m.desired_height();
-        m.picker = None;
-        assert!(with_picker > m.desired_height());
+        assert!(m.desired_height() < with_pills, "an open picker replaces the completions");
+        let mut m = model("ab");
+        m.jumps = vec![JumpTarget { kind: JumpKind::Goal, id: "1".into(), title: "ab".into(), status: None, project: None }];
+        assert_eq!(m.desired_height(), base + PANEL_GAP + PANEL_CHROME + SECTION_H + ROW_H, "matches the drawn panel");
     }
 }

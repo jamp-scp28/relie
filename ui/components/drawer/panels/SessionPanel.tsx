@@ -28,7 +28,6 @@ import { renderMarkdown, localFile } from '@/lib/markdown';
 import FileViewer, { canView } from '../../viewer/FileViewer';
 import { suggest, applySuggestion, skillSuggestions, type Sources } from '@/lib/suggest';
 import type { Session, SessionActions } from '../../canvas/CanvasDashboard';
-import GoalDialog, { type GoalDialogState, type GoalDialogResult, type GoalOption } from '../../canvas/GoalDialog';
 import { useApi, pasteImages, withPiece } from '../shared';
 import { chatEnter } from '@/lib/chatKeys';
 import { useDictation } from '@/lib/useDictation';
@@ -83,7 +82,6 @@ export default function SessionPanel({
   approvals,
   actions,
   toolbarExtra,
-  onGoalChanged,
   onBackToDetails,
   showInlineBack = false,
 }: {
@@ -548,96 +546,8 @@ export default function SessionPanel({
   const totalGrants = (permissions?.dirs.length ?? 0) + (permissions?.mcp.length ?? 0);
 
   const awaitingReply = s?.status === 'idle' && replyNeedsInput(s.last);
-  const [goalDialog, setGoalDialog] = useState<GoalDialogState | null>(null);
-  const [goalDialogBusy, setGoalDialogBusy] = useState(false);
-  const [goalDialogError, setGoalDialogError] = useState<string | null>(null);
-  const [localGoalId, setLocalGoalId] = useState<number | null | undefined>(undefined);
-  const [linkedGoalTitle, setLinkedGoalTitle] = useState<string | null>(null);
-  const effectiveGoalId = localGoalId !== undefined ? localGoalId : (s?.goalId ?? null);
+  const effectiveGoalId = s?.goalId ?? null;
 
-  useEffect(() => {
-    setLocalGoalId(undefined);
-    setLinkedGoalTitle(null);
-  }, [id, s?.goalId]);
-
-  const openGoalDialog = () => {
-    setGoalDialogError(null);
-    setGoalDialog({
-      mode: 'session',
-      sessionId: id,
-      title: s?.title ?? '',
-      project: s?.project ?? null,
-      existingGoals: [],
-    });
-    fetch('/api/goals')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!data) return;
-        const raw = Array.isArray(data.goals) ? data.goals : [];
-        const existingGoals: GoalOption[] = raw
-          .filter(
-            (g: { kind?: string; status?: string }) =>
-              (g.kind ?? 'goal') === 'goal' && g.status !== 'done' && g.status !== 'dropped'
-          )
-          .map((g: { id: number; title: string; project?: string | null; status: string }) => ({
-            id: g.id,
-            title: g.title,
-            project: g.project ?? null,
-            status: g.status,
-          }));
-        setGoalDialog((cur) =>
-          cur && cur.mode === 'session' && cur.sessionId === id ? { ...cur, existingGoals } : cur
-        );
-      })
-      .catch(() => {});
-  };
-
-  const submitGoalDialog = async (r: GoalDialogResult) => {
-    setGoalDialogBusy(true);
-    setGoalDialogError(null);
-    try {
-      if (r.mode === 'session-create') {
-        const res = await fetch('/api/goals', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: r.title,
-            project: s?.project ?? null,
-            doneWhen: r.doneWhen,
-            nonGoals: r.nonGoals,
-            session: id,
-          }),
-        });
-        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-        const data = await res.json();
-        if (typeof data?.id === 'number') {
-          setLocalGoalId(data.id);
-          setLinkedGoalTitle(r.title);
-          onGoalChanged?.(data.id);
-        }
-        setGoalDialog(null);
-      } else if (r.mode === 'session-link') {
-        const res = await fetch(`/api/sessions/${id}/goal`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ goalId: r.goalId }),
-        });
-        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-        const matched =
-          goalDialog?.mode === 'session'
-            ? goalDialog.existingGoals.find((g) => g.id === r.goalId)?.title ?? null
-            : null;
-        setLocalGoalId(r.goalId);
-        setLinkedGoalTitle(matched);
-        onGoalChanged?.(r.goalId);
-        setGoalDialog(null);
-      }
-    } catch (e) {
-      setGoalDialogError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGoalDialogBusy(false);
-    }
-  };
   const statusColor = running
     ? 'text-apricot'
     : s?.status === 'error'
@@ -679,17 +589,6 @@ export default function SessionPanel({
           <span>{isBypass ? 'Bypass' : 'Permissions'}</span>
           {totalGrants > 0 && <span className="px-1 rounded bg-black/10 dark:bg-white/10 font-bold">{totalGrants}</span>}
         </button>
-        {s && s.status !== 'closed' && effectiveGoalId == null && (
-          <button
-            type="button"
-            onClick={openGoalDialog}
-            className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border transition cursor-pointer bg-apricot-soft/70 hover:bg-apricot-soft text-apricot border-apricot-line"
-            title="Convert this session into a new goal or link it to an existing goal"
-          >
-            <Target className="w-3 h-3" />
-            <span>Set Goal</span>
-          </button>
-        )}
         {effectiveGoalId != null && (
           onBackToDetails ? (
             <button
@@ -697,9 +596,7 @@ export default function SessionPanel({
               onClick={() => onBackToDetails(id, effectiveGoalId)}
               className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-azure-soft hover:bg-azure/20 text-azure border-azure-line transition cursor-pointer"
               title={
-                linkedGoalTitle
-                  ? `Back to Goal #${effectiveGoalId}: ${linkedGoalTitle} (G)`
-                  : `Back to Goal #${effectiveGoalId} details (G)`
+`Back to Goal #${effectiveGoalId} details (G)`
               }
             >
               <Target className="w-3 h-3" />
@@ -708,7 +605,7 @@ export default function SessionPanel({
           ) : (
             <span
               className="flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] border bg-azure-soft text-azure border-azure-line"
-              title={linkedGoalTitle ? `Goal #${effectiveGoalId}: ${linkedGoalTitle}` : `Linked to Goal #${effectiveGoalId}`}
+              title={`Linked to Goal #${effectiveGoalId}`}
             >
               <Target className="w-3 h-3" />
               <span>Goal #{effectiveGoalId}</span>
@@ -1485,16 +1382,6 @@ export default function SessionPanel({
         </div>
         {error && <p className="text-[11px] text-red-700">{error}</p>}
       </form>
-      {goalDialog && (
-        <GoalDialog
-          key={`session-goal-${id}`}
-          state={goalDialog}
-          busy={goalDialogBusy}
-          error={goalDialogError}
-          onSubmit={submitGoalDialog}
-          onCancel={() => !goalDialogBusy && setGoalDialog(null)}
-        />
-      )}
     </>
   );
 }

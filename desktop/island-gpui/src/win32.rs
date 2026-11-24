@@ -18,9 +18,9 @@ pub const MAX_H: f32 = 520.0;
 /// Gap kept from the work-area edges on first placement.
 pub const EDGE_MARGIN: i32 = 12;
 /// Omnibar width and vertical bounds (logical pixels).
-pub const OMNIBAR_W: f32 = 640.0;
+pub const OMNIBAR_W: f32 = 680.0;
 pub const OMNIBAR_MIN_H: f32 = 84.0;
-pub const OMNIBAR_MAX_H: f32 = 520.0;
+pub const OMNIBAR_MAX_H: f32 = 680.0;
 /// Gap from the top of the work area for centered-top overlays (e.g. Omnibar).
 pub const OMNIBAR_TOP_MARGIN: f32 = 48.0;
 
@@ -295,9 +295,34 @@ mod imp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
-                let _ = SetForegroundWindow(hwnd.raw());
+                force_foreground(hwnd);
             } else {
                 let _ = ShowWindow(hwnd.raw(), SW_HIDE);
+            }
+        }
+    }
+
+    /// `SetForegroundWindow` is refused when another app owns the foreground (the omnibar opened by a global
+    /// hotkey while the user is in their browser): the window shows but typing goes elsewhere. Briefly sharing
+    /// the foreground thread's input state lifts that lock.
+    pub fn force_foreground(hwnd: Hwnd) {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
+        unsafe {
+            let h = hwnd.raw();
+            if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let me = GetCurrentThreadId();
+            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            let _ = SetFocus(Some(h));
+            if attached {
+                let _ = AttachThreadInput(me, fg_thread, false);
             }
         }
     }

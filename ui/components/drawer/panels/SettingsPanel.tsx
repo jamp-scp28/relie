@@ -86,10 +86,12 @@ export default function SettingsPanel({
   version,
   viewMode,
   onChangeViewMode,
+  onNavigateHub,
 }: {
   version: unknown;
   viewMode?: ViewMode;
   onChangeViewMode?: (m: ViewMode) => void;
+  onNavigateHub?: (hubId: string) => void;
 }) {
   const { claude: CLAUDE_MODELS, agy: AGY_MODELS } = useModels();
   const [modelsNote, setModelsNote] = useState<string | null>(null);
@@ -462,7 +464,7 @@ export default function SettingsPanel({
 
       <section className="space-y-1.5">
         <h3 className={h}>Integrations</h3>
-        <Integrations version={version} />
+        <Integrations version={version} onNavigateHub={onNavigateHub} />
       </section>
     </div>
   );

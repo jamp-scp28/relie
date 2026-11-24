@@ -81,8 +81,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     app::autopilot::spawn(state.clone());
     app::models::watch(state.clone());
     app::talking::start(state.clone());
-    app::voice::warm_local_stt(&state);
-    app::voice::warm_local_tts(&state);
+    // Local voice models (Parakeet/Kokoro) load lazily via /voice/warm, /voice/duck, and narration hooks.
     app::voice::start_gpu_model_unloader();
     api::telegram::start(state.clone());
 

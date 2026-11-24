@@ -451,6 +451,29 @@ export default function CanvasDashboard() {
         }
       } else if (msg.type === 'talking') {
         setVoiceVersion((v) => v + 1);
+      } else if (msg.type === 'memories_changed') {
+        const what = msg.what === 'skill' ? 'Skill' : 'Memory';
+        const action = msg.action === 'delete' ? 'removed' : msg.action === 'save' ? 'saved' : 'updated';
+        const label =
+          typeof msg.key === 'string' && msg.key
+            ? msg.key
+            : typeof msg.name === 'string' && msg.name
+              ? msg.name
+              : '';
+        const project = typeof msg.project === 'string' && msg.project ? msg.project : '';
+        alertUser({
+          tone: 'done',
+          title: label ? `🧠 ${what} ${action}: ${label}` : `🧠 ${what} ${action}`,
+          body: project ? `Project: ${project}` : 'Memories updated.',
+        });
+        setHubData((prev) => ({
+          ...prev,
+          memories: {
+            ...prev.memories,
+            rev: (prev.memories?.rev ?? 0) + 1,
+          },
+        }));
+        refreshHubs();
       }
     };
     return () => es.close();

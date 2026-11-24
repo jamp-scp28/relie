@@ -168,7 +168,7 @@ struct KokoroEngine {
     gpu_name: String,
     ep_name: &'static str,
     variant: ModelVariant,
-    /// Last load, warm or synthesis; [`unload_if_idle`] frees a GPU engine that sat unused.
+    /// Last load, warm or synthesis; [`unload_if_idle`] frees an engine that sat unused.
     last_used: Instant,
 }
 
@@ -508,7 +508,12 @@ fn build_session(
             .map_err(|e| format!("ORT memory_pattern: {e}"))?
             .with_parallel_execution(false)
             .map_err(|e| format!("ORT parallel_execution: {e}"))?
-            .with_execution_providers([ort::ep::CUDA::default().with_device_id(0).build().error_on_failure()])
+            .with_config_entry("session.use_device_allocator_for_initializers", "1")
+            .map_err(|e| format!("ORT config_entry: {e}"))?
+            .with_execution_providers([
+                ort::ep::CUDA::default().with_device_id(0).build().error_on_failure(),
+                ort::ep::CPU::default().with_arena_allocator(false).build(),
+            ])
             .map_err(|e| format!("CUDA GPU execution provider failed: {e}"))?
             .commit_from_file(&model_path)
             .map_err(|e| format!("Load Kokoro ONNX (CUDA): {e}"))?;
@@ -532,6 +537,8 @@ fn build_session(
         .map_err(|e| format!("ORT session builder: {e}"))?
         .with_intra_threads(threads)
         .map_err(|e| format!("ORT intra_threads: {e}"))?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|e| format!("ORT CPU execution provider: {e}"))?
         .commit_from_file(&model_path)
         .map_err(|e| format!("Load Kokoro ONNX (CPU): {e}"))?;
     Ok((session, "CPU", "CPU".into()))
@@ -554,10 +561,15 @@ fn build_dml_session(
         .map_err(|e| format!("ORT memory_pattern: {e}"))?
         .with_parallel_execution(false)
         .map_err(|e| format!("ORT parallel_execution: {e}"))?
-        .with_execution_providers([ort::ep::DirectML::default()
-            .with_device_id(g.index as i32)
-            .build()
-            .error_on_failure()])
+        .with_config_entry("session.use_device_allocator_for_initializers", "1")
+        .map_err(|e| format!("ORT config_entry: {e}"))?
+        .with_execution_providers([
+            ort::ep::DirectML::default()
+                .with_device_id(g.index as i32)
+                .build()
+                .error_on_failure(),
+            ort::ep::CPU::default().with_arena_allocator(false).build(),
+        ])
         .map_err(|e| format!("DirectML GPU ({}) execution provider failed: {e}", g.name))?
         .commit_from_file(&dml_model)
         .map_err(|e| format!("Load Kokoro ONNX on {} (DirectML): {e}", g.name))?;
@@ -631,13 +643,13 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
     Ok(())
 }
 
-/// Drops the engine when it runs on a GPU (DirectML/CUDA) and nothing used it for `idle`. An open GPU
-/// session pins its model in VRAM and keeps a laptop's discrete GPU powered on, so an idle Relie kept the
-/// dGPU awake and the fans up. The next [`warm`] or synthesis reloads it. CPU engines stay loaded (RAM
-/// only, no GPU wake), and a busy engine (lock held by a synthesis) is left alone.
+/// Drops the engine when nothing used it for `idle`. An open GPU session pins its model in VRAM and
+/// keeps a laptop's discrete GPU powered on, and a CPU session holds the loaded model weights and ORT
+/// buffers in RAM. The next [`warm`] or synthesis reloads it. A busy engine (lock held by a synthesis)
+/// is left alone.
 pub fn unload_if_idle(idle: Duration) -> bool {
     let Ok(mut guard) = engine_lock().try_lock() else { return false };
-    let stale = guard.as_ref().is_some_and(|e| e.ep_name != "CPU" && e.last_used.elapsed() >= idle);
+    let stale = guard.as_ref().is_some_and(|e| e.last_used.elapsed() >= idle);
     if stale {
         *guard = None;
     }

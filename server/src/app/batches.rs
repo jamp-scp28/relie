@@ -280,14 +280,16 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "repo".into());
-            let wt_path = worktree::worktree_base(repo).join(format!("{repo_name}-b{batch_id}-t{}", next_task.id));
+            let wt_path = worktree::worktree_base(repo, Some(&s.ws)).join(format!("{repo_name}-b{batch_id}-t{}", next_task.id));
             let branch = format!("relie/b{batch_id}-t{}", next_task.id);
 
             let r_clone = batch.repo_root.clone();
             let wt_clone = wt_path.clone();
+            let ws_clone = s.ws.clone();
             let br_clone = branch.clone();
             let int_br = batch.integration_branch.clone();
             let wt_res = tokio::task::spawn_blocking(move || {
+                worktree::ensure_outside_workspace(&wt_clone, &ws_clone)?;
                 worktree::create_worker_worktree(Path::new(&r_clone), &wt_clone, &br_clone, &int_br)
             })
             .await;
@@ -506,6 +508,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
     let task_title = task.title.clone();
     let task_id = task.id;
     let batch_id = batch.id;
+    let ws_root = s.ws.clone();
 
     let merge_res = tokio::task::spawn_blocking(move || -> Result<(String, std::result::Result<&'static str, (String, &'static str)>)> {
         let repo = Path::new(&repo_root);
@@ -527,10 +530,12 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "repo".into());
-            let p = worktree::worktree_base(repo).join(format!("{repo_name}-b{batch_id}-int"));
+            let p = worktree::worktree_base(repo, Some(&ws_root)).join(format!("{repo_name}-b{batch_id}-int"));
             int_wt = p.display().to_string();
         }
-        if let Err(e) = worktree::attach_worktree(repo, Path::new(&int_wt), &int_branch) {
+        if let Err(e) = worktree::ensure_outside_workspace(Path::new(&int_wt), &ws_root)
+            .and_then(|()| worktree::attach_worktree(repo, Path::new(&int_wt), &int_branch))
+        {
             worktree::remove_worktree(repo, wt);
             return Ok((int_wt, Err((format!("Integration worktree failed: {e}"), "conflict"))));
         }
@@ -724,14 +729,16 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "repo".into());
-            int_wt = worktree::worktree_base(repo)
+            int_wt = worktree::worktree_base(repo, Some(&s.ws))
                 .join(format!("{repo_name}-b{batch_id}-int"))
                 .display()
                 .to_string();
         }
         let wt_clone = int_wt.clone();
+        let ws_clone = s.ws.clone();
         tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
             let repo = Path::new(&repo_root);
+            worktree::ensure_outside_workspace(Path::new(&wt_clone), &ws_clone)?;
             worktree::ensure_branch(repo, &int_br, &base_br)?;
             worktree::attach_worktree(repo, Path::new(&wt_clone), &int_br)?;
             worktree::reset_integration_worktree(Path::new(&wt_clone))?;

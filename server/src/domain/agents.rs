@@ -80,6 +80,10 @@ pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String
          Downloads: \"{}\".\n\
          Scratch folder: \"{scratch}\" (yours for this session: logs, test output, dumps, one-off scripts. Relie deletes \
          it 7 days after the session goes idle, so nothing worth keeping belongs there).\n\
+         Worktrees & Repos (FORBIDDEN inside Workspace): NEVER create git worktrees, clone repositories, or install \
+         node_modules/build outputs inside the Relie workspace folder (including scratch/, library/, or the workspace root). \
+         Always create git worktrees outside the workspace (e.g. in a sibling `.relie-worktrees/` folder next to the target \
+         repo, or in system temp) so Relie's workspace scanners and indexers never traverse them.\n\
          Library: \"{}\". Every file worth keeping (reports, research, specs, summaries) goes in a library/ folder, never \
          in the workspace root. Each top-level library folder keeps its own wiki (the project-wiki skill): README.md = \
          brief + index of every file, log.md = history, wiki/ = pages you write. A library folder is not a project: \

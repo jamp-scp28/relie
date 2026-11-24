@@ -34,10 +34,34 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     }
 }
 
-/// Sibling `.relie-worktrees` directory outside the main repo tree so watchers/Next.js don't scan nested repos.
-pub fn worktree_base(repo: &Path) -> PathBuf {
+/// Sibling `.relie-worktrees` directory outside both the main repo tree and the Relie workspace so
+/// workspace indexers and watchers/Next.js never scan nested repos or worktrees.
+pub fn worktree_base(repo: &Path, ws: Option<&Path>) -> PathBuf {
     let parent = repo.parent().unwrap_or(repo);
-    parent.join(".relie-worktrees")
+    let candidate = parent.join(".relie-worktrees");
+    if let Some(ws_root) = ws {
+        if crate::domain::paths::is_inside_dir(&candidate, ws_root) {
+            if let Some(ws_parent) = ws_root.parent() {
+                let outside = ws_parent.join(".relie-worktrees");
+                if !crate::domain::paths::is_inside_dir(&outside, ws_root) {
+                    return outside;
+                }
+            }
+            return std::env::temp_dir().join("relie-worktrees");
+        }
+    }
+    candidate
+}
+
+/// Refuses creating a git worktree inside the Relie workspace folder.
+pub fn ensure_outside_workspace(worktree: &Path, ws: &Path) -> Result<(), String> {
+    if crate::domain::paths::is_inside_dir(worktree, ws) {
+        return Err(format!(
+            "Refusing to create git worktree inside the Relie workspace ({}). Worktrees must live outside the workspace.",
+            worktree.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Creates `branch` from `base` if it doesn't already exist.
@@ -246,6 +270,30 @@ mod tests {
         assert!(!int_wt.join("stray.txt").exists());
 
         remove_worktree(&repo, &int_wt);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn worktree_base_stays_outside_workspace() {
+        let tmp = std::env::temp_dir().join(format!("relie-wt-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("relie-workspace");
+        let repo_inside_ws = ws.join("library").join("my-repo");
+        let repo_outside_ws = tmp.join("repos").join("my-repo");
+        std::fs::create_dir_all(&repo_inside_ws).unwrap();
+        std::fs::create_dir_all(&repo_outside_ws).unwrap();
+
+        let base_for_inside = worktree_base(&repo_inside_ws, Some(&ws));
+        assert!(!crate::domain::paths::is_inside_dir(&base_for_inside, &ws), "must escape workspace: {}", base_for_inside.display());
+        assert!(ensure_outside_workspace(&base_for_inside, &ws).is_ok());
+
+        let base_for_outside = worktree_base(&repo_outside_ws, Some(&ws));
+        assert_eq!(base_for_outside, tmp.join("repos").join(".relie-worktrees"));
+        assert!(ensure_outside_workspace(&base_for_outside, &ws).is_ok());
+
+        assert!(ensure_outside_workspace(&ws.join("scratch/sess-1/wt"), &ws).is_err());
+        assert!(ensure_outside_workspace(&ws.join(".relie-worktrees/wt"), &ws).is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

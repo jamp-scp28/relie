@@ -3,6 +3,18 @@
 //! the one thing only the shell can do is the system-wide push-to-talk hotkey (see `ptt`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// Hint NVIDIA Optimus and AMD Switchable Graphics drivers to route `relie-desktop` onto the
+/// discrete high-performance GPU rather than the integrated GPU on hybrid-graphics laptops.
+#[cfg(target_os = "windows")]
+#[used]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(target_os = "windows")]
+#[used]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
 // Shared with the lib target; the binary only uses part of their API.
 #[allow(dead_code)]
 mod console_bridge;
@@ -48,6 +60,7 @@ static OPS_BRIDGE_CMD: OnceLock<async_channel::Sender<ops_bridge::OpsCommand>> =
 static GPUI_CONSOLE_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONSOLE_CMD: OnceLock<async_channel::Sender<island_gpui::ConsoleCommand>> = OnceLock::new();
 static CONSOLE_BRIDGE: OnceLock<async_channel::Sender<console_bridge::ConsoleBridgeEvent>> = OnceLock::new();
+static CONSOLE_CACHE: OnceLock<std::sync::Arc<Mutex<GoalDetailCache>>> = OnceLock::new();
 static SERVER_INFO: OnceLock<(u16, String)> = OnceLock::new();
 
 fn toggle_omnibar() {
@@ -515,6 +528,29 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     attach_origin_guards(builder, *port).build()
 }
 
+/// Dispatches a host-initiated `Open(target)` to the Console, syncs `GoalDetailCache` so the
+/// goal view receives its cached `SetGoalDetail` immediately (and accepts subsequent bridge
+/// slices), and asks the bridge to load the target's fresh data.
+fn send_open_console(
+    target: ConsoleTarget,
+    cmd_tx: &async_channel::Sender<island_gpui::ConsoleCommand>,
+    bridge_tx: Option<&async_channel::Sender<console_bridge::ConsoleBridgeEvent>>,
+    cache: Option<&Mutex<GoalDetailCache>>,
+) {
+    let detail = cache.and_then(|c| c.lock().unwrap().focus(&target));
+    if let Some(bridge_tx) = bridge_tx {
+        if let Some(ev) =
+            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
+        {
+            let _ = bridge_tx.try_send(ev);
+        }
+    }
+    let _ = cmd_tx.try_send(island_gpui::ConsoleCommand::Open(target));
+    if let Some(detail) = detail {
+        let _ = cmd_tx.try_send(detail);
+    }
+}
+
 /// Shows the native Console on `target` and tells the bridge to load that target's data
 /// (host-sent `Open` commands don't echo a `TargetChanged` back from the view).
 fn open_console(app: &AppHandle, target: ConsoleTarget) {
@@ -522,14 +558,12 @@ fn open_console(app: &AppHandle, target: ConsoleTarget) {
         log_island("console not running; cannot open target");
         return;
     };
-    if let Some(bridge_tx) = CONSOLE_BRIDGE.get() {
-        if let Some(ev) =
-            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
-        {
-            let _ = bridge_tx.try_send(ev);
-        }
-    }
-    let _ = tx.try_send(island_gpui::ConsoleCommand::Open(target));
+    send_open_console(
+        target,
+        tx,
+        CONSOLE_BRIDGE.get(),
+        CONSOLE_CACHE.get().map(|c| c.as_ref()),
+    );
     sync_overlays_topmost(app, false);
 }
 
@@ -1069,6 +1103,7 @@ fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -
     let _ = CONSOLE_CMD.set(host_cmd_tx.clone());
 
     let cache = Arc::new(Mutex::new(GoalDetailCache::default()));
+    let _ = CONSOLE_CACHE.set(cache.clone());
 
     // bridge -> Console
     let bridge_cache = cache.clone();
@@ -1282,10 +1317,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{console_target_for_goal, console_target_from_ops_selection, GoalDetailCache};
-    use crate::console_bridge::{parse_goals, ConsoleBridgeCommand};
+    use super::{console_target_for_goal, console_target_from_ops_selection, send_open_console, GoalDetailCache};
+    use crate::console_bridge::{parse_goals, ConsoleBridgeCommand, ConsoleBridgeEvent};
     use island_gpui::console::ConsoleTab;
     use island_gpui::{ConsoleCommand, ConsoleTarget};
+    use std::sync::Mutex;
 
     #[test]
     fn ops_selection_routes_goal_ids_to_goal_view() {
@@ -1322,5 +1358,31 @@ mod tests {
         }
         assert!(c.absorb(&ConsoleBridgeCommand::Note("hi".into())).is_none());
         assert!(c.focus(&ConsoleTarget::Session("s".into())).is_none());
+    }
+
+    #[test]
+    fn open_console_focuses_goal_cache_and_emits_detail() {
+        let mut cache = GoalDetailCache::default();
+        let rows = parse_goals(&serde_json::json!({ "goals": [{ "id": 58, "title": "drawer" }] }));
+        let _ = cache.absorb(&ConsoleBridgeCommand::SetGoals(rows));
+        let cache = Mutex::new(cache);
+
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (bridge_tx, bridge_rx) = async_channel::unbounded();
+        send_open_console(ConsoleTarget::Goal(58), &cmd_tx, Some(&bridge_tx), Some(&cache));
+
+        assert!(matches!(cmd_rx.try_recv(), Ok(ConsoleCommand::Open(ConsoleTarget::Goal(58)))));
+        match cmd_rx.try_recv() {
+            Ok(ConsoleCommand::SetGoalDetail { goal_id, goal, .. }) => {
+                assert_eq!(goal_id, 58);
+                assert_eq!(goal.map(|g| g.id), Some(58));
+            }
+            other => panic!("expected SetGoalDetail after Open, got {other:?}"),
+        }
+        assert!(matches!(bridge_rx.try_recv(), Ok(ConsoleBridgeEvent::SelectGoal(Some(58)))));
+        assert!(
+            cache.lock().unwrap().absorb(&ConsoleBridgeCommand::SetGoalEvents { goal_id: 58, events: vec![] }).is_some(),
+            "cache should remain focused on goal 58 for incoming bridge slices"
+        );
     }
 }

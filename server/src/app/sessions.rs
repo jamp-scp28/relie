@@ -109,7 +109,13 @@ pub fn projects(s: &AppState) -> Result<Value> {
     if let Ok(dir) = std::fs::read_dir(s.ws.join("library")) {
         names.extend(
             dir.flatten()
-                .filter(|e| e.path().is_dir())
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                        && !name.starts_with('.')
+                        && !crate::domain::paths::is_ignored_dir(&name)
+                        && !crate::domain::paths::is_git_worktree(&e.path())
+                })
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .filter(|n| n != "Learn" && !is_deleted(n) && !is_tagged_library(n)),
         );

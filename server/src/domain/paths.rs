@@ -28,6 +28,96 @@ pub fn inside_link(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// Heavy build, dependency, cache, IDE, and VCS directories that workspace scanners, library indexers,
+/// scratch sweepers, link browsers, and codemap walkers must never descend into.
+pub const IGNORED_DIR_NAMES: &[&str] = &[
+    // JS / TS / Web
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".cache",
+    ".vite",
+    ".webpack",
+    ".angular",
+    ".yarn",
+    ".pnpm-store",
+    "bower_components",
+    "jspm_packages",
+    // Rust / Cargo
+    "target",
+    ".cargo",
+    // Python
+    "__pycache__",
+    "venv",
+    ".venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "site-packages",
+    // .NET / Java / Go / PHP / Ruby / Apple / C++
+    "bin",
+    "obj",
+    ".gradle",
+    ".mvn",
+    "vendor",
+    "Pods",
+    "DerivedData",
+    "cmake-build-debug",
+    "cmake-build-release",
+    // Generic build / output / coverage
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    ".nyc_output",
+    // VCS / Worktrees / IDE
+    ".git",
+    ".hg",
+    ".svn",
+    ".relie-worktrees",
+    ".worktrees",
+    ".idea",
+    ".vscode",
+    ".vs",
+];
+
+/// True when `name` is a known heavy dependency, build output, cache, or VCS directory to skip while scanning.
+pub fn is_ignored_dir(name: &str) -> bool {
+    IGNORED_DIR_NAMES.iter().any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+/// True when `dir` is a git worktree (or submodule) checkout, identified by a `.git` file rather than a directory.
+pub fn is_git_worktree(dir: &Path) -> bool {
+    dir.join(".git").is_file()
+}
+
+/// True when `path` is equal to or nested inside `root` (handles non-existent paths and Windows case-insensitivity).
+pub fn is_inside_dir(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        let abs = std::fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf());
+        // Strip Windows verbatim prefix `\\?\` so canonicalized and non-canonicalized paths compare equal.
+        let s = abs.to_string_lossy();
+        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        #[cfg(windows)]
+        {
+            PathBuf::from(clean.to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(clean)
+        }
+    };
+    let p = norm(path);
+    let r = norm(root);
+    p == r || p.starts_with(&r)
+}
+
 /// Relie's own folders that never leave this PC.
 pub fn private_to_relie(path: &str) -> bool {
     matches!(Path::new(path.trim()).components().next(),
@@ -110,5 +200,29 @@ mod tests {
         assert_eq!(safe_name(&dir, "guia.pdf").file_name().unwrap(), "guia (2).pdf");
         assert!(safe_name(&dir, "..").starts_with(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ignored_dirs_and_worktree_detection() {
+        for d in ["node_modules", "NODE_MODULES", "target", "dist", "build", ".next", "__pycache__", ".venv", ".relie-worktrees"] {
+            assert!(is_ignored_dir(d), "{d} should be ignored");
+        }
+        for d in ["docs", "wiki", "Relie", "sources", "cards"] {
+            assert!(!is_ignored_dir(d), "{d} should not be ignored");
+        }
+
+        let tmp = std::env::temp_dir().join(format!("relie-wt-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let wt = tmp.join("wt");
+        let normal_repo = tmp.join("repo");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(normal_repo.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        assert!(is_git_worktree(&wt));
+        assert!(!is_git_worktree(&normal_repo));
+        assert!(is_inside_dir(&wt, &tmp));
+        assert!(is_inside_dir(&tmp.join("nonexistent/child"), &tmp));
+        assert!(!is_inside_dir(&tmp, &wt));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

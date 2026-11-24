@@ -30,8 +30,8 @@ use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, SharedString, Subscription,
-    Task, Window,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString,
+    Subscription, Task, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -195,6 +195,7 @@ pub struct ConsoleView {
     focus: FocusHandle,
     composer_focus: FocusHandle,
     goal_chat_focus: FocusHandle,
+    session_scroll: ScrollHandle,
     wants_focus: bool,
     wants_composer_focus: bool,
     wants_goal_chat_focus: bool,
@@ -205,6 +206,9 @@ pub struct ConsoleView {
     last_hub: ConsoleTarget,
     /// Last session/goal shown, so switching back from the hubs reopens it.
     last_work: Option<ConsoleTarget>,
+    /// When inspecting a goal (or a session belonging to that goal), scopes the sidebar to only
+    /// that goal and its linked sessions without mixing Workspace or unrelated items.
+    scoped_goal_id: Option<i64>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -253,6 +257,10 @@ impl ConsoleView {
         let focus = cx.focus_handle();
         let composer_focus = cx.focus_handle();
         let goal_chat_focus = cx.focus_handle();
+        let session_scroll = ScrollHandle::new();
+        if initial_is_session {
+            session_scroll.scroll_to_bottom();
+        }
 
         let subs = vec![
             cx.on_focus(&composer_focus, window, |_, _, cx| cx.notify()),
@@ -261,6 +269,11 @@ impl ConsoleView {
             cx.on_blur(&goal_chat_focus, window, |_, _, cx| cx.notify()),
         ];
 
+        let scoped_goal_id = match &model.target {
+            ConsoleTarget::Goal(gid) => Some(*gid),
+            _ => None,
+        };
+
         Self {
             model,
             sink,
@@ -268,6 +281,7 @@ impl ConsoleView {
             focus,
             composer_focus,
             goal_chat_focus,
+            session_scroll,
             wants_focus: visible,
             wants_composer_focus: visible && initial_is_session,
             wants_goal_chat_focus: false,
@@ -276,8 +290,47 @@ impl ConsoleView {
             next_toast_id: 1,
             last_hub: ConsoleTarget::default(),
             last_work: None,
+            scoped_goal_id,
             _subs: subs,
             _tasks: vec![command_loop, event_loop],
+        }
+    }
+
+    fn sync_scope_for_target(&mut self) {
+        match &self.model.target {
+            ConsoleTarget::Goal(gid) => {
+                self.scoped_goal_id = Some(*gid);
+            }
+            ConsoleTarget::Session(sid) => {
+                let goal_id = self
+                    .model
+                    .sessions
+                    .get(sid)
+                    .and_then(|s| s.goal_id)
+                    .or_else(|| {
+                        self.model
+                            .session
+                            .as_ref()
+                            .filter(|d| d.session_id == *sid)
+                            .and_then(|d| d.goal_id())
+                    });
+                if let Some(gid) = goal_id {
+                    self.scoped_goal_id = Some(gid);
+                } else if let Some(scoped) = self.scoped_goal_id {
+                    let in_goal = self
+                        .model
+                        .goal
+                        .as_ref()
+                        .filter(|g| g.goal_id == scoped)
+                        .is_some_and(|g| g.sessions.iter().any(|s| s.id == *sid));
+                    if !in_goal {
+                        self.scoped_goal_id = None;
+                    }
+                }
+            }
+            ConsoleTarget::Hub(_) | ConsoleTarget::Setup => {
+                self.scoped_goal_id = None;
+            }
         }
     }
 
@@ -301,6 +354,14 @@ impl ConsoleView {
         )
     }
 
+    fn is_session_near_bottom(&self) -> bool {
+        let max_y = self.session_scroll.max_offset().height;
+        if max_y <= px(0.0) {
+            return true;
+        }
+        (max_y + self.session_scroll.offset().y) <= px(80.0)
+    }
+
     fn focus_active_target(&mut self, window: &mut Window) {
         if self.is_goal_chat_open() {
             self.wants_goal_chat_focus = true;
@@ -322,7 +383,17 @@ impl ConsoleView {
     // ── host commands ──
 
     fn handle_command(&mut self, cmd: ConsoleCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_target = self.model.target.clone();
         let prev_session_id = self.model.session.as_ref().map(|d| d.session_id.clone());
+        let prev_loading = self.model.session.as_ref().is_some_and(|d| d.loading);
+        let prev_turns = self.model.session.as_ref().map_or(0, |d| d.turns.len());
+        let was_near_bottom = self.is_session_near_bottom();
+        let is_stream_update = matches!(
+            &cmd,
+            ConsoleCommand::AppendSessionLog { .. }
+                | ConsoleCommand::SetSessionActivity { .. }
+                | ConsoleCommand::SetSessionDetail { .. }
+        );
         let toast = match &cmd {
             ConsoleCommand::SetToast { kind, text } => Some((*kind, text.clone())),
             ConsoleCommand::ClearToast => {
@@ -331,7 +402,23 @@ impl ConsoleView {
             }
             _ => None,
         };
-        match self.model.apply(cmd) {
+        let effect = self.model.apply(cmd);
+        self.sync_scope_for_target();
+        if self.is_session_open() {
+            if let Some(detail) = self.model.session.as_ref() {
+                let entered_session = prev_target != self.model.target
+                    || prev_session_id.as_deref() != Some(detail.session_id.as_str());
+                let finished_initial_load = prev_loading && !detail.loading;
+                let new_turns = detail.turns.len() > prev_turns;
+                if entered_session
+                    || finished_initial_load
+                    || (is_stream_update && (was_near_bottom || (new_turns && prev_turns == 0)))
+                {
+                    self.session_scroll.scroll_to_bottom();
+                }
+            }
+        }
+        match effect {
             ConsoleEffect::None => {
                 if self.model.visible && self.is_session_open() {
                     let loaded_new_session = self
@@ -430,6 +517,11 @@ impl ConsoleView {
                 }
                 if !*queue {
                     detail.pending_prompt = Some(prompt.clone());
+                    detail.activity_bullets.clear();
+                    detail.files_changed.clear();
+                    detail.active_step = None;
+                    detail.logs.clear();
+                    self.session_scroll.scroll_to_bottom();
                 }
                 cx.notify();
             }
@@ -437,6 +529,10 @@ impl ConsoleView {
         if let ConsoleEvent::TargetChanged(target) = &event {
             if self.model.target != *target {
                 self.model.navigate(target.clone());
+                self.sync_scope_for_target();
+                if matches!(self.model.target, ConsoleTarget::Session(_)) {
+                    self.session_scroll.scroll_to_bottom();
+                }
                 self.focus_active_target(window);
                 cx.notify();
             }
@@ -455,6 +551,10 @@ impl ConsoleView {
             ConsoleTarget::Hub(tab) => self.model.select_tab(*tab),
             _ => self.model.navigate(target.clone()),
         }
+        self.sync_scope_for_target();
+        if matches!(self.model.target, ConsoleTarget::Session(_)) {
+            self.session_scroll.scroll_to_bottom();
+        }
         self.host.emit(ConsoleEvent::TargetChanged(target));
         self.focus_active_target(window);
         cx.notify();
@@ -467,6 +567,10 @@ impl ConsoleView {
             return;
         }
         if self.model.go_back() {
+            self.sync_scope_for_target();
+            if matches!(self.model.target, ConsoleTarget::Session(_)) {
+                self.session_scroll.scroll_to_bottom();
+            }
             self.focus_active_target(window);
             self.host
                 .emit(ConsoleEvent::TargetChanged(self.model.target.clone()));
@@ -887,6 +991,7 @@ impl ConsoleView {
                 session::ComposerFocus {
                     composer: Some((&self.composer_focus, self.composer_focus.is_focused(window))),
                     goal_chat: Some((&self.goal_chat_focus, self.goal_chat_focus.is_focused(window))),
+                    session_scroll: Some(&self.session_scroll),
                 },
             ),
             ConsoleTarget::Setup => render_setup_wizard(&self.model, &self.sink),
@@ -911,6 +1016,7 @@ impl ConsoleView {
             .px(px(8.0))
             .pb(px(10.0));
 
+        let scoped_gid = (mode == ConsoleMode::Work).then_some(self.scoped_goal_id).flatten();
         nav = match mode {
             ConsoleMode::Hubs => {
                 let active_tab = self.model.target.tab();
@@ -922,10 +1028,18 @@ impl ConsoleView {
                 }
                 nav
             }
-            ConsoleMode::Work => nav.child(self.render_work_nav(cx)),
+            ConsoleMode::Work => match scoped_gid {
+                Some(gid) => nav.child(self.render_scoped_goal_nav(gid, cx)),
+                None => nav.child(self.render_work_nav(cx)),
+            },
         };
 
         let setup_active = self.model.target == ConsoleTarget::Setup;
+        let header_title: SharedString = match (mode, scoped_gid) {
+            (ConsoleMode::Hubs, _) => "Workspace".into(),
+            (ConsoleMode::Work, Some(gid)) => format!("Goal #{gid}").into(),
+            (ConsoleMode::Work, None) => "Sessions & Goals".into(),
+        };
         div()
             .w(px(SIDEBAR_W))
             .h_full()
@@ -956,13 +1070,13 @@ impl ConsoleView {
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(match mode {
-                                ConsoleMode::Hubs => "Workspace",
-                                ConsoleMode::Work => "Sessions & Goals",
-                            }),
+                            .child(header_title),
                     ),
             )
-            .child(self.render_mode_switch(mode, cx))
+            .child(match scoped_gid {
+                Some(_) => self.render_unscope_bar(cx).into_any_element(),
+                None => self.render_mode_switch(mode, cx).into_any_element(),
+            })
             .child(nav)
             .when(mode == ConsoleMode::Hubs, |s| {
                 s.child(
@@ -982,6 +1096,132 @@ impl ConsoleView {
                         ),
                 )
             })
+    }
+
+    fn render_unscope_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .mx(px(8.0))
+            .mb(px(6.0))
+            .child(
+                div()
+                    .id("console-unscope-goal")
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(alpha(TEXT_BODY, 0.04))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.5))
+                    .text_color(rgb(TEXT_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(alpha(TEXT_BODY, 0.08)).text_color(rgb(TEXT_BODY)))
+                    .child("‹ All Sessions & Goals")
+                    .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
+                        view.scoped_goal_id = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Goal-scoped sidebar: shows only the focused goal and its linked sessions (no Workspace or
+    /// unrelated sessions/goals).
+    fn render_scoped_goal_nav(&self, gid: i64, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div().flex().flex_col().gap(px(2.0));
+        let goal_summary = self
+            .model
+            .goals
+            .get(&gid)
+            .or_else(|| self.model.goal.as_ref().filter(|g| g.goal_id == gid).and_then(|g| g.goal.as_ref()));
+        let goal_title = goal_summary
+            .map(|g| format!("#{} {}", g.id, g.title))
+            .unwrap_or_else(|| format!("Goal #{gid}"));
+        let goal_accent = if goal_summary.is_some_and(|g| g.status.needs_attention()) {
+            ACCENT_AMBER
+        } else {
+            ACCENT_SKY
+        };
+        let goal_target = ConsoleTarget::Goal(gid);
+        let goal_active = self.model.target == goal_target;
+
+        col = col
+            .child(section_label("Goal"))
+            .child(
+                nav_row("console-scoped-goal", 0)
+                    .when(goal_active, |r| r.bg(alpha(goal_accent, 0.14)).text_color(rgb(TEXT_BODY)))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(rgb(goal_accent)))
+                    .child(div().flex_1().truncate().text_size(px(12.0)).child(goal_title))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.go_to(goal_target.clone(), window, cx)
+                    })),
+            );
+
+        let mut linked: Vec<&crate::console::model::SessionSummary> = self
+            .model
+            .sessions
+            .values()
+            .filter(|s| !s.is_closed() && s.goal_id == Some(gid))
+            .collect();
+        if let Some(detail) = self.model.goal.as_ref().filter(|g| g.goal_id == gid) {
+            for s in &detail.sessions {
+                if !s.is_closed() && !linked.iter().any(|existing| existing.id == s.id) {
+                    linked.push(s);
+                }
+            }
+        }
+        linked.sort_by(|a, b| {
+            b.is_running()
+                .cmp(&a.is_running())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        linked.truncate(MAX_WORK_ROWS);
+
+        let (live, idle): (Vec<_>, Vec<_>) = linked.into_iter().partition(|s| s.is_running());
+        if live.is_empty() && idle.is_empty() {
+            return col
+                .child(section_label("Linked sessions"))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .text_size(px(11.5))
+                        .text_color(rgb(TEXT_DIM))
+                        .child("No sessions in this goal yet."),
+                )
+                .into_any_element();
+        }
+
+        let mut row_ix = 0usize;
+        for (label, list, accent) in [
+            ("Running", &live, ACCENT_GREEN),
+            ("Linked sessions", &idle, TEXT_DIM),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            col = col.child(section_label(label));
+            for s in list.iter() {
+                let target = ConsoleTarget::Session(s.id.clone());
+                let active = self.model.target == target;
+                let title = if s.title.trim().is_empty() {
+                    s.id.clone()
+                } else {
+                    s.title.clone()
+                };
+                col = col.child(
+                    nav_row("console-scoped-session", row_ix)
+                        .when(active, |r| r.bg(alpha(ACCENT_GREEN, 0.14)).text_color(rgb(TEXT_BODY)))
+                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(rgb(accent)))
+                        .child(div().flex_1().truncate().text_size(px(12.0)).child(title))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.go_to(target.clone(), window, cx)
+                        })),
+                );
+                row_ix += 1;
+            }
+        }
+        col.into_any_element()
     }
 
     /// Two-way switch between the Workspace hubs and the Sessions & Goals panel.

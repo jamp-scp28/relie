@@ -197,9 +197,9 @@ pub const THINKING_MAX: Duration = Duration::from_secs(90);
 pub const LISTENING_MAX: Duration = Duration::from_secs(30);
 /// TTS reported playing with no update at all for this long is treated as ended.
 pub const SPEAKING_MAX: Duration = Duration::from_secs(300);
-/// Animated faces (speaking, thinking, easing) redraw at ~30 fps instead of every vsync: each frame is a
-/// full SVG re-raster, so vsync-rate frames cost ~45% of a core.
-pub const ANIM_FRAME: Duration = Duration::from_millis(45);
+/// Animated faces (speaking, thinking, easing) redraw at ~60 fps; [`FaceRaster`] caches rasterized
+/// frames in an LRU so repeated/snapped poses are free.
+pub const ANIM_FRAME: Duration = Duration::from_millis(16);
 
 /// The web island capped expanded content at 440px.
 pub const MAX_EXPANDED_H: f32 = 440.0;
@@ -543,7 +543,7 @@ impl IslandView {
                 wake = wake.min(until);
             }
         }
-        wake.saturating_duration_since(now).max(Duration::from_millis(50))
+        wake.saturating_duration_since(now).max(Duration::from_millis(16))
     }
 
     pub(crate) fn emit(&self, ev: IslandEvent) {

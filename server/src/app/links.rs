@@ -219,7 +219,7 @@ fn walk_link_dir(root: &Path, dir: &Path, files: &mut Vec<Value>, max_files: usi
         if name.starts_with('.') && name != ".env" && name != ".env.example" && name != ".gitignore" {
             continue;
         }
-        if matches!(name.as_str(), "node_modules" | "target" | "dist" | "__pycache__" | "venv" | ".venv" | ".turbo" | "build" | ".next") {
+        if crate::domain::paths::is_ignored_dir(&name) {
             continue;
         }
         if path.is_dir() {

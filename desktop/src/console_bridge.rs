@@ -1951,15 +1951,17 @@ struct FocusState {
 }
 
 async fn refresh_core(client: &ConsoleClient, out: &Sender<ConsoleBridgeCommand>, focus: &Arc<Mutex<FocusState>>) {
-    let (sessions, approvals, goals, proposals, batches, settings, models, counts) = tokio::join!(
+    let (sel_session, sel_goal, sel_hub) = {
+        let f = focus.lock().unwrap();
+        (f.session_id.clone(), f.goal_id, f.hub)
+    };
+    let (sessions, approvals, goals, proposals, settings, models) = tokio::join!(
         client.list_sessions(false, None),
         client.approvals(),
         client.goals(),
         client.proposals(),
-        client.batches(None),
         client.settings(),
         client.models(),
-        client.hub_counts(),
     );
     if let Ok(s) = sessions {
         let _ = out.try_send(ConsoleBridgeCommand::SetSessions(s));
@@ -1974,35 +1976,33 @@ async fn refresh_core(client: &ConsoleClient, out: &Sender<ConsoleBridgeCommand>
     if let Ok(pr) = proposals {
         let _ = out.try_send(ConsoleBridgeCommand::SetProposals(pr));
     }
-    if let Ok(b) = batches {
-        let _ = out.try_send(ConsoleBridgeCommand::SetBatches(b));
-    }
     if let Ok(st) = settings {
         let _ = out.try_send(ConsoleBridgeCommand::SetSettings(st));
     }
     if let Ok(m) = models {
         let _ = out.try_send(ConsoleBridgeCommand::SetModels(m));
     }
-    let _ = out.try_send(ConsoleBridgeCommand::SetHubCounts(counts));
 
-    let (sel_session, sel_goal, sel_hub) = {
-        let f = focus.lock().unwrap();
-        (f.session_id.clone(), f.goal_id, f.hub)
-    };
     if let Some(sid) = sel_session {
         if let Ok(detail) = client.get_session(&sid).await {
             let _ = out.try_send(ConsoleBridgeCommand::SetSessionDetail(detail));
         }
     }
     if let Some(gid) = sel_goal {
-        if let Ok(ev) = client.goal_events(gid).await {
+        let (ev, batches) = tokio::join!(client.goal_events(gid), client.batches(Some(gid)));
+        if let Ok(ev) = ev {
             let _ = out.try_send(ConsoleBridgeCommand::SetGoalEvents { goal_id: gid, events: ev });
+        }
+        if let Ok(b) = batches {
+            let _ = out.try_send(ConsoleBridgeCommand::SetBatches(b));
         }
     }
     if let Some(hub) = sel_hub {
-        if let Ok(data) = client.load_hub(hub).await {
+        let (data, counts) = tokio::join!(client.load_hub(hub), client.hub_counts());
+        if let Ok(data) = data {
             let _ = out.try_send(ConsoleBridgeCommand::SetHubData { hub, data });
         }
+        let _ = out.try_send(ConsoleBridgeCommand::SetHubCounts(counts));
     }
 }
 
@@ -2012,8 +2012,11 @@ async fn refresh_hub_if_selected(
     out: &Sender<ConsoleBridgeCommand>,
     focus: &Arc<Mutex<FocusState>>,
 ) {
-    let selected = focus.lock().unwrap().hub;
-    if selected == Some(hub) {
+    let active_hub = focus.lock().unwrap().hub;
+    if active_hub.is_none() {
+        return;
+    }
+    if active_hub == Some(hub) {
         if let Ok(data) = client.load_hub(hub).await {
             let _ = out.try_send(ConsoleBridgeCommand::SetHubData { hub, data });
         }
@@ -2291,7 +2294,13 @@ fn handle_event(
             tauri::async_runtime::spawn(async move { refresh_core(&c, &tx, &f).await });
         }
         ConsoleBridgeEvent::SelectSession(session_id) => {
-            focus.lock().unwrap().session_id = session_id.clone();
+            {
+                let mut g = focus.lock().unwrap();
+                g.session_id = session_id.clone();
+                if session_id.is_some() {
+                    g.hub = None;
+                }
+            }
             if let Some(sid) = session_id {
                 tauri::async_runtime::spawn(async move {
                     let (detail, queue, perms) = tokio::join!(
@@ -2313,7 +2322,13 @@ fn handle_event(
             }
         }
         ConsoleBridgeEvent::SelectGoal(goal_id) => {
-            focus.lock().unwrap().goal_id = goal_id;
+            {
+                let mut g = focus.lock().unwrap();
+                g.goal_id = goal_id;
+                if goal_id.is_some() {
+                    g.hub = None;
+                }
+            }
             if let Some(gid) = goal_id {
                 tauri::async_runtime::spawn(async move {
                     let (events, batches) = tokio::join!(c.goal_events(gid), c.batches(Some(gid)));
@@ -2330,10 +2345,12 @@ fn handle_event(
         ConsoleBridgeEvent::LoadHub(hub) => {
             focus.lock().unwrap().hub = Some(hub);
             tauri::async_runtime::spawn(async move {
-                match c.load_hub(hub).await {
+                let (data, counts) = tokio::join!(c.load_hub(hub), c.hub_counts());
+                match data {
                     Ok(data) => { let _ = tx.try_send(ConsoleBridgeCommand::SetHubData { hub, data }); }
                     Err(e) => send_err(&tx, e),
                 }
+                let _ = tx.try_send(ConsoleBridgeCommand::SetHubCounts(counts));
             });
         }
         ConsoleBridgeEvent::RefreshHubCounts => {

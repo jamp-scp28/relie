@@ -171,8 +171,8 @@ const FRAME_CACHE: usize = 96;
 const SETTLE_EPS: f32 = 0.004;
 const BLINK: Duration = Duration::from_millis(140);
 const DOUBLE_BLINK: Duration = Duration::from_millis(120);
-/// A settled idle face still floats and breathes; the TSX redraws it every 100 ms, so do we.
-const IDLE_FRAME: Duration = Duration::from_millis(100);
+/// A settled idle face still floats and breathes; 30 fps keeps idle motion smooth while [`FaceRaster`] caches frames.
+const IDLE_FRAME: Duration = Duration::from_millis(33);
 /// Float snap in SVG units (viewBox 256): half a device pixel at the island's 64 px and 125% scaling.
 const FLOAT_STEP: f32 = 1.6;
 /// Breathing scale snap: the ±1% breath is under half a device pixel at 64 px.

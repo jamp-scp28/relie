@@ -483,6 +483,7 @@ pub struct SessionDetailState {
     pub files_changed: Vec<String>,
     pub active_step: Option<String>,
     pub logs_expanded: bool,
+    pub show_all_turns: bool,
     pub queue: Vec<String>,
     pub approvals: Vec<SessionApproval>,
     pub permissions: Option<SessionPermissions>,
@@ -772,6 +773,7 @@ pub fn append_prompt_piece(buf: &mut String, piece: &str) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionUiAction {
     ToggleLogs,
+    ShowAllTurns,
 }
 
 /// Goal-view edits that stay inside the Console (no backend call): the New Chat form and the
@@ -1788,6 +1790,10 @@ impl ConsoleModel {
         match action {
             SessionUiAction::ToggleLogs => {
                 detail.logs_expanded = !detail.logs_expanded;
+                true
+            }
+            SessionUiAction::ShowAllTurns => {
+                detail.show_all_turns = true;
                 true
             }
         }

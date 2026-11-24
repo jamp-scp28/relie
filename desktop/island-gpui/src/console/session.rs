@@ -17,10 +17,13 @@ use crate::console::model::{
 };
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
-    MouseButton, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
+    MouseButton, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 // ───────────────────────────── palette & styling helpers ─────────────────────────────
 
@@ -1121,11 +1124,12 @@ fn option_letter(index: usize) -> String {
 
 // ───────────────────────────── public render entry points ─────────────────────────────
 
-/// Optional GPUI focus handles and focus state for the Session composer and Goal New Chat box.
+/// Optional GPUI focus handles, focus state, and scroll handle for the Session & Goal panels.
 #[derive(Clone, Copy, Default)]
 pub struct ComposerFocus<'a> {
     pub composer: Option<(&'a gpui::FocusHandle, bool)>,
     pub goal_chat: Option<(&'a gpui::FocusHandle, bool)>,
+    pub session_scroll: Option<&'a ScrollHandle>,
 }
 
 fn composer_display_text(text: &str, placeholder: &str, focused: bool) -> String {
@@ -1156,11 +1160,13 @@ pub fn render_with_focus(
     focus: ComposerFocus<'_>,
 ) -> AnyElement {
     match &model.target {
-        ConsoleTarget::Session(_) => render_session_panel_with_focus(model, sink, focus.composer),
+        ConsoleTarget::Session(_) => {
+            render_session_panel_with_focus(model, sink, focus.composer, focus.session_scroll)
+        }
         ConsoleTarget::Goal(_) => render_goal_panel_with_focus(model, sink, focus.goal_chat),
         _ => {
             if model.session.is_some() {
-                render_session_panel_with_focus(model, sink, focus.composer)
+                render_session_panel_with_focus(model, sink, focus.composer, focus.session_scroll)
             } else if model.goal.is_some() {
                 render_goal_panel_with_focus(model, sink, focus.goal_chat)
             } else {
@@ -1176,13 +1182,14 @@ pub fn render_with_focus(
 /// Renders the native GPUI Session Console: header, permissions bar, scrollable turns + live logs,
 /// approval / `AskUserQuestion` cards, queued follow-ups, and Send/Redirect/Queue/Stop/Close composer.
 pub fn render_session_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
-    render_session_panel_with_focus(model, sink, None)
+    render_session_panel_with_focus(model, sink, None, None)
 }
 
 fn render_session_panel_with_focus(
     model: &ConsoleModel,
     sink: &ConsoleSink,
     composer_focus: Option<(&gpui::FocusHandle, bool)>,
+    session_scroll: Option<&ScrollHandle>,
 ) -> AnyElement {
     let Some(detail) = resolve_session(model) else {
         return render_empty_state(
@@ -1193,6 +1200,7 @@ fn render_session_panel_with_focus(
 
     let summary = resolve_session_summary(model, detail);
     let running = summary.is_some_and(SessionSummary::is_running);
+    let live_running = running || detail.pending_prompt.is_some();
     let closed = summary.is_some_and(SessionSummary::is_closed);
     let approvals = resolve_session_approvals(model, detail);
 
@@ -1207,7 +1215,13 @@ fn render_session_panel_with_focus(
             model, detail, summary, running, closed, sink,
         ))
         .child(render_permissions_bar(detail, summary, running, sink))
-        .child(render_session_stream(detail, running, &approvals, sink))
+        .child(render_session_stream(
+            detail,
+            live_running,
+            &approvals,
+            session_scroll,
+            sink,
+        ))
         .child(render_session_composer(
             detail,
             running,
@@ -1827,6 +1841,7 @@ fn render_session_stream(
     detail: &SessionDetailState,
     running: bool,
     approvals: &[&SessionApproval],
+    session_scroll: Option<&ScrollHandle>,
     sink: &ConsoleSink,
 ) -> gpui::Stateful<gpui::Div> {
     let show_logs = running
@@ -1844,6 +1859,7 @@ fn render_session_stream(
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
+        .when_some(session_scroll, |d, handle| d.track_scroll(handle))
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1878,13 +1894,49 @@ fn render_session_stream(
                     ),
             )
         })
-        .children(
-            detail
-                .turns
-                .iter()
-                .enumerate()
-                .map(|(idx, turn)| render_turn_card(idx, turn)),
-        )
+        .children({
+            const INITIAL_VISIBLE_TURNS: usize = 30;
+            let total = detail.turns.len();
+            let hidden = if detail.show_all_turns {
+                0
+            } else {
+                total.saturating_sub(INITIAL_VISIBLE_TURNS)
+            };
+            let mut items: Vec<gpui::AnyElement> = Vec::new();
+            if hidden > 0 {
+                let s = sink.clone();
+                items.push(
+                    div()
+                        .id("session-show-earlier-turns")
+                        .w_full()
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(alpha(BG_ELEVATED, 0.72))
+                        .border_1()
+                        .border_color(alpha(ACCENT_SKY, 0.25))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(alpha(ACCENT_SKY, 0.14)))
+                        .text_size(px(11.0))
+                        .font_family(mono_font())
+                        .text_color(rgb(ACCENT_SKY))
+                        .child(format!("Show {hidden} earlier turns"))
+                        .on_click(move |_: &ClickEvent, _w, _cx| {
+                            s.emit(ConsoleEvent::SessionUi(SessionUiAction::ShowAllTurns));
+                        })
+                        .into_any_element(),
+                );
+            }
+            items.extend(
+                detail.turns[hidden..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, turn)| render_turn_card(hidden + i, turn).into_any_element()),
+            );
+            items
+        })
         .when_some(detail.pending_prompt.as_ref(), |d, pending| {
             d.child(render_pending_prompt_card(pending))
         })
@@ -2007,7 +2059,7 @@ fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div>
                     .child(turn.text.clone()),
             ),
         TurnRole::Agent => {
-            let blocks = parse_message_blocks(&turn.text);
+            let blocks = cached_message_blocks(&turn.text);
             div()
                 .id(("turn-agent", idx))
                 .mr(px(24.0))
@@ -2042,19 +2094,42 @@ fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div>
                             )
                         }),
                 )
-                .children(blocks.into_iter().map(render_message_block))
+                .children(blocks.iter().map(render_message_block))
         }
     }
 }
 
-fn render_message_block(block: MessageBlock) -> gpui::Div {
+fn cached_message_blocks(text: &str) -> Arc<Vec<MessageBlock>> {
+    const MAX_CACHED_TURNS: usize = 256;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(u64, usize), Arc<Vec<MessageBlock>>>> =
+            RefCell::new(HashMap::with_capacity(64));
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (hasher.finish(), text.len());
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return Arc::clone(hit);
+        }
+        let parsed = Arc::new(parse_message_blocks(text));
+        if map.len() >= MAX_CACHED_TURNS {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&parsed));
+        parsed
+    })
+}
+
+fn render_message_block(block: &MessageBlock) -> gpui::Div {
     match block {
         MessageBlock::Heading(h) => div()
             .pt(px(4.0))
             .text_size(px(13.5))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(TEXT_PRIMARY))
-            .child(render_inline_text(&h)),
+            .child(render_inline_text(h)),
         MessageBlock::Bullet(item) => div()
             .pl(px(8.0))
             .flex()
@@ -2075,7 +2150,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .text_color(rgb(TEXT_BODY))
-                    .child(render_inline_text(&item)),
+                    .child(render_inline_text(item)),
             ),
         MessageBlock::OrderedItem { marker, text } => div()
             .pl(px(6.0))
@@ -2097,7 +2172,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .text_color(rgb(TEXT_BODY))
-                    .child(render_inline_text(&text)),
+                    .child(render_inline_text(text)),
             ),
         MessageBlock::Quote(q) => div()
             .pl(px(10.0))
@@ -2107,7 +2182,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .text_color(rgb(TEXT_MUTED))
-            .child(render_inline_text(&q)),
+            .child(render_inline_text(q)),
         MessageBlock::Rule => div()
             .w_full()
             .h(px(1.0))
@@ -2130,7 +2205,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                     .border_color(alpha(0xFFFFFF, 0.10))
                     .flex()
                     .items_start()
-                    .children(headers.into_iter().map(|h| {
+                    .children(headers.iter().map(|h| {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
@@ -2140,10 +2215,10 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                             .font_weight(FontWeight::BOLD)
                             .line_height(px(16.0))
                             .text_color(rgb(TEXT_PRIMARY))
-                            .child(render_inline_text(&h))
+                            .child(render_inline_text(h))
                     })),
             )
-            .children(rows.into_iter().enumerate().map(|(r_idx, row)| {
+            .children(rows.iter().enumerate().map(|(r_idx, row)| {
                 div()
                     .w_full()
                     .when(r_idx > 0, |d| {
@@ -2151,7 +2226,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                     })
                     .flex()
                     .items_start()
-                    .children(row.into_iter().map(|cell| {
+                    .children(row.iter().map(|cell| {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
@@ -2160,7 +2235,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                             .text_size(px(11.5))
                             .line_height(px(16.0))
                             .text_color(rgb(TEXT_BODY))
-                            .child(render_inline_text(&cell))
+                            .child(render_inline_text(cell))
                     }))
             })),
         MessageBlock::Code { lang, content } => div()
@@ -2179,7 +2254,7 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                         .font_family(mono_font())
                         .text_size(px(9.5))
                         .text_color(rgb(TEXT_FAINT))
-                        .child(lang),
+                        .child(lang.clone()),
                 )
             })
             .child(
@@ -2188,13 +2263,13 @@ fn render_message_block(block: MessageBlock) -> gpui::Div {
                     .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(rgb(0xCBD5E1))
-                    .child(content),
+                    .child(content.clone()),
             ),
         MessageBlock::Paragraph(p) => div()
             .text_size(px(12.0))
             .line_height(px(18.0))
             .text_color(rgb(TEXT_BODY))
-            .child(render_inline_text(&p)),
+            .child(render_inline_text(p)),
     }
 }
 
@@ -2528,7 +2603,7 @@ fn render_live_logs_box(detail: &SessionDetailState, running: bool, sink: &Conso
                     .font_family(mono_font())
                     .text_size(px(10.0))
                     .line_height(px(14.5))
-                    .children(detail.logs.iter().map(|line| {
+                    .children(detail.logs[detail.logs.len().saturating_sub(120)..].iter().map(|line| {
                         let color = log_line_color(line);
                         div()
                             .w_full()

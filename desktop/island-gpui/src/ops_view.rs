@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BEZEL: f32 = 0.075;
 const SWEEP_R: f32 = SCOPE_R_IDLE as f32 + 0.04;
 const BEAM_BASE: f32 = 0.075;
-const OPS_FRAME: Duration = Duration::from_millis(50);
+const OPS_FRAME: Duration = Duration::from_millis(16);
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {

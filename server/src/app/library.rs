@@ -1,7 +1,7 @@
 //! Library: documents filed under library/, the project wikis' index gaps, and housekeeping (move/rename/trash,
 //! never delete). The files on disk stay the source of truth; every change ends with a rescan + a "library" event.
 use super::{e500, emit, AppState, Error, Result};
-use crate::domain::paths::{inside, safe_name};
+use crate::domain::paths::{inside, is_git_worktree, is_ignored_dir, safe_name};
 use crate::infra::db;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -24,21 +24,34 @@ pub fn index_gaps(lib: &Path) -> Vec<(String, Vec<String>)> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with('.') {
                 continue;
             }
             let p = e.path();
-            if p.is_dir() {
+            if ft.is_dir() {
+                if is_ignored_dir(&name) || is_git_worktree(&p) {
+                    continue;
+                }
                 walk(root, &p, out);
-            } else {
+            } else if ft.is_file() {
                 out.push(p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
             }
         }
     }
     let Ok(entries) = std::fs::read_dir(lib) else { return Vec::new() };
     let mut gaps = Vec::new();
-    for e in entries.flatten().filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')) {
+    for e in entries.flatten().filter(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            && !name.starts_with('.')
+            && !is_ignored_dir(&name)
+            && !is_git_worktree(&e.path())
+    }) {
         let root = e.path();
         let readme = std::fs::read_to_string(root.join("README.md")).unwrap_or_default();
         let mut files = Vec::new();
@@ -143,9 +156,18 @@ pub fn trash_doc(s: &AppState, rel: &str) -> Result<Value> {
 pub fn documents(s: &AppState) -> Result<Value> {
     fn folders(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for e in entries.flatten().filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')) {
-            out.push(e.path().strip_prefix(root).unwrap_or(&e.path()).to_string_lossy().replace('\\', "/"));
-            folders(root, &e.path(), out);
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let p = e.path();
+            if name.starts_with('.') || is_ignored_dir(&name) || is_git_worktree(&p) {
+                continue;
+            }
+            out.push(p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
+            folders(root, &p, out);
         }
     }
     let lib = s.ws.join("library");
@@ -241,9 +263,13 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("relie-gaps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join("Taxes/wiki")).unwrap();
-        for f in ["README.md", "log.md", ".DS_Store", "a.pdf", "b.pdf", "wiki/totals.md"] {
+        std::fs::create_dir_all(ws.join("Taxes/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join("stray-wt")).unwrap();
+        for f in ["README.md", "log.md", ".DS_Store", "a.pdf", "b.pdf", "wiki/totals.md", "node_modules/pkg/index.js"] {
             std::fs::write(ws.join("Taxes").join(f), "").unwrap();
         }
+        std::fs::write(ws.join("stray-wt/.git"), "gitdir: ../repo/.git/worktrees/stray-wt\n").unwrap();
+        std::fs::write(ws.join("stray-wt/untracked.md"), "").unwrap();
         std::fs::write(ws.join("Taxes/README.md"), "# Taxes\n## Index\n- `a.pdf` — bank cert\n").unwrap();
         assert_eq!(index_gaps(&ws), vec![("Taxes".to_string(), vec!["b.pdf".to_string(), "wiki/totals.md".to_string()])]);
         std::fs::remove_dir_all(&ws).unwrap();

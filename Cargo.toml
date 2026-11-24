@@ -3,3 +3,6 @@
 [workspace]
 members = ["server", "desktop", "desktop/island-gpui"]
 resolver = "2"
+
+[patch.crates-io]
+gpui = { path = "desktop/vendor/gpui" }

@@ -285,7 +285,7 @@ fn list_files(repo: &Path) -> Vec<String> {
             .collect(),
         _ => walk(repo),
     };
-    files.retain(|f| Lang::of(f).is_some() && !f.split('/').any(|p| p == "node_modules"));
+    files.retain(|f| Lang::of(f).is_some() && !f.split('/').any(crate::domain::paths::is_ignored_dir));
     files.sort();
     files.dedup();
     files.truncate(MAX_FILES);
@@ -293,7 +293,6 @@ fn list_files(repo: &Path) -> Vec<String> {
 }
 
 fn walk(repo: &Path) -> Vec<String> {
-    const SKIP: [&str; 10] = ["node_modules", "target", "dist", "build", "bin", "obj", "out", "vendor", "__pycache__", "venv"];
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
@@ -305,7 +304,7 @@ fn walk(repo: &Path) -> Vec<String> {
                 continue;
             }
             let path = rel.join(&name);
-            if t.is_dir() && !SKIP.contains(&name.as_str()) {
+            if t.is_dir() && !crate::domain::paths::is_ignored_dir(&name) {
                 stack.push(path);
             } else if t.is_file() {
                 out.push(path.to_string_lossy().replace('\\', "/"));

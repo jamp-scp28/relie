@@ -149,11 +149,25 @@ pub const SCRATCH_DAYS: u64 = 7;
 /// Deletes every scratch/<session-id>/ whose newest file is older than `max_age` (run at startup). Scratch is the
 /// agents' throwaway space, so nothing there needs filing; what's worth keeping goes to library/.
 pub fn sweep_scratch(ws: &Path, max_age: std::time::Duration) -> usize {
+    use crate::domain::paths::{is_git_worktree, is_ignored_dir};
     fn newest(dir: &Path) -> Option<std::time::SystemTime> {
         let mut best = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
         for e in std::fs::read_dir(dir).ok()?.flatten() {
-            let t = if e.path().is_dir() { newest(&e.path()) } else { e.metadata().and_then(|m| m.modified()).ok() };
-            best = best.max(t);
+            let Ok(ft) = e.file_type() else { continue };
+            // Never traverse symlinks/junctions or heavy dependency/build/worktree directories on startup.
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let p = e.path();
+            if ft.is_dir() {
+                if is_ignored_dir(&name) || is_git_worktree(&p) {
+                    continue;
+                }
+                best = best.max(newest(&p));
+            } else {
+                best = best.max(e.metadata().and_then(|m| m.modified()).ok());
+            }
         }
         best
     }
@@ -161,7 +175,7 @@ pub fn sweep_scratch(ws: &Path, max_age: std::time::Duration) -> usize {
     let cutoff = std::time::SystemTime::now() - max_age;
     entries
         .flatten()
-        .filter(|e| e.path().is_dir() && newest(&e.path()).is_some_and(|t| t < cutoff))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && newest(&e.path()).is_some_and(|t| t < cutoff))
         .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
         .count()
 }

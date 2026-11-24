@@ -11,25 +11,38 @@ pub fn text_of(pdf: &Path) -> std::path::PathBuf {
 }
 pub const TEXT_DIR: &str = ".text";
 
-/// What `rescan_library` reads, hashed cheaply: path, size and mtime of every library/ file (hidden ones skipped,
-/// as rescan does, except the `.text/` folders holding PDFs' extracted text). Equal hashes mean a rescan would rebuild the
+/// Maximum text file size read into the FTS5 index (2 MiB) so huge stray JSON/CSV/log files never spike RAM.
+const MAX_INDEX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What `rescan_library` reads, hashed cheaply: path, size and mtime of every library/ file (hidden ones,
+/// symlinks/junctions, ignored build/dependency dirs like `node_modules`, and nested git worktrees skipped,
+/// except the `.text/` folders holding PDFs' extracted text). Equal hashes mean a rescan would rebuild the
 /// same index. Paths catch moves and renames, which keep a file's own mtime.
 pub fn library_fingerprint(ws: &Path) -> u64 {
+    use crate::domain::paths::{is_git_worktree, is_ignored_dir};
     use std::hash::{Hash, Hasher};
     fn walk(dir: &Path, h: &mut impl Hasher, recurse: bool) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
+            // Never follow symlinks or Windows directory junctions (e.g. node_modules junctions).
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with('.') && name != TEXT_DIR {
                 continue;
             }
-            let Ok(m) = e.metadata() else { continue };
-            if m.is_dir() {
+            if ft.is_dir() {
+                if name != TEXT_DIR && (is_ignored_dir(&name) || is_git_worktree(&e.path())) {
+                    continue;
+                }
                 if recurse {
                     walk(&e.path(), h, true);
                 }
                 continue;
             }
+            let Ok(m) = e.metadata() else { continue };
             e.path().hash(h);
             m.len().hash(h);
             m.modified().ok().hash(h);
@@ -67,7 +80,7 @@ pub fn rescan_library(c: &mut Connection, ws: &Path) -> rusqlite::Result<usize> 
             // The summary the agent files next to the PDF: library/<category>/<stem>.md
             let txt = std::fs::read_to_string(adopt_text(ws, p)).unwrap_or_default();
             (txt, std::fs::read_to_string(p.with_extension("md")).ok())
-        } else if is_text(p) {
+        } else if is_text(p) && (size as u64) <= MAX_INDEX_TEXT_BYTES {
             (std::fs::read_to_string(p).unwrap_or_default(), None)
         } else {
             (String::new(), None)
@@ -113,17 +126,27 @@ pub fn is_text(p: &Path) -> bool {
     has_ext(p, &["md", "txt", "csv", "json", "typ"])
 }
 
-/// Every file under `dir` (hidden ones skipped), minus PDF summaries (<stem>.md next to <stem>.pdf).
+/// Every file under `dir` (hidden ones, symlinks/junctions, ignored build/dependency dirs, and git worktrees
+/// skipped), minus PDF summaries (<stem>.md next to <stem>.pdf).
 pub fn collect_docs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    use crate::domain::paths::{is_git_worktree, is_ignored_dir};
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
-        let p = e.path();
-        if e.file_name().to_string_lossy().starts_with('.') {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
             continue;
         }
-        if p.is_dir() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = e.path();
+        if ft.is_dir() {
+            if is_ignored_dir(&name) || is_git_worktree(&p) {
+                continue;
+            }
             collect_docs(&p, out);
-        } else if !(has_ext(&p, &["md"]) && (p.with_extension("pdf").exists() || p.with_extension("PDF").exists())) {
+        } else if ft.is_file() && !(has_ext(&p, &["md"]) && (p.with_extension("pdf").exists() || p.with_extension("PDF").exists())) {
             out.push(p);
         }
     }
@@ -193,6 +216,36 @@ mod tests {
         std::fs::create_dir_all(ws.join("library/B/.text")).unwrap();
         std::fs::write(ws.join("library/B/.text/doc.txt"), "pdf text").unwrap();
         assert_ne!(c, fp(), "a PDF's extracted text");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn library_scanners_skip_ignored_dirs_and_worktrees() {
+        let ws = std::env::temp_dir().join(format!("relie-skip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("library/Proj/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join("library/Proj/target/debug")).unwrap();
+        std::fs::create_dir_all(ws.join("library/Proj/dist")).unwrap();
+        std::fs::create_dir_all(ws.join("library/wt-checkout/src")).unwrap();
+        std::fs::write(ws.join("library/Proj/notes.md"), "real note").unwrap();
+        std::fs::write(ws.join("library/Proj/node_modules/pkg/README.md"), "dep readme").unwrap();
+        std::fs::write(ws.join("library/Proj/node_modules/pkg/package.json"), "{}").unwrap();
+        std::fs::write(ws.join("library/Proj/target/debug/out.txt"), "build").unwrap();
+        std::fs::write(ws.join("library/Proj/dist/bundle.json"), "{}").unwrap();
+        std::fs::write(ws.join("library/wt-checkout/.git"), "gitdir: /some/repo/.git/worktrees/wt\n").unwrap();
+        std::fs::write(ws.join("library/wt-checkout/src/app.md"), "worktree file").unwrap();
+
+        let mut docs = Vec::new();
+        super::collect_docs(&ws.join("library"), &mut docs);
+        let names: Vec<String> = docs.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["notes.md"]);
+
+        // Fingerprint must ignore changes inside node_modules or a git worktree
+        let fp1 = super::library_fingerprint(&ws);
+        std::fs::write(ws.join("library/Proj/node_modules/pkg/extra.md"), "noise").unwrap();
+        std::fs::write(ws.join("library/wt-checkout/src/extra.md"), "noise").unwrap();
+        assert_eq!(fp1, super::library_fingerprint(&ws));
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

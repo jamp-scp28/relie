@@ -13,9 +13,9 @@ type Telegram = {
 };
 
 const field =
-  'flex-1 bg-paper border border-line rounded-lg px-2.5 py-1.5 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure';
+  'flex-1 min-w-0 bg-paper border border-line rounded-lg px-2.5 py-1.5 text-xs text-ink placeholder-faint focus:outline-none focus:border-azure transition-colors';
 const btn =
-  'shrink-0 text-[11px] font-semibold rounded-lg px-2.5 py-1 border border-line bg-card hover:bg-paper text-ink disabled:opacity-50';
+  'shrink-0 text-[11px] font-semibold rounded-lg px-2.5 py-1.5 border border-azure-line bg-azure-soft hover:brightness-110 text-azure disabled:opacity-40 cursor-pointer disabled:cursor-default transition';
 
 async function call(url: string, init?: RequestInit) {
   const res = await fetch(url, init);
@@ -24,7 +24,13 @@ async function call(url: string, init?: RequestInit) {
 }
 
 /** External integrations: Telegram bot for mobile access, and links to cloud plugins. */
-export default function Integrations({ version }: { version?: unknown }) {
+export default function Integrations({
+  version,
+  onNavigateHub,
+}: {
+  version?: unknown;
+  onNavigateHub?: (hubId: string) => void;
+}) {
   const [tg, setTg] = useState<Telegram | null>(null);
   const [token, setToken] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -55,11 +61,22 @@ export default function Integrations({ version }: { version?: unknown }) {
 
   return (
     <div className="space-y-3">
-      <div className="rounded-lg border border-line bg-card p-2.5 space-y-1.5">
-        <p className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-          <Send className="w-3.5 h-3.5 text-azure" /> Telegram{' '}
-          <span className="font-normal text-faint">(optional: send tasks, files and voice notes from your phone)</span>
-        </p>
+      <div className="rounded-xl border border-line bg-card p-3 space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <p className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-ink">
+            <Send className="w-3.5 h-3.5 text-azure shrink-0" /> Telegram{' '}
+            <span className="font-normal text-faint">(optional: send tasks, files and voice notes from your phone)</span>
+          </p>
+          {tg?.paired ? (
+            <span className="shrink-0 inline-flex items-center rounded-full border border-ok-line bg-ok-soft px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+              Connected{tg.bot ? ` · ${tg.bot}` : ''}
+            </span>
+          ) : tg?.configured ? (
+            <span className="shrink-0 inline-flex items-center rounded-full border border-azure-line bg-azure-soft px-2 py-0.5 text-[10px] font-medium text-azure">
+              Connecting…
+            </span>
+          ) : null}
+        </div>
         {tg?.paired ? (
           <p className="text-[11px] text-emerald-700">Connected{tg.bot ? ` as ${tg.bot}` : ''}.</p>
         ) : tg?.configured ? (
@@ -67,7 +84,10 @@ export default function Integrations({ version }: { version?: unknown }) {
             {tg.pairCode ? (
               <>
                 Token saved{tg.bot ? ` (${tg.bot})` : ''}. Send{' '}
-                <code className="select-all font-semibold text-ink">/pair {tg.pairCode}</code> to your bot in Telegram.
+                <code className="select-all rounded border border-line bg-paper px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ink">
+                  /pair {tg.pairCode}
+                </code>{' '}
+                to your bot in Telegram.
               </>
             ) : (
               'Token saved; connecting to Telegram…'
@@ -102,13 +122,14 @@ export default function Integrations({ version }: { version?: unknown }) {
               placeholder="123456789:AAH…"
               className={field}
             />
-            <button disabled={busy || !token.trim()} className={btn}>
+            <button type="submit" disabled={busy || !token.trim()} className={btn}>
               Save
             </button>
           </form>
         )}
         {tg?.configured && (
           <button
+            type="button"
             onClick={() =>
               run(
                 call('/api/settings/telegram', { method: 'DELETE' }).then(() => ({
@@ -116,24 +137,43 @@ export default function Integrations({ version }: { version?: unknown }) {
                 }))
               )
             }
-            className="text-[11px] text-muted hover:text-red-700"
+            className="text-[11px] text-muted hover:text-red-700 cursor-pointer transition-colors"
           >
             Forget this bot
           </button>
         )}
       </div>
 
-      <div className="rounded-lg border border-line bg-card p-2.5 space-y-1">
-        <p className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-          <HardDrive className="w-3.5 h-3.5 text-azure" /> Google Drive
-        </p>
+      <div className="rounded-xl border border-line bg-card p-3 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <p className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+            <HardDrive className="w-3.5 h-3.5 text-azure shrink-0" /> Google Drive
+          </p>
+          {onNavigateHub && (
+            <button
+              type="button"
+              onClick={() => onNavigateHub('plugins')}
+              className="shrink-0 text-[11px] font-semibold rounded-lg px-2.5 py-1 border border-azure-line bg-azure-soft hover:brightness-110 text-azure cursor-pointer transition"
+            >
+              Open Plugins →
+            </button>
+          )}
+        </div>
         <p className="text-[11px] text-muted leading-relaxed">
           Google Drive client credentials and OAuth sign-in are managed directly in the{' '}
           <span className="font-semibold text-ink">google-drive</span> plugin (see <b>Plugins → google-drive → Setup / Configure</b>).
         </p>
       </div>
 
-      {msg && <p className={`text-[11px] ${msg.ok ? 'text-emerald-700' : 'text-red-700'}`}>{msg.text}</p>}
+      {msg && (
+        <p
+          className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+            msg.ok ? 'border-ok-line bg-ok-soft text-emerald-700' : 'border-red-200 bg-red-50 text-red-700'
+          }`}
+        >
+          {msg.text}
+        </p>
+      )}
     </div>
   );
 }

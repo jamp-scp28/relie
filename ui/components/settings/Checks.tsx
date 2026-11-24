@@ -34,43 +34,76 @@ export default function Checks({ onClaudeOk }: { onClaudeOk?: (ok: boolean) => v
     );
   }
   return (
-    <div className="space-y-2">
-      <ul className="space-y-1.5">
-        {checks.map((c) => (
-          <li key={c.name} className="flex gap-2 rounded-lg border border-line bg-card px-2.5 py-2">
-            {c.found ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" /> : <XCircle className={`w-4 h-4 shrink-0 mt-0.5 ${c.required ? 'text-red-600' : 'text-faint'}`} />}
-            <div className="min-w-0 flex-1">
-              <p className="text-xs text-ink">
-                <b>{c.name}</b> {c.required ? <span className="text-red-700">(required)</span> : <span className="text-faint">(optional)</span>} · {c.what}
-              </p>
+    <div className="space-y-2.5">
+      <ul className="space-y-2">
+        {checks.map((c) => {
+          const missingRequired = !c.found && c.required;
+          const claudeBtnCls =
+            test.state === 'ok'
+              ? 'border-ok-line bg-ok-soft text-emerald-700'
+              : test.state === 'failed'
+                ? 'border-red-200 bg-red-50 text-red-700 hover:brightness-110'
+                : 'border-azure-line bg-azure-soft text-azure hover:brightness-110';
+          return (
+            <li
+              key={c.name}
+              className={`flex items-start gap-2.5 rounded-xl border px-3 py-2.5 ${
+                missingRequired ? 'border-red-200 bg-red-50' : 'border-line bg-card'
+              }`}
+            >
               {c.found ? (
-                <p className="text-[11px] text-muted truncate">{c.found}</p>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               ) : (
-                <p className="text-[11px] text-muted">
-                  Install: <code className="select-all">{c.install}</code>
-                </p>
+                <XCircle className={`w-4 h-4 shrink-0 mt-0.5 ${c.required ? 'text-red-600' : 'text-faint'}`} />
               )}
-            </div>
-            {c.name === 'claude' && c.found && (
-              <button
-                onClick={testClaude}
-                disabled={test.state === 'running'}
-                title="Sends one tiny prompt to check claude is logged in"
-                className="self-start shrink-0 text-[11px] font-semibold rounded-full px-2.5 py-0.5 bg-sun hover:bg-sun/85 disabled:opacity-50 text-ink"
-              >
-                {test.state === 'running' ? 'Testing…' : test.state === 'ok' ? 'Works ✓' : 'Test'}
-              </button>
-            )}
-          </li>
-        ))}
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="text-xs text-ink">
+                  <b>{c.name}</b>{' '}
+                  {c.required ? (
+                    <span className={c.found ? 'text-faint' : 'text-red-700 font-medium'}>(required)</span>
+                  ) : (
+                    <span className="text-faint">(optional)</span>
+                  )}{' '}
+                  · {c.what}
+                </p>
+                {c.found ? (
+                  <p className="text-[11px] text-muted truncate">{c.found}</p>
+                ) : (
+                  <p className="text-[11px] text-muted">
+                    Install:{' '}
+                    <code className="select-all rounded border border-line bg-paper px-1.5 py-0.5 font-mono text-[10.5px] text-ink">
+                      {c.install}
+                    </code>
+                  </p>
+                )}
+              </div>
+              {c.name === 'claude' && c.found && (
+                <button
+                  type="button"
+                  onClick={testClaude}
+                  disabled={test.state === 'running'}
+                  title="Sends one tiny prompt to check claude is logged in"
+                  className={`self-start shrink-0 text-[11px] font-semibold rounded-full border px-2.5 py-0.5 disabled:opacity-50 cursor-pointer disabled:cursor-default transition ${claudeBtnCls}`}
+                >
+                  {test.state === 'running' ? 'Testing…' : test.state === 'ok' ? 'Works ✓' : 'Test'}
+                </button>
+              )}
+            </li>
+          );
+        })}
       </ul>
-      {test.state === 'failed' && <p className="text-[11px] text-red-700">{test.msg} (run `claude` in a terminal once to log in)</p>}
+      {test.state === 'failed' && (
+        <p className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+          {test.msg} (run <code className="font-mono">claude</code> in a terminal once to log in)
+        </p>
+      )}
       <button
+        type="button"
         onClick={() => {
           setChecks(null);
           load();
         }}
-        className="flex items-center gap-1 text-[11px] text-azure hover:underline"
+        className="flex items-center gap-1 text-[11px] text-azure hover:underline cursor-pointer"
       >
         <RefreshCw className="w-3 h-3" /> Check again
       </button>

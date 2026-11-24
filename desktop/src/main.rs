@@ -7,6 +7,7 @@ mod island_audio;
 mod island_bridge;
 mod islandclient;
 mod omnibar_bridge;
+mod ops_bridge;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -31,10 +32,12 @@ const TAP_THRESHOLD: Duration = Duration::from_millis(240);
 static PTT_PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static GPUI_ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static GPUI_OMNIBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static GPUI_OPS_HWND: AtomicIsize = AtomicIsize::new(0);
 static ISLAND_CMD: OnceLock<async_channel::Sender<island_gpui::IslandCommand>> = OnceLock::new();
 static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = OnceLock::new();
 static OMNIBAR_CMD: OnceLock<async_channel::Sender<island_gpui::OmnibarCommand>> = OnceLock::new();
 static OMNIBAR_OPENER: OnceLock<omnibar_bridge::OmnibarOpener> = OnceLock::new();
+static OPS_CMD: OnceLock<async_channel::Sender<island_gpui::OpsCommand>> = OnceLock::new();
 static SERVER_INFO: OnceLock<(u16, String)> = OnceLock::new();
 
 fn toggle_omnibar() {
@@ -438,27 +441,33 @@ fn set_idle(w: &WebviewWindow, idle: bool) {
     let _ = (w, idle);
 }
 
-fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    let (port, token) = SERVER_INFO.get().expect("server started");
+#[derive(Debug, Clone)]
+enum DrawerTarget {
+    Default,
+    Tab(String),
+    Session(String),
+}
+
+impl DrawerTarget {
+    fn path(&self) -> String {
+        match self {
+            Self::Default => "/drawer".to_string(),
+            Self::Tab(tab) => format!("/drawer?tab={}", ops_bridge::encode_segment(tab)),
+            Self::Session(id) => format!("/drawer?session={}", ops_bridge::encode_segment(id)),
+        }
+    }
+}
+
+fn attach_origin_guards<'a>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+    port: u16,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let origin = format!("http://127.0.0.1:{port}");
     let ours = move |url: &tauri::Url| url.origin().ascii_serialization() == origin;
     let ours2 = ours.clone();
-    // The auth link turns the token into a cookie, then redirects to the UI.
-    let url = format!("http://127.0.0.1:{port}/api/auth?t={token}").parse().expect("auth url");
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-        .title("Relie")
-        .inner_size(1440.0, 900.0)
-        .maximized(true)
-        // Paint the window and webview in the 3D stage's clear color (#02040A), so a frame the GPU drops
-        // shows the scene's own dark instead of a black (or white) flash.
-        .background_color(tauri::window::Color(2, 4, 10, 255))
-        // Windows: when the window sat idle (screen off, lock, another window on top), Chromium's occlusion
-        // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
-        // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
-        // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
-        .additional_browser_args(BROWSER_ARGS)
-        // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
-        // web goes to the default browser.
+    // Relie's own pages (file viewer tabs) open in an app window with the same cookie; the rest of the
+    // web goes to the default browser.
+    builder
         .on_new_window(move |url, _| {
             if ours(&url) {
                 NewWindowResponse::Allow
@@ -477,10 +486,68 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 false
             }
         })
-        .build()
+}
+
+fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let (port, token) = SERVER_INFO.get().expect("server started");
+    // The auth link turns the token into a cookie, then redirects to the UI.
+    let url = format!("http://127.0.0.1:{port}/api/auth?t={token}").parse().expect("auth url");
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+        .title("Relie")
+        .inner_size(1440.0, 900.0)
+        .maximized(true)
+        // Paint the window and webview in the 3D stage's clear color (#02040A), so a frame the GPU drops
+        // shows the scene's own dark instead of a black (or white) flash.
+        .background_color(tauri::window::Color(2, 4, 10, 255))
+        // Windows: when the window sat idle (screen off, lock, another window on top), Chromium's occlusion
+        // tracking marked it hidden and dropped its compositor surface and the WebGL frames; the first move
+        // or click after that rebuilt them and flashed black. Keep it "visible" while it's shown; hiding to
+        // the tray still pauses rendering. The first flags repeat wry's defaults, which this call replaces.
+        .additional_browser_args(BROWSER_ARGS);
+    attach_origin_guards(builder, *port).build()
+}
+
+fn open_drawer(app: &AppHandle, target: DrawerTarget) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some((port, token)) = SERVER_INFO.get().cloned() else {
+            return;
+        };
+        let drawer_path = target.path();
+        if let Some(w) = app_handle.get_webview_window("drawer") {
+            set_idle(&w, false);
+            if let Ok(url) = format!("http://127.0.0.1:{port}{drawer_path}").parse() {
+                let _ = w.navigate(url);
+            }
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            sync_overlays_topmost(&app_handle, false);
+            return;
+        }
+        let encoded_next = ops_bridge::encode_segment(&drawer_path);
+        let auth_url = format!("http://127.0.0.1:{port}/api/auth?t={token}&next={encoded_next}")
+            .parse()
+            .expect("drawer auth url");
+        let builder = WebviewWindowBuilder::new(&app_handle, "drawer", WebviewUrl::External(auth_url))
+            .title("Relie Drawer")
+            .inner_size(1040.0, 760.0)
+            .background_color(tauri::window::Color(2, 4, 10, 255))
+            .additional_browser_args(BROWSER_ARGS);
+        if let Err(e) = attach_origin_guards(builder, port).build() {
+            log_island(&format!("drawer window build failed: {e}"));
+        } else {
+            sync_overlays_topmost(&app_handle, false);
+        }
+    });
 }
 
 fn show(app: &AppHandle) {
+    if let Some(tx) = OPS_CMD.get() {
+        let _ = tx.try_send(island_gpui::OpsCommand::Show);
+        sync_overlays_topmost(app, false);
+        return;
+    }
     if let Some(w) = app.get_webview_window("main") {
         set_idle(&w, false);
         let _ = w.unminimize();
@@ -501,6 +568,7 @@ fn show(app: &AppHandle) {
 
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Relie", true, None::<&str>)?;
+    let drawer = MenuItem::with_id(app, "open_drawer", "Open Drawer", true, None::<&str>)?;
     let island = MenuItem::with_id(app, "toggle_island", "Toggle Floating Island", true, None::<&str>)?;
     let omnibar = MenuItem::with_id(app, "toggle_omnibar", "Toggle Omnibar", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
@@ -508,10 +576,11 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().expect("app icon"))
         .tooltip("Relie")
-        .menu(&Menu::with_items(app, &[&open, &island, &omnibar, &autostart, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &drawer, &island, &omnibar, &autostart, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show(app),
+            "open_drawer" => open_drawer(app, DrawerTarget::Default),
             "toggle_island" => {
                 if let Some(tx) = ISLAND_CMD.get() {
                     let _ = tx.try_send(island_gpui::IslandCommand::Toggle);
@@ -535,6 +604,9 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 if let Some(tx) = OMNIBAR_CMD.get() {
                     let _ = tx.try_send(island_gpui::OmnibarCommand::Quit);
+                }
+                if let Some(tx) = OPS_CMD.get() {
+                    let _ = tx.try_send(island_gpui::OpsCommand::Quit);
                 }
                 app.exit(0);
             }
@@ -774,35 +846,42 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 OmnibarEvent::DictationStop => Some(bridge::OmnibarEvent::DictationStop),
                 OmnibarEvent::DictationCancel => Some(bridge::OmnibarEvent::DictationCancel),
                 OmnibarEvent::Jump(target) => {
-                    // Raise Relie while the omnibar still owns the foreground (Windows refuses
-                    // SetForegroundWindow once focus went back to another app), then hide the omnibar.
-                    let existed = app.get_webview_window("main").is_some();
-                    show(&app);
-                    let kind = match target.kind {
-                        view::JumpKind::Goal => "goal",
-                        view::JumpKind::Session => "session",
-                    };
-                    let token = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or_default();
-                    let detail = serde_json::json!({ "kind": kind, "id": target.id, "token": token.to_string() });
-                    let script = format!("window.dispatchEvent(new CustomEvent('relie:jump', {{ detail: {detail} }}))");
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.eval(&script);
-                    }
-                    if !existed {
-                        // A freshly created window is still loading: repeat until the page listens (it ignores
-                        // a token it already handled).
-                        let app2 = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            for _ in 0..16 {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                if let Some(w) = app2.get_webview_window("main") {
-                                    let _ = w.eval(&script);
+                    if OPS_CMD.get().is_some() {
+                        match target.kind {
+                            view::JumpKind::Session => open_drawer(&app, DrawerTarget::Session(target.id)),
+                            view::JumpKind::Goal => show(&app),
+                        }
+                    } else {
+                        // Raise Relie while the omnibar still owns the foreground (Windows refuses
+                        // SetForegroundWindow once focus went back to another app), then hide the omnibar.
+                        let existed = app.get_webview_window("main").is_some();
+                        show(&app);
+                        let kind = match target.kind {
+                            view::JumpKind::Goal => "goal",
+                            view::JumpKind::Session => "session",
+                        };
+                        let token = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or_default();
+                        let detail = serde_json::json!({ "kind": kind, "id": target.id, "token": token.to_string() });
+                        let script = format!("window.dispatchEvent(new CustomEvent('relie:jump', {{ detail: {detail} }}))");
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.eval(&script);
+                        }
+                        if !existed {
+                            // A freshly created window is still loading: repeat until the page listens (it ignores
+                            // a token it already handled).
+                            let app2 = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                for _ in 0..16 {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    if let Some(w) = app2.get_webview_window("main") {
+                                        let _ = w.eval(&script);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                     if let Some(tx) = OMNIBAR_CMD.get() {
                         let _ = tx.try_send(OmnibarCommand::Hide);
@@ -819,6 +898,95 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
     });
 }
 
+fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsHandle) -> bool {
+    use island_gpui::{OpsCommand, OpsEvent};
+    use ops_bridge as bridge;
+
+    let hwnd = match handle.events.recv_blocking() {
+        Ok(OpsEvent::Ready { hwnd }) => hwnd,
+        Ok(OpsEvent::Failed(err)) => {
+            log_island(&format!("ops init failed: {err}"));
+            return false;
+        }
+        Ok(ev) => {
+            log_island(&format!("ops unexpected startup event {ev:?}"));
+            return false;
+        }
+        Err(e) => {
+            log_island(&format!("ops event channel closed ({e})"));
+            return false;
+        }
+    };
+
+    log_island(&format!("ops ready hwnd=0x{hwnd:x}"));
+    GPUI_OPS_HWND.store(hwnd, Ordering::Release);
+    let host_cmd_tx = handle.sender();
+    let _ = OPS_CMD.set(host_cmd_tx.clone());
+
+    let (bridge_cmd_tx, bridge_cmd_rx) = async_channel::unbounded();
+    let (bridge_ev_tx, bridge_ev_rx) = async_channel::unbounded();
+    bridge::start_bridge(port, token, bridge_cmd_tx, bridge_ev_rx);
+
+    tauri::async_runtime::spawn(async move {
+        let mut radar = bridge::OpsRadarState::default();
+        while let Ok(cmd) = bridge_cmd_rx.recv().await {
+            if radar.apply(cmd) {
+                let data = radar.build_ops_data();
+                if host_cmd_tx
+                    .send(OpsCommand::SetData {
+                        bodies: data.bodies,
+                        sectors: data.sectors,
+                        unsorted_count: data.unsorted_count,
+                        any_running: data.any_running,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let host_events = handle.events;
+    tauri::async_runtime::spawn(async move {
+        while let Ok(ev) = host_events.recv().await {
+            match ev {
+                OpsEvent::VisibilityChanged(visible) => {
+                    let mapped = if visible {
+                        bridge::OpsEvent::Opened
+                    } else {
+                        bridge::OpsEvent::Closed
+                    };
+                    if bridge_ev_tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+                OpsEvent::OpenSession(id) => {
+                    open_drawer(&app, DrawerTarget::Session(id));
+                }
+                OpsEvent::SelectGoal(id) => {
+                    if id.starts_with("goal-") {
+                        open_drawer(&app, DrawerTarget::Tab("projects".into()));
+                    } else {
+                        open_drawer(&app, DrawerTarget::Session(id));
+                    }
+                }
+                OpsEvent::ClickIntake => {
+                    open_drawer(&app, DrawerTarget::Tab("projects".into()));
+                }
+                OpsEvent::Ready { .. }
+                | OpsEvent::Failed(_)
+                | OpsEvent::Exited
+                | OpsEvent::FocusSector(_)
+                | OpsEvent::HoverChanged { .. } => {}
+            }
+        }
+    });
+
+    true
+}
+
 fn main() {
     tauri::Builder::default()
         // a second launch just brings the window back: one server per workspace
@@ -832,16 +1000,21 @@ fn main() {
             let (port, token, server) = tauri::async_runtime::block_on(relie_server::start());
             let _ = SERVER_INFO.set((port, token.clone()));
             tauri::async_runtime::spawn(server);
-            create_main_window(app.handle())?;
 
-            // Floating Robot Face overlay + Omnibar: prefer native GPUI windows (DX11) on a shared loop,
-            // fall back to WebView2 for the island if GPUI fails.
+            // Floating Robot Face overlay + Omnibar + 2D Ops main window: prefer native GPUI windows
+            // (DX11) on a shared loop, fall back to WebView2 if GPUI fails.
             let mut use_webview_island = true;
+            let mut use_webview_main = true;
             match island_gpui::spawn_shared(
                 island_gpui::IslandOptions { start_visible: true },
                 island_gpui::OmnibarOptions::default(),
+                island_gpui::OpsOptions {
+                    start_visible: true,
+                    width: 1440.0,
+                    height: 900.0,
+                },
             ) {
-                Ok((handle, omnibar_handle)) => {
+                Ok((handle, omnibar_handle, ops_handle)) => {
                     match handle.events.recv_blocking() {
                         Ok(island_gpui::IslandEvent::Ready { hwnd }) => {
                             log_island(&format!("ready hwnd=0x{hwnd:x}"));
@@ -871,10 +1044,17 @@ fn main() {
                         }
                     }
                     start_omnibar(app.handle().clone(), port, token.clone(), omnibar_handle);
+                    if start_ops(app.handle().clone(), port, token.clone(), ops_handle) {
+                        use_webview_main = false;
+                    }
                 }
                 Err(e) => {
                     log_island(&format!("spawn failed, falling back to WebView2: {e}"));
                 }
+            }
+
+            if use_webview_main {
+                create_main_window(app.handle())?;
             }
 
             if use_webview_island {
@@ -935,13 +1115,21 @@ fn main() {
         // Closing `main` unloads its WebView2 process while Relie (server, island, omnibar, tray) stays running;
         // Quit is in the tray menu.
         .on_window_event(|w, e| {
-            if w.label() != "main" {
+            let label = w.label();
+            if label != "main" && label != "drawer" {
                 return;
             }
             match e {
+                WindowEvent::CloseRequested { api, .. } if label == "drawer" => {
+                    api.prevent_close();
+                    let _ = w.hide();
+                    if let Some(wv) = w.app_handle().get_webview_window(label) {
+                        set_idle(&wv, true);
+                    }
+                }
                 // Minimized, or restored from the taskbar (which doesn't go through show()).
                 WindowEvent::Resized(_) => {
-                    if let Some(wv) = w.app_handle().get_webview_window("main") {
+                    if let Some(wv) = w.app_handle().get_webview_window(label) {
                         let minimized = wv.is_minimized().unwrap_or(false);
                         let visible = wv.is_visible().unwrap_or(true);
                         set_idle(&wv, minimized || !visible);

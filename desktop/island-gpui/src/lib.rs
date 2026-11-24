@@ -18,11 +18,16 @@ pub mod cards;
 pub mod face;
 pub mod omnibar_model;
 pub mod omnibar_view;
+pub mod ops_ground;
+pub mod ops_model;
+pub mod ops_view;
 pub mod win32;
 
 pub use cards::{ActiveGuide, PendingApproval, PointAsk};
 pub use face::FaceMode;
 pub use omnibar_view::{OmnibarCommand, OmnibarEvent, OmnibarView};
+pub use ops_model::{OpsCommand, OpsEvent, OpsModel};
+pub use ops_view::OpsView;
 
 use async_channel::{Receiver, Sender};
 use cards::KeyAction;
@@ -882,6 +887,54 @@ impl OmnibarHandle {
     }
 }
 
+/// Options for [`spawn_ops`] and [`spawn_shared`].
+#[derive(Debug, Clone)]
+pub struct OpsOptions {
+    /// Show the 2D operations radar window immediately on startup.
+    pub start_visible: bool,
+    /// Initial window width in logical pixels.
+    pub width: f32,
+    /// Initial window height in logical pixels.
+    pub height: f32,
+}
+
+impl Default for OpsOptions {
+    fn default() -> Self {
+        Self {
+            start_visible: false,
+            width: 1120.0,
+            height: 760.0,
+        }
+    }
+}
+
+/// Handle to a running 2D operations radar window: send commands, receive events.
+pub struct OpsHandle {
+    commands: Sender<OpsCommand>,
+    pub events: Receiver<OpsEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OpsHandle {
+    /// Non-blocking; false if the ops view has exited.
+    pub fn send(&self, cmd: OpsCommand) -> bool {
+        self.commands.try_send(cmd).is_ok()
+    }
+
+    /// A cloneable sender for other threads (bridge, tray, hotkeys).
+    pub fn sender(&self) -> Sender<OpsCommand> {
+        self.commands.clone()
+    }
+
+    /// Asks the ops view to quit and waits for its thread if this handle owns it.
+    pub fn shutdown(mut self) {
+        let _ = self.commands.try_send(OpsCommand::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Starts the island on its own thread with its own GPUI event loop, next to the host's (Tauri) loop.
 /// On Windows GPUI treats the thread that creates the platform as its UI thread, so this does not need
 /// the process main thread.
@@ -905,21 +958,51 @@ pub fn spawn_omnibar(options: OmnibarOptions) -> std::io::Result<OmnibarHandle> 
     Ok(OmnibarHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
 }
 
-/// Starts both the island and the omnibar on a single shared GPUI [`Application`] thread.
+/// Starts the island, omnibar, and 2D ops radar on a single shared GPUI [`Application`] thread.
 ///
 /// [`IslandHandle`] owns the thread; calling `island.shutdown()` quits the shared GPUI loop.
-pub fn spawn_shared(island: IslandOptions, omnibar: OmnibarOptions) -> std::io::Result<(IslandHandle, OmnibarHandle)> {
+pub fn spawn_shared(
+    island: IslandOptions,
+    omnibar: OmnibarOptions,
+    ops: OpsOptions,
+) -> std::io::Result<(IslandHandle, OmnibarHandle, OpsHandle)> {
     let (island_cmd_tx, island_cmd_rx) = async_channel::unbounded();
     let (island_ev_tx, island_ev_rx) = async_channel::unbounded();
     let (omni_cmd_tx, omni_cmd_rx) = async_channel::unbounded();
     let (omni_ev_tx, omni_ev_rx) = async_channel::unbounded();
+    let (ops_cmd_tx, ops_cmd_rx) = async_channel::unbounded();
+    let (ops_ev_tx, ops_ev_rx) = async_channel::unbounded();
     let thread = std::thread::Builder::new()
         .name("relie-gpui".into())
-        .spawn(move || run_shared(island, island_cmd_rx, island_ev_tx, omnibar, omni_cmd_rx, omni_ev_tx))?;
+        .spawn(move || {
+            run_shared(
+                island,
+                island_cmd_rx,
+                island_ev_tx,
+                omnibar,
+                omni_cmd_rx,
+                omni_ev_tx,
+                ops,
+                ops_cmd_rx,
+                ops_ev_tx,
+            )
+        })?;
     Ok((
         IslandHandle { commands: island_cmd_tx, events: island_ev_rx, thread: Some(thread) },
         OmnibarHandle { commands: omni_cmd_tx, events: omni_ev_rx, thread: None },
+        OpsHandle { commands: ops_cmd_tx, events: ops_ev_rx, thread: None },
     ))
+}
+
+/// Starts the 2D operations radar on its own thread with its own GPUI event loop.
+/// Prefer [`spawn_shared`] when running alongside the island and omnibar in the same process.
+pub fn spawn_ops(options: OpsOptions) -> std::io::Result<OpsHandle> {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let thread = std::thread::Builder::new()
+        .name("relie-ops".into())
+        .spawn(move || run_ops(options, cmd_rx, ev_tx))?;
+    Ok(OpsHandle { commands: cmd_tx, events: ev_rx, thread: Some(thread) })
 }
 
 fn overlay_window_options(title: &'static str, width: f32, height: f32) -> WindowOptions {
@@ -997,7 +1080,49 @@ pub fn run_omnibar(options: OmnibarOptions, commands: Receiver<OmnibarCommand>, 
     let _ = exit_events.try_send(OmnibarEvent::Exited);
 }
 
-/// Runs both the island and the omnibar in a single shared GPUI [`Application`] loop.
+/// Window options for the 2D operations radar window.
+pub fn ops_window_options(options: &OpsOptions) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(120.0), px(80.0)),
+            size: size(px(options.width.max(320.0)), px(options.height.max(240.0))),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Relie Ops".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: options.start_visible,
+        show: options.start_visible,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_background: WindowBackgroundAppearance::Opaque,
+        window_decorations: Some(WindowDecorations::Server),
+        ..Default::default()
+    }
+}
+
+/// Runs the 2D operations radar's GPUI loop on the current thread until `OpsCommand::Quit`.
+pub fn run_ops(options: OpsOptions, commands: Receiver<OpsCommand>, events: Sender<OpsEvent>) {
+    let exit_events = events.clone();
+    Application::new().run(move |cx: &mut App| {
+        let ev = events.clone();
+        let visible = options.start_visible;
+        let opened = cx.open_window(ops_window_options(&options), move |window, cx| {
+            cx.new(|cx| OpsView::new(window, cx, commands, ev, visible, true))
+        });
+        if let Err(e) = opened {
+            let _ = events.try_send(OpsEvent::Failed(e.to_string()));
+            cx.quit();
+        }
+    });
+    let _ = exit_events.try_send(OpsEvent::Exited);
+}
+
+/// Runs the island, omnibar, and 2D ops radar in a single shared GPUI [`Application`] loop.
+#[allow(clippy::too_many_arguments)]
 pub fn run_shared(
     island: IslandOptions,
     island_commands: Receiver<IslandCommand>,
@@ -1005,9 +1130,13 @@ pub fn run_shared(
     omnibar: OmnibarOptions,
     omnibar_commands: Receiver<OmnibarCommand>,
     omnibar_events: Sender<OmnibarEvent>,
+    ops: OpsOptions,
+    ops_commands: Receiver<OpsCommand>,
+    ops_events: Sender<OpsEvent>,
 ) {
     let island_exit = island_events.clone();
     let omnibar_exit = omnibar_events.clone();
+    let ops_exit = ops_events.clone();
     Application::new().run(move |cx: &mut App| {
         let ev = island_events.clone();
         let visible = island.start_visible;
@@ -1031,9 +1160,19 @@ pub fn run_shared(
         if let Err(e) = opened_omni {
             let _ = omnibar_events.try_send(OmnibarEvent::Failed(e.to_string()));
         }
+
+        let ops_ev = ops_events.clone();
+        let ops_visible = ops.start_visible;
+        let opened_ops = cx.open_window(ops_window_options(&ops), move |window, cx| {
+            cx.new(|cx| OpsView::new(window, cx, ops_commands, ops_ev, ops_visible, false))
+        });
+        if let Err(e) = opened_ops {
+            let _ = ops_events.try_send(OpsEvent::Failed(e.to_string()));
+        }
     });
     let _ = island_exit.try_send(IslandEvent::Exited);
     let _ = omnibar_exit.try_send(OmnibarEvent::Exited);
+    let _ = ops_exit.try_send(OpsEvent::Exited);
 }
 
 #[cfg(test)]

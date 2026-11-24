@@ -105,6 +105,55 @@ pub fn get_memory(c: &Connection, id: i64) -> rusqlite::Result<Option<Memory>> {
     .optional()
 }
 
+/// Character budget for the memories block injected into agent briefings.
+pub const MEMORY_PROMPT_CAP: usize = 2400;
+
+/// Partially updates a memory by ID. `None` fields keep their current value; `project: Some(None)`
+/// (or `Some(Some(""))`) moves the memory to global scope. Returns `Ok(None)` when no such memory.
+/// Fails with a constraint violation when the new `(project, key)` collides with another memory.
+pub fn update_memory_by_id(
+    c: &Connection,
+    id: i64,
+    key: Option<&str>,
+    content: Option<&str>,
+    kind: Option<&str>,
+    project: Option<Option<&str>>,
+    now: &str,
+) -> rusqlite::Result<Option<Memory>> {
+    let Some(cur) = get_memory(c, id)? else {
+        return Ok(None);
+    };
+    let key = key.map(str::trim).unwrap_or(&cur.key).to_string();
+    let content = content.map(str::trim).unwrap_or(&cur.content).to_string();
+    if key.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "memory key cannot be empty".into(),
+        ));
+    }
+    if content.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "memory content cannot be empty".into(),
+        ));
+    }
+    let kind = match kind.map(str::trim) {
+        Some("") => "memory".to_string(),
+        Some(k) => k.to_string(),
+        None => cur.kind.clone(),
+    };
+    let project = match project {
+        Some(p) => p.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        None => cur.project.clone(),
+    };
+    c.query_row(
+        "UPDATE memories SET key = ?2, content = ?3, kind = ?4, project = ?5, updated_at = ?6
+         WHERE id = ?1
+         RETURNING id, key, content, kind, project, source_session, created_at, updated_at",
+        params![id, key, content, kind, project, now],
+        row_to_memory,
+    )
+    .optional()
+}
+
 /// Deletes a memory by ID. Returns `true` if a row was removed.
 pub fn delete_memory(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     Ok(c.execute("DELETE FROM memories WHERE id = ?1", [id])? == 1)
@@ -260,6 +309,39 @@ mod tests {
         let m2 = upsert_memory(&c, "k2", "v2", "memory", None, None, "2026-11-23T10:00:00Z").unwrap();
         assert!(delete_memory(&c, m2.id).unwrap());
         assert!(!delete_memory(&c, m2.id).unwrap());
+    }
+
+    #[test]
+    fn update_memory_by_id_patches_fields() {
+        let c = test_db();
+        let m = upsert_memory(&c, "lang", "Rust", "fact", Some("relie"), Some("s1"), "2026-11-23T10:00:00Z").unwrap();
+        let other = upsert_memory(&c, "tz", "UTC", "user", None, None, "2026-11-23T10:00:00Z").unwrap();
+
+        // Content only: everything else is kept.
+        let u = update_memory_by_id(&c, m.id, None, Some(" Rust 2024 "), None, None, "2026-11-23T11:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(u.content, "Rust 2024");
+        assert_eq!(u.key, "lang");
+        assert_eq!(u.kind, "fact");
+        assert_eq!(u.project.as_deref(), Some("relie"));
+        assert_eq!(u.source_session.as_deref(), Some("s1"));
+        assert_eq!(u.created_at, "2026-11-23T10:00:00Z");
+        assert_eq!(u.updated_at, "2026-11-23T11:00:00Z");
+
+        // Move to global scope and rename; empty kind falls back to "memory".
+        let g = update_memory_by_id(&c, m.id, Some("language"), None, Some(""), Some(None), "2026-11-23T12:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.project, None);
+        assert_eq!(g.key, "language");
+        assert_eq!(g.kind, "memory");
+
+        // Colliding with another memory's (scope, key) fails; missing ids return None.
+        assert!(update_memory_by_id(&c, m.id, Some("TZ"), None, None, None, "2026-11-23T13:00:00Z").is_err());
+        assert_eq!(get_memory(&c, other.id).unwrap().unwrap().content, "UTC");
+        assert!(update_memory_by_id(&c, 9999, None, Some("x"), None, None, "now").unwrap().is_none());
+        assert!(update_memory_by_id(&c, m.id, None, Some("  "), None, None, "now").is_err());
     }
 
     #[test]

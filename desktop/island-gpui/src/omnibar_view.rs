@@ -15,7 +15,7 @@ use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
     div, ease_out_quint, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, Animation, AnimationExt, BoxShadow,
-    ClickEvent, ClipboardEntry, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
+    ClickEvent, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, SharedString, StyledText, Task, Window,
 };
 use serde::{Deserialize, Serialize};
@@ -770,7 +770,8 @@ impl OmnibarModel {
         let pills = self.suggestions().1.len();
         let jumps = self.jump_rows().len();
         let sel = self.selection();
-        match key {
+        let key_lower = key.to_ascii_lowercase();
+        match key_lower.as_str() {
             "escape" => {
                 if self.dictation == Dictation::Recording {
                     return CancelDictation;
@@ -806,10 +807,10 @@ impl OmnibarModel {
                 self.delete_selection();
                 return Cut(cut);
             }
-            "enter" if ctrl || shift => {
+            "enter" | "return" | "numpad_enter" if ctrl || shift => {
                 return if self.insert_str("\n", true) { Edited } else { Ignored };
             }
-            "enter" => {
+            "enter" | "return" | "numpad_enter" => {
                 if pills > 0 {
                     let pick = self.pick.min(pills - 1);
                     return if self.choose(pick) { Edited } else { Ignored };
@@ -1170,7 +1171,7 @@ impl OmnibarView {
         });
         // Caret blink and toast expiry; renders only when one of them changed.
         let ticker = cx.spawn_in(window, async move |this, cx| loop {
-            let ok = this
+            let wait = this
                 .update_in(cx, |view, window, cx| {
                     let mut dirty = view.model.expire_toast(Instant::now());
                     if view.visible && view.focus.is_focused(window) {
@@ -1180,12 +1181,15 @@ impl OmnibarView {
                     if dirty {
                         cx.notify();
                     }
+                    if view.visible || view.model.toast.is_some() {
+                        Duration::from_millis(530)
+                    } else {
+                        Duration::from_secs(2)
+                    }
                 })
-                .is_ok();
-            if !ok {
-                break;
-            }
-            cx.background_executor().timer(Duration::from_millis(530)).await;
+                .ok();
+            let Some(wait) = wait else { break };
+            cx.background_executor().timer(wait).await;
         });
         Self {
             model,
@@ -1236,13 +1240,34 @@ impl OmnibarView {
         } else {
             self.model.picker = None;
             self.model.jump_pick = None;
-            // Present one empty frame before hiding, so the next show never flashes the old content.
+            // Present one empty frame before hiding, so the next show never flashes the old content,
+            // then shrink back to minimum height so swapchain/MSAA textures release GPU memory while hidden.
             if let Some(h) = self.hwnd {
                 let this = cx.weak_entity();
                 window.on_next_frame(move |window, _| {
                     window.on_next_frame(move |_, cx| {
-                        if this.read_with(cx, |v, _| !v.visible).unwrap_or(true) {
+                        let still_hidden = this.read_with(cx, |v, _| !v.visible).unwrap_or(true);
+                        if still_hidden {
                             win32::set_visible_activating(h, false);
+                            let min_size = (win32::OMNIBAR_W, win32::OMNIBAR_MIN_H);
+                            let should_shrink = this
+                                .update(cx, |v, _| {
+                                    if v.last_size != min_size {
+                                        v.last_size = min_size;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if should_shrink {
+                                win32::resize_centered_top(
+                                    h,
+                                    min_size.0,
+                                    min_size.1,
+                                    win32::OMNIBAR_TOP_MARGIN,
+                                );
+                            }
                         }
                     });
                 });
@@ -1317,26 +1342,14 @@ impl OmnibarView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
-        let images: Vec<_> = item
-            .entries()
-            .iter()
-            .filter_map(|e| match e {
-                ClipboardEntry::Image(img) => Some(img.clone()),
-                _ => None,
-            })
-            .collect();
-        if !images.is_empty() {
-            let n = images.len();
-            for img in images {
-                self.model.uploading += 1;
-                self.emit(OmnibarEvent::ImagePasted { mime: img.format.mime_type(), bytes: img.bytes });
-            }
-            let msg = if n == 1 { "Attaching image…".to_string() } else { format!("Attaching {n} images…") };
-            self.model.toast(ToastKind::Info, msg, Instant::now());
+        let item = cx.read_from_clipboard();
+        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+            self.model.uploading += 1;
+            self.emit(OmnibarEvent::ImagePasted { mime: img.mime, bytes: img.bytes });
+            self.model.toast(ToastKind::Info, "Attaching image…".to_string(), Instant::now());
             return;
         }
-        if let Some(text) = item.text() {
+        if let Some(text) = item.and_then(|i| i.text()) {
             if self.model.insert_str(&text, true) {
                 self.after_edit();
             }
@@ -2008,7 +2021,7 @@ impl Render for OmnibarView {
             .children(panel)
             .with_animation(
                 SharedString::from(format!("omnibar-open-{}", self.open_seq)),
-                Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
                 |el, t| el.opacity(t).top(px(-10.0 * (1.0 - t))),
             );
         root.flex().flex_col().pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).px(px(PAD_X)).child(content)

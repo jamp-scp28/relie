@@ -1,8 +1,11 @@
 //! Root GPUI view (`ConsoleView`) for the native Brain Console window.
 //!
 //! The shell owns everything around the routed panel:
-//! - a sidebar listing every [`ConsoleTab`] grouped by [`HubGroup`] (with `Ctrl+N` hints and hub
-//!   badges) plus quick links to live sessions and goals needing attention;
+//! - two separate panels behind a Workspace / Sessions switch: the Workspace sidebar lists every
+//!   [`ConsoleTab`] grouped by [`HubGroup`] (with `Ctrl+N` hints and hub badges); the Sessions &
+//!   Goals sidebar lists open sessions (live first) and open goals (needing you first). Back/Esc
+//!   never crosses from one panel into the other;
+//! - a typed session composer (Enter sends or redirects, Shift/Ctrl+Enter newline, Ctrl+V paste);
 //! - a header with back navigation, the current title, refresh and hide controls;
 //! - keyboard shortcuts (`Esc` back/hide, `Ctrl+1..9`/`Ctrl+0` jump to a hub, `Ctrl+Tab` cycle hubs,
 //!   `Ctrl+G` jump from a session to its goal, `Ctrl+R` refresh);
@@ -18,18 +21,18 @@
 use crate::console::hubs_system::{self, render_system_hub};
 use crate::console::hubs_work::render_work_hub;
 use crate::console::model::{
-    ConsoleCommand, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab,
-    ConsoleTarget, HubGroup, ToastKind,
+    ConsoleCommand, ConsoleDictation, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink,
+    ConsoleTab, ConsoleTarget, GoalKind, GoalUiAction, HubGroup, PasteTarget, ToastKind,
 };
-use crate::console::session;
-use crate::console::settings::{render_settings_panel, render_setup_wizard};
-use crate::win32;
+use crate::console::session::{self, ComposerKey, GoalChatKey};
+use crate::console::settings::{self, render_settings_panel, render_setup_wizard};
+use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, SharedString, Task, Window,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, SharedString, Task, Window,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ───────────────────────────── palette ─────────────────────────────
 
@@ -49,8 +52,8 @@ const SIDEBAR_W: f32 = 212.0;
 const HEADER_H: f32 = 46.0;
 /// Max toasts kept on screen; older ones are dropped first.
 const MAX_TOASTS: usize = 4;
-/// Max live sessions / goals listed in the sidebar quick-links section.
-const MAX_QUICK_LINKS: usize = 6;
+/// Max sessions / goals listed (each) in the Sessions & Goals sidebar.
+const MAX_WORK_ROWS: usize = 40;
 
 fn alpha(hex: u32, a: f32) -> Hsla {
     let mut c: Hsla = rgb(hex).into();
@@ -129,6 +132,21 @@ fn resolve_shell_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Sh
     }
 }
 
+/// The Console is two separate panels sharing one modal: the workspace hubs (projects, jobs,
+/// settings...) and the sessions & goals the agents work on. Each has its own sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleMode {
+    Hubs,
+    Work,
+}
+
+fn mode_of(target: &ConsoleTarget) -> ConsoleMode {
+    match target {
+        ConsoleTarget::Session(_) | ConsoleTarget::Goal(_) => ConsoleMode::Work,
+        ConsoleTarget::Hub(_) | ConsoleTarget::Setup => ConsoleMode::Hubs,
+    }
+}
+
 // ───────────────────────────── options ─────────────────────────────
 
 /// Window configuration for spawning the Brain Console.
@@ -160,7 +178,12 @@ struct ToastEntry {
     text: SharedString,
 }
 
-/// Root GPUI view for the native Brain Console.
+fn is_dictation_key(ks: &Keystroke) -> bool {
+    ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("d")
+}
+
+/// Root GPUI view for the native Brain Console. It has no window of its own: the Ops radar
+/// window hosts it as a modal layer (see `OpsView`), showing it while `model.visible`.
 pub struct ConsoleView {
     pub model: ConsoleModel,
     /// Sink handed to every panel. Events land on an internal channel, are handled locally where
@@ -168,11 +191,19 @@ pub struct ConsoleView {
     pub sink: ConsoleSink,
     /// Direct line to the host's event channel (window lifecycle events).
     host: ConsoleSink,
-    hwnd: Option<win32::Hwnd>,
-    quit_app_on_close: bool,
     focus: FocusHandle,
+    composer_focus: FocusHandle,
+    goal_chat_focus: FocusHandle,
+    wants_focus: bool,
+    wants_composer_focus: bool,
+    wants_goal_chat_focus: bool,
+    dictation_down: Option<Instant>,
     toasts: Vec<ToastEntry>,
     next_toast_id: u64,
+    /// Last hub shown, so switching back from Sessions & Goals lands where the user was.
+    last_hub: ConsoleTarget,
+    /// Last session/goal shown, so switching back from the hubs reopens it.
+    last_work: Option<ConsoleTarget>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -184,25 +215,16 @@ impl ConsoleView {
         events: Sender<ConsoleEvent>,
         initial_target: ConsoleTarget,
         visible: bool,
-        quit_app_on_close: bool,
     ) -> Self {
         let mut model = ConsoleModel::new(visible);
+        let initial_is_session = matches!(&initial_target, ConsoleTarget::Session(_));
         model.navigate(initial_target);
         let host = ConsoleSink::new(events);
         let (sink, panel_events) = ConsoleSink::channel();
 
-        let hwnd = win32::hwnd_of(window);
-        if let Some(h) = hwnd {
-            let ready_sink = host.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                if visible {
-                    win32::set_visible_activating(h, true);
-                    let _ = this.update_in(cx, |_, window, _| window.refresh());
-                }
-                ready_sink.emit(ConsoleEvent::Ready { hwnd: h.as_isize() });
-            })
-            .detach();
-        }
+        // Ready carries the hosting (Ops) window's handle.
+        let hwnd = win32::hwnd_of(window).map(|h| h.as_isize()).unwrap_or(0);
+        host.emit(ConsoleEvent::Ready { hwnd });
 
         let command_loop = cx.spawn_in(window, async move |this, cx| {
             while let Ok(cmd) = commands.recv().await {
@@ -227,27 +249,64 @@ impl ConsoleView {
         });
 
         let focus = cx.focus_handle();
-        if visible {
-            window.focus(&focus);
-        }
+        let composer_focus = cx.focus_handle();
+        let goal_chat_focus = cx.focus_handle();
 
         Self {
             model,
             sink,
             host,
-            hwnd,
-            quit_app_on_close,
             focus,
+            composer_focus,
+            goal_chat_focus,
+            wants_focus: visible,
+            wants_composer_focus: visible && initial_is_session,
+            wants_goal_chat_focus: false,
+            dictation_down: None,
             toasts: Vec::new(),
             next_toast_id: 1,
+            last_hub: ConsoleTarget::default(),
+            last_work: None,
             _tasks: vec![command_loop, event_loop],
         }
     }
 
-    fn run_win32(&self, cx: &mut Context<Self>, f: impl FnOnce(win32::Hwnd) + 'static) {
-        if let Some(h) = self.hwnd {
-            cx.foreground_executor().spawn(async move { f(h) }).detach();
+    fn is_goal_chat_open(&self) -> bool {
+        matches!(
+            self.model.target,
+            ConsoleTarget::Goal(gid)
+                if self
+                    .model
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.goal_id == gid && g.new_chat.is_some())
+        )
+    }
+
+    fn is_session_open(&self) -> bool {
+        matches!(
+            &self.model.target,
+            ConsoleTarget::Session(id)
+                if self.model.session.as_ref().is_some_and(|s| s.session_id == *id)
+        )
+    }
+
+    fn focus_active_target(&mut self, window: &mut Window) {
+        if self.is_goal_chat_open() {
+            self.wants_goal_chat_focus = true;
+            window.focus(&self.goal_chat_focus);
+        } else if self.is_session_open() {
+            self.wants_composer_focus = true;
+            window.focus(&self.composer_focus);
+        } else {
+            self.wants_focus = true;
+            window.focus(&self.focus);
         }
+    }
+
+    /// Whether the hosting window should show the Console layer.
+    pub fn is_open(&self) -> bool {
+        self.model.visible
     }
 
     // ── host commands ──
@@ -264,21 +323,20 @@ impl ConsoleView {
         match self.model.apply(cmd) {
             ConsoleEffect::None => {}
             ConsoleEffect::Show => {
-                self.run_win32(cx, |h| win32::set_visible_activating(h, true));
-                window.focus(&self.focus);
+                self.focus_active_target(window);
                 window.refresh();
                 self.host.emit(ConsoleEvent::VisibilityChanged(true));
             }
             ConsoleEffect::Hide => {
-                self.run_win32(cx, |h| win32::set_visible(h, false));
+                self.cancel_live_dictation();
                 self.host.emit(ConsoleEvent::VisibilityChanged(false));
             }
             ConsoleEffect::Quit => {
+                // The hosting window owns the lifetime; just close the layer.
+                self.cancel_live_dictation();
+                self.model.visible = false;
                 self.host.emit(ConsoleEvent::Exited);
-                window.remove_window();
-                if self.quit_app_on_close {
-                    cx.quit();
-                }
+                cx.notify();
                 return;
             }
         }
@@ -288,13 +346,76 @@ impl ConsoleView {
         cx.notify();
     }
 
+    fn cancel_live_dictation(&mut self) {
+        self.dictation_down = None;
+        if self.model.dictation != ConsoleDictation::Off {
+            self.model.dictation = ConsoleDictation::Off;
+            self.host.emit(ConsoleEvent::DictationCancel);
+        }
+    }
+
     // ── panel events ──
 
     fn handle_panel_event(&mut self, event: ConsoleEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Console-local session & goal view edits stay inside the Console.
+        if let ConsoleEvent::SessionUi(action) = event {
+            if self.model.apply_session_ui(action) {
+                cx.notify();
+            }
+            return;
+        }
+        if let ConsoleEvent::GoalUi(action) = event {
+            let opening_chat = matches!(action, GoalUiAction::OpenChatDraft { .. });
+            let closing_chat = matches!(action, GoalUiAction::CancelChatDraft);
+            if self.model.apply_goal_ui(action) {
+                cx.notify();
+            }
+            if opening_chat {
+                self.wants_goal_chat_focus = true;
+                window.focus(&self.goal_chat_focus);
+                cx.notify();
+            } else if closing_chat {
+                self.wants_goal_chat_focus = false;
+                self.wants_focus = true;
+                window.focus(&self.focus);
+                cx.notify();
+            }
+            return;
+        }
+        if let ConsoleEvent::StartGoalChat { goal_id, .. } = &event {
+            if let Some(detail) = self.model.goal.as_mut().filter(|d| d.goal_id == *goal_id) {
+                detail.new_chat = None;
+                self.wants_goal_chat_focus = false;
+                self.wants_focus = true;
+                window.focus(&self.focus);
+                cx.notify();
+            }
+        }
+        if let ConsoleEvent::LaunchBatch(draft) = &event {
+            if let Some(gid) = draft.goal_id {
+                if let Some(detail) = self.model.goal.as_mut().filter(|d| d.goal_id == gid) {
+                    detail.batch_draft = None;
+                    cx.notify();
+                }
+            }
+        }
+        // A sent message leaves the composer and shows as the pending turn until the bridge
+        // returns the refreshed transcript.
+        if let ConsoleEvent::SendMessage { session_id, prompt, queue, .. } = &event {
+            if let Some(detail) = self.model.session.as_mut().filter(|d| d.session_id == *session_id) {
+                if detail.composer.trim() == prompt.as_str() {
+                    detail.composer.clear();
+                }
+                if !*queue {
+                    detail.pending_prompt = Some(prompt.clone());
+                }
+                cx.notify();
+            }
+        }
         if let ConsoleEvent::TargetChanged(target) = &event {
             if self.model.target != *target {
                 self.model.navigate(target.clone());
-                window.focus(&self.focus);
+                self.focus_active_target(window);
                 cx.notify();
             }
         }
@@ -313,13 +434,18 @@ impl ConsoleView {
             _ => self.model.navigate(target.clone()),
         }
         self.host.emit(ConsoleEvent::TargetChanged(target));
-        window.focus(&self.focus);
+        self.focus_active_target(window);
         cx.notify();
     }
 
     /// Esc / back button: pop the return target, else leave a detail view for its hub, else hide.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.back_stays_in_mode() {
+            self.hide(cx);
+            return;
+        }
         if self.model.go_back() {
+            self.focus_active_target(window);
             self.host
                 .emit(ConsoleEvent::TargetChanged(self.model.target.clone()));
             cx.notify();
@@ -332,12 +458,74 @@ impl ConsoleView {
         self.hide(cx);
     }
 
-    fn hide(&mut self, cx: &mut Context<Self>) {
+    /// Whether Back/Esc has somewhere to go inside the current panel. The Sessions & Goals panel
+    /// never steps back into a hub (that is the other panel); it closes instead.
+    fn back_stays_in_mode(&self) -> bool {
+        match mode_of(&self.model.target) {
+            ConsoleMode::Hubs => true,
+            ConsoleMode::Work => self
+                .model
+                .return_target
+                .as_ref()
+                .is_some_and(|t| mode_of(t) == ConsoleMode::Work),
+        }
+    }
+
+    /// Switches between the two panels, reopening whatever was last shown in the other one.
+    fn switch_mode(&mut self, mode: ConsoleMode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode_of(&self.model.target) == mode {
+            return;
+        }
+        let target = match mode {
+            ConsoleMode::Hubs => Some(self.last_hub.clone()),
+            ConsoleMode::Work => self
+                .last_work
+                .clone()
+                .filter(|t| match t {
+                    ConsoleTarget::Session(id) => self.model.sessions.contains_key(id),
+                    ConsoleTarget::Goal(id) => self.model.goals.contains_key(id),
+                    _ => false,
+                })
+                .or_else(|| self.first_work_target()),
+        };
+        match target {
+            Some(t) => {
+                // Entering a panel starts a fresh back stack: no hops across panels.
+                self.go_to(t, window, cx);
+                self.model.return_target = None;
+            }
+            None => self.push_toast(ToastKind::Info, "No sessions or goals yet.".into(), cx),
+        }
+    }
+
+    /// Running session first, then any open session, then goals needing attention, then any goal.
+    fn first_work_target(&self) -> Option<ConsoleTarget> {
+        let mut sessions: Vec<_> = self.model.sessions.values().filter(|s| !s.is_closed()).collect();
+        sessions.sort_by(|a, b| {
+            b.is_running()
+                .cmp(&a.is_running())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        if let Some(s) = sessions.first() {
+            return Some(ConsoleTarget::Session(s.id.clone()));
+        }
+        let mut goals: Vec<_> = self
+            .model
+            .goals
+            .values()
+            .filter(|g| !g.status.is_closed() && g.kind == GoalKind::Goal)
+            .collect();
+        goals.sort_by_key(|g| (!g.status.needs_attention(), std::cmp::Reverse(g.id)));
+        goals.first().map(|g| ConsoleTarget::Goal(g.id))
+    }
+
+    /// Closes the Console layer (Esc on a hub, the close button, a click on the backdrop).
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.model.visible {
             return;
         }
+        self.cancel_live_dictation();
         self.model.visible = false;
-        self.run_win32(cx, |h| win32::set_visible(h, false));
         self.host.emit(ConsoleEvent::VisibilityChanged(false));
         cx.notify();
     }
@@ -397,14 +585,223 @@ impl ConsoleView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if ev.is_held && is_dictation_key(ks) {
+            cx.stop_propagation();
+            return;
+        }
         let m = &ks.modifiers;
         let key = ks.key.to_ascii_lowercase();
 
-        // Hub-local keyboard handling (modals, lists) gets first pick, so Esc closes their
-        // dialogs before it navigates back.
-        if let ConsoleTarget::Hub(tab) = self.model.target {
-            if hubs_system::handles_tab(tab)
-                && hubs_system::handle_key(
+        if key == "escape" && self.model.dictation == ConsoleDictation::Recording {
+            self.cancel_live_dictation();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if is_dictation_key(ks) {
+            if let ConsoleTarget::Goal(gid) = self.model.target {
+                let open_engine = self
+                    .model
+                    .goal
+                    .as_ref()
+                    .filter(|d| d.goal_id == gid && d.new_chat.is_none())
+                    .map(|detail| session::default_goal_engine(&self.model, detail));
+                if let Some(engine) = open_engine {
+                    self.model.apply_goal_ui(GoalUiAction::OpenChatDraft { engine });
+                    self.wants_goal_chat_focus = true;
+                    window.focus(&self.goal_chat_focus);
+                }
+            }
+            self.dictation_down = Some(Instant::now());
+            self.host.emit(ConsoleEvent::DictationToggle);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // The session composer gets first pick of typing keys; shell chords fall through.
+        if let ConsoleTarget::Session(id) = &self.model.target {
+            let id = id.clone();
+            if m.control && !m.alt && !m.shift && key == "v" {
+                let item = cx.read_from_clipboard();
+                if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+                    self.host.emit(ConsoleEvent::PasteImage {
+                        target: PasteTarget::Session(id),
+                        mime: img.mime,
+                        bytes: img.bytes,
+                    });
+                    self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if let Some(text) = item.and_then(|i| i.text()) {
+                    if let Some(detail) = self.model.session.as_mut().filter(|d| d.session_id == id) {
+                        detail.composer.push_str(&text.replace("\r\n", "\n"));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            let running = self.model.sessions.get(&id).is_some_and(|s| s.is_running())
+                || self
+                    .model
+                    .session
+                    .as_ref()
+                    .and_then(|d| d.session.as_ref())
+                    .is_some_and(|s| s.id == id && s.is_running());
+            if let Some(detail) = self.model.session.as_mut().filter(|d| d.session_id == id) {
+                match session::apply_composer_key(
+                    &mut detail.composer,
+                    &key,
+                    ks.key_char.as_deref(),
+                    m.control,
+                    m.alt,
+                    m.shift,
+                ) {
+                    ComposerKey::Ignored => {}
+                    ComposerKey::Edited => {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    ComposerKey::Submit => {
+                        cx.stop_propagation();
+                        if let Some(ev) =
+                            session::build_composer_event(&id, &detail.composer, running, false)
+                        {
+                            // Through the panel sink so the draft clears exactly like a button send.
+                            self.sink.emit(ev);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        // An open New Chat form (or model dropdown) on a goal gets first pick of typing keys.
+        if let ConsoleTarget::Goal(gid) = self.model.target {
+            if key == "escape"
+                && self
+                    .model
+                    .goal
+                    .as_ref()
+                    .is_some_and(|d| d.goal_id == gid && d.open_model_dropdown.is_some())
+            {
+                self.sink.emit(ConsoleEvent::GoalUi(GoalUiAction::CloseModelDropdown));
+                cx.stop_propagation();
+                return;
+            }
+            if m.control && !m.alt && !m.shift && key == "v" {
+                let has_new_chat = self
+                    .model
+                    .goal
+                    .as_ref()
+                    .is_some_and(|d| d.goal_id == gid && d.new_chat.is_some());
+                if has_new_chat {
+                    let item = cx.read_from_clipboard();
+                    if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+                        self.host.emit(ConsoleEvent::PasteImage {
+                            target: PasteTarget::GoalChat(gid),
+                            mime: img.mime,
+                            bytes: img.bytes,
+                        });
+                        self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(text) = item.and_then(|i| i.text()) {
+                        if let Some(draft) = self
+                            .model
+                            .goal
+                            .as_mut()
+                            .filter(|d| d.goal_id == gid)
+                            .and_then(|d| d.new_chat.as_mut())
+                        {
+                            draft.text.push_str(&text.replace("\r\n", "\n"));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(draft) = self
+                .model
+                .goal
+                .as_mut()
+                .filter(|d| d.goal_id == gid)
+                .and_then(|d| d.new_chat.as_mut())
+            {
+                match session::apply_goal_chat_key(
+                    gid,
+                    draft,
+                    &key,
+                    ks.key_char.as_deref(),
+                    m.control,
+                    m.alt,
+                    m.shift,
+                ) {
+                    GoalChatKey::Ignored => {}
+                    GoalChatKey::Edited => {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    GoalChatKey::Cancel => {
+                        cx.stop_propagation();
+                        self.sink.emit(ConsoleEvent::GoalUi(GoalUiAction::CancelChatDraft));
+                        return;
+                    }
+                    GoalChatKey::Start(ev) => {
+                        cx.stop_propagation();
+                        self.sink.emit(ev);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Hub-local keyboard handling (modals, lists, settings) gets first pick, so Esc closes
+        // dialogs/dropdowns before it navigates back.
+        match self.model.target {
+            ConsoleTarget::Hub(ConsoleTab::Settings) | ConsoleTarget::Setup => {
+                if m.control && !m.alt && !m.shift && key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        if settings::paste_text(&text, &self.model) {
+                            cx.stop_propagation();
+                            window.refresh();
+                            return;
+                        }
+                    }
+                }
+                if settings::handle_key(
+                    &ks.key,
+                    ks.key_char.as_deref(),
+                    m.control,
+                    m.alt,
+                    &self.model,
+                    &self.sink,
+                ) {
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
+            }
+            ConsoleTarget::Hub(tab) if hubs_system::handles_tab(tab) => {
+                if m.control && !m.alt && !m.shift && key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        if hubs_system::paste_text(tab, &text) {
+                            cx.stop_propagation();
+                            window.refresh();
+                            return;
+                        }
+                    }
+                }
+                if hubs_system::handle_key(
                     tab,
                     &ks.key,
                     ks.key_char.as_deref(),
@@ -412,12 +809,13 @@ impl ConsoleView {
                     m.alt,
                     &self.model,
                     &self.sink,
-                )
-            {
-                cx.stop_propagation();
-                window.refresh();
-                return;
+                ) {
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
             }
+            _ => {}
         }
 
         let Some(action) = resolve_shell_key(&key, m.control, m.alt, m.shift) else {
@@ -434,6 +832,7 @@ impl ConsoleView {
             }
             ShellKey::JumpToGoal => {
                 if let Some(goal_id) = self.model.jump_session_to_goal() {
+                    self.focus_active_target(window);
                     self.host
                         .emit(ConsoleEvent::TargetChanged(ConsoleTarget::Goal(goal_id)));
                     cx.notify();
@@ -443,13 +842,31 @@ impl ConsoleView {
         }
     }
 
+    fn on_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !ev.keystroke.key.eq_ignore_ascii_case("d") {
+            return;
+        }
+        let Some(since) = self.dictation_down.take() else {
+            return;
+        };
+        if since.elapsed() >= DICTATION_HOLD {
+            self.host.emit(ConsoleEvent::DictationStop);
+        }
+        cx.stop_propagation();
+    }
+
     // ── rendering ──
 
-    fn render_body(&self) -> AnyElement {
+    fn render_body(&self, window: &Window) -> AnyElement {
         match &self.model.target {
-            ConsoleTarget::Session(_) | ConsoleTarget::Goal(_) => {
-                session::render(&self.model, &self.sink)
-            }
+            ConsoleTarget::Session(_) | ConsoleTarget::Goal(_) => session::render_with_focus(
+                &self.model,
+                &self.sink,
+                session::ComposerFocus {
+                    composer: Some((&self.composer_focus, self.composer_focus.is_focused(window))),
+                    goal_chat: Some((&self.goal_chat_focus, self.goal_chat_focus.is_focused(window))),
+                },
+            ),
             ConsoleTarget::Setup => render_setup_wizard(&self.model, &self.sink),
             ConsoleTarget::Hub(tab) => match tab.group() {
                 HubGroup::Work => render_work_hub(*tab, &self.model, &self.sink),
@@ -460,7 +877,7 @@ impl ConsoleView {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tab = self.model.target.tab();
+        let mode = mode_of(&self.model.target);
         let mut nav = div()
             .id("console-sidebar-nav")
             .flex_1()
@@ -472,17 +889,19 @@ impl ConsoleView {
             .px(px(8.0))
             .pb(px(10.0));
 
-        for group in [HubGroup::Work, HubGroup::System, HubGroup::Settings] {
-            nav = nav.child(section_label(group_label(group)));
-            for &tab in ConsoleTab::ALL.iter().filter(|t| t.group() == group) {
-                nav = nav.child(self.render_tab_row(tab, active_tab == Some(tab), cx));
+        nav = match mode {
+            ConsoleMode::Hubs => {
+                let active_tab = self.model.target.tab();
+                for group in [HubGroup::Work, HubGroup::System, HubGroup::Settings] {
+                    nav = nav.child(section_label(group_label(group)));
+                    for &tab in ConsoleTab::ALL.iter().filter(|t| t.group() == group) {
+                        nav = nav.child(self.render_tab_row(tab, active_tab == Some(tab), cx));
+                    }
+                }
+                nav
             }
-        }
-
-        let quick = self.render_quick_links(cx);
-        if let Some(quick) = quick {
-            nav = nav.child(quick);
-        }
+            ConsoleMode::Work => nav.child(self.render_work_nav(cx)),
+        };
 
         let setup_active = self.model.target == ConsoleTarget::Setup;
         div()
@@ -506,31 +925,90 @@ impl ConsoleView {
                         div()
                             .size(px(8.0))
                             .rounded_full()
-                            .bg(rgb(ACCENT_SKY)),
+                            .bg(rgb(match mode {
+                                ConsoleMode::Hubs => ACCENT_SKY,
+                                ConsoleMode::Work => ACCENT_GREEN,
+                            })),
                     )
                     .child(
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Brain Console"),
+                            .child(match mode {
+                                ConsoleMode::Hubs => "Workspace",
+                                ConsoleMode::Work => "Sessions & Goals",
+                            }),
                     ),
             )
+            .child(self.render_mode_switch(mode, cx))
             .child(nav)
+            .when(mode == ConsoleMode::Hubs, |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .p(px(8.0))
+                        .child(
+                            nav_row("console-nav-setup", 0)
+                                .when(setup_active, |s| s.bg(alpha(ACCENT_SKY, 0.14)))
+                                .child(glyph("✦", setup_active))
+                                .child(div().flex_1().child("Setup Wizard"))
+                                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                                    view.go_to(ConsoleTarget::Setup, window, cx)
+                                })),
+                        ),
+                )
+            })
+    }
+
+    /// Two-way switch between the Workspace hubs and the Sessions & Goals panel.
+    fn render_mode_switch(&self, mode: ConsoleMode, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.model.sessions.values().filter(|s| s.is_running()).count();
+        let pill = |id: usize, label: &'static str, this: ConsoleMode, accent: u32| {
+            let active = mode == this;
+            div()
+                .id(("console-mode", id))
+                .flex_1()
+                .px(px(6.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .flex()
+                .justify_center()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(rgb(if active { TEXT_BODY } else { TEXT_MUTED }))
+                .when(active, |s| s.bg(alpha(accent, 0.18)))
+                .cursor_pointer()
+                .when(!active, |s| {
+                    s.hover(|s| s.bg(alpha(TEXT_BODY, 0.06)).text_color(rgb(TEXT_BODY)))
+                })
+                .child(label)
+        };
+        div()
+            .flex_none()
+            .mx(px(8.0))
+            .mb(px(6.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(alpha(TEXT_BODY, 0.04))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .gap(px(3.0))
             .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .p(px(8.0))
-                    .child(
-                        nav_row("console-nav-setup", 0)
-                            .when(setup_active, |s| s.bg(alpha(ACCENT_SKY, 0.14)))
-                            .child(glyph("✦", setup_active))
-                            .child(div().flex_1().child("Setup Wizard"))
-                            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                                view.go_to(ConsoleTarget::Setup, window, cx)
-                            })),
-                    ),
+                pill(0, "Workspace", ConsoleMode::Hubs, ACCENT_SKY).on_click(cx.listener(
+                    |view, _: &ClickEvent, window, cx| view.switch_mode(ConsoleMode::Hubs, window, cx),
+                )),
+            )
+            .child(
+                pill(1, "Sessions", ConsoleMode::Work, ACCENT_GREEN)
+                    .when(live > 0, |s| s.child(badge_pill(live.to_string(), ACCENT_GREEN)))
+                    .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                        view.switch_mode(ConsoleMode::Work, window, cx)
+                    })),
             )
     }
 
@@ -555,34 +1033,81 @@ impl ConsoleView {
             }))
     }
 
-    /// Running sessions and goals needing attention, for one-click jumps.
-    fn render_quick_links(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The Sessions & Goals sidebar: live sessions, other open sessions, goals needing you, then
+    /// the remaining open goals.
+    fn render_work_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut sessions: Vec<_> = self
             .model
             .sessions
             .values()
-            .filter(|s| s.is_running())
+            .filter(|s| !s.is_closed())
             .collect();
-        sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
-        sessions.truncate(MAX_QUICK_LINKS);
+        sessions.sort_by(|a, b| {
+            b.is_running()
+                .cmp(&a.is_running())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        sessions.truncate(MAX_WORK_ROWS);
+        let (live, idle): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| s.is_running());
 
         let mut goals: Vec<_> = self
             .model
             .goals
             .values()
-            .filter(|g| g.status.needs_attention())
+            .filter(|g| !g.status.is_closed() && g.kind == GoalKind::Goal)
             .collect();
         goals.sort_by_key(|g| std::cmp::Reverse(g.id));
-        goals.truncate(MAX_QUICK_LINKS);
+        goals.truncate(MAX_WORK_ROWS);
+        let (attention, other): (Vec<_>, Vec<_>) =
+            goals.into_iter().partition(|g| g.status.needs_attention());
 
-        if sessions.is_empty() && goals.is_empty() {
-            return None;
-        }
+        let mut loose: Vec<_> = self
+            .model
+            .goals
+            .values()
+            .filter(|g| {
+                !g.status.is_closed()
+                    && g.kind == GoalKind::Group
+                    && (g.open_proposals > 0
+                        || g.gates > 0
+                        || g.parked > 0
+                        || g.tasks > 0
+                        || g.live_sessions > 0)
+            })
+            .collect();
+        loose.sort_by_key(|g| std::cmp::Reverse(g.id));
+        loose.truncate(MAX_WORK_ROWS);
 
         let mut col = div().flex().flex_col().gap(px(2.0));
-        if !sessions.is_empty() {
-            col = col.child(section_label("Live sessions"));
-            for (i, s) in sessions.into_iter().enumerate() {
+        if live.is_empty()
+            && idle.is_empty()
+            && attention.is_empty()
+            && other.is_empty()
+            && loose.is_empty()
+        {
+            return col
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(12.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_DIM))
+                        .child("No open sessions or goals."),
+                )
+                .into_any_element();
+        }
+
+        let mut row_ix = 0usize;
+        for (label, list, accent) in [
+            ("Live sessions", &live, ACCENT_GREEN),
+            ("Sessions", &idle, TEXT_DIM),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            col = col.child(section_label(label));
+            for s in list.iter() {
                 let target = ConsoleTarget::Session(s.id.clone());
                 let active = self.model.target == target;
                 let title = if s.title.trim().is_empty() {
@@ -591,39 +1116,57 @@ impl ConsoleView {
                     s.title.clone()
                 };
                 col = col.child(
-                    nav_row("console-nav-session", i)
-                        .when(active, |r| r.bg(alpha(ACCENT_GREEN, 0.14)))
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT_GREEN)))
+                    nav_row("console-nav-session", row_ix)
+                        .when(active, |r| r.bg(alpha(ACCENT_GREEN, 0.14)).text_color(rgb(TEXT_BODY)))
+                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(rgb(accent)))
                         .child(div().flex_1().truncate().text_size(px(12.0)).child(title))
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             view.go_to(target.clone(), window, cx)
                         })),
                 );
+                row_ix += 1;
             }
         }
-        if !goals.is_empty() {
-            col = col.child(section_label("Goals needing you"));
-            for (i, g) in goals.into_iter().enumerate() {
+
+        for (label, list, accent) in [
+            ("Goals needing you", &attention, ACCENT_AMBER),
+            ("Goals", &other, ACCENT_SKY),
+            ("Loose", &loose, TEXT_MUTED),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            col = col.child(section_label(label));
+            for g in list.iter() {
                 let target = ConsoleTarget::Goal(g.id);
                 let active = self.model.target == target;
-                let label = format!("#{} {}", g.id, g.title);
+                let text = if g.kind == GoalKind::Group {
+                    match g.project.as_deref().filter(|p| !p.trim().is_empty()) {
+                        Some(p) => format!("#{} {} · {}", g.id, g.title, p),
+                        None => format!("#{} {}", g.id, g.title),
+                    }
+                } else {
+                    format!("#{} {}", g.id, g.title)
+                };
                 col = col.child(
-                    nav_row("console-nav-goal", i)
-                        .when(active, |r| r.bg(alpha(ACCENT_AMBER, 0.14)))
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT_AMBER)))
-                        .child(div().flex_1().truncate().text_size(px(12.0)).child(label))
+                    nav_row("console-nav-goal", row_ix)
+                        .when(active, |r| r.bg(alpha(accent, 0.14)).text_color(rgb(TEXT_BODY)))
+                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(rgb(accent)))
+                        .child(div().flex_1().truncate().text_size(px(12.0)).child(text))
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                             view.go_to(target.clone(), window, cx)
                         })),
                 );
+                row_ix += 1;
             }
         }
-        Some(col.into_any_element())
+        col.into_any_element()
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_go_back = self.model.return_target.is_some()
-            || !matches!(self.model.target, ConsoleTarget::Hub(_));
+        let can_go_back = self.back_stays_in_mode()
+            && (self.model.return_target.is_some()
+                || !matches!(self.model.target, ConsoleTarget::Hub(_)));
         let crumb: SharedString = match &self.model.target {
             ConsoleTarget::Hub(tab) => group_label(tab.group()).into(),
             ConsoleTarget::Session(_) => "Session".into(),
@@ -723,6 +1266,7 @@ impl ConsoleView {
                     .items_start()
                     .gap(px(8.0))
                     .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(accent)).bg(rgb(0x162032)))
                     .child(div().mt(px(5.0)).size(px(7.0)).rounded_full().bg(rgb(accent)))
                     .child(
                         div()
@@ -807,16 +1351,41 @@ fn header_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::
 }
 
 impl Render for ConsoleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.model.visible {
+            let goal_chat_open = self.is_goal_chat_open();
+            let session_open = self.is_session_open();
+            let child_focused = (goal_chat_open && self.goal_chat_focus.is_focused(window))
+                || (session_open && self.composer_focus.is_focused(window));
+            if std::mem::take(&mut self.wants_goal_chat_focus) && goal_chat_open {
+                self.goal_chat_focus.focus(window);
+            } else if std::mem::take(&mut self.wants_composer_focus) && session_open {
+                self.composer_focus.focus(window);
+            } else if std::mem::take(&mut self.wants_focus)
+                || (!child_focused && !self.focus.contains_focused(window, cx))
+            {
+                self.focus.focus(window);
+            }
+        }
         let sidebar = self.render_sidebar(cx);
         let header = self.render_header(cx);
         let toasts = self.render_toasts(cx);
-        let body = self.render_body();
+        let body = self.render_body(window);
+        match mode_of(&self.model.target) {
+            ConsoleMode::Hubs => self.last_hub = self.model.target.clone(),
+            ConsoleMode::Work => self.last_work = Some(self.model.target.clone()),
+        }
 
         div()
             .id("console-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(Self::on_key_up))
+            // Any click inside the Console keeps the keyboard here (composer, hub inputs).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _: &MouseDownEvent, window, _cx| window.focus(&view.focus)),
+            )
             .relative()
             .size_full()
             .bg(rgb(BG_ROOT))

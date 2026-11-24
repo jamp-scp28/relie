@@ -1502,6 +1502,7 @@ mod tests {
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
+            activity: Default::default(),
         };
 
         {
@@ -1566,6 +1567,7 @@ mod tests {
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
+            activity: Default::default(),
         };
 
         // Reset shared static state before assertions.

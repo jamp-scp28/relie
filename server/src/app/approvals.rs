@@ -115,7 +115,7 @@ mod tests {
         AppState {
             ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         }
     }
 
@@ -164,7 +164,7 @@ mod tests {
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {
@@ -204,7 +204,7 @@ mod tests {
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(),
+            token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {

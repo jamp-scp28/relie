@@ -136,8 +136,10 @@ pub enum IslandAction {
     ApprovalsChanged,
     GuideLoaded(Option<ActiveGuide>),
     VoiceStatusLoaded { dnd: bool, missed: u32 },
-    /// A `talking` / `speak` / `settings` event: voice status must be refetched.
+    /// A `talking` / `settings` event: voice status must be refetched.
     VoiceStatusChanged,
+    /// A `speak` event: background narration text to play through TTS.
+    Speak { id: Option<String>, text: String },
     VoiceState(VoicePhase),
     SpeakingChanged(bool),
 
@@ -275,6 +277,7 @@ impl IslandState {
                 vec![]
             }
             A::VoiceStatusChanged => vec![E::RefreshVoiceStatus],
+            A::Speak { .. } => vec![],
             A::VoiceState(phase) => {
                 self.phase = phase;
                 vec![]
@@ -366,7 +369,22 @@ pub fn action_for_event(msg: &Value) -> Option<IslandAction> {
         ))),
         "approvals" | "approval" => Some(IslandAction::ApprovalsChanged),
         "guide" => Some(IslandAction::GuideLoaded(parse_guide(msg.get("guide")))),
-        "talking" | "speak" | "settings" => Some(IslandAction::VoiceStatusChanged),
+        "talking" | "settings" => Some(IslandAction::VoiceStatusChanged),
+        "speak" => {
+            let text = msg
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let id = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            Some(IslandAction::Speak { id, text })
+        }
         _ => None,
     }
 }
@@ -383,10 +401,23 @@ fn parse_approvals(v: &Value) -> Vec<PendingApproval> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceStatusInfo {
+    pub dnd: bool,
+    pub missed: u32,
+    pub tts_enabled: bool,
+}
+
 fn parse_voice_status(v: &Value) -> (bool, u32) {
     let dnd = v.get("dnd").and_then(Value::as_bool).unwrap_or(false);
     let missed = v.get("missed").and_then(Value::as_u64).unwrap_or(0) as u32;
     (dnd, missed)
+}
+
+pub fn parse_voice_status_info(v: &Value) -> VoiceStatusInfo {
+    let (dnd, missed) = parse_voice_status(v);
+    let tts_enabled = v.get("ttsProvider").and_then(Value::as_str) != Some("off");
+    VoiceStatusInfo { dnd, missed, tts_enabled }
 }
 
 /// Header the Relie API checks on every request (see `server/src/api/http/guard.rs`).
@@ -455,6 +486,10 @@ impl IslandClient {
     /// `(dnd, missed)`.
     pub async fn voice_status(&self) -> reqwest::Result<(bool, u32)> {
         Ok(parse_voice_status(&self.get("/voice/status").await?))
+    }
+
+    pub async fn voice_status_info(&self) -> reqwest::Result<VoiceStatusInfo> {
+        Ok(parse_voice_status_info(&self.get("/voice/status").await?))
     }
 
     /// Turns DND on or off; returns the new `(dnd, missed)`.
@@ -619,6 +654,11 @@ mod tests {
         assert_eq!(action_for_event(&json!({ "type": "approvals", "approvals": [] })), Some(IslandAction::ApprovalsChanged));
         assert_eq!(action_for_event(&json!({ "type": "guide", "guide": null })), Some(IslandAction::GuideLoaded(None)));
         assert_eq!(action_for_event(&json!({ "type": "settings" })), Some(IslandAction::VoiceStatusChanged));
+        assert_eq!(
+            action_for_event(&json!({ "type": "speak", "id": "spk-1", "text": "Build finished." })),
+            Some(IslandAction::Speak { id: Some("spk-1".into()), text: "Build finished.".into() })
+        );
+        assert_eq!(action_for_event(&json!({ "type": "speak", "id": "spk-2", "text": "   " })), None);
         assert_eq!(action_for_event(&json!({ "type": "goal" })), None);
         let ev = json!({ "type": "guide", "guide": { "stepKey": "a", "caption": "Click", "detail": "", "step": 2, "total": 4, "level": 0, "force": false, "rect": {} } });
         let Some(IslandAction::GuideLoaded(Some(g))) = action_for_event(&ev) else { panic!() };
@@ -633,6 +673,14 @@ mod tests {
         assert_eq!(a[0].label(), "Write");
         assert_eq!(parse_approvals(&json!({ "approvals": list })).len(), 1);
         assert_eq!(parse_voice_status(&json!({ "dnd": true, "missed": 4 })), (true, 4));
+        assert_eq!(
+            parse_voice_status_info(&json!({ "dnd": false, "missed": 2, "ttsProvider": "off" })),
+            VoiceStatusInfo { dnd: false, missed: 2, tts_enabled: false }
+        );
+        assert_eq!(
+            parse_voice_status_info(&json!({ "dnd": true, "missed": 1, "ttsProvider": "kokoro" })),
+            VoiceStatusInfo { dnd: true, missed: 1, tts_enabled: true }
+        );
         assert_eq!(encode_path_segment("ap-1/x y"), "ap-1%2Fx%20y");
     }
 }

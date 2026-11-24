@@ -133,14 +133,14 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
             eye_open: 0.82,
             smile: 0.0,
             brow: 0.18,
-            glow: 0.3 + 0.12 * (t * 4.0).sin(),
+            glow: 0.3 + 0.12 * (t * 2.0).sin(),
             ..base
         },
         FaceMode::Speaking => {
             let flap = if level > 0.02 {
                 level
             } else {
-                (0.45 * (t * 13.0).sin().abs() * (0.6 + 0.4 * (t * 3.7).sin()) + 0.04 * (t * 37.0).sin()).max(0.0)
+                (0.45 * (t * 8.5).sin().abs() * (0.6 + 0.4 * (t * 2.4).sin()) + 0.04 * (t * 21.0).sin()).max(0.0)
             };
             Targets { mouth: 0.14 + flap.min(1.0) * 0.86, smile: 0.2, glow: 0.4 + flap * 0.35, ..base }
         }
@@ -151,7 +151,7 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
             brow: 0.55,
             mouth: 0.22,
             smile: 0.0,
-            glow: 0.55 + 0.35 * (t * 6.0).sin().abs(),
+            glow: 0.55 + 0.35 * (t * 2.5).sin().abs(),
             ..base
         },
         FaceMode::Happy => Targets { eye_open: 0.35, smile: 0.9, mouth: 0.12, glow: 0.6, gaze_y: 0.0, ..base },
@@ -284,8 +284,8 @@ impl FaceAnim {
         if self.reduced_motion {
             (0.0, 1.0)
         } else {
-            let y = (self.t * 1.3).sin() * 3.2;
-            let b = (self.t * 1.3 + 1.0).sin() * 0.01;
+            let y = (self.t * 0.85).sin() * 3.2;
+            let b = (self.t * 0.85 + 1.0).sin() * 0.01;
             ((y / FLOAT_STEP).round() * FLOAT_STEP, 1.0 + (b / BREATHE_STEP).round() * BREATHE_STEP)
         }
     }
@@ -434,7 +434,7 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     if mode == FaceMode::Thinking {
         f.push_str("<g>");
         for (i, cx) in [114, 128, 142].into_iter().enumerate() {
-            let op = 0.25 + 0.75 * (anim.t * 6.0 - i as f32 * 0.9).sin().max(0.0);
+            let op = 0.25 + 0.75 * (anim.t * 3.0 - i as f32 * 0.9).sin().max(0.0);
             let op = (op / DOT_STEP).round() * DOT_STEP;
             let _ = write!(f, r#"<circle cx="{cx}" cy="138" r="3" fill="{eye_c}" opacity="{op:.3}"/>"#);
         }

@@ -3,8 +3,9 @@
 //! Each turn starts a fresh ACP agent process and creates a clean session (`session/new`), avoiding bloated
 //! multi-hundred-thousand-token resumed sessions while delegating built-in tool execution to the agent and
 //! routing `session/request_permission` callbacks through Relie's interactive approval cards.
-use crate::app::{approvals, emit, AppState};
-use crate::domain::agents::{claude_tools, short};
+use crate::app::{approvals, emit, emit_activity_if_changed, emit_session_log, AppState};
+use crate::domain::activity::format_tool_call;
+use crate::domain::agents::claude_tools;
 use crate::infra::cli::{self, Grants, CHROME};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -721,13 +722,20 @@ pub fn parse_session_update(
             let has_args = tool_input.as_object().is_some_and(|m| !m.is_empty());
             let status = update["status"].as_str().unwrap_or("");
 
-            // Emit the `→ <name> <args>` log line as soon as non-empty arguments are known,
+            // Emit a clean human-readable log line as soon as non-empty arguments are known,
             // or when a zero-argument tool completes.
             if !tc_id.is_empty() && !logged_tools.contains(&tc_id) && (has_args || status == "completed" || status == "in_progress") {
                 if has_args || status == "completed" {
                     logged_tools.insert(tc_id);
+                    let parsed = format_tool_call(
+                        &tool_name,
+                        &tool_input,
+                        update["title"].as_str(),
+                        update["kind"].as_str(),
+                        update.get("locations"),
+                    );
                     return UpdateEffect {
-                        log: Some(format!("→ {tool_name} {}", short(&tool_input))),
+                        log: Some(parsed.log_line),
                         ..Default::default()
                     };
                 }
@@ -736,6 +744,106 @@ pub fn parse_session_update(
         }
         _ => UpdateEffect::default(),
     }
+}
+
+/// Processes a `session/update` notification for a running Relie session:
+/// appends message text to `reply`, records clean formatted log lines, and emits
+/// `session_activity` updates whenever the max-3-bullet summary changes.
+fn process_session_update(
+    s: &AppState,
+    session_id: &str,
+    update: &Value,
+    tracked_tools: &mut HashMap<String, (String, Value)>,
+    reply: &mut String,
+) {
+    let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    let (log_line, snap_change) = match kind {
+        "agent_message_chunk" => {
+            let text = update["content"]["text"]
+                .as_str()
+                .or_else(|| update["text"].as_str())
+                .unwrap_or("");
+            if text.is_empty() {
+                return;
+            }
+            reply.push_str(text);
+            let mut map = s.activity.lock().unwrap();
+            let act = map.entry(session_id.to_string()).or_default();
+            act.on_message_chunk(text);
+            (None, act.take_if_changed())
+        }
+        "agent_thought_chunk" => {
+            let text = update["content"]["text"]
+                .as_str()
+                .or_else(|| update["text"].as_str())
+                .unwrap_or("");
+            if text.is_empty() {
+                return;
+            }
+            let mut map = s.activity.lock().unwrap();
+            let act = map.entry(session_id.to_string()).or_default();
+            act.on_thought_chunk(text);
+            (None, act.take_if_changed())
+        }
+        "plan" | "plan_update" => {
+            let entries = update["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let mut map = s.activity.lock().unwrap();
+            let act = map.entry(session_id.to_string()).or_default();
+            let log = act.on_plan_update(entries);
+            let snap = act.take_if_changed();
+            (log, snap)
+        }
+        "tool_call" | "tool_call_update" => {
+            let tc_id = update["toolCallId"].as_str().unwrap_or("").to_string();
+            let incoming_name = update["name"]
+                .as_str()
+                .or_else(|| update["_meta"]["claudeCode"]["toolName"].as_str());
+            let incoming_input = if update["rawInput"].as_object().is_some_and(|m| !m.is_empty()) {
+                Some(update["rawInput"].clone())
+            } else if update["args"].as_object().is_some_and(|m| !m.is_empty()) {
+                Some(update["args"].clone())
+            } else {
+                None
+            };
+
+            let entry = tracked_tools
+                .entry(tc_id.clone())
+                .or_insert_with(|| (incoming_name.unwrap_or("tool").to_string(), json!({})));
+            if let Some(n) = incoming_name {
+                entry.0 = n.to_string();
+            }
+            if let Some(inp) = incoming_input {
+                entry.1 = inp;
+            }
+            let tool_name = entry.0.clone();
+            let tool_input = entry.1.clone();
+            let status = update["status"].as_str().unwrap_or("");
+            let err_detail = update["error"]["message"]
+                .as_str()
+                .or_else(|| update["error"].as_str());
+
+            let mut map = s.activity.lock().unwrap();
+            let act = map.entry(session_id.to_string()).or_default();
+            let log = act.on_tool_update(
+                &tc_id,
+                &tool_name,
+                &tool_input,
+                status,
+                update["title"].as_str(),
+                update["kind"].as_str(),
+                update.get("locations"),
+                err_detail,
+            );
+            let snap = act.take_if_changed();
+            (log, snap)
+        }
+        _ => return,
+    };
+
+    if let Some(text) = log_line {
+        emit(s, json!({ "type": "log", "session": session_id, "text": text }));
+    }
+    emit_activity_if_changed(s, session_id, snap_change);
 }
 
 /// Runs a single turn over ACP (`initialize` -> optional `authenticate` -> `session/new` ->
@@ -922,9 +1030,10 @@ pub async fn run_turn_with_cmd(
         // A bad MCP entry (missing field, odd shape) must not kill the turn: retry once with no MCP servers, so
         // the @mention just reads as plain text.
         Err(e) if e.contains("Invalid params") && has_mcp(&new_params) => {
-            emit(
+            emit_session_log(
                 s,
-                json!({ "type": "log", "session": session_id, "text": format!("⚠ MCP servers left out of this turn (the agent rejected their config): {}", e.chars().take(160).collect::<String>()) }),
+                session_id,
+                format!("⚠ MCP servers left out of this turn (the agent rejected their config): {}", e.chars().take(160).collect::<String>()),
             );
             let retry_id = next_id();
             send_rpc(
@@ -1010,13 +1119,10 @@ pub async fn run_turn_with_cmd(
         )
         .await
         {
-            emit(
+            emit_session_log(
                 s,
-                json!({
-                    "type": "log",
-                    "session": session_id,
-                    "text": format!("Note: model '{m}' could not be selected ({e}); using default.")
-                }),
+                session_id,
+                format!("Note: model '{m}' could not be selected ({e}); using default."),
             );
         }
     }
@@ -1058,13 +1164,10 @@ pub async fn run_turn_with_cmd(
         .as_str()
         .unwrap_or(cfg.engine);
     let agent_ver = init_res["agentInfo"]["version"].as_str().unwrap_or("?");
-    emit(
+    emit_session_log(
         s,
-        json!({
-            "type": "log",
-            "session": session_id,
-            "text": format!("ACP {agent_title} {agent_ver} · {mode_to_set} · cwd {}", s.ws.display())
-        }),
+        session_id,
+        format!("ACP {agent_title} {agent_ver} · {mode_to_set} · cwd {}", s.ws.display()),
     );
 
     // 6. Send `session/prompt` and stream updates until turn completion
@@ -1156,7 +1259,7 @@ async fn wait_for_response(
     idle: Duration,
     auto_approve: bool,
     tracked_tools: &mut HashMap<String, (String, Value)>,
-    logged_tools: &mut HashSet<String>,
+    _logged_tools: &mut HashSet<String>,
     reply: &mut String,
 ) -> Result<Value, String> {
     loop {
@@ -1191,15 +1294,31 @@ async fn wait_for_response(
                 let allow = if auto_approve && tool_name != "AskUserQuestion" && tool_name != "ask_question" {
                     true
                 } else {
-                    emit(
+                    let parsed = format_tool_call(&tool_name, &input, params["title"].as_str(), None, None);
+                    {
+                        let snap = {
+                            let mut map = s.activity.lock().unwrap();
+                            let act = map.entry(session_id.to_string()).or_default();
+                            act.set_waiting_approval(Some(parsed.active_label.clone()));
+                            act.take_if_changed()
+                        };
+                        emit_activity_if_changed(s, session_id, snap);
+                    }
+                    emit_session_log(
                         s,
-                        json!({
-                            "type": "log",
-                            "session": session_id,
-                            "text": format!("? Waiting for approval: {tool_name} {}", short(&input))
-                        }),
+                        session_id,
+                        format!("? Waiting for approval: {}", parsed.log_line),
                     );
                     let decision = approvals::ask(s, session_id, &tool_name, input).await;
+                    {
+                        let snap = {
+                            let mut map = s.activity.lock().unwrap();
+                            let act = map.entry(session_id.to_string()).or_default();
+                            act.set_waiting_approval(None);
+                            act.take_if_changed()
+                        };
+                        emit_activity_if_changed(s, session_id, snap);
+                    }
                     decision["behavior"].as_str() == Some("allow")
                 };
                 let options = params["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -1219,13 +1338,7 @@ async fn wait_for_response(
                 if let Some(info) = update["_meta"].get("_claude/rateLimit").filter(|v| v.is_object()) {
                     crate::app::limits::record_claude(s, info);
                 }
-                let effect = parse_session_update(update, tracked_tools, logged_tools);
-                if let Some(chunk) = effect.text_chunk {
-                    reply.push_str(&chunk);
-                }
-                if let Some(log_text) = effect.log.filter(|t| !t.is_empty()) {
-                    emit(s, json!({ "type": "log", "session": session_id, "text": log_text }));
-                }
+                process_session_update(s, session_id, update, tracked_tools, reply);
             }
             continue;
         }
@@ -1336,7 +1449,7 @@ mod tests {
         });
         assert_eq!(parse_session_update(&pending, &mut tracked, &mut logged).log, None);
 
-        // 2. Refinement carries rawInput -> emits `→ Read {"file_path":"Cargo.toml"}` once
+        // 2. Refinement carries rawInput -> emits clean formatted read log once
         let refined = json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": "toolu_1",
@@ -1344,7 +1457,7 @@ mod tests {
         });
         assert_eq!(
             parse_session_update(&refined, &mut tracked, &mut logged).log.as_deref(),
-            Some(r#"→ Read {"file_path":"Cargo.toml"}"#)
+            Some("📄 Read Cargo.toml")
         );
 
         // 3. Completion update for same toolCallId does not duplicate log
@@ -1365,7 +1478,7 @@ mod tests {
         });
         assert_eq!(
             parse_session_update(&agy_tc, &mut tracked, &mut logged).log.as_deref(),
-            Some(r#"→ run_command {"CommandLine":"cargo test"}"#)
+            Some("⚡ Run cargo test")
         );
 
         // 5. Agent message chunks stream text
@@ -1398,6 +1511,7 @@ mod tests {
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
+            activity: Default::default(),
         };
 
         // Mock ACP server in node: handles initialize -> authenticate -> session/new ->

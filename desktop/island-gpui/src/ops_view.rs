@@ -13,12 +13,15 @@ use crate::ops_model::{
     PlacedSession, Side, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE,
     SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
 };
+use crate::console::ConsoleView;
 use crate::win32;
 use async_channel::{Receiver, Sender};
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, rgb, Bounds, ClickEvent, Context, FocusHandle,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString, Task, Window,
+    canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black, BorderStyle,
+    Bounds, ClickEvent, Context, Corners, CursorStyle, Edges, Entity, FocusHandle, FontWeight,
+    HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString, Subscription,
+    Task, Window,
 };
 use std::f32::consts::{PI, SQRT_2};
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BEZEL: f32 = 0.075;
 const SWEEP_R: f32 = SCOPE_R_IDLE as f32 + 0.04;
 const BEAM_BASE: f32 = 0.075;
-const OPS_FRAME: Duration = Duration::from_millis(33);
+const OPS_FRAME: Duration = Duration::from_millis(50);
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -64,6 +67,7 @@ pub fn lighten_rgb(hex: u32, k: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+#[cfg(test)]
 #[inline]
 fn append_circle(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
     if r <= 0.0 {
@@ -103,26 +107,59 @@ fn append_wedge(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32
     pb.close();
 }
 
+/// Instanced SDF ring via GPUI `quad(...)` (zero Lyon tessellation, zero MSAA intermediate pass).
+#[inline]
 fn stroke_circle(window: &mut Window, cx: f32, cy: f32, r: f32, width_px: f32, color: Rgba) {
     if r <= 0.0 || color.a <= 0.002 {
         return;
     }
-    let mut pb = PathBuilder::stroke(px(width_px.max(0.5)));
-    append_circle(&mut pb, cx, cy, r);
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
-    }
+    let w = width_px.max(0.5);
+    let outer_r = r + w * 0.5;
+    let d = outer_r * 2.0;
+    window.paint_quad(quad(
+        Bounds::new(point(px(cx - outer_r), px(cy - outer_r)), size(px(d), px(d))),
+        Corners::all(px(outer_r)),
+        transparent_black(),
+        Edges::all(px(w)),
+        color,
+        BorderStyle::default(),
+    ));
 }
 
+/// Instanced SDF disk via GPUI `quad(...)` (zero Lyon tessellation, zero MSAA intermediate pass).
+#[inline]
 fn fill_circle(window: &mut Window, cx: f32, cy: f32, r: f32, color: Rgba) {
     if r <= 0.0 || color.a <= 0.002 {
         return;
     }
-    let mut pb = PathBuilder::fill();
-    append_circle(&mut pb, cx, cy, r);
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
+    let d = r * 2.0;
+    window.paint_quad(quad(
+        Bounds::new(point(px(cx - r), px(cy - r)), size(px(d), px(d))),
+        Corners::all(px(r)),
+        color,
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+}
+
+/// Instanced axis-aligned square outline via GPUI `quad(...)`.
+#[inline]
+fn stroke_square(window: &mut Window, cx: f32, cy: f32, half: f32, width_px: f32, color: Rgba) {
+    if half <= 0.0 || color.a <= 0.002 {
+        return;
     }
+    let w = width_px.max(0.5);
+    let outer_half = half + w * 0.5;
+    let d = outer_half * 2.0;
+    window.paint_quad(quad(
+        Bounds::new(point(px(cx - outer_half), px(cy - outer_half)), size(px(d), px(d))),
+        Corners::default(),
+        transparent_black(),
+        Edges::all(px(w)),
+        color,
+        BorderStyle::default(),
+    ));
 }
 
 /// Soft radial halo built from concentric translucent rings/disks.
@@ -165,6 +202,10 @@ pub struct OpsView {
     land_image: Option<Arc<RenderImage>>,
     start_time: Instant,
     last_tick: Instant,
+    /// Brain Console hosted as a modal layer over the radar (no separate window).
+    console: Option<Entity<ConsoleView>>,
+    console_was_open: bool,
+    _console_sub: Option<Subscription>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -176,6 +217,7 @@ impl OpsView {
         events: Sender<OpsEvent>,
         visible: bool,
         quit_app_on_close: bool,
+        console: Option<Entity<ConsoleView>>,
     ) -> Self {
         let mut model = OpsModel::default();
         let bounds = window.bounds();
@@ -234,7 +276,9 @@ impl OpsView {
                     let dt = (now - view.last_tick).as_secs_f64();
                     view.last_tick = now;
                     let gliding = view.model.tick_glide(dt);
-                    if view.visible || gliding {
+                    let minimized = view.hwnd.is_some_and(win32::is_minimized);
+                    // Skip radar repaints while hidden, minimized to taskbar, or covered by the Console.
+                    if view.visible && !minimized && (!view.console_open(cx) || gliding) {
                         cx.notify();
                     }
                 })
@@ -242,6 +286,28 @@ impl OpsView {
             if !ok {
                 break;
             }
+        });
+
+        // Opening the Console brings the Ops window up (it may be hidden to the tray) and hands
+        // it the keyboard; closing it gives the keyboard back to the radar.
+        let console_sub = console.as_ref().map(|c| {
+            cx.observe_in(c, window, |view: &mut Self, console, window, cx| {
+                let open = console.read(cx).is_open();
+                if open == view.console_was_open {
+                    return;
+                }
+                view.console_was_open = open;
+                if open {
+                    if !view.visible {
+                        view.set_visible(true, window, cx);
+                    } else {
+                        view.run_win32(cx, |h| win32::set_visible_normal(h, true));
+                    }
+                } else {
+                    view.focus.focus(window);
+                }
+                cx.notify();
+            })
         });
 
         let now = Instant::now();
@@ -256,7 +322,20 @@ impl OpsView {
             land_image,
             start_time: now,
             last_tick: now,
+            console,
+            console_was_open: false,
+            _console_sub: console_sub,
             _tasks: vec![command_loop, ticker],
+        }
+    }
+
+    fn console_open(&self, cx: &gpui::App) -> bool {
+        self.console.as_ref().is_some_and(|c| c.read(cx).is_open())
+    }
+
+    fn close_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = &self.console {
+            c.update(cx, |console, cx| console.hide(cx));
         }
     }
 
@@ -301,6 +380,9 @@ impl OpsView {
                 return;
             }
             OpsCommand::Quit => {
+                if let Some(old) = self.land_image.take() {
+                    let _ = window.drop_image(old);
+                }
                 window.remove_window();
                 if self.quit_app_on_close {
                     cx.quit();
@@ -312,6 +394,9 @@ impl OpsView {
                 self.emit_all(evs);
                 let needed_r = self.model.ground_r() as f32;
                 if (needed_r - self.ground.radius).abs() > 0.5 && needed_r > self.ground.radius {
+                    if let Some(old) = self.land_image.take() {
+                        let _ = window.drop_image(old);
+                    }
                     self.ground = ops_ground::build_ground(needed_r);
                     self.land_image = self.ground.render_image();
                 }
@@ -487,26 +572,35 @@ impl OpsView {
             stroke_circle(window, cx, cy, rr * ppu, 1.0, range_c);
         }
 
-        // Crosshair with open center + cardinal/diagonal notches.
+        // Crosshair with open center (instanced axis-aligned quads) + cardinal/diagonal notches.
         let cross_c = rgba_u32(ring_hex, op(0.13, 0.28));
-        let mut cross_pb = PathBuilder::stroke(px(1.0));
         let mut notch_pb = PathBuilder::stroke(px(1.0));
         let seg = |pb: &mut PathBuilder, a: f32, r0: f32, r1: f32| {
             let (ca, sa) = (a.cos(), a.sin());
             pb.move_to(point(px(cx + ca * r0 * ppu), px(cy + sa * r0 * ppu)));
             pb.line_to(point(px(cx + ca * r1 * ppu), px(cy + sa * r1 * ppu)));
         };
+        for (r0, r1) in [(0.07, r_now - 0.07), (r_now + 0.05, r_idle + BEZEL)] {
+            let len = (r1 - r0) * ppu;
+            for sign in [-1.0_f32, 1.0_f32] {
+                let x = if sign > 0.0 { cx + r0 * ppu } else { cx - r1 * ppu };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(cy - 0.5)), size(px(len), px(1.0))),
+                    cross_c,
+                ));
+                let y = if sign > 0.0 { cy + r0 * ppu } else { cy - r1 * ppu };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(cx - 0.5), px(y)), size(px(1.0), px(len))),
+                    cross_c,
+                ));
+            }
+        }
         for q in 0..4 {
             let a = (q as f32) * (PI * 0.5);
-            seg(&mut cross_pb, a, 0.07, r_now - 0.07);
-            seg(&mut cross_pb, a, r_now + 0.05, r_idle + BEZEL);
             seg(&mut notch_pb, a, r_now - 0.055, r_now + 0.035);
             let d = a + PI * 0.25;
             seg(&mut notch_pb, d, r_run - 0.045, r_run + 0.045);
             seg(&mut notch_pb, d, r_idle - 0.06, r_idle);
-        }
-        if let Ok(path) = cross_pb.build() {
-            window.paint_path(path, cross_c);
         }
         if let Ok(path) = notch_pb.build() {
             window.paint_path(path, rgba_u32(ring_hex, op(0.3, 0.6)));
@@ -557,7 +651,7 @@ impl OpsView {
 
         // Rotating radar sweep.
         if !dim && !quiet {
-            let speed = if zone.working > 0 { 1.4_f32 } else { 0.5_f32 };
+            let speed = if zone.working > 0 { 0.65_f32 } else { 0.25_f32 };
             let head = elapsed * speed;
             let sweep_c = lighten_rgb(tint, 1.4);
             let sweep_r_px = SWEEP_R * ppu;
@@ -604,36 +698,36 @@ impl OpsView {
     ) {
         let count = self.model.unsorted_count();
         let has = count > 0;
+        let hovered = has && self.model.hover_intake();
         let center = world_to_screen(0.0, self.model.intake_y() as f32, view, origin, ppu);
         let cx = f32::from(center.x);
         let cy = f32::from(center.y);
         let color = if has {
-            lighten_rgb(NEED_AMBER, 1.6)
+            lighten_rgb(NEED_AMBER, if hovered { 1.9 } else { 1.6 })
         } else {
             OPEN_SLATE
         };
 
         if has {
-            paint_ripple(window, cx, cy, 0.16 * ppu, 2.2, 3.0, 0.0, elapsed, NEED_AMBER);
+            paint_ripple(window, cx, cy, 0.16 * ppu, 2.2, 4.8, 0.0, elapsed, NEED_AMBER);
         }
         stroke_circle(
             window,
             cx,
             cy,
-            0.17 * ppu,
-            (0.02 * ppu).max(1.0),
-            rgba_u32(color, if has { 0.9 } else { 0.4 }),
+            (if hovered { 0.19 } else { 0.17 }) * ppu,
+            (if hovered { 0.026 } else { 0.02 } * ppu).max(1.0),
+            rgba_u32(color, if hovered { 1.0 } else if has { 0.9 } else { 0.4 }),
         );
         let half = (0.266 * SQRT_2 * 0.5) * ppu;
-        let mut rect_pb = PathBuilder::stroke(px((0.012 * ppu).max(0.8)));
-        rect_pb.move_to(point(px(cx - half), px(cy - half)));
-        rect_pb.line_to(point(px(cx + half), px(cy - half)));
-        rect_pb.line_to(point(px(cx + half), px(cy + half)));
-        rect_pb.line_to(point(px(cx - half), px(cy + half)));
-        rect_pb.close();
-        if let Ok(path) = rect_pb.build() {
-            window.paint_path(path, rgba_u32(color, if has { 0.6 } else { 0.25 }));
-        }
+        stroke_square(
+            window,
+            cx,
+            cy,
+            half,
+            (0.012 * ppu).max(0.8),
+            rgba_u32(color, if hovered { 0.85 } else if has { 0.6 } else { 0.25 }),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -680,7 +774,7 @@ impl OpsView {
                 _ => 0.6,
             };
             let strength = if status == Status::Now {
-                let p = 0.5 + 0.5 * (elapsed * 2.2).sin();
+                let p = 0.5 + 0.5 * (elapsed * 1.1).sin();
                 base_strength * (0.5 + 0.5 * p)
             } else {
                 base_strength
@@ -688,7 +782,7 @@ impl OpsView {
             paint_halo(window, cx, cy, halo_r * ppu, color, strength);
 
             if body.running {
-                paint_ripple(window, cx, cy, BEAM_BASE * ppu, 2.6, 2.2, 0.0, elapsed, run_color);
+                paint_ripple(window, cx, cy, BEAM_BASE * ppu, 2.6, 3.6, 0.0, elapsed, run_color);
             }
             if status == Status::Now {
                 let need_c = lighten_rgb(NEED_AMBER, 1.6);
@@ -702,11 +796,11 @@ impl OpsView {
                         rgba_u32(need_c, 0.7 - i as f32 * 0.18),
                     );
                 }
-                let delay = if body.running { 1.1 } else { 0.0 };
-                paint_ripple(window, cx, cy, s * 1.6 * ppu, 3.4, 2.6, delay, elapsed, NEED_AMBER);
+                let delay = if body.running { 1.8 } else { 0.0 };
+                paint_ripple(window, cx, cy, s * 1.6 * ppu, 3.4, 4.2, delay, elapsed, NEED_AMBER);
             }
             if status == Status::Done {
-                paint_ripple(window, cx, cy, s * 1.5 * ppu, 2.4, 2.6, 0.0, elapsed, done_color);
+                paint_ripple(window, cx, cy, s * 1.5 * ppu, 2.4, 4.4, 0.0, elapsed, done_color);
             }
         }
 
@@ -728,18 +822,10 @@ impl OpsView {
             self.paint_beam_emitter(window, cx, cy, ppu, run_color, elapsed);
         }
 
-        // Locked square frame.
+        // Locked square frame (instanced quad outline).
         if body.locked {
             let half = s * 2.32 * ppu;
-            let mut pb = PathBuilder::stroke(px((s * 0.15 * ppu).max(1.0)));
-            pb.move_to(point(px(cx - half), px(cy - half)));
-            pb.line_to(point(px(cx + half), px(cy - half)));
-            pb.line_to(point(px(cx + half), px(cy + half)));
-            pb.line_to(point(px(cx - half), px(cy + half)));
-            pb.close();
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, rgba_u32(0xFFFFFF, 0.92));
-            }
+            stroke_square(window, cx, cy, half, (s * 0.15 * ppu).max(1.0), rgba_u32(0xFFFFFF, 0.92));
         }
     }
 
@@ -757,11 +843,11 @@ impl OpsView {
         let b = BEAM_BASE * ppu;
 
         // Breathing glow.
-        let pulse = 0.5 + 0.5 * (elapsed * (PI * 2.0 / 1.25)).sin();
+        let pulse = 0.5 + 0.5 * (elapsed * (PI * 2.0 / 2.8)).sin();
         paint_halo(window, cx, cy, b * 3.2, hex_color, 0.45 + 0.45 * pulse);
 
-        // Spinning hexagon + outer arc (7.85s period).
-        let rot = elapsed * (PI * 2.0 / 7.85);
+        // Spinning hexagon + outer arc (14s period).
+        let rot = elapsed * (PI * 2.0 / 14.0);
         let hex_r = b * 1.075;
         let mut hex_pb = PathBuilder::stroke(px((b * 0.35).max(1.0)));
         for i in 0..6 {
@@ -852,7 +938,7 @@ impl OpsView {
 
         // Session marker disc + glowing ring + `>_` terminal prompt emblem.
         let breathe = if m.running {
-            1.0 + 0.06 * (elapsed * (PI * 2.0 / 1.8)).sin()
+            1.0 + 0.05 * (elapsed * (PI * 2.0 / 3.2)).sin()
         } else {
             1.0
         };
@@ -881,18 +967,27 @@ impl OpsView {
             window.paint_path(path, rgba_u32(core_c, 0.95));
         }
 
-        let blink_on = !m.running || ((elapsed * 1.8).fract() < 0.6);
+        let blink_on = !m.running || ((elapsed * 0.9).fract() < 0.6);
         if blink_on {
-            let mut cur_pb = PathBuilder::stroke(px(stroke_w));
-            cur_pb.move_to(point(px(cx + 0.004 * s), px(cy + 0.024 * s)));
-            cur_pb.line_to(point(px(cx + 0.038 * s), px(cy + 0.024 * s)));
-            if let Ok(path) = cur_pb.build() {
-                window.paint_path(path, rgba_u32(core_c, 0.95));
-            }
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(cx + 0.004 * s), px(cy + 0.024 * s - stroke_w * 0.5)),
+                    size(px(0.034 * s), px(stroke_w)),
+                ),
+                rgba_u32(core_c, 0.95),
+            ));
         }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into the Console bubble up here; the radar ignores them while it is open.
+        if self.console_open(cx) {
+            if ev.keystroke.key == "escape" {
+                self.close_console(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if (ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && ev.keystroke.key.eq_ignore_ascii_case("b"))
             || (!ev.keystroke.modifiers.control
                 && !ev.keystroke.modifiers.alt
@@ -985,7 +1080,13 @@ impl OpsView {
                             } else {
                                 rgba_u32(0xFFFFFF, 0.4)
                             })
-                            .when(!parked, |d| d.cursor_pointer())
+                            .when(!parked, |d| {
+                                d.cursor_pointer().hover(move |s| {
+                                    s.border_color(rgba_u32(0xFFFFFF, 0.7))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .bg(rgba_u32(if focused { 0x0C4A6E } else { 0x0F172A }, 0.95))
+                                })
+                            })
                             .child(div().size(px(6.0)).rounded_full().bg(rgb(tint)))
                             .child(z.name.clone())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1050,7 +1151,12 @@ impl OpsView {
                     .gap(px(6.0))
                     .text_size(px(11.0))
                     .text_color(rgb(0xF1F5F9))
-                    .when(!parked, |d| d.cursor_pointer())
+                    .when(!parked, |d| {
+                        d.cursor_pointer().hover(move |s| {
+                            s.border_color(rgba_u32(col_hex, 0.95))
+                                .bg(rgba_u32(0x0B1528, 0.94))
+                        })
+                    })
                     .child(
                         div()
                             .size(px(6.0))
@@ -1092,15 +1198,20 @@ impl Render for OpsView {
         let view_entity = cx.entity().clone();
         let canvas_el = canvas(
             move |bounds, window, cx| {
-                let w = f32::from(bounds.size.width) as f64;
-                let h = f32::from(bounds.size.height) as f64;
-                view_entity.update(cx, |v, _| {
+                let clickable = view_entity.update(cx, |v, _| {
+                    let w = f32::from(bounds.size.width) as f64;
+                    let h = f32::from(bounds.size.height) as f64;
                     let (cur_w, cur_h) = v.model.viewport();
                     if (cur_w - w).abs() > 0.5 || (cur_h - h).abs() > 0.5 {
                         v.model.apply(OpsCommand::Resize { width: w, height: h });
                         window.on_next_frame(|window, _| window.refresh());
                     }
+                    v.model.is_hover_clickable()
                 });
+                if clickable && !view_entity.read(cx).console_open(cx) {
+                    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                    window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                }
             },
             {
                 let view_entity = cx.entity().clone();
@@ -1129,6 +1240,9 @@ impl Render for OpsView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, ev: &MouseDownEvent, window, cx| {
+                    if view.console_open(cx) {
+                        return;
+                    }
                     view.focus.focus(window);
                     view.model
                         .pointer_down(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
@@ -1136,6 +1250,9 @@ impl Render for OpsView {
                 }),
             )
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _w, cx| {
+                if view.console_open(cx) {
+                    return;
+                }
                 let evs = view
                     .model
                     .pointer_move(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
@@ -1148,6 +1265,9 @@ impl Render for OpsView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, ev: &MouseUpEvent, _w, cx| {
+                    if view.console_open(cx) {
+                        return;
+                    }
                     let evs = view
                         .model
                         .pointer_up(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
@@ -1156,6 +1276,9 @@ impl Render for OpsView {
                 }),
             )
             .on_scroll_wheel(cx.listener(|view, ev: &ScrollWheelEvent, _w, cx| {
+                if view.console_open(cx) {
+                    return;
+                }
                 let delta = ev.delta.pixel_delta(px(1.0));
                 let dy = f32::from(delta.y) as f64;
                 if dy.abs() > 0.01 {
@@ -1213,7 +1336,13 @@ impl Render for OpsView {
                             } else {
                                 rgba_u32(0xFFFFFF, 0.35)
                             })
-                            .when(unsorted > 0 && !self.model.parked(), |d| d.cursor_pointer())
+                            .when(unsorted > 0 && !self.model.parked(), |d| {
+                                d.cursor_pointer().hover(|s| {
+                                    s.border_color(rgba_u32(NEED_AMBER, 0.85))
+                                        .bg(rgba_u32(0x1C1917, 0.92))
+                                        .text_color(rgb(0xFFFFFF))
+                                })
+                            })
                             .child(if unsorted > 0 {
                                 format!("INTAKE · {unsorted} UNSORTED")
                             } else {
@@ -1245,6 +1374,7 @@ impl Render for OpsView {
                                 .border_1()
                                 .border_color(rgba_u32(RUN_BLUE, 0.45))
                                 .bg(rgba_u32(0x020617, 0.92))
+                                .cursor(CursorStyle::Arrow)
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -1322,6 +1452,51 @@ impl Render for OpsView {
                     .child(Self::zoom_btn("zoom-out", "−", cx, |_| OpsCommand::ZoomOut))
                     .child(Self::zoom_btn("zoom-reset", "⌖", cx, |_| OpsCommand::ResetView)),
             )
+            .children(self.console_layer(cx))
+    }
+}
+
+impl OpsView {
+    /// The Brain Console as a modal over the radar: a dimmed backdrop (click to close) holding the
+    /// Console panel. Occludes the radar so its pan/zoom/hover don't react underneath.
+    fn console_layer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let console = self.console.as_ref()?;
+        if !console.read(cx).is_open() {
+            return None;
+        }
+        Some(
+            div()
+                .id("ops-console-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba_u32(0x000000, 0.55))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _: &MouseDownEvent, _w, cx| {
+                        view.close_console(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .p(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("ops-console-panel")
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .size_full()
+                        .max_w(px(1320.0))
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba_u32(0xFFFFFF, 0.12))
+                        .shadow_lg()
+                        .child(console.clone()),
+                ),
+        )
     }
 }
 

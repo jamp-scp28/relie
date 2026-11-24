@@ -525,7 +525,7 @@ pub fn place_side_hub_box(
 
 // ───────────────────────────── camera, commands, events ─────────────────────────────
 
-pub const GLIDE_RATE: f64 = 6.5;
+pub const GLIDE_RATE: f64 = 4.8;
 pub const DRAG_PX: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -629,6 +629,7 @@ pub struct OpsModel {
     hover_body_id: Option<String>,
     hover_moon_id: Option<String>,
     hover_sector: Option<String>,
+    hover_intake: bool,
 }
 
 impl Default for OpsModel {
@@ -657,6 +658,7 @@ impl Default for OpsModel {
             hover_body_id: None,
             hover_moon_id: None,
             hover_sector: None,
+            hover_intake: false,
         };
         m.rebuild_layout();
         m
@@ -830,6 +832,19 @@ impl OpsModel {
 
     pub fn hover_sector(&self) -> Option<&str> {
         self.hover_sector.as_deref()
+    }
+
+    pub fn hover_intake(&self) -> bool {
+        self.hover_intake
+    }
+
+    /// Returns `true` when the pointer is over a clickable target on the radar canvas.
+    pub fn is_hover_clickable(&self) -> bool {
+        !self.parked
+            && (self.hover_moon_id.is_some()
+                || self.hover_body_id.is_some()
+                || self.hover_sector.is_some()
+                || self.hover_intake)
     }
 
     pub fn focus_hub_ring(&self) -> Option<(f64, f64, f64)> {
@@ -1073,30 +1088,33 @@ impl OpsModel {
 
     fn update_hover(&mut self, sx: f64, sy: f64) -> Vec<OpsEvent> {
         let hit = self.hit_test(sx, sy);
-        let (next_body, next_moon, next_sector) = match hit {
-            Some(HitTarget::Session { id, .. }) => (None, Some(id), None),
+        let (next_body, next_moon, next_sector, next_intake) = match hit {
+            Some(HitTarget::Session { id, .. }) => (None, Some(id), None, false),
             Some(HitTarget::Body { id, sector }) => {
                 let in_focus = self
                     .focus_sector
                     .as_deref()
                     .is_some_and(|f| f.to_lowercase() == sector.to_lowercase());
                 if in_focus {
-                    (Some(id), None, Some(sector))
+                    (Some(id), None, Some(sector), false)
                 } else {
-                    (None, None, Some(sector))
+                    (None, None, Some(sector), false)
                 }
             }
-            Some(HitTarget::Zone(name)) => (None, None, Some(name)),
-            Some(HitTarget::Intake) | None => (None, None, None),
+            Some(HitTarget::Zone(name)) => (None, None, Some(name), false),
+            Some(HitTarget::Intake) => (None, None, None, true),
+            None => (None, None, None, false),
         };
 
         if next_body != self.hover_body_id
             || next_moon != self.hover_moon_id
             || next_sector != self.hover_sector
+            || next_intake != self.hover_intake
         {
             self.hover_body_id = next_body.clone();
             self.hover_moon_id = next_moon.clone();
             self.hover_sector = next_sector.clone();
+            self.hover_intake = next_intake;
             vec![OpsEvent::HoverChanged {
                 body_id: next_body,
                 moon_id: next_moon,
@@ -1108,10 +1126,15 @@ impl OpsModel {
     }
 
     fn clear_hover(&mut self) -> Vec<OpsEvent> {
-        if self.hover_body_id.is_some() || self.hover_moon_id.is_some() || self.hover_sector.is_some() {
+        if self.hover_body_id.is_some()
+            || self.hover_moon_id.is_some()
+            || self.hover_sector.is_some()
+            || self.hover_intake
+        {
             self.hover_body_id = None;
             self.hover_moon_id = None;
             self.hover_sector = None;
+            self.hover_intake = false;
             vec![OpsEvent::HoverChanged {
                 body_id: None,
                 moon_id: None,
@@ -1406,5 +1429,59 @@ mod tests {
         // Zooming way out while focused resets focus
         let out_ev = m.wheel(2000.0, 500.0, 400.0);
         assert_eq!(out_ev, vec![OpsEvent::FocusSector(None)]);
+    }
+
+    #[test]
+    fn hover_clickable_tracks_sessions_bodies_sectors_and_intake() {
+        let mut m = OpsModel::default();
+        let mut g1 = body("g1", "Relie", CosmicRing::Now);
+        g1.running = true;
+        g1.moons.push(moon("s1", true, false, false, false));
+
+        m.apply(OpsCommand::SetData {
+            bodies: vec![g1],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 2,
+            any_running: true,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1000.0,
+            height: 800.0,
+        });
+
+        // Empty corner is not clickable
+        m.pointer_move(5.0, 5.0);
+        assert!(!m.is_hover_clickable());
+        assert!(!m.hover_intake());
+
+        // Intake pad is clickable when unsorted_count > 0
+        let (ix, iy) = m.world_to_screen(0.0, m.intake_y());
+        let ev = m.pointer_move(ix, iy);
+        assert!(!ev.is_empty());
+        assert!(m.hover_intake());
+        assert!(m.is_hover_clickable());
+
+        // Focus sector -> body and session are clickable
+        let z0 = m.zones()[0].clone();
+        let (zx, zy) = m.world_to_screen(z0.cx, z0.cz);
+        m.pointer_down(zx, zy);
+        m.pointer_up(zx, zy);
+        for _ in 0..200 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+
+        let &[bx, _, bz] = m.body_positions().get("g1").unwrap();
+        let (bsx, bsy) = m.world_to_screen(bx, bz);
+        m.pointer_move(bsx, bsy);
+        assert_eq!(m.hover_body_id(), Some("g1"));
+        assert!(m.is_hover_clickable());
+
+        let sess = m.focused_sessions()[0].clone();
+        let (ssx, ssy) = m.world_to_screen(sess.x, sess.z);
+        m.pointer_move(ssx, ssy);
+        assert_eq!(m.hover_moon_id(), Some("s1"));
+        assert!(m.is_hover_clickable());
     }
 }

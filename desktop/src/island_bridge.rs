@@ -12,8 +12,9 @@ use crate::islandclient::{action_for_event, IslandAction, IslandClient, ScreenCo
 use async_channel::{Receiver, Sender};
 use island_gpui::{IslandCommand, IslandEvent, VoicePhase};
 use serde_json::Value;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const TOKEN_HEADER: &str = "x-relie-token";
@@ -49,9 +50,15 @@ pub fn start_bridge(
     let sse_client = client.clone();
     let sse_tx = cmd_tx.clone();
     let sse_token = token.clone();
+    let sse_audio = SseAudioState {
+        tts: tts.clone(),
+        dictation: dictation.clone(),
+        tts_enabled: Arc::new(AtomicBool::new(true)),
+        seen_speaks: Arc::new(Mutex::new(SpeakDeduper::default())),
+    };
     tauri::async_runtime::spawn(async move {
-        sync_initial(&sse_client, &sse_tx).await;
-        run_sse_loop(port, sse_token, sse_client, sse_tx).await;
+        sync_initial(&sse_client, &sse_tx, &sse_audio.tts_enabled).await;
+        run_sse_loop(port, sse_token, sse_client, sse_tx, sse_audio).await;
     });
 
     // 2. Native push-to-talk edges (independent of WebView2 `main`).
@@ -203,15 +210,51 @@ pub fn start_bridge(
     });
 }
 
-async fn sync_initial(client: &IslandClient, cmd_tx: &Sender<IslandCommand>) {
+const SEEN_SPEAK_CAP: usize = 64;
+
+#[derive(Default)]
+struct SpeakDeduper {
+    ids: VecDeque<String>,
+}
+
+impl SpeakDeduper {
+    /// Returns `true` if this event should be spoken (no id, or an id not recently seen).
+    fn claim(&mut self, id: Option<&str>) -> bool {
+        let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        if self.ids.iter().any(|seen| seen == id) {
+            return false;
+        }
+        if self.ids.len() >= SEEN_SPEAK_CAP {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(id.to_string());
+        true
+    }
+}
+
+#[derive(Clone)]
+struct SseAudioState {
+    tts: TtsPlayer,
+    dictation: Arc<DictationRecorder>,
+    tts_enabled: Arc<AtomicBool>,
+    seen_speaks: Arc<Mutex<SpeakDeduper>>,
+}
+
+async fn sync_initial(client: &IslandClient, cmd_tx: &Sender<IslandCommand>, tts_enabled: &AtomicBool) {
     if let Ok(list) = client.approvals().await {
         let _ = cmd_tx.try_send(IslandCommand::SetApprovals(list));
     }
     if let Ok(guide) = client.guide().await {
         let _ = cmd_tx.try_send(IslandCommand::SetGuide(guide));
     }
-    if let Ok((on, missed)) = client.voice_status().await {
-        let _ = cmd_tx.try_send(IslandCommand::SetDnd { on, missed });
+    if let Ok(info) = client.voice_status_info().await {
+        tts_enabled.store(info.tts_enabled, Ordering::Release);
+        let _ = cmd_tx.try_send(IslandCommand::SetDnd {
+            on: info.dnd,
+            missed: info.missed,
+        });
     }
 }
 
@@ -220,6 +263,7 @@ async fn run_sse_loop(
     token: String,
     client: IslandClient,
     cmd_tx: Sender<IslandCommand>,
+    audio: SseAudioState,
 ) {
     let http = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/api/events");
@@ -234,7 +278,7 @@ async fn run_sse_loop(
                 while let Ok(Some(chunk)) = resp.chunk().await {
                     buf.push_str(&String::from_utf8_lossy(&chunk));
                     while let Some((block, rest)) = split_sse_block(&buf) {
-                        handle_sse_event(&block, &client, &cmd_tx).await;
+                        handle_sse_event(&block, &client, &cmd_tx, &audio).await;
                         buf = rest;
                     }
                 }
@@ -248,7 +292,12 @@ async fn run_sse_loop(
     }
 }
 
-async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<IslandCommand>) {
+async fn handle_sse_event(
+    block: &str,
+    client: &IslandClient,
+    cmd_tx: &Sender<IslandCommand>,
+    audio: &SseAudioState,
+) {
     let (_, data) = parse_sse_fields(block);
     let Some(data) = data else { return };
     let Ok(val) = serde_json::from_str::<Value>(&data) else { return };
@@ -259,6 +308,9 @@ async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<Is
 
     match action_for_event(&val) {
         Some(IslandAction::VoiceState(phase)) => {
+            if phase == VoicePhase::Listening {
+                audio.tts.stop();
+            }
             let _ = cmd_tx.try_send(IslandCommand::SetPhase(phase));
         }
         Some(IslandAction::ApprovalsChanged) => {
@@ -270,8 +322,25 @@ async fn handle_sse_event(block: &str, client: &IslandClient, cmd_tx: &Sender<Is
             let _ = cmd_tx.try_send(IslandCommand::SetGuide(g));
         }
         Some(IslandAction::VoiceStatusChanged) => {
-            if let Ok((on, missed)) = client.voice_status().await {
-                let _ = cmd_tx.try_send(IslandCommand::SetDnd { on, missed });
+            if let Ok(info) = client.voice_status_info().await {
+                audio.tts_enabled.store(info.tts_enabled, Ordering::Release);
+                let _ = cmd_tx.try_send(IslandCommand::SetDnd {
+                    on: info.dnd,
+                    missed: info.missed,
+                });
+            }
+        }
+        Some(IslandAction::Speak { id, text }) => {
+            let can_speak = audio.tts_enabled.load(Ordering::Acquire)
+                && !audio.dictation.is_recording()
+                && audio
+                    .seen_speaks
+                    .lock()
+                    .map(|mut d| d.claim(id.as_deref()))
+                    .unwrap_or(true);
+            if can_speak {
+                let gen_id = audio.tts.current_generation();
+                audio.tts.speak(gen_id, text);
             }
         }
         _ => {}
@@ -448,5 +517,20 @@ mod tests {
         let (ev, data) = parse_sse_fields(&block);
         assert_eq!(ev.as_deref(), Some("sentence"));
         assert_eq!(data.as_deref(), Some("{\"text\":\"Hello\"}"));
+    }
+
+    #[test]
+    fn speak_deduper_claims_unique_and_bounded_ids() {
+        let mut d = SpeakDeduper::default();
+        assert!(d.claim(None));
+        assert!(d.claim(Some("")));
+        assert!(d.claim(Some("spk-1")));
+        assert!(!d.claim(Some("spk-1")));
+        assert!(d.claim(Some("spk-2")));
+        for i in 0..SEEN_SPEAK_CAP {
+            assert!(d.claim(Some(&format!("extra-{i}"))));
+        }
+        // Oldest ID was evicted once capacity was exceeded.
+        assert!(d.claim(Some("spk-1")));
     }
 }

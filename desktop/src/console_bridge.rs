@@ -13,7 +13,10 @@
 //! - **Live updates**: `/api/events` SSE stream with `Last-Event-ID` replay, forwarding parsed
 //!   [`ConsoleSseEvent`] notifications and refreshing affected slices automatically.
 
+use crate::island_audio::{DictationRecorder, TtsPlayer};
+use crate::omnibar_bridge::DictationPhase;
 use async_channel::{Receiver, Sender};
+use island_gpui::{IslandCommand, VoicePhase};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,6 +287,17 @@ pub enum ConsoleBridgeEvent {
     DeleteVoiceKey { provider: String },
     LoadModels,
     RefreshModels,
+
+    // Dictation & pasted image attachments
+    UploadAttachment {
+        target_kind: String,
+        target_id: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    DictationToggle,
+    DictationStop,
+    DictationCancel,
 }
 
 /// What the bridge pushes into the Console UI.
@@ -328,6 +342,13 @@ pub enum ConsoleBridgeCommand {
     GateCommitted { proposal_id: i64, result: Value },
     Note(String),
     Error(String),
+    AttachmentUploaded {
+        target_kind: String,
+        target_id: String,
+        path: String,
+    },
+    Dictation(DictationPhase),
+    DictationText(String),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -356,11 +377,20 @@ pub struct ConsoleSessionTurn {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConsoleSessionActivity {
+    pub bullets: Vec<String>,
+    pub files_changed: Vec<String>,
+    pub active_step: Option<String>,
+    pub logs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleSessionDetail {
     pub session_id: String,
     pub session: Option<ConsoleSessionRow>,
     pub turns: Vec<ConsoleSessionTurn>,
+    pub activity: Option<ConsoleSessionActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -497,6 +527,7 @@ pub enum ConsoleSseEvent {
     SessionsChanged,
     SessionUpdated { session: ConsoleSessionRow },
     SessionLog { session_id: String, text: String },
+    SessionActivity { session_id: String, activity: ConsoleSessionActivity },
     SessionQueueUpdated { session_id: String, queue: Vec<String> },
     ApprovalsChanged,
     ProposalsChanged,
@@ -588,6 +619,18 @@ pub fn parse_sessions(v: &Value, include_closed: bool) -> Vec<ConsoleSessionRow>
     rows
 }
 
+pub fn parse_session_activity(v: &Value) -> Option<ConsoleSessionActivity> {
+    if v.is_null() || !v.is_object() {
+        return None;
+    }
+    Some(ConsoleSessionActivity {
+        bullets: string_list(v, "bullets"),
+        files_changed: string_list(v, "filesChanged"),
+        active_step: non_empty_str(v, "activeStep"),
+        logs: string_list(v, "logs"),
+    })
+}
+
 pub fn parse_session_detail(session_id: &str, v: &Value) -> ConsoleSessionDetail {
     let session = v.get("session").and_then(parse_session);
     let turns = v
@@ -607,7 +650,8 @@ pub fn parse_session_detail(session_id: &str, v: &Value) -> ConsoleSessionDetail
                 .collect()
         })
         .unwrap_or_default();
-    ConsoleSessionDetail { session_id: session_id.to_string(), session, turns }
+    let activity = v.get("activity").and_then(parse_session_activity);
+    ConsoleSessionDetail { session_id: session_id.to_string(), session, turns, activity }
 }
 
 pub fn parse_session_permissions(session_id: &str, v: &Value) -> ConsoleSessionPermissions {
@@ -683,7 +727,7 @@ pub fn parse_parked(v: &Value) -> Vec<ConsoleParkedRow> {
                 .filter_map(|p| {
                     Some(ConsoleParkedRow {
                         id: p.get("id")?.as_i64()?,
-                        goal_id: p.get("goalId").and_then(Value::as_i64),
+                        goal_id: p.get("goalId").or_else(|| p.get("goal")).and_then(Value::as_i64),
                         project: non_empty_str(p, "project"),
                         title: str_field(p, "title").or_else(|| str_field(p, "text"))?,
                         created_at: str_field(p, "createdAt").unwrap_or_default(),
@@ -705,9 +749,14 @@ pub fn parse_goal_events(goal_id: i64, v: &Value) -> Vec<ConsoleGoalEvent> {
                         id: e.get("id").and_then(Value::as_i64).unwrap_or(idx as i64),
                         goal_id: e.get("goalId").and_then(Value::as_i64).unwrap_or(goal_id),
                         kind: str_field(e, "kind").or_else(|| str_field(e, "event"))?,
-                        detail: str_field(e, "detail").or_else(|| str_field(e, "note")).unwrap_or_default(),
+                        detail: str_field(e, "detail")
+                            .or_else(|| str_field(e, "note"))
+                            .or_else(|| str_field(e, "data"))
+                            .unwrap_or_default(),
                         session_id: non_empty_str(e, "sessionId").or_else(|| non_empty_str(e, "session")),
-                        created_at: str_field(e, "createdAt").unwrap_or_default(),
+                        created_at: str_field(e, "createdAt")
+                            .or_else(|| str_field(e, "at"))
+                            .unwrap_or_default(),
                     })
                 })
                 .collect()
@@ -724,7 +773,11 @@ pub fn parse_proposals(v: &Value) -> Vec<ConsoleProposalRow> {
                     Some(ConsoleProposalRow {
                         id: p.get("id")?.as_i64()?,
                         session_id: non_empty_str(p, "sessionId").or_else(|| non_empty_str(p, "session")),
-                        goal_id: p.get("goalId").and_then(Value::as_i64),
+                        goal_id: p
+                            .get("goalId")
+                            .or_else(|| p.get("goal"))
+                            .or_else(|| p.get("group"))
+                            .and_then(Value::as_i64),
                         project: non_empty_str(p, "project"),
                         kind: str_field(p, "kind").unwrap_or_else(|| "step".into()),
                         title: str_field(p, "title").or_else(|| str_field(p, "text")).unwrap_or_default(),
@@ -855,6 +908,10 @@ pub fn parse_sse_event(msg: &Value) -> Option<ConsoleSseEvent> {
         "log" => Some(ConsoleSseEvent::SessionLog {
             session_id: str_field(msg, "session")?,
             text: str_field(msg, "text").unwrap_or_default(),
+        }),
+        "session_activity" => Some(ConsoleSseEvent::SessionActivity {
+            session_id: str_field(msg, "session")?,
+            activity: msg.get("activity").and_then(parse_session_activity).unwrap_or_default(),
         }),
         "queue" => Some(ConsoleSseEvent::SessionQueueUpdated {
             session_id: str_field(msg, "session")?,
@@ -2059,6 +2116,7 @@ async fn handle_sse_value(
             let _ = out.try_send(ConsoleBridgeCommand::SetStudyState(v.get("study").cloned().unwrap_or_else(|| v.clone())));
         }
         ConsoleSseEvent::SessionLog { .. }
+        | ConsoleSseEvent::SessionActivity { .. }
         | ConsoleSseEvent::TasksChanged
         | ConsoleSseEvent::NotesChanged
         | ConsoleSseEvent::LimitsChanged
@@ -2123,6 +2181,87 @@ fn send_err(tx: &Sender<ConsoleBridgeCommand>, e: String) {
     let _ = tx.try_send(ConsoleBridgeCommand::Error(short_err(&e)));
 }
 
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+fn map_console_dictation(cmd: IslandCommand) -> Vec<ConsoleBridgeCommand> {
+    match cmd {
+        IslandCommand::SetPhase(VoicePhase::Listening) => {
+            vec![ConsoleBridgeCommand::Dictation(DictationPhase::Listening)]
+        }
+        IslandCommand::SetPhase(VoicePhase::Thinking) => {
+            vec![ConsoleBridgeCommand::Dictation(DictationPhase::Transcribing)]
+        }
+        IslandCommand::SetPhase(_) => vec![ConsoleBridgeCommand::Dictation(DictationPhase::Idle)],
+        IslandCommand::SetPointAskQuestion(text) => {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                vec![]
+            } else {
+                vec![ConsoleBridgeCommand::DictationText(text)]
+            }
+        }
+        _ => vec![],
+    }
+}
+
+struct ConsoleDictation {
+    port: u16,
+    token: String,
+    out: Sender<ConsoleBridgeCommand>,
+    inner: Mutex<Option<Arc<(DictationRecorder, TtsPlayer)>>>,
+}
+
+impl ConsoleDictation {
+    fn new(base: &str, token: String, out: Sender<ConsoleBridgeCommand>) -> Self {
+        let port = base
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
+            .unwrap_or(0);
+        Self { port, token, out, inner: Mutex::new(None) }
+    }
+
+    fn get(&self) -> Option<Arc<(DictationRecorder, TtsPlayer)>> {
+        if self.port == 0 {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Some(
+            g.get_or_insert_with(|| {
+                let (island_tx, island_rx) = async_channel::unbounded::<IslandCommand>();
+                let out = self.out.clone();
+                tauri::async_runtime::spawn(async move {
+                    while let Ok(cmd) = island_rx.recv().await {
+                        for c in map_console_dictation(cmd) {
+                            let _ = out.try_send(c);
+                        }
+                    }
+                });
+                let tts = TtsPlayer::new(self.port, self.token.clone(), island_tx.clone());
+                let rec = DictationRecorder::new(self.port, self.token.clone(), island_tx);
+                Arc::new((rec, tts))
+            })
+            .clone(),
+        )
+    }
+
+    fn is_started(&self) -> bool {
+        self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn run(&self, f: impl FnOnce(&DictationRecorder, &TtsPlayer) + Send + 'static) {
+        let Some(pair) = self.get() else { return };
+        tauri::async_runtime::spawn_blocking(move || f(&pair.0, &pair.1));
+    }
+}
+
 /// Handles one Console event. Requests run on their own tasks so a slow call never stalls the loop.
 fn handle_event(
     ev: ConsoleBridgeEvent,
@@ -2130,6 +2269,7 @@ fn handle_event(
     out: &Sender<ConsoleBridgeCommand>,
     active: &Arc<AtomicBool>,
     focus: &Arc<Mutex<FocusState>>,
+    dictation: &ConsoleDictation,
 ) {
     let c = client.clone();
     let tx = out.clone();
@@ -2142,6 +2282,10 @@ fn handle_event(
         }
         ConsoleBridgeEvent::Closed => {
             active.store(false, Ordering::Release);
+            if dictation.is_started() {
+                dictation.run(|rec, _| rec.cancel());
+                let _ = out.try_send(ConsoleBridgeCommand::Dictation(DictationPhase::Idle));
+            }
         }
         ConsoleBridgeEvent::Refresh => {
             tauri::async_runtime::spawn(async move { refresh_core(&c, &tx, &f).await });
@@ -2243,7 +2387,13 @@ fn handle_event(
         ConsoleBridgeEvent::SendMessage { session_id, prompt, redirect, queue } => {
             tauri::async_runtime::spawn(async move {
                 match c.send_message(&session_id, &prompt, redirect, queue).await {
-                    Ok(_) => { let _ = tx.try_send(ConsoleBridgeCommand::MessageSent { session_id }); }
+                    Ok(_) => {
+                        let _ = tx.try_send(ConsoleBridgeCommand::MessageSent { session_id: session_id.clone() });
+                        // Show the new turn right away instead of waiting for the next refresh.
+                        if let Ok(d) = c.get_session(&session_id).await {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetSessionDetail(d));
+                        }
+                    }
                     Err(e) => send_err(&tx, e),
                 }
             });
@@ -2357,9 +2507,22 @@ fn handle_event(
         }
         ConsoleBridgeEvent::UpdateGoal { id, patch } => {
             tauri::async_runtime::spawn(async move {
+                let closes = patch.get("status").and_then(Value::as_str).is_some_and(|s| matches!(s, "done" | "dropped"));
                 match c.update_goal(id, patch).await {
                     Ok(_) => {
-                        if let Ok((g, p)) = c.goals().await {
+                        if closes {
+                            let (goals, proposals, sessions) = tokio::join!(c.goals(), c.proposals(), c.list_sessions(false, None));
+                            if let Ok((g, p)) = goals {
+                                let _ = tx.try_send(ConsoleBridgeCommand::SetGoals(g));
+                                let _ = tx.try_send(ConsoleBridgeCommand::SetParked(p));
+                            }
+                            if let Ok(pr) = proposals {
+                                let _ = tx.try_send(ConsoleBridgeCommand::SetProposals(pr));
+                            }
+                            if let Ok(s) = sessions {
+                                let _ = tx.try_send(ConsoleBridgeCommand::SetSessions(s));
+                            }
+                        } else if let Ok((g, p)) = c.goals().await {
                             let _ = tx.try_send(ConsoleBridgeCommand::SetGoals(g));
                             let _ = tx.try_send(ConsoleBridgeCommand::SetParked(p));
                         }
@@ -2458,7 +2621,12 @@ fn handle_event(
                                 project: s.project,
                             });
                         }
-                        if let Ok(pr) = c.proposals().await {
+                        let (goals, proposals) = tokio::join!(c.goals(), c.proposals());
+                        if let Ok((g, p)) = goals {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetGoals(g));
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetParked(p));
+                        }
+                        if let Ok(pr) = proposals {
                             let _ = tx.try_send(ConsoleBridgeCommand::SetProposals(pr));
                         }
                     }
@@ -2487,7 +2655,12 @@ fn handle_event(
             tauri::async_runtime::spawn(async move {
                 match c.dismiss_proposal(id).await {
                     Ok(_) => {
-                        if let Ok(pr) = c.proposals().await {
+                        let (goals, proposals) = tokio::join!(c.goals(), c.proposals());
+                        if let Ok((g, p)) = goals {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetGoals(g));
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetParked(p));
+                        }
+                        if let Ok(pr) = proposals {
                             let _ = tx.try_send(ConsoleBridgeCommand::SetProposals(pr));
                         }
                     }
@@ -3147,6 +3320,38 @@ fn handle_event(
                 }
             });
         }
+        ConsoleBridgeEvent::UploadAttachment { target_kind, target_id, mime, bytes } => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let name = format!("pasted-{stamp}.{}", image_ext_for_mime(&mime));
+            tauri::async_runtime::spawn(async move {
+                match c.upload_attachment(&name, bytes).await {
+                    Ok(v) => {
+                        let path = v.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                        if path.is_empty() {
+                            send_err(&tx, "Attachment upload returned no path".to_string());
+                        } else {
+                            let _ = tx.try_send(ConsoleBridgeCommand::AttachmentUploaded {
+                                target_kind,
+                                target_id,
+                                path,
+                            });
+                        }
+                    }
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::DictationToggle => dictation.run(|rec, tts| rec.toggle(tts)),
+        ConsoleBridgeEvent::DictationStop => dictation.run(|rec, _| rec.stop()),
+        ConsoleBridgeEvent::DictationCancel => {
+            if dictation.is_started() {
+                dictation.run(|rec, _| rec.cancel());
+            }
+            let _ = out.try_send(ConsoleBridgeCommand::Dictation(DictationPhase::Idle));
+        }
     }
 }
 
@@ -3171,7 +3376,7 @@ pub fn start_bridge_with_base(
     events: Receiver<ConsoleBridgeEvent>,
 ) {
     let client = ConsoleClient::with_base(base.clone(), token.clone());
-    let active = Arc::new(AtomicBool::new(true));
+    let active = Arc::new(AtomicBool::new(false));
     let focus = Arc::new(Mutex::new(FocusState::default()));
 
     // 1. Initial state + periodic fallback poll while active.
@@ -3196,14 +3401,20 @@ pub fn start_bridge_with_base(
     let sse_client = client.clone();
     let sse_tx = cmd_tx.clone();
     let sse_focus = focus.clone();
+    let sse_base = base.clone();
+    let sse_token = token.clone();
     tauri::async_runtime::spawn(async move {
-        run_sse_loop(base, token, sse_client, sse_tx, sse_focus).await;
+        run_sse_loop(sse_base, sse_token, sse_client, sse_tx, sse_focus).await;
     });
 
-    // 3. ConsoleBridgeEvent -> HTTP API.
+    // 3. ConsoleBridgeEvent -> HTTP API & dictation.
+    let dictation = ConsoleDictation::new(&base, token, cmd_tx.clone());
     tauri::async_runtime::spawn(async move {
         while let Ok(ev) = events.recv().await {
-            handle_event(ev, &client, &cmd_tx, &active, &focus);
+            handle_event(ev, &client, &cmd_tx, &active, &focus, &dictation);
+        }
+        if dictation.is_started() {
+            dictation.run(|rec, _| rec.cancel());
         }
     });
 }
@@ -3306,10 +3517,28 @@ mod tests {
         assert_eq!(gev[0].goal_id, 58);
 
         let props = parse_proposals(&json!({
-            "proposals": [{ "id": 7, "goalId": 58, "kind": "gate", "title": "Commit 2 files", "status": "open" }]
+            "proposals": [
+                { "id": 7, "goalId": 58, "kind": "gate", "title": "Commit 2 files", "status": "open" },
+                { "id": 8, "goal": 58, "kind": "step", "text": "[Next] Verify fix", "session": "s2" },
+                { "id": 9, "goal": null, "group": 5, "kind": "step", "text": "[Next] Loose step", "session": "s3" }
+            ]
         }));
-        assert_eq!(props.len(), 1);
+        assert_eq!(props.len(), 3);
         assert_eq!(props[0].kind, "gate");
+        assert_eq!(props[1].goal_id, Some(58));
+        assert_eq!(props[2].goal_id, Some(5));
+
+        let parked_server = parse_parked(&json!({
+            "parked": [{ "id": 10, "goal": 5, "project": "Engineering", "text": "Park idea" }]
+        }));
+        assert_eq!(parked_server[0].goal_id, Some(5));
+        assert_eq!(parked_server[0].title, "Park idea");
+
+        let gev_server = parse_goal_events(5, &json!({
+            "events": [{ "id": 2, "kind": "status", "data": "from: open to: dropped", "at": "2026-11-24T12:00:00Z" }]
+        }));
+        assert_eq!(gev_server[0].detail, "from: open to: dropped");
+        assert_eq!(gev_server[0].created_at, "2026-11-24T12:00:00Z");
 
         let diff = parse_gate_diff(7, &json!({ "repo": "relie", "files": ["a.rs"], "diff": "+hi" }));
         assert_eq!(diff.proposal_id, 7);

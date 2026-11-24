@@ -95,6 +95,63 @@ pub fn centered_top_rect(work_area: Rect, w: i32, h: i32, top_margin: i32) -> Re
     Rect::new(x, y, w, h)
 }
 
+/// Converts a raw Windows `CF_DIB` / `CF_DIBV5` buffer into PNG bytes by prepending a 14-byte
+/// `BITMAPFILEHEADER` and decoding with `image`.
+pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 16 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 12 || bi_size > dib.len() {
+        return None;
+    }
+    let color_bytes = if bi_size >= 40 {
+        let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+        let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+        let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+        if bi_size == 40 && compression == 3 {
+            12
+        } else if bi_size == 40 && compression == 6 {
+            16
+        } else if clr_used > 0 {
+            clr_used.saturating_mul(4)
+        } else if bit_count <= 8 {
+            (1usize << bit_count) * 4
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let offset = 14usize.checked_add(bi_size)?.checked_add(color_bytes)?;
+    let total = 14usize.checked_add(dib.len())?;
+    let mut bmp = Vec::with_capacity(total);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(total as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(offset as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+/// Maps a local image file extension to `(ext, mime)` if supported by `/api/attachments` or BMP.
+pub fn image_meta_for_path(path: &std::path::Path) -> Option<(&'static str, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("png", "image/png")),
+        "jpg" | "jpeg" => Some(("jpg", "image/jpeg")),
+        "gif" => Some(("gif", "image/gif")),
+        "webp" => Some(("webp", "image/webp")),
+        "bmp" => Some(("bmp", "image/bmp")),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 pub use imp::*;
 #[cfg(not(windows))]
@@ -362,6 +419,11 @@ mod imp {
         unsafe { IsWindowVisible(hwnd.raw()).as_bool() }
     }
 
+    /// True while the window is minimized to the taskbar (`IsIconic`).
+    pub fn is_minimized(hwnd: Hwnd) -> bool {
+        unsafe { IsIconic(hwnd.raw()).as_bool() }
+    }
+
     fn set_rect(hwnd: Hwnd, r: Rect) {
         unsafe {
             let _ = SetWindowPos(
@@ -439,6 +501,111 @@ mod imp {
             let _ = SendMessageW(hwnd.raw(), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
         }
     }
+
+    /// Reads an image from the Windows clipboard when GPUI's built-in clipboard reader missed it:
+    /// - `CF_HDROP` pointing to an image file copied in Explorer;
+    /// - `CF_DIBV5` (17) or `CF_DIB` (8) device-independent bitmaps (Paint, Greenshot, older apps).
+    pub fn read_clipboard_image() -> Option<(&'static str, &'static str, Vec<u8>)> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+        const CF_DIB: u32 = 8;
+        const CF_DIBV5: u32 = 17;
+        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = CloseClipboard();
+                    }
+                }
+            }
+            let _guard = Guard;
+
+            let read_hglobal = |fmt: u32| -> Option<Vec<u8>> {
+                let handle = GetClipboardData(fmt).ok()?;
+                let hg = HGLOBAL(handle.0);
+                let size = GlobalSize(hg);
+                if size == 0 || size > MAX_IMAGE_BYTES {
+                    return None;
+                }
+                let ptr = GlobalLock(hg);
+                if ptr.is_null() {
+                    return None;
+                }
+                let slice = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+                let _ = GlobalUnlock(hg);
+                Some(slice)
+            };
+
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+                    let hg = HGLOBAL(handle.0);
+                    let ptr = GlobalLock(hg);
+                    if !ptr.is_null() {
+                        let hdrop = HDROP(ptr);
+                        let count = DragQueryFileW(hdrop, u32::MAX, None);
+                        let mut first_image: Option<std::path::PathBuf> = None;
+                        for idx in 0..count {
+                            let len = DragQueryFileW(hdrop, idx, None) as usize;
+                            if len == 0 {
+                                continue;
+                            }
+                            let mut buf = vec![0u16; len + 1];
+                            let got = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                            if got > 0 {
+                                let p = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..got as usize]));
+                                if super::image_meta_for_path(&p).is_some() && p.is_file() {
+                                    first_image = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = GlobalUnlock(hg);
+                        if let Some(p) = first_image {
+                            if let Some((ext, mime)) = super::image_meta_for_path(&p) {
+                                if let Ok(bytes) = std::fs::read(&p) {
+                                    if bytes.len() <= MAX_IMAGE_BYTES {
+                                        if ext == "bmp" {
+                                            if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Bmp) {
+                                                let mut png = Vec::new();
+                                                if img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
+                                                    return Some(("png", "image/png", png));
+                                                }
+                                            }
+                                        } else {
+                                            return Some((ext, mime, bytes));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if IsClipboardFormatAvailable(fmt).is_ok() {
+                    if let Some(dib) = read_hglobal(fmt) {
+                        if let Some(png) = super::dib_to_png(&dib) {
+                            return Some(("png", "image/png", png));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(not(windows))]
@@ -464,6 +631,9 @@ mod stub {
         1.0
     }
     pub fn start_drag(_: Hwnd) {}
+    pub fn read_clipboard_image() -> Option<(&'static str, &'static str, Vec<u8>)> {
+        None
+    }
     pub fn work_area(_: Hwnd) -> Option<Rect> {
         None
     }
@@ -479,6 +649,9 @@ mod stub {
     pub fn set_visible_normal(_: Hwnd, _: bool) {}
     pub fn is_visible(_: Hwnd) -> bool {
         true
+    }
+    pub fn is_minimized(_: Hwnd) -> bool {
+        false
     }
     pub fn resize_anchored(_: Hwnd, _: f32, _: f32) -> bool {
         false
@@ -570,5 +743,35 @@ mod tests {
         assert_eq!(clamp_omnibar_logical(10.0, 10.0), (MIN_W, OMNIBAR_MIN_H));
         assert_eq!(clamp_omnibar_logical(9999.0, 9999.0), (OMNIBAR_W, OMNIBAR_MAX_H));
         assert_eq!(clamp_omnibar_logical(640.0, 220.0), (640.0, 220.0));
+    }
+
+    #[test]
+    fn dib_to_png_converts_minimal_32bpp_dib() {
+        // 40-byte BITMAPINFOHEADER (1x1, 32bpp, BI_RGB) + 1 BGRA pixel.
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&1i32.to_le_bytes());  // biWidth
+        dib.extend_from_slice(&1i32.to_le_bytes());  // biHeight
+        dib.extend_from_slice(&1u16.to_le_bytes());  // biPlanes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        dib.extend_from_slice(&0u32.to_le_bytes());  // biCompression = BI_RGB
+        dib.extend_from_slice(&4u32.to_le_bytes());  // biSizeImage
+        dib.extend_from_slice(&[0u8; 16]);           // pels/clr
+        dib.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]); // BGRA pixel
+
+        let png = dib_to_png(&dib).expect("valid 1x1 DIB converts to PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(dib_to_png(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn image_meta_matches_supported_extensions() {
+        use std::path::Path;
+        assert_eq!(image_meta_for_path(Path::new("shot.PNG")), Some(("png", "image/png")));
+        assert_eq!(image_meta_for_path(Path::new("pic.jpeg")), Some(("jpg", "image/jpeg")));
+        assert_eq!(image_meta_for_path(Path::new("anim.gif")), Some(("gif", "image/gif")));
+        assert_eq!(image_meta_for_path(Path::new("photo.webp")), Some(("webp", "image/webp")));
+        assert_eq!(image_meta_for_path(Path::new("raw.bmp")), Some(("bmp", "image/bmp")));
+        assert_eq!(image_meta_for_path(Path::new("notes.txt")), None);
     }
 }

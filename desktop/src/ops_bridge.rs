@@ -83,6 +83,8 @@ pub enum OpsCommand {
     Note(String),
     /// Request failure.
     Error(String),
+    /// Mark a finished session as seen so its green "done" indicator clears on the radar.
+    MarkSeen { session_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,6 +656,16 @@ pub struct OpsRadarState {
     pub sessions: Vec<OpsSessionRow>,
     pub projects: OpsProjects,
     pub approvals: Vec<PendingApproval>,
+    pub seen_initial_sessions: bool,
+    pub prev_running: HashSet<String>,
+    pub unseen: HashMap<String, u64>,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl OpsRadarState {
@@ -664,6 +676,24 @@ impl OpsRadarState {
                 true
             }
             OpsCommand::SetSessions(s) => {
+                let now = now_epoch_ms();
+                let current_ids: HashSet<&str> = s.iter().map(|r| r.id.as_str()).collect();
+                self.unseen.retain(|id, _| current_ids.contains(id.as_str()));
+                if self.seen_initial_sessions {
+                    for row in &s {
+                        if row.status == "running" || row.status == "closed" {
+                            self.unseen.remove(&row.id);
+                        } else if row.status != "error" && self.prev_running.contains(&row.id) {
+                            self.unseen.entry(row.id.clone()).or_insert(now);
+                        }
+                    }
+                }
+                self.seen_initial_sessions = true;
+                self.prev_running = s
+                    .iter()
+                    .filter(|r| r.status == "running")
+                    .map(|r| r.id.clone())
+                    .collect();
                 self.sessions = s;
                 true
             }
@@ -675,6 +705,7 @@ impl OpsRadarState {
                 self.approvals = a;
                 true
             }
+            OpsCommand::MarkSeen { session_id } => self.unseen.remove(&session_id).is_some(),
             OpsCommand::SseEvent(_)
             | OpsCommand::SessionCreated { .. }
             | OpsCommand::MessageSent { .. }
@@ -743,15 +774,29 @@ impl OpsRadarState {
             let moons: Vec<CosmicMoon> = own
                 .iter()
                 .take(6)
-                .map(|s| CosmicMoon {
-                    id: s.id.clone(),
-                    title: s.title.clone(),
-                    running: s.status == "running",
-                    error: s.status == "error",
-                    unseen: false,
-                    wave: false,
+                .map(|s| {
+                    let running = s.status == "running";
+                    let error = s.status == "error";
+                    CosmicMoon {
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        running,
+                        error,
+                        unseen: !running && !error && self.unseen.contains_key(&s.id),
+                        wave: false,
+                    }
                 })
                 .collect();
+
+            let unseen = own
+                .iter()
+                .filter(|s| s.status != "running" && s.status != "error" && self.unseen.contains_key(&s.id))
+                .count() as u32;
+            let done_at = own
+                .iter()
+                .filter(|s| s.status != "running" && s.status != "error")
+                .filter_map(|s| self.unseen.get(&s.id).copied())
+                .max();
 
             let has_approval = own.iter().any(|s| approval_sessions.contains(s.id.as_str()));
             let running = g.status == "working"
@@ -789,11 +834,11 @@ impl OpsRadarState {
                 radius: 0.0,
                 color: ring_hex(ring).to_string(),
                 running,
-                unseen: 0,
+                unseen,
                 locked: false,
                 queue_rank: None,
                 moons,
-                done_at: None,
+                done_at,
                 wave: false,
             });
         }
@@ -830,6 +875,8 @@ impl OpsRadarState {
             let sector = project.clone().unwrap_or_else(|| "Other".to_string());
             let label = project.unwrap_or_else(|| s.title.clone());
 
+            let unseen_done = !running && s.status != "error" && self.unseen.contains_key(&s.id);
+            let done_at = if unseen_done { self.unseen.get(&s.id).copied() } else { None };
             bodies.push(CosmicBody {
                 id: s.id.clone(),
                 label,
@@ -840,7 +887,7 @@ impl OpsRadarState {
                 radius: 0.0,
                 color: ring_hex(ring).to_string(),
                 running,
-                unseen: 0,
+                unseen: u32::from(unseen_done),
                 locked: false,
                 queue_rank: None,
                 moons: vec![CosmicMoon {
@@ -848,10 +895,10 @@ impl OpsRadarState {
                     title: s.title.clone(),
                     running,
                     error: s.status == "error",
-                    unseen: false,
+                    unseen: unseen_done,
                     wave: false,
                 }],
-                done_at: None,
+                done_at,
                 wave: false,
             });
         }
@@ -1132,5 +1179,37 @@ mod tests {
         assert_eq!(data.bodies[0].moons.len(), 1);
         assert_eq!(data.unsorted_count, 1);
         assert!(data.any_running);
+    }
+
+    #[test]
+    fn running_to_idle_marks_unseen_until_mark_seen() {
+        let mut state = OpsRadarState::default();
+        let running = OpsSessionRow {
+            id: "s-1".into(),
+            title: "Build".into(),
+            engine: "claude".into(),
+            status: "running".into(),
+            project: Some("Relie".into()),
+            goal_id: None,
+            last: None,
+            created_at: "".into(),
+            updated_at: "".into(),
+        };
+        assert!(state.apply(OpsCommand::SetSessions(vec![running.clone()])));
+        assert_eq!(state.build_ops_data().bodies[0].unseen, 0);
+
+        let mut finished = running;
+        finished.status = "idle".into();
+        assert!(state.apply(OpsCommand::SetSessions(vec![finished])));
+        let data = state.build_ops_data();
+        assert_eq!(data.bodies[0].unseen, 1);
+        assert!(data.bodies[0].done_at.is_some());
+        assert!(data.bodies[0].moons[0].unseen);
+
+        assert!(state.apply(OpsCommand::MarkSeen { session_id: "s-1".into() }));
+        let data = state.build_ops_data();
+        assert_eq!(data.bodies[0].unseen, 0);
+        assert!(data.bodies[0].done_at.is_none());
+        assert!(!data.bodies[0].moons[0].unseen);
     }
 }

@@ -44,6 +44,7 @@ static ISLAND_PTT: OnceLock<async_channel::Sender<island_bridge::PttEdge>> = Onc
 static OMNIBAR_CMD: OnceLock<async_channel::Sender<island_gpui::OmnibarCommand>> = OnceLock::new();
 static OMNIBAR_OPENER: OnceLock<omnibar_bridge::OmnibarOpener> = OnceLock::new();
 static OPS_CMD: OnceLock<async_channel::Sender<island_gpui::OpsCommand>> = OnceLock::new();
+static OPS_BRIDGE_CMD: OnceLock<async_channel::Sender<ops_bridge::OpsCommand>> = OnceLock::new();
 static GPUI_CONSOLE_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONSOLE_CMD: OnceLock<async_channel::Sender<island_gpui::ConsoleCommand>> = OnceLock::new();
 static CONSOLE_BRIDGE: OnceLock<async_channel::Sender<console_bridge::ConsoleBridgeEvent>> = OnceLock::new();
@@ -763,6 +764,9 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                     let _ = host_cmd_tx.send(OmnibarCommand::Submitted).await;
                     let _ = host_cmd_tx.send(OmnibarCommand::Hide).await;
                 }
+                bridge::OmnibarCommand::InsertPiece(piece) => {
+                    let _ = host_cmd_tx.send(OmnibarCommand::InsertPiece(piece)).await;
+                }
                 bridge::OmnibarCommand::Note(text) => {
                     let _ = host_cmd_tx
                         .send(OmnibarCommand::Toast {
@@ -803,8 +807,10 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 OmnibarEvent::Ready { .. }
                 | OmnibarEvent::Failed(_)
                 | OmnibarEvent::Exited
-                | OmnibarEvent::ImagePasted { .. }
                 | OmnibarEvent::Close => None,
+                OmnibarEvent::ImagePasted { mime, bytes } => {
+                    Some(bridge::OmnibarEvent::UploadImage { mime: mime.to_string(), bytes })
+                }
                 OmnibarEvent::Submit { text, project, engine, .. } => {
                     // parse_reminder accepts any text (no date means today), so only an explicit /remind is a
                     // reminder; everything else starts an agent.
@@ -910,6 +916,7 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
     let _ = OPS_CMD.set(host_cmd_tx.clone());
 
     let (bridge_cmd_tx, bridge_cmd_rx) = async_channel::unbounded();
+    let _ = OPS_BRIDGE_CMD.set(bridge_cmd_tx.clone());
     let (bridge_ev_tx, bridge_ev_rx) = async_channel::unbounded();
     bridge::start_bridge(port, token, bridge_cmd_tx, bridge_ev_rx);
 
@@ -949,6 +956,9 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                     }
                 }
                 OpsEvent::OpenSession(id) => {
+                    if let Some(tx) = OPS_BRIDGE_CMD.get() {
+                        let _ = tx.try_send(bridge::OpsCommand::MarkSeen { session_id: id.clone() });
+                    }
                     open_console(&app, ConsoleTarget::Session(id));
                 }
                 OpsEvent::SelectGoal(id) => {
@@ -1027,7 +1037,7 @@ impl GoalDetailCache {
     }
 }
 
-/// Wires the native Console window to `console_bridge` through `console_map`.
+/// Wires the native Console (hosted as a modal in the Ops radar window) to `console_bridge` through `console_map`.
 fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -> bool {
     use island_gpui::{ConsoleCommand, ConsoleEvent};
     use std::sync::Arc;
@@ -1084,6 +1094,11 @@ fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -
     tauri::async_runtime::spawn(async move {
         while let Ok(ev) = host_events.recv().await {
             if let ConsoleEvent::TargetChanged(t) = &ev {
+                if let ConsoleTarget::Session(id) = t {
+                    if let Some(tx) = OPS_BRIDGE_CMD.get() {
+                        let _ = tx.try_send(ops_bridge::OpsCommand::MarkSeen { session_id: id.clone() });
+                    }
+                }
                 let detail = cache.lock().unwrap().focus(t);
                 if let Some(d) = detail {
                     let _ = host_cmd_tx.try_send(d);

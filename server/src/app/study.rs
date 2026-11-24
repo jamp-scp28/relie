@@ -350,7 +350,7 @@ mod tests {
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(Mutex::new(crate::infra::db::open(&ws).unwrap())), procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0, token: "t".into(), settings: Default::default(),
-            approvals: Default::default(), queues: Default::default(),
+            approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
         new_subject(&s, "Italian A1").unwrap();
         assert!(new_subject(&s, "Italian A1").is_err() && new_subject(&s, "../x").is_err());

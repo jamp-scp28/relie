@@ -16,7 +16,7 @@ gpui = { version = "0.2.2", default-features = false }
 async-channel = "2"
 # The robot face is RobotFace.tsx's SVG, rasterized with the same resvg/image versions gpui already builds.
 resvg = { version = "0.45", default-features = false }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 
@@ -26,9 +26,13 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

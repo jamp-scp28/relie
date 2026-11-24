@@ -24,11 +24,12 @@ use std::collections::HashMap;
 
 use island_gpui::console::model::{
     ApprovalQuestion, AvailableLink, AvailableService, BatchDraft, BatchRow, BatchTaskRow,
-    ConsoleEngine, CoreInfoState, GoalEventRow, GoalKind, GoalProposal, GoalStatus, GoalSummary,
-    JobRow, LearnSubjectRow, LibraryDocRow, LinkRow, McpServerRow, MemoryRow, ModelChoice,
-    ParkedIdea, PermissionMode, PluginRow, ProgramCheckRow, ProjectContextRow, ProjectItemRow,
-    ProjectMetaRow, ProposalKind, RoutineRow, SessionApproval, SessionPermissions, SessionSummary,
-    SessionTurn, SettingsValues, ShortcutRow, ToastKind, TurnRole, VoiceKeyStatus,
+    ConsoleDictation, ConsoleEngine, CoreInfoState, GoalEventRow, GoalKind, GoalProposal,
+    GoalStatus, GoalSummary, JobRow, LearnSubjectRow, LibraryDocRow, LinkRow, McpServerRow,
+    MemoryRow, ModelChoice, ParkedIdea, PasteTarget, PermissionMode, PluginRow, ProgramCheckRow,
+    ProjectContextRow, ProjectItemRow, ProjectMetaRow, ProposalKind, RoutineRow, SessionApproval,
+    SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
+    TurnRole, VoiceKeyStatus,
 };
 use island_gpui::console::{ConsoleCommand, ConsoleEvent, ConsoleTab, ConsoleTarget};
 use serde::de::DeserializeOwned;
@@ -41,6 +42,7 @@ use crate::console_bridge::{
     ConsoleProposalRow, ConsoleSessionPermissions, ConsoleSessionRow, ConsoleSessionTurn,
     ConsoleSettingsSnapshot, ConsoleSseEvent, HubId,
 };
+use crate::omnibar_bridge::DictationPhase;
 
 // ---------------------------------------------------------------------------------------------
 // Hub id <-> Console tab
@@ -617,6 +619,20 @@ fn sse_to_console(ev: ConsoleSseEvent) -> Vec<ConsoleCommand> {
         ConsoleSseEvent::SessionLog { session_id, text } => {
             vec![ConsoleCommand::AppendSessionLog { session_id, text }]
         }
+        ConsoleSseEvent::SessionActivity { session_id, activity } => {
+            let reset = activity.bullets.is_empty()
+                && activity.files_changed.is_empty()
+                && activity.active_step.is_none()
+                && activity.logs.is_empty();
+            vec![ConsoleCommand::SetSessionActivity {
+                session_id,
+                bullets: activity.bullets,
+                files_changed: activity.files_changed,
+                active_step: activity.active_step,
+                logs: activity.logs,
+                reset,
+            }]
+        }
         ConsoleSseEvent::SessionQueueUpdated { session_id, queue } => {
             vec![ConsoleCommand::SetSessionQueue { session_id, queue }]
         }
@@ -640,11 +656,24 @@ pub fn bridge_event_to_console(cmd: ConsoleBridgeCommand) -> Vec<ConsoleCommand>
         B::SetHistorySessions(list) => {
             vec![ConsoleCommand::SetHistory(list.iter().map(session_summary).collect())]
         }
-        B::SetSessionDetail(d) => vec![ConsoleCommand::SetSessionDetail {
-            session_id: d.session_id.clone(),
-            session: d.session.as_ref().map(session_summary),
-            turns: d.turns.iter().map(session_turn).collect(),
-        }],
+        B::SetSessionDetail(d) => {
+            let mut out = vec![ConsoleCommand::SetSessionDetail {
+                session_id: d.session_id.clone(),
+                session: d.session.as_ref().map(session_summary),
+                turns: d.turns.iter().map(session_turn).collect(),
+            }];
+            if let Some(act) = d.activity {
+                out.push(ConsoleCommand::SetSessionActivity {
+                    session_id: d.session_id,
+                    bullets: act.bullets,
+                    files_changed: act.files_changed,
+                    active_step: act.active_step,
+                    logs: act.logs,
+                    reset: false,
+                });
+            }
+            out
+        }
         B::SetSessionQueue { session_id, queue } => vec![ConsoleCommand::SetSessionQueue { session_id, queue }],
         B::SetSessionPermissions(p) => vec![ConsoleCommand::SetSessionPermissions {
             session_id: p.session_id.clone(),
@@ -692,6 +721,26 @@ pub fn bridge_event_to_console(cmd: ConsoleBridgeCommand) -> Vec<ConsoleCommand>
         }
         B::Note(text) => vec![toast(ToastKind::Info, text)],
         B::Error(text) => vec![toast(ToastKind::Error, text)],
+        B::AttachmentUploaded { target_kind, target_id, path } => {
+            let target = match target_kind.as_str() {
+                "goal" => target_id.parse::<i64>().ok().map(PasteTarget::GoalChat),
+                "session" => Some(PasteTarget::Session(target_id)),
+                _ => None,
+            };
+            match target {
+                Some(t) => vec![ConsoleCommand::InsertImageRef {
+                    target: t,
+                    reference: format!("[image: {path}]"),
+                }],
+                None => Vec::new(),
+            }
+        }
+        B::Dictation(phase) => vec![ConsoleCommand::SetDictation(match phase {
+            DictationPhase::Idle => ConsoleDictation::Off,
+            DictationPhase::Listening => ConsoleDictation::Recording,
+            DictationPhase::Transcribing => ConsoleDictation::Transcribing,
+        })],
+        B::DictationText(text) => vec![ConsoleCommand::DictationResult(text)],
         // Partial goal slices / raw panels with no stand-alone Console command (see module docs).
         B::SetParked(_)
         | B::SetGoalEvents { .. }
@@ -740,6 +789,7 @@ pub fn batch_payload(draft: &BatchDraft) -> Value {
                 "extraContext": t.extra_context,
                 "wave": t.wave.max(1),
                 "engine": t.engine.as_str(),
+                "model": non_empty(&t.model),
             })
         })
         .collect();
@@ -781,6 +831,13 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
             let _ = project; // the goal already pins the project
             B::StartForGoal { id, prompt, engine: engine.map(|e| e.as_str().to_string()), model: None }
         }
+        E::StartGoalChat { goal_id, prompt, engine, model } => B::StartForGoal {
+            id: goal_id,
+            prompt,
+            engine: Some(engine.as_str().to_string()),
+            model: model.as_deref().and_then(non_empty),
+        },
+        E::SessionUi(_) | E::GoalUi(_) => return None,
         E::CreateSession { prompt, engine, project, goal_id: None } => B::CreateSession {
             prompt,
             engine: engine.map(|e| e.as_str().to_string()),
@@ -831,6 +888,7 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
             B::UpdateGoal { id: goal_id, patch: json!({ "status": status.as_str() }) }
         }
         E::ReopenGoal { goal_id } => B::ReopenGoal { id: goal_id, reason: "Reopened from the Console".into() },
+        E::DismissParked { idea_id } => B::DismissParked { id: idea_id },
         E::LaunchBatch(draft) => B::CreateBatch { payload: batch_payload(&draft) },
         E::CancelBatch { batch_id } => B::CancelBatch { id: batch_id },
         E::MergeBatch { batch_id } => B::MergeBatch { id: batch_id },
@@ -916,6 +974,18 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
         E::TestClaude => B::TestClaudeCheck,
         // `PATCH /api/settings {}` just saves settings.json, which is how setup finishes.
         E::CompleteSetup => B::UpdateSettings { patch: json!({}) },
+
+        // Dictation & image paste
+        E::PasteImage { target, mime, bytes } => {
+            let (target_kind, target_id) = match target {
+                PasteTarget::Session(id) => ("session".to_string(), id),
+                PasteTarget::GoalChat(gid) => ("goal".to_string(), gid.to_string()),
+            };
+            B::UploadAttachment { target_kind, target_id, mime: mime.to_string(), bytes }
+        }
+        E::DictationToggle => B::DictationToggle,
+        E::DictationStop => B::DictationStop,
+        E::DictationCancel => B::DictationCancel,
     })
 }
 
@@ -980,6 +1050,7 @@ mod tests {
                 ConsoleSessionTurn { id: 2, role: "assistant".into(), text: "yo".into(), created_at: String::new() },
                 ConsoleSessionTurn { id: 3, role: "error".into(), text: "x".into(), created_at: String::new() },
             ],
+            activity: None,
         };
         match one(ConsoleBridgeCommand::SetSessionDetail(detail)) {
             ConsoleCommand::SetSessionDetail { session_id, session, turns } => {
@@ -1397,7 +1468,7 @@ mod tests {
             tasks: vec![
                 DraftBatchTask { proposal_id: 10, title: "a".into(), prompt: "pa".into(), wave: 1, ..Default::default() },
                 DraftBatchTask { proposal_id: 11, title: "b".into(), skip: true, ..Default::default() },
-                DraftBatchTask { proposal_id: 0, title: "c".into(), wave: 0, engine: ConsoleEngine::Agy, ..Default::default() },
+                DraftBatchTask { proposal_id: 0, title: "c".into(), wave: 0, engine: ConsoleEngine::Agy, model: "gemini-3-pro".into(), ..Default::default() },
             ],
         };
         match console_command_to_bridge(ConsoleEvent::LaunchBatch(draft)) {
@@ -1408,8 +1479,10 @@ mod tests {
                 let tasks = payload["tasks"].as_array().unwrap();
                 assert_eq!(tasks.len(), 2);
                 assert_eq!(tasks[1]["engine"], "agy");
+                assert_eq!(tasks[1]["model"], "gemini-3-pro");
                 assert_eq!(tasks[1]["wave"], 1);
                 assert_eq!(tasks[0]["extraContext"], "");
+                assert_eq!(tasks[0]["model"], Value::Null);
             }
             other => panic!("{other:?}"),
         }
@@ -1466,6 +1539,103 @@ mod tests {
         assert_eq!(
             console_command_to_bridge(ConsoleEvent::SaveVoiceKey { provider: "groq".into(), value: "k".into() }),
             Some(ConsoleBridgeEvent::SaveVoiceKey { provider: "groq".into(), api_key: "k".into() })
+        );
+    }
+
+    #[test]
+    fn console_dictation_and_image_paste_map_both_ways() {
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::PasteImage {
+                target: PasteTarget::GoalChat(58),
+                mime: "image/png",
+                bytes: vec![1, 2, 3],
+            }),
+            Some(ConsoleBridgeEvent::UploadAttachment {
+                target_kind: "goal".into(),
+                target_id: "58".into(),
+                mime: "image/png".into(),
+                bytes: vec![1, 2, 3],
+            })
+        );
+        assert_eq!(
+            one(ConsoleBridgeCommand::AttachmentUploaded {
+                target_kind: "goal".into(),
+                target_id: "58".into(),
+                path: "downloads/attachments/pasted.png".into(),
+            }),
+            ConsoleCommand::InsertImageRef {
+                target: PasteTarget::GoalChat(58),
+                reference: "[image: downloads/attachments/pasted.png]".into(),
+            }
+        );
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::DictationToggle),
+            Some(ConsoleBridgeEvent::DictationToggle)
+        );
+        assert_eq!(
+            one(ConsoleBridgeCommand::Dictation(DictationPhase::Listening)),
+            ConsoleCommand::SetDictation(ConsoleDictation::Recording)
+        );
+        assert_eq!(
+            one(ConsoleBridgeCommand::DictationText("hola".into())),
+            ConsoleCommand::DictationResult("hola".into())
+        );
+    }
+
+    #[test]
+    fn session_activity_sse_and_detail_map() {
+        use crate::console_bridge::{parse_session_detail, parse_sse_event, ConsoleSseEvent};
+        use island_gpui::console::model::SessionUiAction;
+
+        let sse = parse_sse_event(&json!({
+            "type": "session_activity",
+            "session": "s1",
+            "activity": {
+                "bullets": ["Now: Editing session.rs", "Changes (1 file): session.rs"],
+                "filesChanged": ["session.rs"],
+                "activeStep": "Editing session.rs"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(sse, ConsoleSseEvent::SessionActivity { .. }));
+
+        match one(ConsoleBridgeCommand::SseEvent(sse)) {
+            ConsoleCommand::SetSessionActivity {
+                session_id,
+                bullets,
+                files_changed,
+                active_step,
+                reset,
+                ..
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(bullets.len(), 2);
+                assert_eq!(files_changed, vec!["session.rs"]);
+                assert_eq!(active_step.as_deref(), Some("Editing session.rs"));
+                assert!(!reset);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let detail = parse_session_detail(
+            "s1",
+            &json!({
+                "session": { "id": "s1", "title": "T", "status": "running" },
+                "turns": [],
+                "activity": {
+                    "bullets": ["Step 1/2: Fix logs"],
+                    "filesChanged": ["acp.rs"],
+                    "activeStep": "Editing acp.rs",
+                    "logs": ["✎ Edit acp.rs"]
+                }
+            }),
+        );
+        let cmds = bridge_event_to_console(ConsoleBridgeCommand::SetSessionDetail(detail));
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[1], ConsoleCommand::SetSessionActivity { .. }));
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::SessionUi(SessionUiAction::ToggleLogs)),
+            None
         );
     }
 }

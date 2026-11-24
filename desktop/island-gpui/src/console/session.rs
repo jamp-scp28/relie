@@ -9,11 +9,11 @@
 //!   parked ideas, and event timeline.
 
 use crate::console::model::{
-    ApprovalQuestion, BatchDraft, BatchRow, BatchTaskRow, ConsoleEngine, ConsoleEvent,
-    ConsoleModel, ConsoleSink, ConsoleTarget, DraftBatchTask, GoalDetailState, GoalEventRow,
-    GoalProposal, GoalStatus, GoalSummary, ParkedIdea, PermissionMode, ProposalKind,
-    SessionApproval, SessionDetailState, SessionPermissions, SessionSummary, SessionTurn, TurnRole,
-    MAX_SESSION_LOGS,
+    ApprovalQuestion, BatchDraft, BatchRow, BatchTaskRow, ConsoleDictation, ConsoleEngine,
+    ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTarget, DraftBatchTask, GoalChatDraft,
+    GoalDetailState, GoalEventRow, GoalKind, GoalProposal, GoalStatus, GoalSummary, GoalUiAction,
+    ParkedIdea, PermissionMode, ProposalKind, SessionApproval, SessionDetailState,
+    SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
 };
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontWeight, Hsla, MouseButton, SharedString,
@@ -155,11 +155,7 @@ fn section_heading(title: impl Into<SharedString>, right_hint: Option<SharedStri
 /// Resolves the active session detail state from the console model.
 pub fn resolve_session(model: &ConsoleModel) -> Option<&SessionDetailState> {
     match &model.target {
-        ConsoleTarget::Session(id) => model
-            .session
-            .as_ref()
-            .filter(|s| s.session_id == *id)
-            .or(model.session.as_ref()),
+        ConsoleTarget::Session(id) => model.session.as_ref().filter(|s| s.session_id == *id),
         _ => model.session.as_ref(),
     }
 }
@@ -200,11 +196,7 @@ pub fn resolve_session_approvals<'a>(
 /// Resolves the active goal detail state from the console model.
 pub fn resolve_goal(model: &ConsoleModel) -> Option<&GoalDetailState> {
     match &model.target {
-        ConsoleTarget::Goal(id) => model
-            .goal
-            .as_ref()
-            .filter(|g| g.goal_id == *id)
-            .or(model.goal.as_ref()),
+        ConsoleTarget::Goal(id) => model.goal.as_ref().filter(|g| g.goal_id == *id),
         _ => model.goal.as_ref(),
     }
 }
@@ -351,6 +343,65 @@ pub fn build_composer_event(
         redirect,
         queue,
     })
+}
+
+/// What a key press did to the session composer (see [`apply_composer_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerKey {
+    /// Not a composer key: let the shell handle it (Esc, Ctrl+digits, Ctrl+Tab...).
+    Ignored,
+    /// The draft changed (or the key was consumed without a change, e.g. Backspace on empty).
+    Edited,
+    /// Plain Enter: send (or redirect when the agent is running).
+    Submit,
+}
+
+/// Applies one key press to the composer draft `buf`.
+///
+/// Enter submits; Shift+Enter / Ctrl+Enter insert a newline; Backspace deletes a char
+/// (Ctrl+Backspace a word); printable characters are appended. Other Ctrl/Alt chords are left to
+/// the shell so hub shortcuts keep working while the composer has text.
+pub fn apply_composer_key(
+    buf: &mut String,
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> ComposerKey {
+    match key {
+        "enter" | "return" | "numpad_enter" if alt => ComposerKey::Ignored,
+        "enter" | "return" | "numpad_enter" if ctrl || shift => {
+            buf.push('\n');
+            ComposerKey::Edited
+        }
+        "enter" | "return" | "numpad_enter" => ComposerKey::Submit,
+        "backspace" if alt => ComposerKey::Ignored,
+        "backspace" if ctrl => {
+            let trimmed = buf.trim_end().len();
+            buf.truncate(trimmed);
+            let cut = buf.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+            buf.truncate(cut);
+            ComposerKey::Edited
+        }
+        "backspace" => {
+            buf.pop();
+            ComposerKey::Edited
+        }
+        // AltGr on Windows/international keyboards arrives as ctrl+alt with key_char; allow that.
+        _ if ctrl != alt => ComposerKey::Ignored,
+        "space" => {
+            buf.push(' ');
+            ComposerKey::Edited
+        }
+        _ => match key_char {
+            Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => {
+                buf.push_str(ch);
+                ComposerKey::Edited
+            }
+            _ => ComposerKey::Ignored,
+        },
+    }
 }
 
 /// Effective permission mode (explicit override or server default).
@@ -641,6 +692,7 @@ pub fn build_batch_draft_from_proposals(
                 extra_context: String::new(),
                 wave: 1,
                 engine: p.engine.unwrap_or(ConsoleEngine::Claude),
+                model: String::new(),
                 skip: false,
             }
         })
@@ -732,17 +784,48 @@ fn option_letter(index: usize) -> String {
 
 // ───────────────────────────── public render entry points ─────────────────────────────
 
+/// Optional GPUI focus handles and focus state for the Session composer and Goal New Chat box.
+#[derive(Clone, Copy, Default)]
+pub struct ComposerFocus<'a> {
+    pub composer: Option<(&'a gpui::FocusHandle, bool)>,
+    pub goal_chat: Option<(&'a gpui::FocusHandle, bool)>,
+}
+
+fn composer_display_text(text: &str, placeholder: &str, focused: bool) -> String {
+    if text.is_empty() {
+        if focused {
+            format!("▏{placeholder}")
+        } else {
+            placeholder.to_string()
+        }
+    } else if focused {
+        format!("{text}▏")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Unified GPUI entry point rendering either the Session Console or the Goal Inspector
 /// based on `model.target`.
 pub fn render(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
+    render_with_focus(model, sink, ComposerFocus::default())
+}
+
+/// Renders the Session Console or Goal Inspector with clickable GPUI focus handles on the
+/// prompt boxes.
+pub fn render_with_focus(
+    model: &ConsoleModel,
+    sink: &ConsoleSink,
+    focus: ComposerFocus<'_>,
+) -> AnyElement {
     match &model.target {
-        ConsoleTarget::Session(_) => render_session_panel(model, sink),
-        ConsoleTarget::Goal(_) => render_goal_panel(model, sink),
+        ConsoleTarget::Session(_) => render_session_panel_with_focus(model, sink, focus.composer),
+        ConsoleTarget::Goal(_) => render_goal_panel_with_focus(model, sink, focus.goal_chat),
         _ => {
             if model.session.is_some() {
-                render_session_panel(model, sink)
+                render_session_panel_with_focus(model, sink, focus.composer)
             } else if model.goal.is_some() {
-                render_goal_panel(model, sink)
+                render_goal_panel_with_focus(model, sink, focus.goal_chat)
             } else {
                 render_empty_state(
                     "No Session or Goal Selected",
@@ -756,6 +839,14 @@ pub fn render(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
 /// Renders the native GPUI Session Console: header, permissions bar, scrollable turns + live logs,
 /// approval / `AskUserQuestion` cards, queued follow-ups, and Send/Redirect/Queue/Stop/Close composer.
 pub fn render_session_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
+    render_session_panel_with_focus(model, sink, None)
+}
+
+fn render_session_panel_with_focus(
+    model: &ConsoleModel,
+    sink: &ConsoleSink,
+    composer_focus: Option<(&gpui::FocusHandle, bool)>,
+) -> AnyElement {
     let Some(detail) = resolve_session(model) else {
         return render_empty_state(
             "Session Unavailable",
@@ -780,7 +871,14 @@ pub fn render_session_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElem
         ))
         .child(render_permissions_bar(detail, summary, running, sink))
         .child(render_session_stream(detail, running, &approvals, sink))
-        .child(render_session_composer(detail, running, closed, sink))
+        .child(render_session_composer(
+            detail,
+            running,
+            closed,
+            model.dictation,
+            composer_focus,
+            sink,
+        ))
         .into_any_element()
 }
 
@@ -788,6 +886,14 @@ pub fn render_session_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElem
 /// proposals (approve / dismiss / promote), parallel batch progress, linked sessions, parked ideas,
 /// and audit timeline.
 pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
+    render_goal_panel_with_focus(model, sink, None)
+}
+
+fn render_goal_panel_with_focus(
+    model: &ConsoleModel,
+    sink: &ConsoleSink,
+    goal_chat_focus: Option<(&gpui::FocusHandle, bool)>,
+) -> AnyElement {
     let Some(detail) = resolve_goal(model) else {
         return render_empty_state(
             "Goal Unavailable",
@@ -796,6 +902,12 @@ pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement
     };
 
     let summary = resolve_goal_summary(model, detail);
+    if summary.is_none() && !detail.loading {
+        return render_empty_state(
+            "Goal Unavailable",
+            "This goal or group was closed or removed. Select another item from the sidebar.",
+        );
+    }
     let buckets = partition_proposals(&detail.proposals);
     let linked_sessions = sort_linked_sessions(&detail.sessions);
 
@@ -826,6 +938,16 @@ pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement
                 .when_some(detail.error.as_ref(), |d, err| {
                     d.child(render_inline_notice(err.clone(), ACCENT_ROSE))
                 })
+                .when_some(detail.new_chat.as_ref(), |d, draft| {
+                    d.child(render_goal_chat_form(
+                        model,
+                        detail.goal_id,
+                        draft,
+                        detail.open_model_dropdown == Some(0),
+                        goal_chat_focus,
+                        sink,
+                    ))
+                })
                 .when(!buckets.gates.is_empty(), |d| {
                     d.child(render_gates_section(&buckets.gates, sink))
                 })
@@ -837,6 +959,7 @@ pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement
                     ))
                 })
                 .child(render_proposals_section(
+                    model,
                     detail,
                     summary,
                     &buckets.steps,
@@ -1369,7 +1492,10 @@ fn render_session_stream(
     approvals: &[&SessionApproval],
     sink: &ConsoleSink,
 ) -> gpui::Stateful<gpui::Div> {
-    let show_logs = running || !detail.logs.is_empty();
+    let show_logs = running
+        || !detail.activity_bullets.is_empty()
+        || !detail.files_changed.is_empty()
+        || !detail.logs.is_empty();
     let empty_transcript = detail.turns.is_empty()
         && detail.pending_prompt.is_none()
         && !show_logs
@@ -1425,7 +1551,7 @@ fn render_session_stream(
         .when_some(detail.pending_prompt.as_ref(), |d, pending| {
             d.child(render_pending_prompt_card(pending))
         })
-        .when(show_logs, |d| d.child(render_live_logs_box(detail, running)))
+        .when(show_logs, |d| d.child(render_live_logs_box(detail, running, sink)))
         .children(
             approvals
                 .iter()
@@ -1682,13 +1808,111 @@ fn render_pending_prompt_card(text: &str) -> gpui::Div {
         )
 }
 
-fn render_live_logs_box(detail: &SessionDetailState, running: bool) -> gpui::Div {
+/// Fallback 3-bullet summary derived client-side from raw log lines when the server
+/// hasn't sent a structured `session_activity` snapshot yet.
+pub fn fallback_activity_bullets(logs: &[String]) -> Vec<String> {
+    if logs.is_empty() {
+        return Vec::new();
+    }
+    let mut edited = Vec::new();
+    let mut reads = 0usize;
+    let mut commands = Vec::new();
+    let mut latest = None;
+
+    for raw in logs {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("ACP ") {
+            continue;
+        }
+        latest = Some(line.to_string());
+        if let Some(rest) = line.strip_prefix("✎ Edit ").or_else(|| line.strip_prefix("✎ Write ")) {
+            let file = rest.split(" (").next().unwrap_or(rest).trim().to_string();
+            if !file.is_empty() && !edited.contains(&file) {
+                edited.push(file);
+            }
+        } else if line.starts_with("📄 Read ") {
+            reads += 1;
+        } else if let Some(rest) = line.strip_prefix("⚡ Run ") {
+            commands.push(rest.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(last) = latest {
+        out.push(format!("Latest: {last}"));
+    }
+    if !edited.is_empty() {
+        let preview = if edited.len() <= 3 {
+            edited.join(", ")
+        } else {
+            format!("{}, {}, {} (+{} more)", edited[0], edited[1], edited[2], edited.len() - 3)
+        };
+        out.push(format!("Changes ({}): {preview}", edited.len()));
+    } else if reads > 0 {
+        out.push(format!("Inspected {reads} file(s)"));
+    }
+    if let Some(cmd) = commands.last() {
+        out.push(format!("Ran {} command(s) (last: {cmd})", commands.len()));
+    }
+    out.truncate(3);
+    out
+}
+
+fn bullet_accent(text: &str) -> u32 {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("failed") || lower.starts_with("✗") || lower.contains("error") {
+        ACCENT_ROSE
+    } else if lower.starts_with("waiting") {
+        ACCENT_AMBER
+    } else if lower.starts_with("changes") || lower.starts_with("✎") {
+        ACCENT_EMERALD
+    } else if lower.starts_with("now:")
+        || lower.starts_with("step ")
+        || lower.starts_with("check")
+        || lower.starts_with("running")
+        || lower.starts_with("ran ")
+    {
+        ACCENT_SKY
+    } else {
+        TEXT_MUTED
+    }
+}
+
+fn log_line_color(line: &str) -> u32 {
+    if line.starts_with("✗") || line.starts_with("⚠") || line.to_ascii_lowercase().contains("failed") {
+        ACCENT_ROSE
+    } else if line.starts_with("? ") {
+        ACCENT_AMBER
+    } else if line.starts_with("✎ ") {
+        ACCENT_EMERALD
+    } else if line.starts_with("⚡ ") || line.starts_with("Plan ") {
+        ACCENT_SKY
+    } else {
+        0xCBD5E1
+    }
+}
+
+fn render_live_logs_box(detail: &SessionDetailState, running: bool, sink: &ConsoleSink) -> gpui::Div {
     let header_color = if running { ACCENT_SKY } else { TEXT_MUTED };
     let header_label = if running {
-        "● LIVE LOGS"
+        "● LIVE ACTIVITY"
     } else {
-        "RECENT LOGS"
+        "LAST TURN ACTIVITY"
     };
+    let bullets: Vec<String> = if !detail.activity_bullets.is_empty() {
+        detail.activity_bullets.iter().take(3).cloned().collect()
+    } else {
+        fallback_activity_bullets(&detail.logs)
+    };
+    let show_raw_logs = !detail.logs.is_empty() && (detail.logs_expanded || bullets.is_empty());
+    let log_count = detail.logs.len();
+    let toggle_label = if detail.logs_expanded {
+        format!("Hide logs ({log_count})")
+    } else {
+        format!("Raw logs ({log_count})")
+    };
+    let s_toggle = sink.clone();
+
     div()
         .mr(px(24.0))
         .rounded(px(12.0))
@@ -1712,46 +1936,183 @@ fn render_live_logs_box(detail: &SessionDetailState, running: bool) -> gpui::Div
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .font_family(mono_font())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(header_color))
-                        .child(header_label),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(header_color))
+                                .child(header_label),
+                        )
+                        .when(running, |d| {
+                            let step_text = detail
+                                .active_step
+                                .clone()
+                                .unwrap_or_else(|| "Working…".to_string());
+                            d.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(5.0))
+                                    .bg(alpha(ACCENT_SKY, 0.12))
+                                    .border_1()
+                                    .border_color(alpha(ACCENT_SKY, 0.28))
+                                    .font_family(mono_font())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(ACCENT_SKY))
+                                    .child(step_text),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .font_family(mono_font())
-                        .text_size(px(9.5))
-                        .text_color(rgb(TEXT_FAINT))
-                        .child(format!("{} / {MAX_SESSION_LOGS} lines", detail.logs.len())),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!detail.files_changed.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(ACCENT_EMERALD))
+                                    .child(format!("{} edited", detail.files_changed.len())),
+                            )
+                        })
+                        .when(log_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .id("session-logs-toggle")
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(alpha(0xFFFFFF, 0.05))
+                                    .border_1()
+                                    .border_color(alpha(0xFFFFFF, 0.10))
+                                    .font_family(mono_font())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .hover(|st| {
+                                        st.bg(alpha(0xFFFFFF, 0.10))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_: &ClickEvent, _w, _cx| {
+                                        s_toggle.emit(ConsoleEvent::SessionUi(
+                                            SessionUiAction::ToggleLogs,
+                                        ));
+                                    })
+                                    .child(toggle_label),
+                            )
+                        }),
                 ),
         )
         .child(
             div()
-                .id("session-live-logs-scroll")
-                .max_h(px(156.0))
-                .overflow_y_scroll()
                 .px(px(10.0))
                 .py(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .font_family(mono_font())
-                .text_size(px(10.5))
-                .line_height(px(15.0))
-                .text_color(rgb(TEXT_MUTED))
-                .when(detail.logs.is_empty(), |d| {
-                    d.child(div().text_color(rgb(ACCENT_SKY)).child("Thinking…"))
+                .gap(px(5.0))
+                .when(bullets.is_empty() && running, |d| {
+                    d.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(11.0))
+                            .text_color(rgb(ACCENT_SKY))
+                            .child("Thinking…"),
+                    )
                 })
-                .children(detail.logs.iter().map(|line| {
+                .children(bullets.into_iter().enumerate().map(|(idx, bullet)| {
+                    let dot_color = bullet_accent(&bullet);
                     div()
-                        .w_full()
-                        .text_color(rgb(0xCBD5E1))
-                        .child(line.clone())
-                })),
+                        .id(("activity-bullet", idx))
+                        .flex()
+                        .items_start()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .mt(px(1.0))
+                                .font_family(mono_font())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(dot_color))
+                                .child("•"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(rgb(TEXT_BODY))
+                                .child(bullet),
+                        )
+                }))
+                .when(!detail.files_changed.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(detail.files_changed.iter().take(6).map(|f| {
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(5.0))
+                                    .bg(alpha(ACCENT_EMERALD, 0.12))
+                                    .border_1()
+                                    .border_color(alpha(ACCENT_EMERALD, 0.30))
+                                    .font_family(mono_font())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(ACCENT_EMERALD))
+                                    .child(f.clone())
+                            }))
+                            .when(detail.files_changed.len() > 6, |row| {
+                                row.child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_FAINT))
+                                        .child(format!("+{} more", detail.files_changed.len() - 6)),
+                                )
+                            }),
+                    )
+                }),
         )
+        .when(show_raw_logs, |d| {
+            d.child(
+                div()
+                    .id("session-live-logs-scroll")
+                    .max_h(px(156.0))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(alpha(0xFFFFFF, 0.06))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .font_family(mono_font())
+                    .text_size(px(10.0))
+                    .line_height(px(14.5))
+                    .children(detail.logs.iter().map(|line| {
+                        let color = log_line_color(line);
+                        div()
+                            .w_full()
+                            .text_color(rgb(color))
+                            .child(line.clone())
+                    })),
+            )
+        })
 }
 
 fn render_approval_card(
@@ -2045,21 +2406,35 @@ fn render_session_composer(
     detail: &SessionDetailState,
     running: bool,
     closed: bool,
+    dictation: ConsoleDictation,
+    composer_focus: Option<(&gpui::FocusHandle, bool)>,
     sink: &ConsoleSink,
 ) -> gpui::Div {
+    let raw_empty = detail.composer.is_empty();
     let trimmed_empty = detail.composer.trim().is_empty();
-    let placeholder = if running {
-        "Redirect agent midway… (Enter) or click Queue"
-    } else if closed {
-        "Reopen session with a new order…"
-    } else {
-        "Give more orders… (Enter to send · Ctrl+Enter for new line)"
+    let focused = composer_focus.is_some_and(|(_, f)| f);
+    let placeholder = match dictation {
+        ConsoleDictation::Recording => "● Listening… release Ctrl+D, or tap Mic again",
+        ConsoleDictation::Transcribing => "Transcribing voice…",
+        ConsoleDictation::Off if running => "Redirect agent midway… (Enter) or click Queue",
+        ConsoleDictation::Off if closed => "Reopen session with a new order…",
+        ConsoleDictation::Off => "Give more orders… (Enter send · Ctrl+Enter newline · Ctrl+D talk · Ctrl+V image)",
     };
 
     let sid = detail.session_id.clone();
     let composer_text = detail.composer.clone();
     let char_count = detail.composer.chars().count();
     let line_count = detail.composer.lines().count().max(1);
+    let mic_accent = match dictation {
+        ConsoleDictation::Recording => Some(ACCENT_ROSE),
+        ConsoleDictation::Transcribing => Some(ACCENT_VIOLET),
+        ConsoleDictation::Off => None,
+    };
+    let mic_label = match dictation {
+        ConsoleDictation::Recording => "● Rec",
+        ConsoleDictation::Transcribing => "…",
+        ConsoleDictation::Off => "🎙",
+    };
 
     div()
         .flex_none()
@@ -2162,28 +2537,41 @@ fn render_session_composer(
                         .min_h(px(36.0))
                         .max_h(px(120.0))
                         .overflow_y_scroll()
+                        .cursor_text()
                         .px(px(11.0))
                         .py(px(8.0))
                         .rounded(px(10.0))
                         .bg(alpha(BG_WELL, 0.86))
                         .border_1()
-                        .border_color(if trimmed_empty {
+                        .border_color(if dictation == ConsoleDictation::Recording {
+                            alpha(ACCENT_ROSE, 0.70)
+                        } else if focused {
+                            alpha(ACCENT_SKY, 0.75)
+                        } else if raw_empty {
                             alpha(0xFFFFFF, 0.12)
                         } else {
                             alpha(ACCENT_SKY, 0.55)
                         })
                         .text_size(px(12.0))
                         .line_height(px(18.0))
-                        .text_color(if trimmed_empty {
+                        .text_color(if dictation == ConsoleDictation::Recording {
+                            rgb(ACCENT_SKY)
+                        } else if raw_empty {
                             rgb(TEXT_FAINT)
                         } else {
                             rgb(TEXT_PRIMARY)
                         })
-                        .child(if trimmed_empty {
-                            placeholder.to_string()
-                        } else {
-                            format!("{}▏", detail.composer)
-                        }),
+                        .when_some(composer_focus.map(|(h, _)| h.clone()), |d, handle| {
+                            d.track_focus(&handle).on_mouse_down(
+                                MouseButton::Left,
+                                move |_, window, cx| {
+                                    window.focus(&handle);
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                },
+                            )
+                        })
+                        .child(composer_display_text(&detail.composer, placeholder, focused)),
                 )
                 .child(
                     div()
@@ -2191,6 +2579,20 @@ fn render_session_composer(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        // Dictation mic button (Ctrl+D)
+                        .child({
+                            let s = sink.clone();
+                            action_button(
+                                ("composer-mic", 0),
+                                mic_label,
+                                mic_accent,
+                                dictation == ConsoleDictation::Recording,
+                                false,
+                                move || {
+                                    s.emit(ConsoleEvent::DictationToggle);
+                                },
+                            )
+                        })
                         // Queue button (always available when text is non-empty)
                         .child({
                             let s = sink.clone();
@@ -2283,9 +2685,9 @@ fn render_session_composer(
                 .text_size(px(10.0))
                 .text_color(rgb(TEXT_FAINT))
                 .child(if running {
-                    "Enter: redirect mid-turn · Queue: run next when turn finishes"
+                    "Enter: redirect · Queue: run next · Ctrl+D: talk · Ctrl+V: paste image"
                 } else {
-                    "Enter: send · Queue: append to follow-up queue"
+                    "Enter: send · Queue: follow-up · Ctrl+D: talk · Ctrl+V: paste image"
                 })
                 .when(char_count > 0, |d| {
                     d.child(format!("{line_count}L · {char_count} chars"))
@@ -2303,6 +2705,7 @@ fn render_goal_header(
 ) -> gpui::Div {
     let gid = detail.goal_id;
     let status = summary.map(|g| g.status).unwrap_or(GoalStatus::Open);
+    let is_group = summary.is_some_and(|g| g.kind == GoalKind::Group);
     let tone = goal_status_tone(status);
     let title = summary
         .map(|g| g.title.as_str())
@@ -2357,10 +2760,14 @@ fn render_goal_header(
                                     ))
                                 })
                                 .child(badge(
-                                    format!("GOAL #{gid}"),
-                                    ACCENT_AMBER,
-                                    ACCENT_AMBER,
-                                    ACCENT_AMBER,
+                                    if is_group {
+                                        format!("LOOSE #{gid}")
+                                    } else {
+                                        format!("GOAL #{gid}")
+                                    },
+                                    if is_group { ACCENT_SKY } else { ACCENT_AMBER },
+                                    if is_group { ACCENT_SKY } else { ACCENT_AMBER },
+                                    if is_group { ACCENT_SKY } else { ACCENT_AMBER },
                                 ))
                                 .child(badge(tone.label, tone.color, tone.color, tone.color))
                                 .when_some(project.clone(), |d, p| {
@@ -2382,11 +2789,11 @@ fn render_goal_header(
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
-                        // Autopilot toggle
-                        .child({
+                        // Autopilot toggle (real goals only)
+                        .when(!is_group, |d| {
                             let s = sink.clone();
                             let next = !autopilot;
-                            action_button(
+                            d.child(action_button(
                                 ("goal-autopilot", gid as usize),
                                 if autopilot {
                                     "⚡ Autopilot ON"
@@ -2402,28 +2809,25 @@ fn render_goal_header(
                                         autopilot: next,
                                     });
                                 },
-                            )
+                            ))
                         })
-                        // Start a new session attached to this goal
-                        .when(!status.is_closed(), |d| {
+                        // Open the New Chat form (real goals only; groups have no goal scope).
+                        .when(!is_group && !status.is_closed(), |d| {
                             let s = sink.clone();
-                            let proj = project.clone();
-                            let goal_title = title.to_string();
+                            let open = detail.new_chat.is_some();
+                            let engine = default_goal_engine(model, detail);
                             d.child(action_button(
                                 ("goal-new-sess", gid as usize),
-                                "+ New Chat",
+                                if open { "✕ New Chat" } else { "+ New Chat" },
                                 Some(ACCENT_SKY),
-                                false,
+                                open,
                                 false,
                                 move || {
-                                    s.emit(ConsoleEvent::CreateSession {
-                                        prompt: format!(
-                                            "Continue Goal #{gid}: {goal_title}"
-                                        ),
-                                        engine: None,
-                                        project: proj.clone(),
-                                        goal_id: Some(gid),
-                                    });
+                                    s.emit(ConsoleEvent::GoalUi(if open {
+                                        GoalUiAction::CancelChatDraft
+                                    } else {
+                                        GoalUiAction::OpenChatDraft { engine }
+                                    }));
                                 },
                             ))
                         })
@@ -2458,7 +2862,7 @@ fn render_goal_header(
                                 },
                             ))
                         })
-                        .when(status.is_closed(), |d| {
+                        .when(!is_group && status.is_closed(), |d| {
                             let s = sink.clone();
                             d.child(action_button(
                                 ("goal-reopen", gid as usize),
@@ -2500,7 +2904,9 @@ fn render_goal_header(
                     .text_size(px(10.5))
                     .text_color(rgb(TEXT_MUTED))
                     .child(format!("Sessions: {}/{} live", g.live_sessions, g.sessions))
-                    .child(format!("Chain: {}/{}", g.depth, g.max_depth.max(1)))
+                    .when(!is_group, |row| {
+                        row.child(format!("Chain: {}/{}", g.depth, g.max_depth.max(1)))
+                    })
                     .child(format!("Open steps: {}", detail.proposals.len()))
                     .child(format!("Gates: {}", g.gates))
                     .child(format!("Batches: {}", detail.batches.len()))
@@ -2785,6 +3191,7 @@ fn render_done_review_section(
 }
 
 fn render_proposals_section(
+    model: &ConsoleModel,
     detail: &GoalDetailState,
     summary: Option<&GoalSummary>,
     steps: &[&GoalProposal],
@@ -2825,24 +3232,33 @@ fn render_proposals_section(
                         .text_color(rgb(TEXT_MUTED))
                         .child(format!("PROPOSED NEXT STEPS ({})", steps.len())),
                 )
-                .when_some(batch_draft_opt.clone(), |d, draft| {
-                    let count = draft.active_count();
-                    let s = sink.clone();
-                    d.child(action_button(
-                        ("goal-run-batch", detail.goal_id as usize),
-                        format!("⊞ Run All in Parallel ({count})"),
-                        Some(ACCENT_SKY),
-                        true,
-                        count == 0,
-                        move || {
-                            s.emit(ConsoleEvent::LaunchBatch(draft.clone()));
-                        },
-                    ))
+                // Opens the review (agent, model, wave per task); Launch lives in the review.
+                .when(detail.batch_draft.is_none(), |d| {
+                    d.when_some(batch_draft_opt.clone(), |d, draft| {
+                        let count = draft.active_count();
+                        let s = sink.clone();
+                        d.child(action_button(
+                            ("goal-run-batch", detail.goal_id as usize),
+                            format!("⊞ Run All in Parallel ({count})…"),
+                            Some(ACCENT_SKY),
+                            true,
+                            count == 0,
+                            move || {
+                                s.emit(ConsoleEvent::GoalUi(GoalUiAction::OpenBatchDraft(
+                                    draft.clone(),
+                                )));
+                            },
+                        ))
+                    })
                 }),
         )
-        // Explicit BatchDraft preview card when the host has populated `detail.batch_draft`
         .when_some(detail.batch_draft.as_ref(), |d, draft| {
-            d.child(render_batch_draft_preview(draft, sink))
+            d.child(render_batch_review(
+                model,
+                detail.open_model_dropdown,
+                draft,
+                sink,
+            ))
         })
         .when(steps.is_empty(), |d| {
             d.child(
@@ -2861,22 +3277,474 @@ fn render_proposals_section(
         )
 }
 
-fn render_batch_draft_preview(draft: &BatchDraft, sink: &ConsoleSink) -> gpui::Div {
+/// Agent for a goal's new chat: the newest linked chat's engine, else Settings' default.
+pub fn default_goal_engine(model: &ConsoleModel, detail: &GoalDetailState) -> ConsoleEngine {
+    detail
+        .sessions
+        .iter()
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        .map(|s| ConsoleEngine::parse(&s.engine))
+        .unwrap_or(model.settings.values.engine)
+}
+
+/// What a key press does to the goal's New Chat form (see [`apply_goal_chat_key`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GoalChatKey {
+    Ignored,
+    Edited,
+    Cancel,
+    /// Enter: start the chat with this event.
+    Start(ConsoleEvent),
+}
+
+/// Applies one key press to an open New Chat form: typing edits the message, Enter starts the
+/// chat with the picked agent and model, Esc closes the form.
+pub fn apply_goal_chat_key(
+    goal_id: i64,
+    draft: &mut GoalChatDraft,
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> GoalChatKey {
+    if key == "escape" {
+        return GoalChatKey::Cancel;
+    }
+    match apply_composer_key(&mut draft.text, key, key_char, ctrl, alt, shift) {
+        ComposerKey::Ignored => GoalChatKey::Ignored,
+        ComposerKey::Edited => GoalChatKey::Edited,
+        ComposerKey::Submit => GoalChatKey::Start(build_goal_chat_event(goal_id, draft)),
+    }
+}
+
+/// The [`ConsoleEvent::StartGoalChat`] for a New Chat form. An empty message lets the agent pick
+/// the next step toward the goal's Done when.
+pub fn build_goal_chat_event(goal_id: i64, draft: &GoalChatDraft) -> ConsoleEvent {
+    let model = draft.model.trim();
+    ConsoleEvent::StartGoalChat {
+        goal_id,
+        prompt: draft.text.trim().to_string(),
+        engine: draft.engine,
+        model: (!model.is_empty()).then(|| model.to_string()),
+    }
+}
+
+fn picker_label(text: &'static str) -> gpui::Div {
+    div()
+        .w(px(52.0))
+        .flex_none()
+        .font_family(mono_font())
+        .text_size(px(9.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(TEXT_FAINT))
+        .child(text)
+}
+
+fn picker_chip(
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
+    selected: bool,
+    on_press: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    action_button(id, label, if selected { Some(ACCENT_SKY) } else { None }, selected, false, on_press)
+}
+
+/// Agent chips (Claude / Antigravity) and a compact scrollable dropdown for the picked agent's
+/// models. `slot` keeps element ids unique across several pickers on one screen.
+fn render_agent_model_picker(
+    model: &ConsoleModel,
+    slot: usize,
+    dropdown_open: bool,
+    engine: ConsoleEngine,
+    current_model: &str,
+    sink: &ConsoleSink,
+    on_engine: impl Fn(ConsoleEngine) -> GoalUiAction + Clone + 'static,
+    on_model: impl Fn(String) -> GoalUiAction + Clone + 'static,
+) -> gpui::Div {
+    let models = model.models_for(engine);
+    let current = current_model.trim().to_string();
+    let listed = current.is_empty() || models.iter().any(|m| m.id == current);
+    let default_name = match engine {
+        ConsoleEngine::Claude => model.settings.values.claude_model.trim(),
+        ConsoleEngine::Agy => model.settings.values.agy_model.trim(),
+    };
+    let default_label = if default_name.is_empty() {
+        "Default".to_string()
+    } else {
+        format!("Default ({default_name})")
+    };
+
+    let selected_label = if current.is_empty() {
+        default_label.clone()
+    } else if current == "mixed" {
+        "Mixed (choose to set all)".to_string()
+    } else {
+        models
+            .iter()
+            .find(|m| m.id == current)
+            .map(|m| {
+                if m.label.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    m.label.clone()
+                }
+            })
+            .unwrap_or_else(|| current.clone())
+    };
+
+    let mut engine_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(picker_label("AGENT"));
+    for (n, e) in [ConsoleEngine::Claude, ConsoleEngine::Agy].into_iter().enumerate() {
+        let s = sink.clone();
+        let f = on_engine.clone();
+        engine_row = engine_row.child(picker_chip(
+            ("pick-engine", slot * 4 + n),
+            match e {
+                ConsoleEngine::Claude => "Claude",
+                ConsoleEngine::Agy => "Antigravity",
+            },
+            e == engine,
+            move || {
+                s.emit(ConsoleEvent::GoalUi(f(e)));
+            },
+        ));
+    }
+
+    let trigger = {
+        let s = sink.clone();
+        action_button(
+            ("pick-model-trigger", slot),
+            format!("◈ {} {}", selected_label, if dropdown_open { "▴" } else { "▾" }),
+            if dropdown_open || !current.is_empty() {
+                Some(ACCENT_SKY)
+            } else {
+                None
+            },
+            false,
+            false,
+            move || {
+                s.emit(ConsoleEvent::GoalUi(GoalUiAction::ToggleModelDropdown(slot)));
+            },
+        )
+    };
+
+    let model_row = div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .child(picker_label("MODEL"))
+        .child(trigger);
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(engine_row)
+        .child(model_row);
+
+    if dropdown_open {
+        let option_row = |id: (&'static str, usize),
+                          label: String,
+                          selected: bool,
+                          on_pick: Box<dyn Fn() + 'static>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_size(px(11.5))
+                .cursor_pointer()
+                .when(selected, |d| {
+                    d.bg(alpha(ACCENT_SKY, 0.16))
+                        .text_color(rgb(ACCENT_SKY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!selected, |d| {
+                    d.text_color(rgb(TEXT_BODY))
+                        .hover(|s| s.bg(alpha(0xFFFFFF, 0.06)))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_: &ClickEvent, _w, _cx| on_pick())
+                .child(div().flex_1().truncate().child(label))
+                .when(selected, |d| d.child(div().text_size(px(10.5)).child("✓")))
+        };
+
+        let mut menu = div()
+            .id(("pick-model-menu", slot))
+            .ml(px(57.0))
+            .max_w(px(360.0))
+            .max_h(px(210.0))
+            .overflow_y_scroll()
+            .p(px(4.0))
+            .rounded(px(9.0))
+            .bg(alpha(BG_WELL, 0.98))
+            .border_1()
+            .border_color(alpha(ACCENT_SKY, 0.45))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        {
+            let s = sink.clone();
+            let f = on_model.clone();
+            menu = menu.child(option_row(
+                ("pick-model", slot * 1000),
+                default_label,
+                current.is_empty(),
+                Box::new(move || {
+                    s.emit(ConsoleEvent::GoalUi(f(String::new())));
+                }),
+            ));
+        }
+        if !listed && current != "mixed" {
+            let s = sink.clone();
+            let f = on_model.clone();
+            let cur = current.clone();
+            menu = menu.child(option_row(
+                ("pick-model", slot * 1000 + 999),
+                format!("{cur} (custom)"),
+                true,
+                Box::new(move || {
+                    s.emit(ConsoleEvent::GoalUi(f(cur.clone())));
+                }),
+            ));
+        }
+        for (i, m) in models.iter().enumerate() {
+            let s = sink.clone();
+            let f = on_model.clone();
+            let id = m.id.clone();
+            let label = if m.label.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.label.clone()
+            };
+            menu = menu.child(option_row(
+                ("pick-model", slot * 1000 + i + 1),
+                label,
+                m.id == current,
+                Box::new(move || {
+                    s.emit(ConsoleEvent::GoalUi(f(id.clone())));
+                }),
+            ));
+        }
+        col = col.child(menu);
+    }
+
+    col
+}
+
+/// The goal's New Chat form: type the message, pick agent and model, then Start.
+fn render_goal_chat_form(
+    model: &ConsoleModel,
+    goal_id: i64,
+    draft: &GoalChatDraft,
+    dropdown_open: bool,
+    goal_chat_focus: Option<(&gpui::FocusHandle, bool)>,
+    sink: &ConsoleSink,
+) -> gpui::Div {
+    let raw_empty = draft.text.is_empty();
+    let focused = goal_chat_focus.is_some_and(|(_, f)| f);
+    let start_event = build_goal_chat_event(goal_id, draft);
+    let s_start = sink.clone();
+    let s_cancel = sink.clone();
+    let s_mic = sink.clone();
+    let dictation = model.dictation;
+    let mic_accent = match dictation {
+        ConsoleDictation::Recording => Some(ACCENT_ROSE),
+        ConsoleDictation::Transcribing => Some(ACCENT_VIOLET),
+        ConsoleDictation::Off => None,
+    };
+    let mic_label = match dictation {
+        ConsoleDictation::Recording => "● Listening…",
+        ConsoleDictation::Transcribing => "Transcribing…",
+        ConsoleDictation::Off => "🎙 Ctrl+D",
+    };
+    let placeholder = match dictation {
+        ConsoleDictation::Recording => "● Listening… release Ctrl+D, or tap again to transcribe",
+        ConsoleDictation::Transcribing => "Transcribing voice…",
+        ConsoleDictation::Off => "Type what the new chat should do… (Ctrl+D talk · Ctrl+V paste image · Enter starts · Shift+Enter newline · Esc cancels)",
+    };
+    div()
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(alpha(ACCENT_BLUE, 0.08))
+        .border_1()
+        .border_color(alpha(ACCENT_SKY, 0.40))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ACCENT_SKY))
+                        .child(format!("NEW CHAT FOR GOAL #{goal_id}")),
+                )
+                .when(dictation != ConsoleDictation::Off, |d| {
+                    d.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.0))
+                            .text_color(rgb(if dictation == ConsoleDictation::Recording {
+                                ACCENT_ROSE
+                            } else {
+                                ACCENT_VIOLET
+                            }))
+                            .child(if dictation == ConsoleDictation::Recording {
+                                "● LISTENING"
+                            } else {
+                                "TRANSCRIBING…"
+                            }),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("goal-chat-box")
+                .min_h(px(54.0))
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .cursor_text()
+                .px(px(11.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(alpha(BG_WELL, 0.86))
+                .border_1()
+                .border_color(if dictation == ConsoleDictation::Recording {
+                    alpha(ACCENT_ROSE, 0.70)
+                } else if focused {
+                    alpha(ACCENT_SKY, 0.85)
+                } else if raw_empty {
+                    alpha(ACCENT_SKY, 0.35)
+                } else {
+                    alpha(ACCENT_SKY, 0.65)
+                })
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(if dictation == ConsoleDictation::Recording && raw_empty {
+                    rgb(ACCENT_SKY)
+                } else if raw_empty {
+                    rgb(TEXT_FAINT)
+                } else {
+                    rgb(TEXT_PRIMARY)
+                })
+                .when_some(goal_chat_focus.map(|(h, _)| h.clone()), |d, handle| {
+                    let s_focus = sink.clone();
+                    d.track_focus(&handle).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, window, cx| {
+                            window.focus(&handle);
+                            s_focus.emit(ConsoleEvent::GoalUi(GoalUiAction::CloseModelDropdown));
+                            cx.stop_propagation();
+                            window.refresh();
+                        },
+                    )
+                })
+                .child(composer_display_text(&draft.text, placeholder, focused)),
+        )
+        .child(render_agent_model_picker(
+            model,
+            0,
+            dropdown_open,
+            draft.engine,
+            &draft.model,
+            sink,
+            GoalUiAction::SetChatEngine,
+            GoalUiAction::SetChatModel,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(action_button(
+                    ("goal-chat-mic", 0),
+                    mic_label,
+                    mic_accent,
+                    dictation == ConsoleDictation::Recording,
+                    false,
+                    move || {
+                        s_mic.emit(ConsoleEvent::DictationToggle);
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(action_button(
+                            ("goal-chat-cancel", 0),
+                            "Cancel",
+                            None,
+                            false,
+                            false,
+                            move || {
+                                s_cancel.emit(ConsoleEvent::GoalUi(GoalUiAction::CancelChatDraft));
+                            },
+                        ))
+                        .child(action_button(
+                            ("goal-chat-start", 0),
+                            "▶ Start chat",
+                            Some(ACCENT_EMERALD),
+                            true,
+                            false,
+                            move || {
+                                s_start.emit(start_event.clone());
+                            },
+                        )),
+                ),
+        )
+}
+
+/// Review before a parallel batch runs: per task skip, wave, agent and model; Launch sends it.
+fn render_batch_review(
+    model: &ConsoleModel,
+    open_dropdown: Option<usize>,
+    draft: &BatchDraft,
+    sink: &ConsoleSink,
+) -> gpui::Div {
     let active = draft.active_count();
     let launch_draft = draft.clone();
-    let s = sink.clone();
-    div()
-        .p(px(10.0))
-        .rounded(px(10.0))
+    let s_launch = sink.clone();
+    let s_cancel = sink.clone();
+    let conc = draft.max_concurrency.max(1);
+    // The "All tasks" picker shows a value only when every task agrees.
+    let all_engine = draft.tasks.first().map(|t| t.engine).unwrap_or_default();
+    let same_engine = draft.tasks.iter().all(|t| t.engine == all_engine);
+    let all_model = draft.tasks.first().map(|t| t.model.clone()).unwrap_or_default();
+    let same_model = same_engine && draft.tasks.iter().all(|t| t.model == all_model);
+    let shown_model = if same_model { all_model.clone() } else { "mixed".to_string() };
+
+    let mut card = div()
+        .p(px(12.0))
+        .rounded(px(12.0))
         .bg(alpha(ACCENT_BLUE, 0.10))
         .border_1()
         .border_color(alpha(ACCENT_SKY, 0.35))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -2887,22 +3755,49 @@ fn render_batch_draft_preview(draft: &BatchDraft, sink: &ConsoleSink) -> gpui::D
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(ACCENT_SKY))
                         .child(format!(
-                            "BATCH DRAFT · {} ({active}/{} tasks · {}x)",
+                            "REVIEW BATCH · {} ({active}/{} tasks)",
                             draft.title,
-                            draft.tasks.len(),
-                            draft.max_concurrency
+                            draft.tasks.len()
                         )),
                 )
-                .child(action_button(
-                    ("draft-launch", 0),
-                    format!("▶ Launch {active}"),
-                    Some(ACCENT_SKY),
-                    true,
-                    active == 0,
-                    move || {
-                        s.emit(ConsoleEvent::LaunchBatch(launch_draft.clone()));
-                    },
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child({
+                            let s = sink.clone();
+                            action_button(("draft-conc-dec", 0), "−", None, false, conc <= 1, move || {
+                                s.emit(ConsoleEvent::GoalUi(GoalUiAction::SetConcurrency(conc - 1)));
+                            })
+                        })
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("{conc} at once")),
+                        )
+                        .child({
+                            let s = sink.clone();
+                            action_button(("draft-conc-inc", 0), "+", None, false, conc >= 8, move || {
+                                s.emit(ConsoleEvent::GoalUi(GoalUiAction::SetConcurrency(conc + 1)));
+                            })
+                        })
+                        .child(action_button(("draft-cancel", 0), "Cancel", None, false, false, move || {
+                            s_cancel.emit(ConsoleEvent::GoalUi(GoalUiAction::CloseBatchDraft));
+                        }))
+                        .child(action_button(
+                            ("draft-launch", 0),
+                            format!("▶ Launch {active}"),
+                            Some(ACCENT_EMERALD),
+                            true,
+                            active == 0,
+                            move || {
+                                s_launch.emit(ConsoleEvent::LaunchBatch(launch_draft.clone()));
+                            },
+                        )),
+                ),
         )
         .when(!draft.repo_root.is_empty(), |d| {
             d.child(
@@ -2913,6 +3808,106 @@ fn render_batch_draft_preview(draft: &BatchDraft, sink: &ConsoleSink) -> gpui::D
                     .child(format!("Repo: {}", draft.repo_root)),
             )
         })
+        .child(
+            div()
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(alpha(BG_WELL, 0.60))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("ALL TASKS"),
+                )
+                .child(render_agent_model_picker(
+                    model,
+                    1,
+                    open_dropdown == Some(1),
+                    all_engine,
+                    &shown_model,
+                    sink,
+                    GoalUiAction::SetAllEngine,
+                    GoalUiAction::SetAllModel,
+                )),
+        );
+
+    for (i, t) in draft.tasks.iter().enumerate() {
+        let wave = t.wave.max(1);
+        let skip = t.skip;
+        let s_skip = sink.clone();
+        let s_wdec = sink.clone();
+        let s_winc = sink.clone();
+        card = card.child(
+            div()
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(alpha(BG_WELL, if skip { 0.30 } else { 0.72 }))
+                .border_1()
+                .border_color(alpha(0xFFFFFF, 0.08))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(action_button(
+                            ("draft-skip", i),
+                            if skip { "☐ Skip" } else { "☑ Run" },
+                            if skip { None } else { Some(ACCENT_EMERALD) },
+                            false,
+                            false,
+                            move || {
+                                s_skip.emit(ConsoleEvent::GoalUi(GoalUiAction::SetTaskSkip {
+                                    index: i,
+                                    skip: !skip,
+                                }));
+                            },
+                        ))
+                        .child(action_button(("draft-wave-dec", i), "−", None, false, wave <= 1, move || {
+                            s_wdec.emit(ConsoleEvent::GoalUi(GoalUiAction::SetTaskWave {
+                                index: i,
+                                wave: wave - 1,
+                            }));
+                        }))
+                        .child(badge(format!("WAVE {wave}"), ACCENT_AMBER, ACCENT_AMBER, ACCENT_AMBER))
+                        .child(action_button(("draft-wave-inc", i), "+", None, false, wave >= 9, move || {
+                            s_winc.emit(ConsoleEvent::GoalUi(GoalUiAction::SetTaskWave {
+                                index: i,
+                                wave: wave + 1,
+                            }));
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if skip { rgb(TEXT_FAINT) } else { rgb(TEXT_PRIMARY) })
+                                .child(truncate_chars(&t.title, 120)),
+                        ),
+                )
+                .when(!skip, |d| {
+                    d.child(render_agent_model_picker(
+                        model,
+                        i + 2,
+                        open_dropdown == Some(i + 2),
+                        t.engine,
+                        &t.model,
+                        sink,
+                        move |engine| GoalUiAction::SetTaskEngine { index: i, engine },
+                        move |model| GoalUiAction::SetTaskModel { index: i, model },
+                    ))
+                }),
+        );
+    }
+    card
 }
 
 fn render_step_proposal_card(
@@ -3551,7 +4546,9 @@ fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div
         ))
         .children(parked.iter().map(|idea| {
             let sid = idea.session.clone();
+            let idea_id = idea.id;
             let s = sink.clone();
+            let s_dismiss = sink.clone();
             div()
                 .px(px(9.0))
                 .py(px(6.0))
@@ -3573,7 +4570,7 @@ fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div
                 )
                 .when(!sid.is_empty(), |d| {
                     d.child(action_button(
-                        ("parked-sess", idea.id as usize),
+                        ("parked-sess", idea_id as usize),
                         "↗",
                         None,
                         false,
@@ -3585,6 +4582,16 @@ fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div
                         },
                     ))
                 })
+                .child(action_button(
+                    ("parked-dismiss", idea_id as usize),
+                    "Dismiss",
+                    Some(ACCENT_ROSE),
+                    false,
+                    false,
+                    move || {
+                        s_dismiss.emit(ConsoleEvent::DismissParked { idea_id });
+                    },
+                ))
         }))
 }
 
@@ -3737,6 +4744,34 @@ mod tests {
                 queue: true,
             })
         );
+    }
+
+    #[test]
+    fn composer_keys_type_submit_and_leave_shortcuts_alone() {
+        let mut buf = String::new();
+        let k = |b: &mut String, key: &str, ch: Option<&str>, ctrl, alt, shift| {
+            apply_composer_key(b, key, ch, ctrl, alt, shift)
+        };
+        assert_eq!(k(&mut buf, "h", Some("h"), false, false, false), ComposerKey::Edited);
+        assert_eq!(k(&mut buf, "i", Some("I"), false, false, true), ComposerKey::Edited);
+        assert_eq!(k(&mut buf, "space", Some(" "), false, false, false), ComposerKey::Edited);
+        assert_eq!(buf, "hI ");
+        assert_eq!(k(&mut buf, "enter", None, false, false, true), ComposerKey::Edited);
+        assert_eq!(buf, "hI \n");
+        assert_eq!(k(&mut buf, "enter", None, false, false, false), ComposerKey::Submit);
+        assert_eq!(k(&mut buf, "backspace", None, false, false, false), ComposerKey::Edited);
+        assert_eq!(buf, "hI ");
+
+        let mut words = "run the tests".to_string();
+        assert_eq!(k(&mut words, "backspace", None, true, false, false), ComposerKey::Edited);
+        assert_eq!(words, "run the ");
+
+        // Shell shortcuts and Esc pass through untouched.
+        let mut keep = "draft".to_string();
+        assert_eq!(k(&mut keep, "1", Some("1"), true, false, false), ComposerKey::Ignored);
+        assert_eq!(k(&mut keep, "tab", None, true, false, false), ComposerKey::Ignored);
+        assert_eq!(k(&mut keep, "escape", None, false, false, false), ComposerKey::Ignored);
+        assert_eq!(keep, "draft");
     }
 
     #[test]
@@ -4233,5 +5268,58 @@ mod tests {
         });
         let _ = render(&model, &sink);
         let _ = render_goal_panel(&model, &sink);
+
+        // Loose group renders Mark Done / Drop without Autopilot / New Chat / Reopen.
+        model.apply(ConsoleCommand::Navigate(ConsoleTarget::Goal(5)));
+        model.apply(ConsoleCommand::SetGoalDetail {
+            goal_id: 5,
+            goal: Some(GoalSummary {
+                id: 5,
+                project: Some("Engineering".into()),
+                title: "Loose".into(),
+                status: GoalStatus::Open,
+                kind: GoalKind::Group,
+                open_proposals: 1,
+                ..Default::default()
+            }),
+            proposals: vec![GoalProposal {
+                id: 201,
+                session: "sess-loose".into(),
+                title: "Loose step".into(),
+                text: "[Next] Loose step".into(),
+                kind: ProposalKind::Step,
+                group_id: Some(5),
+                ..Default::default()
+            }],
+            events: vec![],
+            parked: vec![],
+            sessions: vec![],
+            batches: vec![],
+        });
+        let _ = render_goal_panel(&model, &sink);
+    }
+
+    #[test]
+    fn fallback_activity_bullets_caps_at_three() {
+        let logs = vec![
+            "ACP Claude 1.0 · acceptEdits · cwd C:\\ws".into(),
+            "📄 Read console/session.rs (L1–50)".into(),
+            "✎ Edit console/session.rs".into(),
+            "✎ Write domain/activity.rs".into(),
+            "⚡ Run cargo test -p island-gpui -q".into(),
+        ];
+        let bullets = fallback_activity_bullets(&logs);
+        assert_eq!(bullets.len(), 3);
+        assert!(bullets[0].starts_with("Latest:"));
+        assert!(bullets[1].contains("Changes (2): console/session.rs, domain/activity.rs"));
+        assert!(bullets[2].contains("Ran 1 command(s)"));
+    }
+
+    #[test]
+    fn composer_display_text_shows_caret_when_focused() {
+        assert_eq!(composer_display_text("", "Type here", false), "Type here");
+        assert_eq!(composer_display_text("", "Type here", true), "▏Type here");
+        assert_eq!(composer_display_text("hi", "Type here", false), "hi");
+        assert_eq!(composer_display_text("hi", "Type here", true), "hi▏");
     }
 }

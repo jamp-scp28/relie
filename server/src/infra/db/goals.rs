@@ -45,12 +45,14 @@ pub fn add_goal(
     Ok(id)
 }
 
-/// A project's group called `name`, created when first needed.
+/// A project's open group called `name`, created when first needed.
 pub fn group(c: &Connection, project: Option<&str>, name: &str, now: &str) -> rusqlite::Result<i64> {
     let found: Option<i64> = c
         .query_row(
             "SELECT id FROM goals WHERE kind = 'group' AND title = ?2 COLLATE NOCASE
-               AND (project IS ?1 OR project = ?1 COLLATE NOCASE) ORDER BY id LIMIT 1",
+               AND (project IS ?1 OR project = ?1 COLLATE NOCASE)
+               AND status NOT IN ('done', 'dropped')
+               ORDER BY id LIMIT 1",
             params![project, name],
             |r| r.get(0),
         )
@@ -165,11 +167,11 @@ pub fn lessons(c: &Connection, project: Option<&str>, limit: i64) -> rusqlite::R
     rows.collect()
 }
 
-/// Moves a goal to `to` and logs a `status` event (from: x to: y). Nothing happens to groups, or when the status
-/// is already `to`. Returns whether it changed.
+/// Moves a goal to `to` and logs a `status` event (from: x to: y). Groups only move when closing (`done` /
+/// `dropped`); nothing happens when the status is already `to`. Returns whether it changed.
 pub fn set_goal_status(c: &Connection, id: i64, to: &str, session: Option<&str>, reason: &str, now: &str) -> rusqlite::Result<bool> {
     let Some(g) = get_goal(c, id)? else { return Ok(false) };
-    if g.kind != "goal" || g.status == to {
+    if (g.kind != "goal" && !is_closed(to)) || g.status == to {
         return Ok(false);
     }
     let closed_at = if is_closed(to) { Some(now) } else { None };
@@ -266,7 +268,7 @@ pub fn list_goals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
            (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id AND p.kind = 'gate')
          FROM goals g
          WHERE g.status NOT IN ('done', 'dropped')
-            OR g.id IN (SELECT id FROM goals WHERE status IN ('done', 'dropped') ORDER BY closed_at DESC LIMIT 20)
+            OR (g.kind = 'goal' AND g.id IN (SELECT id FROM goals WHERE kind = 'goal' AND status IN ('done', 'dropped') ORDER BY closed_at DESC LIMIT 20))
          ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', g.id DESC",
     )?;
     let rows = st.query_map([], |r| {
@@ -517,6 +519,29 @@ mod tests {
         let sess_a_status: String = c.query_row("SELECT status FROM sessions WHERE id = 'a'", [], |r| r.get(0)).unwrap();
         assert_eq!(sess_a_status, "closed");
         assert_eq!(list_goals(&c).unwrap()[0]["sessions"], 2);
+        drop(c);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn closing_loose_group_marks_it_closed_clears_proposals_and_opens_fresh_bucket() {
+        let (c, ws) = db();
+        let loose1 = loose_group(&c, Some("Engineering"), "t1").unwrap();
+        create_session(&c, "s1", "Loose work", "claude", Some("Engineering"), "t1").unwrap();
+        replace_proposals_in_goal(&c, "s1", &["[Next] Clean up".into()], &[], Some(loose1), 3, "t1").unwrap();
+        assert_eq!(open_proposals_for_goal(&c, loose1, "other").unwrap(), 1);
+
+        // Groups ignore non-closing auto_status transitions, but close_goal (done/dropped) closes them.
+        assert!(!auto_status(&c, loose1, "working", None, "t2").unwrap());
+        assert!(close_goal(&c, loose1, "dropped", "t3").unwrap());
+        assert_eq!(get_goal(&c, loose1).unwrap().unwrap().status, "dropped");
+        assert_eq!(open_proposals_for_goal(&c, loose1, "other").unwrap(), 0);
+        assert!(list_goals(&c).unwrap().iter().all(|g| g["id"] != loose1), "closed groups leave list_goals");
+
+        // Future loose work creates a fresh open Loose group instead of reviving the dropped one.
+        let loose2 = loose_group(&c, Some("Engineering"), "t4").unwrap();
+        assert_ne!(loose2, loose1);
+        assert_eq!(get_goal(&c, loose2).unwrap().unwrap().status, "open");
         drop(c);
         let _ = std::fs::remove_dir_all(ws);
     }

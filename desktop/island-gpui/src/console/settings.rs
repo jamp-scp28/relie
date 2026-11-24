@@ -154,6 +154,7 @@ pub struct SettingsUiState {
     pub workspace_input: String,
     pub voice_key_inputs: Vec<(String, String)>,
     pub focused: SettingsField,
+    pub open_model_dropdown: Option<ConsoleEngine>,
     pub wizard_step: WizardStep,
     pub wizard_finished: bool,
 }
@@ -240,50 +241,85 @@ impl SettingsUiState {
         key: &str,
         key_char: Option<&str>,
         ctrl: bool,
-        _alt: bool,
+        alt: bool,
         sink: &ConsoleSink,
     ) -> bool {
-        if ctrl && key == "s" {
+        let key_lower = key.to_ascii_lowercase();
+        if ctrl && !alt && key_lower == "s" {
             return self.save(sink);
+        }
+        if key_lower == "escape" && self.open_model_dropdown.take().is_some() {
+            return true;
+        }
+        // Ctrl/Alt chords are shortcuts (AltGr arrives as ctrl+alt with a key_char).
+        if ctrl != alt {
+            return false;
         }
         match self.focused.clone() {
             SettingsField::None => false,
-            SettingsField::Workspace => match key {
+            SettingsField::Workspace => match key_lower.as_str() {
                 "escape" => {
                     self.focused = SettingsField::None;
                     true
                 }
-                "enter" => {
+                "enter" | "return" | "numpad_enter" => {
                     self.submit_workspace(sink);
                     true
                 }
-                _ => apply_text_key(&mut self.workspace_input, key, key_char),
+                _ => apply_text_key(&mut self.workspace_input, &key_lower, key_char),
             },
-            SettingsField::VoiceKey(provider) => match key {
+            SettingsField::VoiceKey(provider) => match key_lower.as_str() {
                 "escape" => {
                     self.focused = SettingsField::None;
                     true
                 }
-                "enter" => {
+                "enter" | "return" | "numpad_enter" => {
                     self.submit_voice_key(&provider, sink);
                     true
                 }
-                _ => apply_text_key(self.voice_key_mut(&provider), key, key_char),
+                _ => apply_text_key(self.voice_key_mut(&provider), &key_lower, key_char),
             },
-            SettingsField::TtsVoice => match key {
-                "escape" | "enter" => {
+            SettingsField::TtsVoice => match key_lower.as_str() {
+                "escape" | "enter" | "return" | "numpad_enter" => {
                     self.focused = SettingsField::None;
                     true
                 }
                 _ => {
                     let mut voice = self.draft().tts_voice;
-                    let changed = apply_text_key(&mut voice, key, key_char);
+                    let changed = apply_text_key(&mut voice, &key_lower, key_char);
                     if changed {
                         self.edit(|d| d.tts_voice = voice);
                     }
                     changed
                 }
             },
+        }
+    }
+
+    /// Pastes text into whichever Settings / Setup text field currently has focus.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let clean: String = text
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| *c != '\n' && *c != '\r' && !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        match self.focused.clone() {
+            SettingsField::None => false,
+            SettingsField::Workspace => {
+                self.workspace_input.push_str(&clean);
+                true
+            }
+            SettingsField::VoiceKey(provider) => {
+                self.voice_key_mut(&provider).push_str(&clean);
+                true
+            }
+            SettingsField::TtsVoice => {
+                self.edit(|d| d.tts_voice.push_str(&clean));
+                true
+            }
         }
     }
 }
@@ -330,6 +366,14 @@ pub fn handle_key(
     with_ui(|s| {
         s.sync(&model.settings);
         s.handle_key(key, key_char, ctrl, alt, sink)
+    })
+}
+
+/// Pastes clipboard text into the focused Settings / Setup text field. Returns `true` when consumed.
+pub fn paste_text(text: &str, model: &ConsoleModel) -> bool {
+    with_ui(|s| {
+        s.sync(&model.settings);
+        s.paste_text(text)
     })
 }
 
@@ -723,32 +767,149 @@ fn model_choices(
     current: &str,
     models: &[ModelChoice],
 ) -> gpui::Div {
-    let mut row = pill_row();
     let id_prefix = engine.as_str();
-    row = row.child(pill(
-        SharedString::from(format!("model-{id_prefix}-default")),
-        "Default",
-        current.is_empty(),
-        edit_click(move |d| set_model(d, engine, String::new())),
-    ));
-    for m in models {
-        let id = m.id.clone();
-        let label = if m.label.is_empty() {
-            m.id.clone()
+    let is_open = with_ui(|s| s.open_model_dropdown == Some(engine));
+    let selected_label = if current.is_empty() {
+        "Default (CLI)".to_string()
+    } else {
+        models
+            .iter()
+            .find(|m| m.id == current)
+            .map(|m| {
+                if m.label.is_empty() {
+                    m.id.clone()
+                } else {
+                    m.label.clone()
+                }
+            })
+            .unwrap_or_else(|| format!("{current} (custom)"))
+    };
+
+    let trigger = div()
+        .id(SharedString::from(format!("model-dropdown-{id_prefix}")))
+        .w_full()
+        .max_w(px(380.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(alpha(BG_PANEL, 0.85))
+        .border_1()
+        .border_color(if is_open {
+            alpha(ACCENT_SKY, 0.7)
         } else {
-            m.label.clone()
+            alpha(BORDER_SUBTLE, 0.25)
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .text_size(px(11.5))
+        .text_color(rgb(TEXT_BODY))
+        .cursor_pointer()
+        .hover(|s| s.border_color(alpha(ACCENT_SKY, 0.5)))
+        .on_click(ui_click(move |s| {
+            s.open_model_dropdown = if s.open_model_dropdown == Some(engine) {
+                None
+            } else {
+                Some(engine)
+            };
+        }))
+        .child(div().flex_1().truncate().child(format!("◈ {selected_label}")))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(TEXT_MUTED))
+                .child(if is_open { "▴" } else { "▾" }),
+        );
+
+    let mut box_col = div().w_full().flex().flex_col().gap(px(4.0)).child(trigger);
+
+    if is_open {
+        let pick_row = |id: SharedString,
+                        label: String,
+                        selected: bool,
+                        model_id: String| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_size(px(11.5))
+                .cursor_pointer()
+                .when(selected, |d| {
+                    d.bg(alpha(ACCENT_SKY, 0.16))
+                        .text_color(rgb(ACCENT_SKY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!selected, |d| {
+                    d.text_color(rgb(TEXT_BODY))
+                        .hover(|s| s.bg(alpha(0xFFFFFF, 0.06)))
+                })
+                .on_click(move |_, window, _| {
+                    let id = model_id.clone();
+                    with_ui(|s| {
+                        s.edit(|d| set_model(d, engine, id.clone()));
+                        s.open_model_dropdown = None;
+                    });
+                    window.refresh();
+                })
+                .child(div().flex_1().truncate().child(label))
+                .when(selected, |d| d.child(div().text_size(px(10.5)).child("✓")))
         };
-        row = row.child(pill(
-            SharedString::from(format!("model-{id_prefix}-{}", m.id)),
-            label,
-            current == m.id,
-            edit_click(move |d| set_model(d, engine, id.clone())),
-        ));
+
+        let mut menu = div()
+            .id(SharedString::from(format!("model-menu-{id_prefix}")))
+            .w_full()
+            .max_w(px(380.0))
+            .max_h(px(210.0))
+            .overflow_y_scroll()
+            .p(px(4.0))
+            .rounded(px(9.0))
+            .bg(alpha(BG_CARD, 0.98))
+            .border_1()
+            .border_color(alpha(ACCENT_SKY, 0.45))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(pick_row(
+                SharedString::from(format!("model-{id_prefix}-default")),
+                "Default (CLI)".to_string(),
+                current.is_empty(),
+                String::new(),
+            ));
+
+        for m in models {
+            let label = if m.label.is_empty() {
+                m.id.clone()
+            } else {
+                m.label.clone()
+            };
+            menu = menu.child(pick_row(
+                SharedString::from(format!("model-{id_prefix}-{}", m.id)),
+                label,
+                current == m.id,
+                m.id.clone(),
+            ));
+        }
+
+        if !current.is_empty() && !models.iter().any(|m| m.id == current) {
+            menu = menu.child(pick_row(
+                SharedString::from(format!("model-{id_prefix}-custom")),
+                format!("{current} (custom)"),
+                true,
+                current.to_string(),
+            ));
+        }
+
+        box_col = box_col.child(menu);
     }
-    if !current.is_empty() && !models.iter().any(|m| m.id == current) {
-        row = row.child(badge(format!("{current} (custom)"), ACCENT_AMBER));
-    }
-    row
+
+    box_col
 }
 
 fn set_model(d: &mut SettingsValues, engine: ConsoleEngine, id: String) {
@@ -1081,7 +1242,12 @@ fn voice_section(draft: &SettingsValues, ui: &SettingsUiState) -> gpui::Div {
             SharedString::from(format!("tts-{id}")),
             label,
             draft.tts_provider == id,
-            edit_click(move |d| d.tts_provider = id.to_string()),
+            edit_click(move |d| {
+                d.tts_provider = id.to_string();
+                if id != "off" {
+                    d.tts_providers = vec![id.to_string()];
+                }
+            }),
         ));
     }
     let rate = draft.tts_rate;
@@ -1517,6 +1683,7 @@ fn wizard_progress(step: WizardStep) -> gpui::Div {
                 .gap(px(5.0))
                 .when(done, |d| {
                     d.cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
                         .on_click(ui_click(move |u| u.wizard_step = s))
                 })
                 .child(
@@ -1873,5 +2040,22 @@ mod tests {
             }
         );
         assert_eq!(ui.voice_key("groq"), "");
+    }
+
+    #[test]
+    fn settings_paste_and_dropdown_escape() {
+        let (sink, _rx) = ConsoleSink::channel();
+        let mut ui = SettingsUiState::default();
+        ui.open_model_dropdown = Some(ConsoleEngine::Agy);
+        assert!(ui.handle_key("escape", None, false, false, &sink));
+        assert_eq!(ui.open_model_dropdown, None);
+
+        ui.focused = SettingsField::Workspace;
+        assert!(ui.paste_text("C:\\Users\\jorge\\ws\n"));
+        assert_eq!(ui.workspace_input, "C:\\Users\\jorge\\ws");
+
+        ui.focused = SettingsField::VoiceKey("openai".into());
+        assert!(ui.paste_text("sk-123"));
+        assert_eq!(ui.voice_key("openai"), "sk-123");
     }
 }

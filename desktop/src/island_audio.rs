@@ -92,13 +92,21 @@ impl TtsPlayer {
                 if gen_id != gen_ref.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Ok(resp) = res {
-                    if resp.status().is_success() {
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(bytes) = resp.bytes().await {
                             if !bytes.is_empty() && gen_id == gen_ref.load(Ordering::Acquire) {
                                 let _ = audio_tx_clone.send(TtsCmd::Play(bytes.to_vec()));
                             }
                         }
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        eprintln!("[island-audio] /api/voice/speak {status}: {}", body.trim());
+                    }
+                    Err(e) => {
+                        eprintln!("[island-audio] /api/voice/speak request error: {e}");
                     }
                 }
             }
@@ -266,6 +274,10 @@ impl DictationRecorder {
 
     pub fn take_active(&self) -> Option<ActiveRecording> {
         self.active.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.active.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     pub fn cancel(&self) {

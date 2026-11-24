@@ -1,11 +1,12 @@
 //! The 2D radar's ground, ported from `ui/components/canvas/opsGround2D.ts` for GPUI.
 //!
 //! Same idea as the 3D table: a land/coast map from 5-octave value noise, a tactical grid in three
-//! steps (`0.25` / `1` / `5`), circuit sparkles on land while agents work (`DOT_CELLS = 7`), a
-//! radial fade into space (`GROUND_FADE_START = 14`), and a 20s expanding center pulse wave.
+//! steps (`0.25` / `1` / `5`), a radial fade into space (`GROUND_FADE_START = 14`), and a 20s
+//! expanding center pulse wave.
 
 use gpui::{
-    fill, point, px, size, Bounds, Corners, PathBuilder, Pixels, Point, RenderImage, Rgba, Window,
+    fill, point, px, quad, size, transparent_black, BorderStyle, Bounds, Corners, Edges,
+    PathBuilder, Pixels, Point, RenderImage, Rgba, Window,
 };
 use std::sync::Arc;
 
@@ -17,12 +18,8 @@ pub const STEP: f32 = 0.15;
 pub const TILE: f32 = 4.0;
 /// Marching-squares contour threshold for coastlines.
 pub const COAST: f32 = 0.53;
-/// Circuit sparkle grid cells per world unit.
-pub const DOT_CELLS: i32 = 7;
-/// Circuit sparkle dot radius (world units).
-pub const DOT_R: f32 = 0.017;
-/// Seconds for the pulse wave to cross the ground once (`fract(t * 0.05)`).
-pub const WAVE_PERIOD: f32 = 20.0;
+/// Seconds for the pulse wave to cross the ground once (`fract(t / WAVE_PERIOD)`).
+pub const WAVE_PERIOD: f32 = 32.0;
 /// Half-width of the soft pulse wave band (world units).
 pub const WAVE_HALF: f32 = 2.6;
 
@@ -46,7 +43,7 @@ pub struct Segment {
     pub q: [f32; 2],
 }
 
-/// One spatial culling tile (`TILE x TILE` world units) holding coast segments and circuit dots.
+/// One spatial culling tile (`TILE x TILE` world units) holding coast segments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     pub x0: f32,
@@ -54,14 +51,9 @@ pub struct Tile {
     pub x1: f32,
     pub y1: f32,
     pub coast: Vec<Segment>,
-    pub dots: Vec<[f32; 2]>,
 }
 
 impl Tile {
-    pub fn has_dots(&self) -> bool {
-        !self.dots.is_empty()
-    }
-
     pub fn intersects(&self, vx0: f32, vy0: f32, vx1: f32, vy1: f32) -> bool {
         self.x1 >= vx0 && self.x0 <= vx1 && self.y1 >= vy0 && self.y0 <= vy1
     }
@@ -148,8 +140,7 @@ pub fn radial_fade(dist: f32, radius: f32) -> f32 {
 
 // ---- ground baking -----------------------------------------------------------------------------------------------
 
-/// Bakes the 5-octave `fbm` field, land RGBA raster, marching-squares coast lines (`COAST = 0.53`),
-/// and land circuit sparkles (`DOT_CELLS = 7`).
+/// Bakes the 5-octave `fbm` field, land RGBA raster, and marching-squares coast lines (`COAST = 0.53`).
 pub fn build_ground(radius: f32) -> Ground {
     let l = radius;
     let n = ((2.0 * l) / STEP).ceil() as usize + 1;
@@ -209,7 +200,6 @@ pub fn build_ground(radius: f32) -> Ground {
                 x1: x0 + TILE,
                 y1: y0 + TILE,
                 coast: Vec::new(),
-                dots: Vec::new(),
             });
         }
     }
@@ -268,29 +258,6 @@ pub fn build_ground(radius: f32) -> Ground {
                 }
                 _ => {}
             }
-        }
-    }
-
-    // Circuit sparkles: lit cells on land (`field >= 0.535`), out to where the fade leaves anything.
-    let dl = l.min(GROUND_FADE_START + 6.0);
-    let cells = (dl * DOT_CELLS as f32).floor() as i32;
-    for cy in -cells..cells {
-        for cx in -cells..cells {
-            if hash2(cx * 7 + 11, cy * 13 + 5) < 0.82 {
-                continue;
-            }
-            let wx = (cx as f32 + 0.5) / DOT_CELLS as f32;
-            let wy = (cy as f32 + 0.5) / DOT_CELLS as f32;
-            let fi = ((wx + l) / STEP).round() as isize;
-            let fj = ((wy + l) / STEP).round() as isize;
-            if fi < 0 || fj < 0 || fi >= n as isize || fj >= n as isize {
-                continue;
-            }
-            if field[fj as usize * n + fi as usize] < 0.535 {
-                continue;
-            }
-            let ti = tile_index(wx, wy);
-            tiles[ti].dots.push([wx, wy]);
         }
     }
 
@@ -480,25 +447,19 @@ fn world_to_screen(wx: f32, wy: f32, view: &GroundView, origin: Point<Pixels>, p
     )
 }
 
-fn append_circle(builder: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
-    let right = point(px(cx + r), px(cy));
-    let left = point(px(cx - r), px(cy));
-    let radii = point(px(r), px(r));
-    builder.move_to(right);
-    builder.arc_to(radii, px(0.0), false, true, left);
-    builder.arc_to(radii, px(0.0), false, true, right);
-    builder.close();
-}
-
-/// Paints the static ground (ocean + land raster, coast lines, circuit sparkles, 3-step grid, radial fade)
+/// Paints the static ground (ocean + land raster, coast lines, 3-step grid, radial fade)
 /// into `bounds` using GPUI primitives.
+///
+/// Grid lines are emitted as instanced GPUI quads (zero Lyon path tessellation, zero MSAA
+/// intermediate clear/resolve passes), and visible coastlines are batched into at most 4
+/// radial-fade buckets so the entire ground renders in <= 4 path draws instead of 1,000+.
 pub fn paint_ground(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     ground: &Ground,
     land_image: Option<&Arc<RenderImage>>,
     view: &GroundView,
-    active: bool,
+    _active: bool,
 ) {
     if view.w <= 0.0 || view.h <= 0.0 || view.vw <= 0.0 || view.vh <= 0.0 {
         return;
@@ -518,11 +479,11 @@ pub fn paint_ground(
         window.paint_quad(fill(bounds, rgba_f32(2, 6, 13, 0.78)));
     }
 
-    // 2. Visible tiles: coast lines and land circuit sparkles.
+    // 2. Visible tiles: coast lines (batched into 4 radial-fade buckets).
     let coast_alpha = if ppu > 30.0 { 0.36 } else { 0.25 };
-    let dot_alpha = ((ppu - 28.0) / 60.0 + 0.2).min(0.55);
-    let dot_px = DOT_R * ppu;
     let dpr = window.scale_factor();
+
+    let mut coast_buckets: [Option<PathBuilder>; 4] = [None, None, None, None];
 
     for tile in ground.tiles.iter().filter(|t| t.intersects(view.x0, view.y0, vx1, vy1)) {
         let t_cx = (tile.x0 + tile.x1) * 0.5;
@@ -532,63 +493,64 @@ pub fn paint_ground(
             continue;
         }
         if !tile.coast.is_empty() {
-            let mut pb = PathBuilder::stroke(px(1.15));
+            let bucket = ((fade * 4.0).ceil() as usize).clamp(1, 4) - 1;
+            let pb = coast_buckets[bucket].get_or_insert_with(|| PathBuilder::stroke(px(1.15)));
             for seg in &tile.coast {
                 pb.move_to(world_to_screen(seg.p[0], seg.p[1], view, origin, ppu));
                 pb.line_to(world_to_screen(seg.q[0], seg.q[1], view, origin, ppu));
             }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, rgba_f32(72, 168, 240, coast_alpha * fade));
-            }
         }
-        if active && ppu > 28.0 && tile.has_dots() {
-            let mut pb = PathBuilder::fill();
-            for &[wx, wy] in &tile.dots {
-                let p = world_to_screen(wx, wy, view, origin, ppu);
-                append_circle(&mut pb, f32::from(p.x), f32::from(p.y), dot_px);
-            }
+    }
+
+    for (i, bucket) in coast_buckets.into_iter().enumerate() {
+        if let Some(pb) = bucket {
+            let bucket_fade = (i + 1) as f32 * 0.25;
             if let Ok(path) = pb.build() {
-                window.paint_path(path, rgba_f32(90, 175, 245, dot_alpha * fade));
+                window.paint_path(path, rgba_f32(72, 168, 240, coast_alpha * bucket_fade));
             }
         }
     }
 
-    // 3. Screen-space 3-step crisp grid, chunked along each line so radial fade applies smoothly.
+    // 3. Screen-space 3-step crisp grid as instanced axis-aligned quads, chunked along each line for radial fade.
     let ox = f32::from(origin.x);
     let oy = f32::from(origin.y);
     let chunk_world = 2.0_f32;
     for lvl_lines in compute_grid_lines(view, dpr) {
         let [r, g, b] = lvl_lines.level.rgb;
+        let lw = lvl_lines.line_width_px;
+        let half_lw = lw * 0.5;
         for line in &lvl_lines.lines {
             if line.vertical {
+                let x = ox + line.pos_px - half_lw;
                 let mut wy0 = view.y0.max(-ground.radius);
                 let wy_end = vy1.min(ground.radius);
                 while wy0 < wy_end {
                     let wy1 = (wy0 + chunk_world).min(wy_end);
                     let fade = radial_fade(line.world_pos.hypot((wy0 + wy1) * 0.5), ground.radius);
                     if fade > 0.01 {
-                        let mut pb = PathBuilder::stroke(px(lvl_lines.line_width_px));
-                        pb.move_to(point(px(ox + line.pos_px), px(oy + (wy0 - view.y0) * ppu)));
-                        pb.line_to(point(px(ox + line.pos_px), px(oy + (wy1 - view.y0) * ppu)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, rgba_f32(r, g, b, lvl_lines.alpha * fade));
-                        }
+                        let y0 = oy + (wy0 - view.y0) * ppu;
+                        let h = (wy1 - wy0) * ppu;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y0)), size(px(lw), px(h))),
+                            rgba_f32(r, g, b, lvl_lines.alpha * fade),
+                        ));
                     }
                     wy0 = wy1;
                 }
             } else {
+                let y = oy + line.pos_px - half_lw;
                 let mut wx0 = view.x0.max(-ground.radius);
                 let wx_end = vx1.min(ground.radius);
                 while wx0 < wx_end {
                     let wx1 = (wx0 + chunk_world).min(wx_end);
                     let fade = radial_fade(((wx0 + wx1) * 0.5).hypot(line.world_pos), ground.radius);
                     if fade > 0.01 {
-                        let mut pb = PathBuilder::stroke(px(lvl_lines.line_width_px));
-                        pb.move_to(point(px(ox + (wx0 - view.x0) * ppu), px(oy + line.pos_px)));
-                        pb.line_to(point(px(ox + (wx1 - view.x0) * ppu), px(oy + line.pos_px)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, rgba_f32(r, g, b, lvl_lines.alpha * fade));
-                        }
+                        let x0 = ox + (wx0 - view.x0) * ppu;
+                        let w = (wx1 - wx0) * ppu;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x0), px(y)), size(px(w), px(lw))),
+                            rgba_f32(r, g, b, lvl_lines.alpha * fade),
+                        ));
                     }
                     wx0 = wx1;
                 }
@@ -597,7 +559,8 @@ pub fn paint_ground(
     }
 }
 
-/// Paints the 20s expanding center pulse wave into `bounds`. Returns `false` if nothing was drawn.
+/// Paints the 20s expanding center pulse wave into `bounds` using instanced SDF ring quads
+/// (zero MSAA path passes). Returns `false` if nothing was drawn.
 pub fn paint_wave(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -626,25 +589,29 @@ pub fn paint_wave(
         return false;
     }
     let stroke_w = dr * ppu + 0.5;
+    let half_w = stroke_w * 0.5;
     for i in 0..bands {
         let mid_r = inner + (i as f32 + 0.5) * dr;
         let c = wave_color_at(mid_r, r, a);
         if c[3] <= 0.002 {
             continue;
         }
-        let mut pb = PathBuilder::stroke(px(stroke_w));
-        append_circle(&mut pb, cx, cy, mid_r * ppu);
-        if let Ok(path) = pb.build() {
-            window.paint_path(
-                path,
-                Rgba {
-                    r: c[0],
-                    g: c[1],
-                    b: c[2],
-                    a: c[3],
-                },
-            );
-        }
+        let outer_r = mid_r * ppu + half_w;
+        let d = outer_r * 2.0;
+        let q_bounds = Bounds::new(point(px(cx - outer_r), px(cy - outer_r)), size(px(d), px(d)));
+        window.paint_quad(quad(
+            q_bounds,
+            Corners::all(px(outer_r)),
+            transparent_black(),
+            Edges::all(px(stroke_w)),
+            Rgba {
+                r: c[0],
+                g: c[1],
+                b: c[2],
+                a: c[3],
+            },
+            BorderStyle::default(),
+        ));
     }
     true
 }
@@ -712,26 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn circuit_sparkles_dot_cells_7() {
-        let g = build_ground(24.0);
-        let total_dots: usize = g.tiles.iter().map(|t| t.dots.len()).sum();
-        assert!(total_dots > 0, "expected land circuit sparkles");
-        for tile in &g.tiles {
-            for &[wx, wy] in &tile.dots {
-                // Must be centered in a 1/DOT_CELLS cell.
-                let cx = (wx * DOT_CELLS as f32 - 0.5).round() as i32;
-                let cy = (wy * DOT_CELLS as f32 - 0.5).round() as i32;
-                assert!((wx - (cx as f32 + 0.5) / DOT_CELLS as f32).abs() < 1e-5);
-                assert!((wy - (cy as f32 + 0.5) / DOT_CELLS as f32).abs() < 1e-5);
-                // Must lie on land (>= 0.535).
-                let fi = ((wx + g.l) / STEP).round() as usize;
-                let fj = ((wy + g.l) / STEP).round() as usize;
-                assert!(g.field[fj * g.n + fi] >= 0.535);
-            }
-        }
-    }
-
-    #[test]
     fn grid_3_step_levels_and_skip() {
         // Zoomed in: ppu = 100 -> all 3 levels visible (0.25, 1, 5).
         let view = GroundView {
@@ -789,7 +736,7 @@ mod tests {
     fn wave_20s_period_visibility_and_gradient() {
         let radius = 20.0;
         assert_eq!(wave_radius(0.0, radius), 0.0);
-        assert!((wave_radius(10.0, radius) - 0.5 * radius * 0.85).abs() < 1e-5);
+        assert!((wave_radius(WAVE_PERIOD * 0.5, radius) - 0.5 * radius * 0.85).abs() < 1e-5);
         assert_eq!(wave_radius(WAVE_PERIOD, radius), 0.0);
 
         let view = GroundView {

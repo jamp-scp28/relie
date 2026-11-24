@@ -70,6 +70,8 @@ pub struct AppState {
     pub settings: Arc<RwLock<crate::domain::settings::Settings>>,
     /// Agents' open questions (permission prompts, AskUserQuestion), waiting for the user (app::approvals).
     pub approvals: Arc<Mutex<HashMap<String, approvals::Pending>>>,
+    /// Ephemeral live ACP activity & 3-bullet smart summaries per session.
+    pub activity: Arc<Mutex<HashMap<String, crate::domain::activity::TurnActivity>>>,
 }
 
 /// Broadcasts an event to the UI. No listeners is fine.
@@ -77,6 +79,31 @@ pub fn emit(s: &AppState, v: Value) {
     let line = v.to_string();
     s.sse.publish(line.clone());
     let _ = s.events.send(line);
+}
+
+/// Records a formatted log line into `s.activity` and emits `{"type":"log",...}` + `session_activity` if changed.
+pub fn emit_session_log(s: &AppState, session_id: &str, text: impl Into<String>) {
+    let text = text.into();
+    if text.trim().is_empty() {
+        return;
+    }
+    let changed = {
+        let mut map = s.activity.lock().unwrap();
+        let act = map.entry(session_id.to_string()).or_default();
+        act.push_log(text.clone());
+        act.take_if_changed()
+    };
+    emit(s, serde_json::json!({ "type": "log", "session": session_id, "text": text }));
+    if let Some(snap) = changed {
+        emit(s, serde_json::json!({ "type": "session_activity", "session": session_id, "activity": snap }));
+    }
+}
+
+/// Emits `session_activity` if the session's 3-bullet summary, changed files, or active step changed.
+pub fn emit_activity_if_changed(s: &AppState, session_id: &str, snap: Option<crate::domain::activity::SessionActivitySnapshot>) {
+    if let Some(snap) = snap {
+        emit(s, serde_json::json!({ "type": "session_activity", "session": session_id, "activity": snap }));
+    }
 }
 
 /// Why a use case failed. The HTTP layer maps each kind to a status code; Telegram just shows the message.

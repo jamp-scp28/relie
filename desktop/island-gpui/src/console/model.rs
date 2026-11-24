@@ -479,6 +479,10 @@ pub struct SessionDetailState {
     pub session: Option<SessionSummary>,
     pub turns: Vec<SessionTurn>,
     pub logs: Vec<String>,
+    pub activity_bullets: Vec<String>,
+    pub files_changed: Vec<String>,
+    pub active_step: Option<String>,
+    pub logs_expanded: bool,
     pub queue: Vec<String>,
     pub approvals: Vec<SessionApproval>,
     pub permissions: Option<SessionPermissions>,
@@ -701,6 +705,8 @@ pub struct DraftBatchTask {
     pub extra_context: String,
     pub wave: u32,
     pub engine: ConsoleEngine,
+    /// Model id for this worker; empty = the engine's default from Settings.
+    pub model: String,
     pub skip: bool,
 }
 
@@ -723,6 +729,74 @@ impl BatchDraft {
     }
 }
 
+/// Inline "New Chat" form on a goal: the message, agent and model, sent only on Start.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GoalChatDraft {
+    pub text: String,
+    pub engine: ConsoleEngine,
+    /// Empty = the engine's default model from Settings.
+    pub model: String,
+}
+
+/// Dictation state for Console prompt inputs (`Ctrl+D` / Mic button).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsoleDictation {
+    #[default]
+    Off,
+    Recording,
+    Transcribing,
+}
+
+/// Where a pasted image reference (`[image: downloads/attachments/...]`) should be inserted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteTarget {
+    Session(String),
+    GoalChat(i64),
+}
+
+/// Appends a piece (e.g. an image reference or dictation transcript) to a prompt buffer with a
+/// separating space, matching the web UI's `withPiece`.
+pub fn append_prompt_piece(buf: &mut String, piece: &str) {
+    let p = piece.trim();
+    if p.is_empty() {
+        return;
+    }
+    if !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
+        buf.push(' ');
+    }
+    buf.push_str(p);
+    buf.push(' ');
+}
+
+/// Session-view UI edits that stay inside the Console (no backend call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionUiAction {
+    ToggleLogs,
+}
+
+/// Goal-view edits that stay inside the Console (no backend call): the New Chat form and the
+/// batch (waves) review before launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalUiAction {
+    OpenChatDraft { engine: ConsoleEngine },
+    CancelChatDraft,
+    SetChatEngine(ConsoleEngine),
+    SetChatModel(String),
+    ToggleModelDropdown(usize),
+    CloseModelDropdown,
+    /// Opens the batch review with this draft (built from the goal's step proposals).
+    OpenBatchDraft(BatchDraft),
+    CloseBatchDraft,
+    SetTaskSkip { index: usize, skip: bool },
+    SetTaskEngine { index: usize, engine: ConsoleEngine },
+    SetTaskModel { index: usize, model: String },
+    SetTaskWave { index: usize, wave: u32 },
+    /// Same agent and model for every task.
+    SetAllEngine(ConsoleEngine),
+    SetAllModel(String),
+    SetConcurrency(u32),
+}
+
 /// Full state for an open Goal view (`console/session.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GoalDetailState {
@@ -734,6 +808,8 @@ pub struct GoalDetailState {
     pub sessions: Vec<SessionSummary>,
     pub batches: Vec<BatchRow>,
     pub batch_draft: Option<BatchDraft>,
+    pub new_chat: Option<GoalChatDraft>,
+    pub open_model_dropdown: Option<usize>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -1216,14 +1292,18 @@ pub struct SettingsValues {
     pub voice_lang: String,
     pub stt_provider: String,
     pub stt_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stt_variant: Option<String>,
     pub tts_provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_variant: Option<String>,
     pub tts_providers: Vec<String>,
     pub tts_voice: String,
     pub tts_rate: f32,
     pub talking_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub talking_engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub talking_model: Option<String>,
 }
 
@@ -1347,6 +1427,14 @@ pub enum ConsoleCommand {
         session_id: String,
         text: String,
     },
+    SetSessionActivity {
+        session_id: String,
+        bullets: Vec<String>,
+        files_changed: Vec<String>,
+        active_step: Option<String>,
+        logs: Vec<String>,
+        reset: bool,
+    },
     SetSessionQueue {
         session_id: String,
         queue: Vec<String>,
@@ -1421,6 +1509,12 @@ pub enum ConsoleCommand {
         ok: bool,
         message: String,
     },
+    SetDictation(ConsoleDictation),
+    DictationResult(String),
+    InsertImageRef {
+        target: PasteTarget,
+        reference: String,
+    },
 }
 
 /// Console → Host/bridge.
@@ -1441,6 +1535,18 @@ pub enum ConsoleEvent {
         project: Option<String>,
         goal_id: Option<i64>,
     },
+    /// A new chat on a goal with the agent and model picked in the goal view.
+    StartGoalChat {
+        goal_id: i64,
+        prompt: String,
+        engine: ConsoleEngine,
+        /// `None` = the engine's default model.
+        model: Option<String>,
+    },
+    /// Console-local session view edit (raw logs toggle); never reaches the backend.
+    SessionUi(SessionUiAction),
+    /// Console-local goal view edit (New Chat form, batch review); never reaches the backend.
+    GoalUi(GoalUiAction),
     SendMessage {
         session_id: String,
         prompt: String,
@@ -1503,6 +1609,9 @@ pub enum ConsoleEvent {
     },
     ReopenGoal {
         goal_id: i64,
+    },
+    DismissParked {
+        idea_id: i64,
     },
     LaunchBatch(BatchDraft),
     CancelBatch {
@@ -1638,6 +1747,16 @@ pub enum ConsoleEvent {
     RefreshProgramChecks,
     TestClaude,
     CompleteSetup,
+
+    // Dictation & image paste
+    PasteImage {
+        target: PasteTarget,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
+    DictationToggle,
+    DictationStop,
+    DictationCancel,
 }
 
 // ───────────────────────────── ConsoleModel ─────────────────────────────
@@ -1659,9 +1778,121 @@ pub struct ConsoleModel {
     pub system: SystemHubsState,
     pub settings: SettingsState,
     pub toast: Option<ConsoleToast>,
+    pub dictation: ConsoleDictation,
 }
 
 impl ConsoleModel {
+    /// Applies a Console-local session view edit. Returns whether anything changed.
+    pub fn apply_session_ui(&mut self, action: SessionUiAction) -> bool {
+        let Some(detail) = self.session.as_mut() else { return false };
+        match action {
+            SessionUiAction::ToggleLogs => {
+                detail.logs_expanded = !detail.logs_expanded;
+                true
+            }
+        }
+    }
+
+    /// Applies a Console-local goal view edit to the open goal. Returns whether anything changed.
+    pub fn apply_goal_ui(&mut self, action: GoalUiAction) -> bool {
+        use GoalUiAction as A;
+        let Some(detail) = self.goal.as_mut() else { return false };
+        match action {
+            A::OpenChatDraft { engine } => {
+                if detail.new_chat.is_none() {
+                    detail.new_chat = Some(GoalChatDraft { engine, ..Default::default() });
+                }
+                detail.open_model_dropdown = None;
+            }
+            A::CancelChatDraft => {
+                detail.new_chat = None;
+                detail.open_model_dropdown = None;
+            }
+            A::SetChatEngine(engine) => {
+                let Some(d) = detail.new_chat.as_mut() else { return false };
+                if d.engine != engine {
+                    d.engine = engine;
+                    d.model.clear();
+                }
+                detail.open_model_dropdown = None;
+            }
+            A::SetChatModel(model) => {
+                let Some(d) = detail.new_chat.as_mut() else { return false };
+                d.model = model;
+                detail.open_model_dropdown = None;
+            }
+            A::ToggleModelDropdown(slot) => {
+                detail.open_model_dropdown =
+                    if detail.open_model_dropdown == Some(slot) { None } else { Some(slot) };
+            }
+            A::CloseModelDropdown => {
+                if detail.open_model_dropdown.take().is_none() {
+                    return false;
+                }
+            }
+            A::OpenBatchDraft(draft) => {
+                detail.batch_draft = Some(draft);
+                detail.open_model_dropdown = None;
+            }
+            A::CloseBatchDraft => {
+                detail.batch_draft = None;
+                detail.open_model_dropdown = None;
+            }
+            A::SetConcurrency(n) => {
+                let Some(d) = detail.batch_draft.as_mut() else { return false };
+                d.max_concurrency = n.clamp(1, 8);
+            }
+            A::SetAllEngine(engine) => {
+                let Some(d) = detail.batch_draft.as_mut() else { return false };
+                for t in &mut d.tasks {
+                    if t.engine != engine {
+                        t.engine = engine;
+                        t.model.clear();
+                    }
+                }
+                detail.open_model_dropdown = None;
+            }
+            A::SetAllModel(model) => {
+                let Some(d) = detail.batch_draft.as_mut() else { return false };
+                for t in &mut d.tasks {
+                    t.model = model.clone();
+                }
+                detail.open_model_dropdown = None;
+            }
+            A::SetTaskSkip { index, skip } => {
+                let Some(t) = detail.batch_draft.as_mut().and_then(|d| d.tasks.get_mut(index)) else { return false };
+                t.skip = skip;
+                detail.open_model_dropdown = None;
+            }
+            A::SetTaskEngine { index, engine } => {
+                let Some(t) = detail.batch_draft.as_mut().and_then(|d| d.tasks.get_mut(index)) else { return false };
+                if t.engine != engine {
+                    t.engine = engine;
+                    t.model.clear();
+                }
+                detail.open_model_dropdown = None;
+            }
+            A::SetTaskModel { index, model } => {
+                let Some(t) = detail.batch_draft.as_mut().and_then(|d| d.tasks.get_mut(index)) else { return false };
+                t.model = model;
+                detail.open_model_dropdown = None;
+            }
+            A::SetTaskWave { index, wave } => {
+                let Some(t) = detail.batch_draft.as_mut().and_then(|d| d.tasks.get_mut(index)) else { return false };
+                t.wave = wave.clamp(1, 9);
+            }
+        }
+        true
+    }
+
+    /// Models offered for `engine` (from `/api/models`), for the goal view pickers.
+    pub fn models_for(&self, engine: ConsoleEngine) -> &[ModelChoice] {
+        match engine {
+            ConsoleEngine::Claude => &self.settings.claude_models,
+            ConsoleEngine::Agy => &self.settings.agy_models,
+        }
+    }
+
     pub fn new(visible: bool) -> Self {
         Self {
             visible,
@@ -1699,38 +1930,54 @@ impl ConsoleModel {
         }
     }
 
+    /// Ensures `self.session` / `self.goal` matches `target` when entering it.
+    fn sync_detail_for_target(&mut self, target: &ConsoleTarget, reset_existing: bool) {
+        match target {
+            ConsoleTarget::Session(id) => {
+                if reset_existing || self.session.as_ref().is_none_or(|s| s.session_id != *id) {
+                    let summary = self.sessions.get(id).cloned();
+                    let mut detail = SessionDetailState::for_session(id.clone(), summary);
+                    detail.approvals = self
+                        .approvals
+                        .iter()
+                        .filter(|a| a.session_id.as_deref() == Some(id.as_str()))
+                        .cloned()
+                        .collect();
+                    self.session = Some(detail);
+                }
+            }
+            ConsoleTarget::Goal(id) => {
+                if reset_existing || self.goal.as_ref().is_none_or(|g| g.goal_id != *id) {
+                    let summary = self.goals.get(id).cloned();
+                    self.goal = Some(GoalDetailState::for_goal(*id, summary));
+                }
+            }
+            ConsoleTarget::Hub(_) | ConsoleTarget::Setup => {}
+        }
+    }
+
     /// Navigates to `target`, updating detail state slices cleanly.
     pub fn navigate(&mut self, target: ConsoleTarget) {
         if self.target == target {
             return;
         }
         match &target {
-            ConsoleTarget::Session(id) => {
+            ConsoleTarget::Session(_) => {
                 if !matches!(self.target, ConsoleTarget::Session(_) | ConsoleTarget::Setup) {
                     self.return_target = Some(self.target.clone());
                 }
-                let summary = self.sessions.get(id).cloned();
-                let mut detail = SessionDetailState::for_session(id.clone(), summary);
-                detail.approvals = self
-                    .approvals
-                    .iter()
-                    .filter(|a| a.session_id.as_deref() == Some(id.as_str()))
-                    .cloned()
-                    .collect();
-                self.session = Some(detail);
             }
-            ConsoleTarget::Goal(id) => {
+            ConsoleTarget::Goal(_) => {
                 if matches!(self.target, ConsoleTarget::Hub(_)) {
                     self.return_target = Some(self.target.clone());
                 }
-                let summary = self.goals.get(id).cloned();
-                self.goal = Some(GoalDetailState::for_goal(*id, summary));
             }
             ConsoleTarget::Hub(_) => {
                 self.return_target = None;
             }
             ConsoleTarget::Setup => {}
         }
+        self.sync_detail_for_target(&target, true);
         self.target = target;
     }
 
@@ -1768,6 +2015,7 @@ impl ConsoleModel {
     /// Pops `return_target` when available (returns `true`); returns `false` when the window should hide.
     pub fn go_back(&mut self) -> bool {
         if let Some(prev) = self.return_target.take() {
+            self.sync_detail_for_target(&prev, false);
             self.target = prev;
             true
         } else {
@@ -1913,6 +2161,32 @@ impl ConsoleModel {
                 }
                 ConsoleEffect::None
             }
+            C::SetSessionActivity {
+                session_id,
+                bullets,
+                files_changed,
+                active_step,
+                logs,
+                reset,
+            } => {
+                if let Some(detail) = &mut self.session {
+                    if detail.session_id == session_id {
+                        if reset {
+                            detail.logs.clear();
+                        }
+                        detail.activity_bullets = bullets.into_iter().take(3).collect();
+                        detail.files_changed = files_changed;
+                        detail.active_step = active_step;
+                        if !logs.is_empty() {
+                            detail.logs.clear();
+                            for line in logs {
+                                detail.push_log(line);
+                            }
+                        }
+                    }
+                }
+                ConsoleEffect::None
+            }
             C::SetSessionQueue { session_id, queue } => {
                 if let Some(detail) = &mut self.session {
                     if detail.session_id == session_id {
@@ -1942,6 +2216,12 @@ impl ConsoleModel {
                 sessions,
                 batches,
             } => {
+                if self.target == ConsoleTarget::Goal(goal_id)
+                    && self.goal.as_ref().is_none_or(|d| d.goal_id != goal_id)
+                {
+                    let summary = self.goals.get(&goal_id).cloned();
+                    self.goal = Some(GoalDetailState::for_goal(goal_id, summary));
+                }
                 let detail = self
                     .goal
                     .get_or_insert_with(|| GoalDetailState::for_goal(goal_id, None));
@@ -2094,6 +2374,57 @@ impl ConsoleModel {
                 } else {
                     ClaudeTestState::Failed(message)
                 };
+                ConsoleEffect::None
+            }
+            C::SetDictation(d) => {
+                self.dictation = d;
+                ConsoleEffect::None
+            }
+            C::DictationResult(text) => {
+                match &self.target {
+                    ConsoleTarget::Goal(gid) => {
+                        if let Some(d) = self
+                            .goal
+                            .as_mut()
+                            .filter(|g| g.goal_id == *gid)
+                            .and_then(|g| g.new_chat.as_mut())
+                        {
+                            append_prompt_piece(&mut d.text, &text);
+                        }
+                    }
+                    ConsoleTarget::Session(sid) => {
+                        if let Some(s) = self.session.as_mut().filter(|s| s.session_id == *sid) {
+                            append_prompt_piece(&mut s.composer, &text);
+                        }
+                    }
+                    _ => {
+                        if let Some(d) = self.goal.as_mut().and_then(|g| g.new_chat.as_mut()) {
+                            append_prompt_piece(&mut d.text, &text);
+                        } else if let Some(s) = self.session.as_mut() {
+                            append_prompt_piece(&mut s.composer, &text);
+                        }
+                    }
+                }
+                ConsoleEffect::None
+            }
+            C::InsertImageRef { target, reference } => {
+                match target {
+                    PasteTarget::Session(sid) => {
+                        if let Some(s) = self.session.as_mut().filter(|s| s.session_id == sid) {
+                            append_prompt_piece(&mut s.composer, &reference);
+                        }
+                    }
+                    PasteTarget::GoalChat(gid) => {
+                        if let Some(d) = self
+                            .goal
+                            .as_mut()
+                            .filter(|g| g.goal_id == gid)
+                            .and_then(|g| g.new_chat.as_mut())
+                        {
+                            append_prompt_piece(&mut d.text, &reference);
+                        }
+                    }
+                }
                 ConsoleEffect::None
             }
         }
@@ -2313,5 +2644,110 @@ mod tests {
         assert!(goal.status.needs_attention());
         assert!(!goal.status.is_closed());
         assert!(goal.autopilot);
+    }
+
+    #[test]
+    fn goal_dropdown_dictation_and_image_paste_update_active_inputs() {
+        let mut m = ConsoleModel::new(true);
+        m.navigate(ConsoleTarget::Goal(58));
+        assert!(m.apply_goal_ui(GoalUiAction::OpenChatDraft {
+            engine: ConsoleEngine::Agy,
+        }));
+        assert!(m.apply_goal_ui(GoalUiAction::ToggleModelDropdown(0)));
+        assert_eq!(m.goal.as_ref().unwrap().open_model_dropdown, Some(0));
+        assert!(m.apply_goal_ui(GoalUiAction::SetChatModel("gemini-4-hydrogen-high".into())));
+        assert_eq!(m.goal.as_ref().unwrap().open_model_dropdown, None);
+        assert_eq!(
+            m.goal.as_ref().unwrap().new_chat.as_ref().unwrap().model,
+            "gemini-4-hydrogen-high"
+        );
+
+        m.apply(ConsoleCommand::SetDictation(ConsoleDictation::Recording));
+        assert_eq!(m.dictation, ConsoleDictation::Recording);
+        m.apply(ConsoleCommand::DictationResult("build the ui".into()));
+        m.apply(ConsoleCommand::InsertImageRef {
+            target: PasteTarget::GoalChat(58),
+            reference: "[image: downloads/attachments/a.png]".into(),
+        });
+        assert_eq!(
+            m.goal.as_ref().unwrap().new_chat.as_ref().unwrap().text,
+            "build the ui [image: downloads/attachments/a.png] "
+        );
+
+        m.navigate(ConsoleTarget::Session("s1".into()));
+        m.apply(ConsoleCommand::DictationResult("check logs".into()));
+        m.apply(ConsoleCommand::InsertImageRef {
+            target: PasteTarget::Session("s1".into()),
+            reference: "[image: downloads/attachments/b.png]".into(),
+        });
+        assert_eq!(
+            m.session.as_ref().unwrap().composer,
+            "check logs [image: downloads/attachments/b.png] "
+        );
+    }
+
+    #[test]
+    fn session_activity_caps_bullets_and_toggles_raw_logs() {
+        let mut m = ConsoleModel::new(true);
+        m.navigate(ConsoleTarget::Session("s1".into()));
+        m.apply(ConsoleCommand::SetSessionActivity {
+            session_id: "s1".into(),
+            bullets: vec![
+                "Now: Running cargo test".into(),
+                "Changes (1 file): acp.rs".into(),
+                "Check (running): cargo test".into(),
+                "Extra bullet should be dropped".into(),
+            ],
+            files_changed: vec!["acp.rs".into()],
+            active_step: Some("Running cargo test".into()),
+            logs: vec!["✎ Edit acp.rs".into(), "⚡ Run cargo test".into()],
+            reset: false,
+        });
+        let detail = m.session.as_ref().unwrap();
+        assert_eq!(detail.activity_bullets.len(), 3);
+        assert_eq!(detail.files_changed, vec!["acp.rs"]);
+        assert_eq!(detail.active_step.as_deref(), Some("Running cargo test"));
+        assert_eq!(detail.logs.len(), 2);
+        assert!(!detail.logs_expanded);
+
+        assert!(m.apply_session_ui(SessionUiAction::ToggleLogs));
+        assert!(m.session.as_ref().unwrap().logs_expanded);
+    }
+
+    #[test]
+    fn settings_values_omits_unset_optional_strings() {
+        let v = serde_json::to_value(SettingsValues::default()).unwrap();
+        let obj = v.as_object().unwrap();
+        for key in ["sttVariant", "ttsVariant", "talkingEngine", "talkingModel"] {
+            assert!(!obj.contains_key(key), "unset {key} must be omitted, not serialized as null");
+        }
+    }
+
+    #[test]
+    fn go_back_resyncs_stale_goal_detail_and_accepts_goal_detail_updates() {
+        let mut m = ConsoleModel::new(true);
+        m.navigate(ConsoleTarget::Goal(61));
+        m.navigate(ConsoleTarget::Session("s1".into()));
+        // Navigating to a different goal leaves return_target = Goal(61) while self.goal = Goal(62).
+        m.navigate(ConsoleTarget::Goal(62));
+        assert_eq!(m.goal.as_ref().unwrap().goal_id, 62);
+
+        assert!(m.go_back());
+        assert_eq!(m.target, ConsoleTarget::Goal(61));
+        assert_eq!(m.goal.as_ref().unwrap().goal_id, 61);
+
+        // If goal detail still drifts, SetGoalDetail for the active target replaces it cleanly.
+        m.goal = Some(GoalDetailState::for_goal(99, None));
+        m.apply(ConsoleCommand::SetGoalDetail {
+            goal_id: 61,
+            goal: None,
+            proposals: vec![],
+            events: vec![],
+            parked: vec![],
+            sessions: vec![],
+            batches: vec![],
+        });
+        assert_eq!(m.goal.as_ref().unwrap().goal_id, 61);
+        assert!(!m.goal.as_ref().unwrap().loading);
     }
 }

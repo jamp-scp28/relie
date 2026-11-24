@@ -1,6 +1,6 @@
 //! Agent sessions: many can run at once, each starts a fresh ACP session per turn with compact local context
 //! (the brief built from the database + recent chat turns), and every status change / progress line is broadcast for the Office view.
-use super::{e500, emit, plugins, AppState, Error, Result};
+use super::{e500, emit, emit_activity_if_changed, emit_session_log, plugins, AppState, Error, Result};
 use crate::domain::agents::{browser_intent, mentions, prompt_for, service_alias, services_mentioned};
 use crate::infra::{
     acp::{self, AcpTurnConfig},
@@ -66,9 +66,24 @@ pub fn list(s: &AppState, closed: bool, q: Option<&str>) -> Result<Value> {
 }
 
 pub fn get(s: &AppState, id: &str) -> Result<Value> {
-    let c = s.db.lock().unwrap();
-    let session = db::get_session(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such session".into()))?;
-    Ok(json!({ "session": session, "turns": db::get_turns(&c, id).map_err(e500)? }))
+    let session_and_turns = {
+        let c = s.db.lock().unwrap();
+        let session = db::get_session(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such session".into()))?;
+        let turns = db::get_turns(&c, id).map_err(e500)?;
+        (session, turns)
+    };
+    let activity = s
+        .activity
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|a| a.snapshot(true))
+        .filter(|snap| !snap.bullets.is_empty() || !snap.logs.is_empty() || !snap.files_changed.is_empty());
+    Ok(json!({
+        "session": session_and_turns.0,
+        "turns": session_and_turns.1,
+        "activity": activity,
+    }))
 }
 
 /// GET /projects: names for the p:Name picker (tags already used, library project folders) and
@@ -1432,15 +1447,21 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             emit(s, json!({ "type": "goals" }));
         }
     }
+    {
+        let mut map = s.activity.lock().unwrap();
+        map.insert(id.to_string(), crate::domain::activity::TurnActivity::new());
+    }
+    emit(s, json!({
+        "type": "session_activity",
+        "session": id,
+        "activity": crate::domain::activity::SessionActivitySnapshot::default()
+    }));
     emit_session(s, id);
     if let Some(ref rel_file) = saved_context_path {
-        emit(
+        emit_session_log(
             s,
-            json!({
-                "type": "log",
-                "session": id,
-                "text": format!("📎 Saved large pasted context ({} chars) to {rel_file}", prompt.chars().count())
-            }),
+            id,
+            format!("📎 Saved large pasted context ({} chars) to {rel_file}", prompt.chars().count()),
         );
     }
     let tag = model.as_deref().map(|m| format!("{engine}/{m}")).unwrap_or_else(|| engine.clone());
@@ -1479,7 +1500,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             } else {
                 String::new()
             };
-            emit(&s, json!({ "type": "log", "session": id, "text": format!("⚠ MCP @{name} left out of this turn: {why}.{fix}") }));
+            emit_session_log(&s, &id, format!("⚠ MCP @{name} left out of this turn: {why}.{fix}"));
         }
         // Dropping the run_turn future (idle/stop) drops the child, and kill_on_drop ends the ACP process.
         let outcome = tokio::select! {
@@ -1581,6 +1602,14 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         super::goals::record_claims(&s, &id, git_before, started).await;
         // Commits/pushes become events, gates become Decisions, and the goal settles (waiting / open).
         super::gates::after_turn(&s, &id, heads_before).await;
+        let final_snap = {
+            let mut map = s.activity.lock().unwrap();
+            map.get_mut(&id).and_then(|act| {
+                act.finish_turn();
+                act.take_if_changed()
+            })
+        };
+        emit_activity_if_changed(&s, &id, final_snap);
         procs_guard.release();
         println!("[relie] {id} → {}", if outcome.is_ok() { "done" } else { "error" });
         emit_session(&s, &id);
@@ -1888,6 +1917,7 @@ mod tests {
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
+            activity: Default::default(),
         };
         (s, ws)
     }

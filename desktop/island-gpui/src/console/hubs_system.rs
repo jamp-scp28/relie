@@ -16,8 +16,8 @@
 //!   tiles, and quick-jump cards for all 12 hubs.
 
 use crate::console::model::{
-    ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab, ConsoleTarget, JobKind, JobRow,
-    McpServerRow, MemoryRow, PluginRow, PluginSkillRow, PluginsSubTab, RoutineRow,
+    ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab, ConsoleTarget, GoalKind, JobKind,
+    JobRow, McpServerRow, MemoryRow, PluginRow, PluginSkillRow, PluginsSubTab, RoutineRow,
 };
 use gpui::{
     div, prelude::*, px, relative, rgb, AnyElement, ClickEvent, FontWeight, Hsla, SharedString,
@@ -1582,7 +1582,11 @@ impl CoreInfoSnapshot {
         } else {
             core.server_version.clone()
         };
-        let live_goals = model.goals.values().filter(|g| !g.status.is_closed()).count() as u32;
+        let live_goals = model
+            .goals
+            .values()
+            .filter(|g| !g.status.is_closed() && g.kind == GoalKind::Goal)
+            .count() as u32;
         let active_plugins = model
             .system
             .plugins
@@ -1871,6 +1875,38 @@ impl SystemHubsUiState {
         }
         apply_text_key(&mut self.routines.search, key, key_char, false)
     }
+
+    /// Pastes text into the active Automation/System hub text input, if one is focused.
+    pub fn paste_text(&mut self, tab: ConsoleTab, text: &str) -> bool {
+        let clean: String = text
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| *c != '\r' && !c.is_control() || *c == '\n')
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        let numeric_only = tab == ConsoleTab::Jobs && self.jobs.active_field == Some(JobField::EveryMin);
+        let buf = match tab {
+            ConsoleTab::Jobs => self.jobs.active_text_mut(),
+            ConsoleTab::Plugins => self.plugins.active_text_mut(),
+            ConsoleTab::Mcps => self.mcps.active_text_mut(),
+            ConsoleTab::Memories => self.memories.active_text_mut(),
+            ConsoleTab::Routines if self.routines.search_focused => Some(&mut self.routines.search),
+            _ => None,
+        };
+        let Some(buf) = buf else { return false };
+        if numeric_only {
+            let digits: String = clean.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                return false;
+            }
+            buf.push_str(&digits);
+        } else {
+            buf.push_str(&clean);
+        }
+        true
+    }
 }
 
 thread_local! {
@@ -1925,6 +1961,11 @@ pub fn handle_key(
     sink: &ConsoleSink,
 ) -> bool {
     with_ui_state(|ui| ui.handle_key(tab, key, key_char, ctrl, alt, model, sink))
+}
+
+/// Pastes clipboard text into whichever Automation/System hub input is focused.
+pub fn paste_text(tab: ConsoleTab, text: &str) -> bool {
+    with_ui_state(|ui| ui.paste_text(tab, text))
 }
 
 // ───────────────────────────── public GPUI entrypoints ─────────────────────────────
@@ -5180,7 +5221,11 @@ pub fn render_routines(
                         .id(SharedString::from(format!("routine-toggle-{}", r.name)))
                         .flex_1()
                         .min_w(px(0.0))
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
                         .cursor_pointer()
+                        .hover(|s| s.bg(alpha(0xFFFFFF, 0.05)))
                         .flex()
                         .items_center()
                         .gap(px(8.0))

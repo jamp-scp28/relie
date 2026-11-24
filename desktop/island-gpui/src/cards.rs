@@ -412,6 +412,7 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
                         .text_size(px(12.0))
                         .text_color(rgb(color))
                         .overflow_hidden()
+                        .cursor_text()
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| {
                             view.focus_input(window);
                             cx.notify();
@@ -459,6 +460,7 @@ pub fn dnd_badge(on: bool, missed: u32, cx: &mut Context<IslandView>) -> impl In
         .border_1()
         .border_color(alpha(0xFFFFFF, 0.1))
         .cursor_pointer()
+        .hover(|s| s.border_color(alpha(0xFFFFFF, 0.35)))
         .child(label)
         .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
             view.toggle_dnd();

@@ -1812,6 +1812,7 @@ fn render_project_row(
                             .text_size(px(10.0))
                             .text_color(rgb(chip_color))
                             .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(INK_BRIGHT)))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                             })
@@ -2528,10 +2529,14 @@ fn render_library_folder_node(
                         .child(
                             div()
                                 .id(SharedString::from(format!("lib-dir-{}", node.path)))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(alpha(AZURE, 0.08)))
                                 .on_click(move |_, window, _| {
                                     let p = toggle_path.clone();
                                     update_ui(window, move |s| {
@@ -2965,10 +2970,14 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
             let mut grp_col = div().w_full().flex().flex_col().gap(px(6.0)).child(
                 div()
                     .id(SharedString::from(format!("links-grp-{}", group.project)))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .cursor_pointer()
+                    .hover(|s| s.bg(alpha(0xFFFFFF, 0.05)))
                     .on_click(move |_, window, _| {
                         let k = grp_key.clone();
                         update_ui(window, move |s| {
@@ -3267,6 +3276,7 @@ fn render_link_row(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(AZURE))
                                 .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(INK_BRIGHT)))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_mention.clone(),
@@ -3608,7 +3618,9 @@ fn render_shortcut_card(sc: &ShortcutRow, sink: &ConsoleSink) -> AnyElement {
                 .id(SharedString::from(format!("lp-run-{sc_id}")))
                 .flex_1()
                 .min_w(px(0.0))
+                .rounded(px(6.0))
                 .cursor_pointer()
+                .hover(move |s| s.bg(alpha(accent, 0.07)))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -4351,10 +4363,14 @@ fn render_routine_row(
             .child(
                 div()
                     .id(SharedString::from(format!("rout-exp-{}", routine.name)))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .cursor_pointer()
+                    .hover(|s| s.bg(alpha(AZURE, 0.08)))
                     .on_click(move |_, window, _| {
                         let n = exp_name.clone();
                         update_ui(window, move |s| {
@@ -5064,7 +5080,8 @@ mod tests {
         let tpl = "https://www.airbnb.com/s/{city}/homes?adults={guests}&dest={city}";
         assert_eq!(extract_blanks(tpl), vec!["city", "guests"]);
         assert!(extract_blanks("https://example.com/static").is_empty());
-        assert!(extract_blanks("broken {} and {nested{x}}").is_empty());
+        // Same as the web regex /{([^{}]+)}/g: empty braces are skipped, the innermost pair wins.
+        assert_eq!(extract_blanks("broken {} and {nested{x}}"), vec!["x"]);
 
         let vals = HashMap::from([
             ("city".into(), "Bogota".into()),

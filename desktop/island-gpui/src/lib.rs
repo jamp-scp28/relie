@@ -36,10 +36,58 @@ use async_channel::{Receiver, Sender};
 use cards::KeyAction;
 use face::{FaceAnim, FaceRaster};
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
+    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClipboardEntry,
+    ClipboardItem, Context, FocusHandle, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Task, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
+
+/// An image extracted from the clipboard ready to upload to `/api/attachments`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastedImage {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Extracts an image from GPUI's `ClipboardItem`, falling back to Win32 `CF_HDROP` / `CF_DIB`
+/// when the clipboard holds a bitmap or copied image file that GPUI's reader skips.
+pub fn extract_clipboard_image(item: Option<&ClipboardItem>) -> Option<PastedImage> {
+    if let Some(item) = item {
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                match img.format {
+                    ImageFormat::Png => {
+                        return Some(PastedImage { mime: "image/png", bytes: img.bytes.clone() });
+                    }
+                    ImageFormat::Jpeg => {
+                        return Some(PastedImage { mime: "image/jpeg", bytes: img.bytes.clone() });
+                    }
+                    ImageFormat::Gif => {
+                        return Some(PastedImage { mime: "image/gif", bytes: img.bytes.clone() });
+                    }
+                    ImageFormat::Webp => {
+                        return Some(PastedImage { mime: "image/webp", bytes: img.bytes.clone() });
+                    }
+                    ImageFormat::Bmp => {
+                        if let Ok(decoded) =
+                            image::load_from_memory_with_format(&img.bytes, image::ImageFormat::Bmp)
+                        {
+                            let mut png = Vec::new();
+                            if decoded
+                                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                                .is_ok()
+                            {
+                                return Some(PastedImage { mime: "image/png", bytes: png });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    win32::read_clipboard_image().map(|(_, mime, bytes)| PastedImage { mime, bytes })
+}
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -151,7 +199,7 @@ pub const LISTENING_MAX: Duration = Duration::from_secs(30);
 pub const SPEAKING_MAX: Duration = Duration::from_secs(300);
 /// Animated faces (speaking, thinking, easing) redraw at ~30 fps instead of every vsync: each frame is a
 /// full SVG re-raster, so vsync-rate frames cost ~45% of a core.
-pub const ANIM_FRAME: Duration = Duration::from_millis(33);
+pub const ANIM_FRAME: Duration = Duration::from_millis(45);
 
 /// The web island capped expanded content at 440px.
 pub const MAX_EXPANDED_H: f32 = 440.0;
@@ -448,6 +496,9 @@ impl IslandView {
                 .update_in(cx, |view, _w, cx| {
                     let now = Instant::now();
                     let mut dirty = view.model.expire_stale_voice(now);
+                    if !view.model.visible {
+                        return Duration::from_secs(1);
+                    }
                     if view.model.point_ask.is_some() {
                         view.caret_on = !view.caret_on;
                         dirty = true;
@@ -670,7 +721,7 @@ impl IslandView {
     /// Resizes the native window when the content's desired size changed (deferred, bottom-right anchored).
     /// Next animation frame in [`ANIM_FRAME`] rather than at vsync rate (`request_animation_frame`).
     fn schedule_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.frame_pending {
+        if self.frame_pending || !self.model.visible {
             return;
         }
         self.frame_pending = true;
@@ -938,7 +989,7 @@ impl OpsHandle {
     }
 }
 
-/// Handle to a running native Brain Console window: send commands, receive events.
+/// Handle to the native Brain Console (a modal layer inside the Ops radar window): send commands, receive events.
 pub struct ConsoleHandle {
     commands: Sender<ConsoleCommand>,
     pub events: Receiver<ConsoleEvent>,
@@ -1149,7 +1200,7 @@ pub fn run_ops(options: OpsOptions, commands: Receiver<OpsCommand>, events: Send
         let ev = events.clone();
         let visible = options.start_visible;
         let opened = cx.open_window(ops_window_options(&options), move |window, cx| {
-            cx.new(|cx| OpsView::new(window, cx, commands, ev, visible, true))
+            cx.new(|cx| OpsView::new(window, cx, commands, ev, visible, true, None))
         });
         if let Err(e) = opened {
             let _ = events.try_send(OpsEvent::Failed(e.to_string()));
@@ -1157,31 +1208,6 @@ pub fn run_ops(options: OpsOptions, commands: Receiver<OpsCommand>, events: Send
         }
     });
     let _ = exit_events.try_send(OpsEvent::Exited);
-}
-
-/// Window options for the native Brain Console (replaces the WebView2 `/drawer` window).
-/// Created hidden; [`ConsoleView`] shows it (activating) when it is opened.
-pub fn console_window_options(options: &ConsoleOptions) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(160.0), px(100.0)),
-            size: size(px(options.width.max(480.0)), px(options.height.max(360.0))),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Relie Console".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
-        }),
-        focus: options.start_visible,
-        show: options.start_visible,
-        kind: WindowKind::Normal,
-        is_movable: true,
-        is_resizable: true,
-        is_minimizable: true,
-        window_background: WindowBackgroundAppearance::Opaque,
-        window_decorations: Some(WindowDecorations::Server),
-        ..Default::default()
-    }
 }
 
 /// Runs the island, omnibar, 2D ops radar, and Brain Console in a single shared GPUI
@@ -1229,24 +1255,21 @@ pub fn run_shared(
             let _ = omnibar_events.try_send(OmnibarEvent::Failed(e.to_string()));
         }
 
+        // The Brain Console lives inside the Ops radar window as a modal layer, not a window
+        // of its own.
         let ops_ev = ops_events.clone();
-        let ops_visible = ops.start_visible;
-        let opened_ops = cx.open_window(ops_window_options(&ops), move |window, cx| {
-            cx.new(|cx| OpsView::new(window, cx, ops_commands, ops_ev, ops_visible, false))
-        });
-        if let Err(e) = opened_ops {
-            let _ = ops_events.try_send(OpsEvent::Failed(e.to_string()));
-        }
-
+        let ops_visible = ops.start_visible || console.start_visible;
         let console_ev = console_events.clone();
         let console_visible = console.start_visible;
         let initial_target = console.initial_target.clone();
-        let opened_console = cx.open_window(console_window_options(&console), move |window, cx| {
-            cx.new(|cx| {
-                ConsoleView::new(window, cx, console_commands, console_ev, initial_target, console_visible, false)
-            })
+        let opened_ops = cx.open_window(ops_window_options(&ops), move |window, cx| {
+            let console_view = cx.new(|cx| {
+                ConsoleView::new(window, cx, console_commands, console_ev, initial_target, console_visible)
+            });
+            cx.new(|cx| OpsView::new(window, cx, ops_commands, ops_ev, ops_visible, false, Some(console_view)))
         });
-        if let Err(e) = opened_console {
+        if let Err(e) = opened_ops {
+            let _ = ops_events.try_send(OpsEvent::Failed(e.to_string()));
             let _ = console_events.try_send(ConsoleEvent::Failed(e.to_string()));
         }
     });

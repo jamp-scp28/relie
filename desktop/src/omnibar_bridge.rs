@@ -52,6 +52,8 @@ pub enum OmnibarEvent {
     SetEngine(String),
     /// Model picker for one engine.
     SetModel { engine: String, model: String },
+    /// Pasted image bytes to upload to `/api/attachments`.
+    UploadImage { mime: String, bytes: Vec<u8> },
     /// `Ctrl+D` tap / mic button.
     DictationToggle,
     /// Hold-to-speak press.
@@ -89,6 +91,8 @@ pub enum OmnibarCommand {
     Submitted { session_id: String, project: Option<String> },
     /// A follow-up was delivered to a session.
     FollowUpSent { session_id: String },
+    /// Uploaded pasted image reference (`[image: downloads/attachments/...]`) to insert.
+    InsertPiece(String),
     /// Transient status line ("Reminder set: …").
     Note(String),
     /// Request failure shown under the input.
@@ -298,7 +302,9 @@ pub fn parse_goals(v: &Value) -> Vec<GoalRow> {
             a.iter()
                 .filter_map(|g| {
                     let status = str_field(g, "status").unwrap_or_default();
-                    if matches!(status.as_str(), "done" | "closed" | "dropped") {
+                    if str_field(g, "kind").as_deref() == Some("group")
+                        || matches!(status.as_str(), "done" | "closed" | "dropped")
+                    {
                         return None;
                     }
                     Some(GoalRow {
@@ -514,6 +520,31 @@ impl OmnibarClient {
             self.engine_state().await
         }
     }
+
+    /// Uploads raw image bytes to `POST /api/attachments?name=...` and returns the workspace path.
+    pub async fn upload_attachment(&self, name: &str, bytes: Vec<u8>) -> reqwest::Result<String> {
+        let path = format!("/attachments?name={}", encode_segment(name));
+        let resp = self
+            .http
+            .post(self.url(&path))
+            .header(TOKEN_HEADER, &self.token)
+            .header("content-type", "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await?
+            .error_for_status()?;
+        let v: Value = resp.json().await?;
+        Ok(str_field(&v, "path").unwrap_or_default())
+    }
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -723,6 +754,26 @@ fn handle_event(
                 }
             });
         }
+        OmnibarEvent::UploadImage { mime, bytes } => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let name = format!("pasted-{stamp}.{}", image_ext_for_mime(&mime));
+            tauri::async_runtime::spawn(async move {
+                match c.upload_attachment(&name, bytes).await {
+                    Ok(path) if !path.is_empty() => {
+                        let _ = tx.try_send(OmnibarCommand::InsertPiece(format!("[image: {path}]")));
+                    }
+                    Ok(_) => {
+                        let _ = tx.try_send(OmnibarCommand::Error("Attachment upload returned no path".into()));
+                    }
+                    Err(e) => {
+                        let _ = tx.try_send(OmnibarCommand::Error(short_err(&e)));
+                    }
+                }
+            });
+        }
         OmnibarEvent::DictationToggle => dictation.run(|rec, tts| rec.toggle(tts)),
         OmnibarEvent::DictationStart => dictation.run(|rec, tts| {
             rec.start(tts);
@@ -863,7 +914,8 @@ mod tests {
     #[test]
     fn goals_skip_finished() {
         let g = parse_goals(&json!({ "goals": [
-            { "id": 53, "title": "perf", "status": "working", "project": "Engineering" },
+            { "id": 53, "title": "perf", "status": "working", "kind": "goal", "project": "Engineering" },
+            { "id": 5, "title": "Loose", "status": "open", "kind": "group", "project": "Engineering" },
             { "id": 9, "title": "old", "status": "done", "project": "" },
             { "id": 10, "title": "no project", "status": "waiting", "project": "" }
         ], "parked": [] }));
@@ -995,6 +1047,7 @@ mod tests {
                     }),
                     "/api/sessions" if method == "POST" => json!({ "session": { "id": "s1", "project": "Engineering" } }),
                     "/api/links/my%20repo/files" => json!({ "files": [{ "path": "src/main.rs" }] }),
+                    "/api/attachments?name=shot.png" if method == "POST" => json!({ "path": "downloads/attachments/shot.png" }),
                     _ => json!({ "ok": true }),
                 }
                 .to_string();
@@ -1011,7 +1064,7 @@ mod tests {
 
     #[test]
     fn client_hits_the_right_endpoints() {
-        let (base, server) = fake_server(6);
+        let (base, server) = fake_server(7);
         let c = OmnibarClient::with_base(base, "t0k");
         tauri::async_runtime::block_on(async {
             assert_eq!(c.projects().await.unwrap(), vec!["Engineering"]);
@@ -1024,6 +1077,8 @@ mod tests {
             assert_eq!(st.engine, "agy");
             assert_eq!(st.claude_model, "opus");
             assert_eq!(st.agy_model, "gemini-4-hydrogen-high");
+            let uploaded = c.upload_attachment("shot.png", vec![0x89, b'P', b'N', b'G']).await.unwrap();
+            assert_eq!(uploaded, "downloads/attachments/shot.png");
         });
         let seen = server.join().unwrap();
         assert!(seen[0].starts_with("GET /api/projects t0k"));

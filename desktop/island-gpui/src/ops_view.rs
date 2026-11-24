@@ -194,7 +194,7 @@ impl OpsView {
             let ready_events = events.clone();
             cx.spawn_in(window, async move |this, cx| {
                 if visible {
-                    win32::set_visible_activating(h, true);
+                    win32::set_visible_normal(h, true);
                     let _ = this.update_in(cx, |_, window, _| window.refresh());
                 }
                 let _ = ready_events.try_send(OpsEvent::Ready { hwnd: h.as_isize() });
@@ -203,6 +203,17 @@ impl OpsView {
         } else {
             let _ = events.try_send(OpsEvent::Ready { hwnd: 0 });
         }
+
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if quit_app_on_close {
+                return true;
+            }
+            let _ = entity.update(cx, |view, cx| {
+                view.set_visible(false, window, cx);
+            });
+            false
+        });
 
         let command_loop = cx.spawn_in(window, async move |this, cx| {
             while let Ok(cmd) = commands.recv().await {
@@ -267,7 +278,7 @@ impl OpsView {
 
     fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
-        self.run_win32(cx, move |h| win32::set_visible_activating(h, visible));
+        self.run_win32(cx, move |h| win32::set_visible_normal(h, visible));
         if visible {
             window.refresh();
         }
@@ -882,6 +893,15 @@ impl OpsView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if (ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && ev.keystroke.key.eq_ignore_ascii_case("b"))
+            || (!ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.platform
+                && ev.keystroke.key.eq_ignore_ascii_case("b"))
+        {
+            self.emit(OpsEvent::OpenDrawer);
+            return;
+        }
         match ev.keystroke.key.as_str() {
             "+" | "=" => {
                 let evs = self.model.apply(OpsCommand::ZoomIn);
@@ -1253,6 +1273,43 @@ impl Render for OpsView {
                         ),
                 )
             })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .bottom(px(16.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("open-drawer-btn")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgba_u32(0xFFFFFF, 0.14))
+                            .bg(rgba_u32(0x020617, 0.85))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_family("Cascadia Mono")
+                            .text_color(rgb(0xCBD5E1))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgba_u32(RUN_BLUE, 0.6)).text_color(rgb(0xFFFFFF)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _: &ClickEvent, _w, _cx| {
+                                view.emit(OpsEvent::OpenDrawer);
+                            }))
+                            .child("◈ DRAWER")
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgba_u32(0x7DD3FC, 0.75))
+                                    .child("Ctrl+B"),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .absolute()

@@ -441,19 +441,29 @@ fn set_idle(w: &WebviewWindow, idle: bool) {
     let _ = (w, idle);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DrawerTarget {
     Default,
     Tab(String),
     Session(String),
+    Goal(String),
 }
 
 impl DrawerTarget {
+    fn from_ops_selection(id: String) -> Self {
+        if let Some(goal_id) = id.strip_prefix("goal-") {
+            Self::Goal(goal_id.to_string())
+        } else {
+            Self::Session(id)
+        }
+    }
+
     fn path(&self) -> String {
         match self {
             Self::Default => "/drawer".to_string(),
             Self::Tab(tab) => format!("/drawer?tab={}", ops_bridge::encode_segment(tab)),
             Self::Session(id) => format!("/drawer?session={}", ops_bridge::encode_segment(id)),
+            Self::Goal(id) => format!("/drawer?goal={}", ops_bridge::encode_segment(id)),
         }
     }
 }
@@ -533,11 +543,24 @@ fn open_drawer(app: &AppHandle, target: DrawerTarget) {
             .title("Relie Drawer")
             .inner_size(1040.0, 760.0)
             .background_color(tauri::window::Color(2, 4, 10, 255))
-            .additional_browser_args(BROWSER_ARGS);
-        if let Err(e) = attach_origin_guards(builder, port).build() {
-            log_island(&format!("drawer window build failed: {e}"));
-        } else {
-            sync_overlays_topmost(&app_handle, false);
+            .additional_browser_args(BROWSER_ARGS)
+            .on_document_title_changed(|window, title| {
+                if title == "Relie Drawer|close" {
+                    let _ = window.set_title("Relie Drawer");
+                    let _ = window.hide();
+                    if let Some(wv) = window.app_handle().get_webview_window("drawer") {
+                        set_idle(&wv, true);
+                    }
+                }
+            });
+        match attach_origin_guards(builder, port).build() {
+            Ok(w) => {
+                let _ = w.set_focus();
+                sync_overlays_topmost(&app_handle, false);
+            }
+            Err(e) => {
+                log_island(&format!("drawer window build failed: {e}"));
+            }
         }
     });
 }
@@ -680,9 +703,6 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
     let (bridge_ev_tx, bridge_ev_rx) = async_channel::unbounded();
     bridge::start_bridge(port, token, bridge_cmd_tx, bridge_ev_rx, opens_rx);
 
-    let engine_state = std::sync::Arc::new(Mutex::new("claude".to_string()));
-    let engine_for_cmd = engine_state.clone();
-
     tauri::async_runtime::spawn(async move {
         let mut goal_jumps: Vec<view::JumpTarget> = Vec::new();
         let mut session_jumps: Vec<view::JumpTarget> = Vec::new();
@@ -726,16 +746,18 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                         .await;
                 }
                 bridge::OmnibarCommand::SetEngineState(e) => {
-                    if let Ok(mut g) = engine_for_cmd.lock() {
-                        *g = e.engine.clone();
-                    }
-                    let (eng, model) = if e.engine.eq_ignore_ascii_case("agy") {
-                        (view::Engine::Agy, e.agy_model)
+                    let eng = if e.engine.eq_ignore_ascii_case("agy") {
+                        view::Engine::Agy
                     } else {
-                        (view::Engine::Claude, e.claude_model)
+                        view::Engine::Claude
                     };
-                    let _ = host_cmd_tx.send(OmnibarCommand::SetEngine(eng)).await;
-                    let _ = host_cmd_tx.send(OmnibarCommand::SetModel(model)).await;
+                    let _ = host_cmd_tx
+                        .send(OmnibarCommand::SetEngineState {
+                            engine: eng,
+                            claude_model: e.claude_model,
+                            agy_model: e.agy_model,
+                        })
+                        .await;
                 }
                 bridge::OmnibarCommand::SetGoals(goals) => {
                     goal_jumps = goals
@@ -829,16 +851,9 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                         })
                     }
                 }
-                OmnibarEvent::EngineChanged(e) => {
-                    let s = engine_str(e);
-                    if let Ok(mut g) = engine_state.lock() {
-                        *g = s.clone();
-                    }
-                    Some(bridge::OmnibarEvent::SetEngine(s))
-                }
-                OmnibarEvent::ModelChanged(model) => {
-                    let engine = engine_state.lock().map(|g| g.clone()).unwrap_or_else(|_| "claude".into());
-                    Some(bridge::OmnibarEvent::SetModel { engine, model })
+                OmnibarEvent::EngineChanged(e) => Some(bridge::OmnibarEvent::SetEngine(engine_str(e))),
+                OmnibarEvent::ModelChanged { engine, model } => {
+                    Some(bridge::OmnibarEvent::SetModel { engine: engine_str(engine), model })
                 }
                 OmnibarEvent::ReloadProjects => Some(bridge::OmnibarEvent::Refresh),
                 OmnibarEvent::NeedLinkFiles(link) => Some(bridge::OmnibarEvent::NeedLinkFiles { link }),
@@ -849,7 +864,7 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                     if OPS_CMD.get().is_some() {
                         match target.kind {
                             view::JumpKind::Session => open_drawer(&app, DrawerTarget::Session(target.id)),
-                            view::JumpKind::Goal => show(&app),
+                            view::JumpKind::Goal => open_drawer(&app, DrawerTarget::Goal(target.id)),
                         }
                     } else {
                         // Raise Relie while the omnibar still owns the foreground (Windows refuses
@@ -966,14 +981,13 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                     open_drawer(&app, DrawerTarget::Session(id));
                 }
                 OpsEvent::SelectGoal(id) => {
-                    if id.starts_with("goal-") {
-                        open_drawer(&app, DrawerTarget::Tab("projects".into()));
-                    } else {
-                        open_drawer(&app, DrawerTarget::Session(id));
-                    }
+                    open_drawer(&app, DrawerTarget::from_ops_selection(id));
                 }
                 OpsEvent::ClickIntake => {
                     open_drawer(&app, DrawerTarget::Tab("projects".into()));
+                }
+                OpsEvent::OpenDrawer => {
+                    open_drawer(&app, DrawerTarget::Default);
                 }
                 OpsEvent::Ready { .. }
                 | OpsEvent::Failed(_)
@@ -1151,4 +1165,29 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DrawerTarget;
+
+    #[test]
+    fn drawer_target_routes_goals_sessions_and_tabs() {
+        assert_eq!(DrawerTarget::Default.path(), "/drawer");
+        assert_eq!(DrawerTarget::Tab("projects".into()).path(), "/drawer?tab=projects");
+        assert_eq!(DrawerTarget::Session("sess-123".into()).path(), "/drawer?session=sess-123");
+        assert_eq!(DrawerTarget::Goal("58".into()).path(), "/drawer?goal=58");
+    }
+
+    #[test]
+    fn ops_selection_routes_goal_ids_to_goal_view() {
+        assert_eq!(
+            DrawerTarget::from_ops_selection("goal-58".into()),
+            DrawerTarget::Goal("58".into())
+        );
+        assert_eq!(
+            DrawerTarget::from_ops_selection("sess-42".into()),
+            DrawerTarget::Session("sess-42".into())
+        );
+    }
 }

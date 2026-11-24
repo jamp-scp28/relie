@@ -114,11 +114,12 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME, GWL_STYLE,
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, SetForegroundWindow,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
 
     /// The island's native window handle. Plain integer so it is `Send` and can be stored in GPUI views.
@@ -302,6 +303,36 @@ mod imp {
         }
     }
 
+    /// Shows (restoring if minimized and bringing to foreground without `WS_EX_TOPMOST`) or hides
+    /// a normal application window.
+    pub fn set_visible_normal(hwnd: Hwnd, visible: bool) {
+        unsafe {
+            let h = hwnd.raw();
+            if visible {
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_TOPMOST.0) != 0 {
+                    let _ = SetWindowPos(
+                        h,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(h, SW_SHOW);
+                }
+                force_foreground(hwnd);
+            } else {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
     /// `SetForegroundWindow` is refused when another app owns the foreground (the omnibar opened by a global
     /// hotkey while the user is in their browser): the window shows but typing goes elsewhere. Briefly sharing
     /// the foreground thread's input state lifts that lock.
@@ -445,6 +476,7 @@ mod stub {
     pub fn set_activatable(_: Hwnd, _: bool) {}
     pub fn set_visible(_: Hwnd, _: bool) {}
     pub fn set_visible_activating(_: Hwnd, _: bool) {}
+    pub fn set_visible_normal(_: Hwnd, _: bool) {}
     pub fn is_visible(_: Hwnd) -> bool {
         true
     }

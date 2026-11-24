@@ -16,6 +16,7 @@ use crate::island_audio::{DictationRecorder, TtsPlayer};
 use async_channel::{Receiver, Sender};
 use island_gpui::{IslandCommand, VoicePhase};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -280,10 +281,12 @@ pub fn parse_models(v: &Value) -> ModelCatalog {
 }
 
 pub fn parse_engine_state(settings: &Value) -> EngineState {
+    // `/api/settings` (GET and PATCH) wraps the struct under `"settings"`.
+    let inner = settings.get("settings").filter(|v| v.is_object()).unwrap_or(settings);
     EngineState {
-        engine: str_field(settings, "engine").unwrap_or_else(|| "claude".into()),
-        claude_model: str_field(settings, "claudeModel").unwrap_or_default(),
-        agy_model: str_field(settings, "agyModel").unwrap_or_default(),
+        engine: str_field(inner, "engine").unwrap_or_else(|| "claude".into()),
+        claude_model: str_field(inner, "claudeModel").unwrap_or_default(),
+        agy_model: str_field(inner, "agyModel").unwrap_or_default(),
     }
 }
 
@@ -504,8 +507,12 @@ impl OmnibarClient {
     }
 
     pub async fn patch_settings(&self, patch: Value) -> reqwest::Result<EngineState> {
-        self.patch("/settings", patch).await?;
-        self.engine_state().await
+        let v = self.patch("/settings", patch).await?;
+        if v.get("settings").is_some() || v.get("engine").is_some() {
+            Ok(parse_engine_state(&v))
+        } else {
+            self.engine_state().await
+        }
     }
 }
 
@@ -564,9 +571,19 @@ impl Freshness {
     }
 }
 
-/// Re-reads what the Omnibar shows. `full` also re-reads the autocomplete sources, models and settings.
-async fn refresh(client: &OmnibarClient, out: &Sender<OmnibarCommand>, full: bool) {
-    let (projects, goals, sessions) = tokio::join!(client.projects(), client.goals(), client.sessions());
+/// Serializes `PATCH /api/settings` calls and tracks a generation counter so an older
+/// response or background refresh never overwrites a newer engine/model selection.
+#[derive(Default)]
+struct SettingsSync {
+    lock: tokio::sync::Mutex<()>,
+    seq: AtomicU64,
+}
+
+/// Re-reads what the Omnibar shows. `full` also re-reads the autocomplete sources and models.
+async fn refresh(client: &OmnibarClient, out: &Sender<OmnibarCommand>, full: bool, sync: &SettingsSync) {
+    let seq_before = sync.seq.load(Ordering::Acquire);
+    let (projects, goals, sessions, engine) =
+        tokio::join!(client.projects(), client.goals(), client.sessions(), client.engine_state());
     if let Ok(p) = projects {
         let _ = out.try_send(OmnibarCommand::SetProjects(p));
     }
@@ -576,14 +593,16 @@ async fn refresh(client: &OmnibarClient, out: &Sender<OmnibarCommand>, full: boo
     if let Ok(s) = sessions {
         let _ = out.try_send(OmnibarCommand::SetSessions(s));
     }
+    if let Ok(e) = engine {
+        if sync.seq.load(Ordering::Acquire) == seq_before {
+            let _ = out.try_send(OmnibarCommand::SetEngineState(e));
+        }
+    }
     if full {
-        let (sources, models, engine) = tokio::join!(client.sources(), client.models(), client.engine_state());
+        let (sources, models) = tokio::join!(client.sources(), client.models());
         let _ = out.try_send(OmnibarCommand::SetSources(sources));
         if let Ok(m) = models {
             let _ = out.try_send(OmnibarCommand::SetModels(m));
-        }
-        if let Ok(e) = engine {
-            let _ = out.try_send(OmnibarCommand::SetEngineState(e));
         }
     }
 }
@@ -595,9 +614,11 @@ fn handle_event(
     out: &Sender<OmnibarCommand>,
     dictation: &OmnibarDictation,
     fresh: &Arc<Mutex<Freshness>>,
+    sync: &Arc<SettingsSync>,
 ) {
     let c = client.clone();
     let tx = out.clone();
+    let sync = sync.clone();
     match ev {
         OmnibarEvent::Opened | OmnibarEvent::Refresh => {
             let full = matches!(ev, OmnibarEvent::Refresh) || {
@@ -612,7 +633,7 @@ fn handle_event(
             if matches!(ev, OmnibarEvent::Refresh) {
                 fresh.lock().unwrap_or_else(|e| e.into_inner()).sources_at = Some(Instant::now());
             }
-            tauri::async_runtime::spawn(async move { refresh(&c, &tx, full).await });
+            tauri::async_runtime::spawn(async move { refresh(&c, &tx, full, &sync).await });
         }
         OmnibarEvent::Closed => {
             if dictation.is_started() {
@@ -633,6 +654,8 @@ fn handle_event(
                 return;
             }
             tauri::async_runtime::spawn(async move {
+                // Wait for any in-flight engine/model settings patch to land before creating the session.
+                drop(sync.lock.lock().await);
                 match c.create_session(&prompt, engine.as_deref(), project.as_deref()).await {
                     Ok((session_id, project)) => {
                         let _ = tx.try_send(OmnibarCommand::Submitted { session_id, project });
@@ -665,10 +688,14 @@ fn handle_event(
             });
         }
         OmnibarEvent::SetEngine(engine) => {
+            let my_seq = sync.seq.fetch_add(1, Ordering::AcqRel) + 1;
             tauri::async_runtime::spawn(async move {
+                let _guard = sync.lock.lock().await;
                 match c.patch_settings(json!({ "engine": engine })).await {
                     Ok(s) => {
-                        let _ = tx.try_send(OmnibarCommand::SetEngineState(s));
+                        if sync.seq.load(Ordering::Acquire) == my_seq {
+                            let _ = tx.try_send(OmnibarCommand::SetEngineState(s));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.try_send(OmnibarCommand::Error(short_err(&e)));
@@ -681,10 +708,14 @@ fn handle_event(
                 let _ = out.try_send(OmnibarCommand::Error(format!("Unknown engine: {engine}")));
                 return;
             };
+            let my_seq = sync.seq.fetch_add(1, Ordering::AcqRel) + 1;
             tauri::async_runtime::spawn(async move {
+                let _guard = sync.lock.lock().await;
                 match c.patch_settings(patch).await {
                     Ok(s) => {
-                        let _ = tx.try_send(OmnibarCommand::SetEngineState(s));
+                        if sync.seq.load(Ordering::Acquire) == my_seq {
+                            let _ = tx.try_send(OmnibarCommand::SetEngineState(s));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.try_send(OmnibarCommand::Error(short_err(&e)));
@@ -743,9 +774,10 @@ pub fn start_bridge(
     // 2. Omnibar events -> HTTP API / dictation.
     let dictation = OmnibarDictation { port, token, out: cmd_tx.clone(), inner: Mutex::new(None) };
     let fresh = Arc::new(Mutex::new(Freshness::default()));
+    let sync = Arc::new(SettingsSync::default());
     tauri::async_runtime::spawn(async move {
         while let Ok(ev) = events.recv().await {
-            handle_event(ev, &client, &cmd_tx, &dictation, &fresh);
+            handle_event(ev, &client, &cmd_tx, &dictation, &fresh, &sync);
         }
         if dictation.is_started() {
             dictation.run(|rec, _| rec.cancel());
@@ -812,6 +844,19 @@ mod tests {
         assert_eq!(m.agy[0].label, "gemini-3.1-pro-high");
         let e = parse_engine_state(&json!({ "engine": "agy", "claudeModel": "opus", "agyModel": "g" }));
         assert_eq!(e, EngineState { engine: "agy".into(), claude_model: "opus".into(), agy_model: "g".into() });
+        let wrapped = parse_engine_state(&json!({
+            "settings": { "engine": "agy", "claudeModel": "sonnet", "agyModel": "gemini-4-hydrogen-high" },
+            "firstRun": false,
+            "workspace": "C:\\ws"
+        }));
+        assert_eq!(
+            wrapped,
+            EngineState {
+                engine: "agy".into(),
+                claude_model: "sonnet".into(),
+                agy_model: "gemini-4-hydrogen-high".into()
+            }
+        );
         assert_eq!(parse_engine_state(&json!({})).engine, "claude");
     }
 
@@ -944,6 +989,10 @@ mod tests {
                 seen.push(format!("{method} {path} {token} {}", String::from_utf8_lossy(&body)));
                 let reply = match path.as_str() {
                     "/api/projects" => json!({ "projects": ["Engineering"] }),
+                    "/api/settings" if method == "PATCH" => json!({
+                        "settings": { "engine": "agy", "claudeModel": "opus", "agyModel": "gemini-4-hydrogen-high" },
+                        "firstRun": false
+                    }),
                     "/api/sessions" if method == "POST" => json!({ "session": { "id": "s1", "project": "Engineering" } }),
                     "/api/links/my%20repo/files" => json!({ "files": [{ "path": "src/main.rs" }] }),
                     _ => json!({ "ok": true }),
@@ -962,7 +1011,7 @@ mod tests {
 
     #[test]
     fn client_hits_the_right_endpoints() {
-        let (base, server) = fake_server(5);
+        let (base, server) = fake_server(6);
         let c = OmnibarClient::with_base(base, "t0k");
         tauri::async_runtime::block_on(async {
             assert_eq!(c.projects().await.unwrap(), vec!["Engineering"]);
@@ -971,6 +1020,10 @@ mod tests {
             assert_eq!((id.as_str(), project.as_deref()), ("s1", Some("Engineering")));
             c.send_message("s1", "and test it", true).await.unwrap();
             c.add_reminder("call the bank", "2026-11-25", None).await.unwrap();
+            let st = c.patch_settings(json!({ "engine": "agy" })).await.unwrap();
+            assert_eq!(st.engine, "agy");
+            assert_eq!(st.claude_model, "opus");
+            assert_eq!(st.agy_model, "gemini-4-hydrogen-high");
         });
         let seen = server.join().unwrap();
         assert!(seen[0].starts_with("GET /api/projects t0k"));
@@ -981,5 +1034,6 @@ mod tests {
         assert!(seen[3].contains("\"queue\":true"));
         assert!(seen[4].starts_with("POST /api/tasks t0k"));
         assert!(seen[4].contains("\"priority\":2"));
+        assert!(seen[5].starts_with("PATCH /api/settings t0k"));
     }
 }

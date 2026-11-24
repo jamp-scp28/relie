@@ -1091,7 +1091,7 @@ pub fn ops_window_options(options: &OpsOptions) -> WindowOptions {
         })),
         titlebar: Some(TitlebarOptions {
             title: Some("Relie Ops".into()),
-            appears_transparent: true,
+            appears_transparent: false,
             traffic_light_position: None,
         }),
         focus: options.start_visible,
@@ -1384,5 +1384,16 @@ mod tests {
         assert!(o.titlebar.is_some_and(|t| !t.appears_transparent), "no GPUI resize-border insets");
         assert_eq!(o.kind, WindowKind::PopUp);
         assert_eq!(o.window_background, WindowBackgroundAppearance::Transparent);
+    }
+
+    #[test]
+    fn ops_window_options_use_standard_normal_window() {
+        let o = ops_window_options(&OpsOptions::default());
+        assert_eq!(o.kind, WindowKind::Normal);
+        assert!(o.is_minimizable && o.is_resizable && o.is_movable);
+        assert!(
+            o.titlebar.is_some_and(|t| !t.appears_transparent),
+            "keep OS titlebar with minimize/maximize/close controls"
+        );
     }
 }

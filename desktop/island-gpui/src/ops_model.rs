@@ -583,6 +583,7 @@ pub enum OpsEvent {
     FocusSector(Option<String>),
     SelectGoal(String),
     OpenSession(String),
+    OpenDrawer,
     ClickIntake,
     HoverChanged {
         body_id: Option<String>,

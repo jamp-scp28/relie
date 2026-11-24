@@ -56,6 +56,15 @@ pub struct ModelOption {
     pub label: String,
 }
 
+impl ModelOption {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { id: id.into(), label: label.into() }
+    }
+    pub fn default_cli() -> Self {
+        Self::new("", "Default (CLI)")
+    }
+}
+
 /// A completion pill (`Suggestion` in `ui/lib/suggest.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -151,6 +160,7 @@ pub enum OmnibarCommand {
     SetModels { claude: Vec<ModelOption>, agy: Vec<ModelOption> },
     SetEngine(Engine),
     SetModel(String),
+    SetEngineState { engine: Engine, claude_model: String, agy_model: String },
     SetJumpTargets(Vec<JumpTarget>),
     /// `relie:omnibar-add`: text from elsewhere (a file, a ref); a `p:` tag replaces the box's own.
     AddText(String),
@@ -181,7 +191,7 @@ pub enum OmnibarEvent {
     /// Enter / Send. `project` is the detected `p:` tag (the server re-extracts it from `text` too).
     Submit { text: String, project: Option<String>, engine: Engine, model: String },
     EngineChanged(Engine),
-    ModelChanged(String),
+    ModelChanged { engine: Engine, model: String },
     /// The project picker opened: reload `/api/projects` so tags used since show up.
     ReloadProjects,
     /// `@link/…` typed and that folder's files are not loaded yet.
@@ -210,6 +220,8 @@ pub const MAX_TEXT: usize = 8000;
 pub const MAX_SUGGESTIONS: usize = 8;
 /// Goal/session jump rows shown at most.
 pub const MAX_JUMPS: usize = 5;
+/// Rows shown before a picker menu scrolls (matches `max-h-64` in Omnibar.tsx).
+pub const MAX_PICKER_ROWS: usize = 8;
 /// Rough characters per visual line of 13px text in the input.
 const CHARS_PER_LINE: usize = 72;
 /// 24px line height, 1 line = 28px, 4 lines = 100px (same as the textarea).
@@ -363,7 +375,7 @@ pub enum OmniAction {
 }
 
 /// The task bar's state, free of GPUI so it can be tested.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OmnibarModel {
     pub text: String,
     /// Caret in characters (`0..=text.chars().count()`).
@@ -372,6 +384,8 @@ pub struct OmnibarModel {
     pub anchor: Option<usize>,
     pub engine: Engine,
     pub model: String,
+    pub claude_model: String,
+    pub agy_model: String,
     pub models_claude: Vec<ModelOption>,
     pub models_agy: Vec<ModelOption>,
     pub projects: Vec<String>,
@@ -389,6 +403,33 @@ pub struct OmnibarModel {
     pub toast: Option<Toast>,
     /// Pasted images still uploading.
     pub uploading: usize,
+}
+
+impl Default for OmnibarModel {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            engine: Engine::default(),
+            model: String::new(),
+            claude_model: String::new(),
+            agy_model: String::new(),
+            models_claude: vec![ModelOption::default_cli()],
+            models_agy: vec![ModelOption::default_cli()],
+            projects: Vec::new(),
+            sources: Sources::default(),
+            jumps: Vec::new(),
+            picker: None,
+            pick: 0,
+            dismissed: None,
+            jump_pick: None,
+            sending: false,
+            dictation: Dictation::default(),
+            toast: None,
+            uploading: 0,
+        }
+    }
 }
 
 impl OmnibarModel {
@@ -446,7 +487,33 @@ impl OmnibarModel {
     }
 
     pub fn active_model_label(&self) -> &str {
-        self.model_list().iter().find(|m| m.id == self.model).map(|m| m.label.as_str()).unwrap_or(&self.model)
+        self.model_list()
+            .iter()
+            .find(|m| m.id == self.model)
+            .map(|m| m.label.as_str())
+            .unwrap_or_else(|| if self.model.is_empty() { "Default (CLI)" } else { self.model.as_str() })
+    }
+
+    pub fn select_engine(&mut self, engine: Engine) {
+        self.engine = engine;
+        self.model = match engine {
+            Engine::Claude => self.claude_model.clone(),
+            Engine::Agy => self.agy_model.clone(),
+        };
+    }
+
+    pub fn select_model(&mut self, model: String) {
+        match self.engine {
+            Engine::Claude => self.claude_model = model.clone(),
+            Engine::Agy => self.agy_model = model.clone(),
+        }
+        self.model = model;
+    }
+
+    pub fn set_engine_state(&mut self, engine: Engine, claude_model: String, agy_model: String) {
+        self.claude_model = claude_model;
+        self.agy_model = agy_model;
+        self.select_engine(engine);
     }
 
     pub fn toggle_picker(&mut self, p: Picker) {
@@ -612,11 +679,18 @@ impl OmnibarModel {
                 self.sources.link_files.insert(link, files);
             }
             OmnibarCommand::SetModels { claude, agy } => {
-                self.models_claude = claude;
-                self.models_agy = agy;
+                self.models_claude = std::iter::once(ModelOption::default_cli())
+                    .chain(claude.into_iter().filter(|m| !m.id.is_empty()))
+                    .collect();
+                self.models_agy = std::iter::once(ModelOption::default_cli())
+                    .chain(agy.into_iter().filter(|m| !m.id.is_empty()))
+                    .collect();
             }
-            OmnibarCommand::SetEngine(e) => self.engine = e,
-            OmnibarCommand::SetModel(m) => self.model = m,
+            OmnibarCommand::SetEngine(e) => self.select_engine(e),
+            OmnibarCommand::SetModel(m) => self.select_model(m),
+            OmnibarCommand::SetEngineState { engine, claude_model, agy_model } => {
+                self.set_engine_state(engine, claude_model, agy_model);
+            }
             OmnibarCommand::SetJumpTargets(j) => {
                 self.jumps = j;
                 self.jump_pick = None;
@@ -928,9 +1002,9 @@ impl OmnibarModel {
     pub fn panel_sections(&self) -> Vec<usize> {
         if let Some(p) = self.picker {
             return vec![match p {
-                Picker::Project => self.projects.len().clamp(1, 8),
+                Picker::Project => self.projects.len().clamp(1, MAX_PICKER_ROWS),
                 Picker::Engine => 2,
-                Picker::Model => self.model_rows(),
+                Picker::Model => self.model_rows().clamp(1, MAX_PICKER_ROWS),
             }];
         }
         [self.suggestions().1.len(), self.jump_rows().len()].into_iter().filter(|n| *n > 0).collect()
@@ -1477,21 +1551,25 @@ impl OmnibarView {
                     let current = m.detected_project().map(str::to_string);
                     if m.projects.is_empty() {
                         col = col.child(Self::result_row("proj-none".into(), "▣", "No projects yet".into(), "type p:Name".into(), false, DIM, false, cx, |_, _, _| {}));
-                    }
-                    for (i, name) in m.projects.iter().take(8).enumerate() {
-                        let n = name.clone();
-                        let sel = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name));
-                        col = col.child(Self::result_row(
-                            format!("proj-{i}").into(),
-                            "▣",
-                            name.clone(),
-                            if sel { "current".into() } else { String::new() },
-                            sel,
-                            ACCENT,
-                            false,
-                            cx,
-                            move |v, _, _| v.model.pick_project(&n),
-                        ));
+                    } else {
+                        let visible_rows = m.projects.len().clamp(1, MAX_PICKER_ROWS);
+                        let mut list_col = div().id("picker-project-list").max_h(px(ROW_H * visible_rows as f32)).overflow_y_scroll().flex().flex_col();
+                        for (i, name) in m.projects.iter().enumerate() {
+                            let n = name.clone();
+                            let sel = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name));
+                            list_col = list_col.child(Self::result_row(
+                                format!("proj-{i}").into(),
+                                "▣",
+                                name.clone(),
+                                if sel { "current".into() } else { String::new() },
+                                sel,
+                                ACCENT,
+                                false,
+                                cx,
+                                move |v, _, _| v.model.pick_project(&n),
+                            ));
+                        }
+                        col = col.child(list_col);
                     }
                 }
                 Picker::Engine => {
@@ -1510,7 +1588,7 @@ impl OmnibarView {
                             move |v, _, _| {
                                 v.model.picker = None;
                                 if v.model.engine != e {
-                                    v.model.engine = e;
+                                    v.model.select_engine(e);
                                     v.emit(OmnibarEvent::EngineChanged(e));
                                 }
                             },
@@ -1521,10 +1599,12 @@ impl OmnibarView {
                     let heading = if m.engine == Engine::Claude { "Claude model" } else { "Antigravity model" };
                     col = col.child(Self::section(heading, ""));
                     let list = m.model_list().to_vec();
+                    let visible_rows = m.model_rows().clamp(1, MAX_PICKER_ROWS);
+                    let mut list_col = div().id("picker-model-list").max_h(px(ROW_H * visible_rows as f32)).overflow_y_scroll().flex().flex_col();
                     for (i, opt) in list.iter().enumerate() {
                         let id = opt.id.clone();
                         let sel = m.model == opt.id;
-                        col = col.child(Self::result_row(
+                        list_col = list_col.child(Self::result_row(
                             format!("model-{i}").into(),
                             "◈",
                             opt.label.clone(),
@@ -1536,18 +1616,20 @@ impl OmnibarView {
                             move |v, _, _| {
                                 v.model.picker = None;
                                 if v.model.model != id {
-                                    v.model.model = id.clone();
-                                    v.emit(OmnibarEvent::ModelChanged(id.clone()));
+                                    let engine = v.model.engine;
+                                    v.model.select_model(id.clone());
+                                    v.emit(OmnibarEvent::ModelChanged { engine, model: id.clone() });
                                 }
                             },
                         ));
                     }
                     let custom = !m.model.is_empty() && !list.iter().any(|o| o.id == m.model);
                     if custom {
-                        col = col.child(Self::result_row("model-custom".into(), "◈", m.model.clone(), "custom".into(), true, AZURE, false, cx, |v, _, _| v.model.picker = None));
+                        list_col = list_col.child(Self::result_row("model-custom".into(), "◈", m.model.clone(), "custom".into(), true, AZURE, false, cx, |v, _, _| v.model.picker = None));
                     } else if list.is_empty() {
-                        col = col.child(Self::result_row("model-none".into(), "◈", "Default model".into(), String::new(), false, DIM, false, cx, |v, _, _| v.model.picker = None));
+                        list_col = list_col.child(Self::result_row("model-none".into(), "◈", "Default (CLI)".into(), String::new(), false, DIM, false, cx, |v, _, _| v.model.picker = None));
                     }
+                    col = col.child(list_col);
                 }
             }
             sections.push(col);
@@ -1784,14 +1866,10 @@ impl OmnibarView {
                 cx,
                 |v, _, _| v.model.toggle_picker(Picker::Engine),
             ));
-        let model_label: String = m.active_model_label().chars().take(22).collect();
-        let left = if model_label.is_empty() {
-            left
-        } else {
-            left.child(Self::toolbar_pill("pick-model", "◈", model_label, AZURE, picker == Some(Picker::Model), cx, |v, _, _| {
-                v.model.toggle_picker(Picker::Model)
-            }))
-        };
+        let model_label: String = m.active_model_label().chars().take(24).collect();
+        let left = left.child(Self::toolbar_pill("pick-model", "◈", model_label, AZURE, picker == Some(Picker::Model), cx, |v, _, _| {
+            v.model.toggle_picker(Picker::Model)
+        }));
         let right = div()
             .flex()
             .flex_none()
@@ -2170,5 +2248,52 @@ mod tests {
         let mut m = model("ab");
         m.jumps = vec![JumpTarget { kind: JumpKind::Goal, id: "1".into(), title: "ab".into(), status: None, project: None }];
         assert_eq!(m.desired_height(), base + PANEL_GAP + PANEL_CHROME + SECTION_H + ROW_H, "matches the drawn panel");
+    }
+
+    #[test]
+    fn models_include_default_and_switch_per_engine() {
+        let mut m = OmnibarModel::default();
+        assert_eq!(m.active_model_label(), "Default (CLI)");
+        assert_eq!(m.model_list(), &[ModelOption::default_cli()]);
+
+        m.apply(
+            OmnibarCommand::SetModels {
+                claude: vec![ModelOption::new("opus", "Opus 5.5"), ModelOption::new("sonnet", "Sonnet 5.5")],
+                agy: (0..18).map(|i| ModelOption::new(format!("agy-{i}"), format!("Agy {i}"))).collect(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(m.models_claude[0], ModelOption::default_cli());
+        assert_eq!(m.models_claude.len(), 3);
+        assert_eq!(m.models_agy[0], ModelOption::default_cli());
+        assert_eq!(m.models_agy.len(), 19);
+
+        m.apply(
+            OmnibarCommand::SetEngineState {
+                engine: Engine::Agy,
+                claude_model: "opus".into(),
+                agy_model: "agy-2".into(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(m.engine, Engine::Agy);
+        assert_eq!(m.model, "agy-2");
+        assert_eq!(m.active_model_label(), "Agy 2");
+
+        // Switching engine immediately shows that engine's own saved model.
+        m.select_engine(Engine::Claude);
+        assert_eq!(m.model, "opus");
+        assert_eq!(m.active_model_label(), "Opus 5.5");
+
+        // Changing the Claude model keeps the Antigravity model intact.
+        m.select_model(String::new());
+        assert_eq!(m.active_model_label(), "Default (CLI)");
+        m.select_engine(Engine::Agy);
+        assert_eq!(m.model, "agy-2");
+
+        // Long Antigravity model lists cap visible picker rows and stay under OMNIBAR_MAX_H.
+        m.picker = Some(Picker::Model);
+        assert_eq!(m.panel_sections(), vec![MAX_PICKER_ROWS]);
+        assert!(m.desired_height() <= win32::OMNIBAR_MAX_H);
     }
 }

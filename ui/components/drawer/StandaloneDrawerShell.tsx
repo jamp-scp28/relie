@@ -24,7 +24,7 @@ async function post(url: string, body?: object) {
 }
 
 /**
- * Standalone shell for DetailDrawer + SetupWizard driven by `?tab=` and `?session=`
+ * Standalone shell for DetailDrawer + SetupWizard driven by `?tab=`, `?goal=`, and `?session=`
  * query parameters without mounting the main canvas or radar views.
  */
 export default function StandaloneDrawerShell() {
@@ -34,6 +34,8 @@ export default function StandaloneDrawerShell() {
 
   const tabParam = searchParams.get('tab')?.trim() || null;
   const sessionParam = searchParams.get('session')?.trim() || null;
+  const goalParamRaw = searchParams.get('goal')?.trim() || null;
+  const goalParam = goalParamRaw && /^\d+$/.test(goalParamRaw) ? Number(goalParamRaw) : null;
 
   const [engine, setEngine] = useState<Engine>('claude');
   const [viewMode, setViewMode] = usePersistedState<'office' | 'cockpit'>('relie_view_mode', 'cockpit', VIEW_MODES);
@@ -41,10 +43,12 @@ export default function StandaloneDrawerShell() {
   const [logs, setLogs] = useState<Record<string, string[]>>({});
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [hubData, setHubData] = useState<Record<string, { count?: number; rev?: number }>>({});
+  const [goalVersion, setGoalVersion] = useState(0);
+  const [goalTitle, setGoalTitle] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState('');
   const [setup, setSetup] = useState<{ workspace: string } | null>(null);
 
-  const returnTabRef = useRef<string | null>(null);
+  const returnTargetRef = useRef<{ tab?: string; goal?: number } | null>(null);
 
   const switchViewMode = useCallback(
     (nextMode: 'office' | 'cockpit') => {
@@ -54,9 +58,10 @@ export default function StandaloneDrawerShell() {
   );
 
   const navigateParams = useCallback(
-    (next: { tab?: string | null; session?: string | null }) => {
+    (next: { tab?: string | null; session?: string | null; goal?: number | null }) => {
       const params = new URLSearchParams();
       if (next.session) params.set('session', next.session);
+      else if (next.goal != null) params.set('goal', String(next.goal));
       else if (next.tab) params.set('tab', next.tab);
       const qs = params.toString();
       router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
@@ -140,11 +145,21 @@ export default function StandaloneDrawerShell() {
         const msg = JSON.parse(e.data);
         if (msg.type === 'session') {
           upsertSession(msg.session as Session);
+          setGoalVersion((v) => v + 1);
           void refreshHubs();
         } else if (msg.type === 'sessions') {
           void loadSessions();
+          setGoalVersion((v) => v + 1);
         } else if (msg.type === 'approvals') {
           setApprovals(msg.approvals as Approval[]);
+          setGoalVersion((v) => v + 1);
+        } else if (
+          msg.type === 'goals' ||
+          msg.type === 'proposals' ||
+          msg.type === 'batches' ||
+          msg.type === 'tasks'
+        ) {
+          setGoalVersion((v) => v + 1);
         } else if (msg.type === 'log') {
           setLogs((prev) => ({
             ...prev,
@@ -175,28 +190,61 @@ export default function StandaloneDrawerShell() {
   const openSessionById = useCallback(
     (id: string) => {
       if (!sessionParam) {
-        returnTabRef.current = tabParam && tabParam !== 'setup' ? tabParam : DEFAULT_HUB;
+        if (goalParam != null) {
+          returnTargetRef.current = { goal: goalParam };
+        } else {
+          returnTargetRef.current = { tab: tabParam && tabParam !== 'setup' ? tabParam : DEFAULT_HUB };
+        }
       }
       navigateParams({ session: id });
     },
-    [navigateParams, sessionParam, tabParam]
+    [goalParam, navigateParams, sessionParam, tabParam]
   );
 
   const selectHub = useCallback(
     (id: string) => {
-      returnTabRef.current = null;
+      returnTargetRef.current = null;
+      setGoalTitle(null);
       navigateParams({ tab: id });
     },
     [navigateParams]
   );
 
+  const selectGoal = useCallback(
+    (id: number) => {
+      returnTargetRef.current = null;
+      navigateParams({ goal: id });
+    },
+    [navigateParams]
+  );
+
+  const backToGoalDetails = useCallback(
+    (_sid: string, gid?: number | null) => {
+      if (gid != null) {
+        returnTargetRef.current = null;
+        navigateParams({ goal: gid });
+      }
+    },
+    [navigateParams]
+  );
+
   const handleClose = useCallback(() => {
-    if (sessionParam && returnTabRef.current) {
-      const prevTab = returnTabRef.current;
-      returnTabRef.current = null;
-      navigateParams({ tab: prevTab });
+    if (sessionParam && returnTargetRef.current) {
+      const prev = returnTargetRef.current;
+      returnTargetRef.current = null;
+      if (prev.goal != null) {
+        navigateParams({ goal: prev.goal });
+      } else if (prev.tab) {
+        navigateParams({ tab: prev.tab });
+      }
       return;
     }
+    document.title = 'Relie Drawer|close';
+    window.setTimeout(() => {
+      if (document.title === 'Relie Drawer|close') {
+        document.title = 'Relie Drawer';
+      }
+    }, 100);
     try {
       window.close();
     } catch {
@@ -249,15 +297,16 @@ export default function StandaloneDrawerShell() {
   const isSetupTab = tabParam === 'setup';
   const activeHubId = isSetupTab ? 'settings' : tabParam || DEFAULT_HUB;
   const hubEntry = HUBS.find((h) => h.id === activeHubId);
-  const selectedNode = sessionParam
-    ? null
-    : {
-        id: activeHubId,
-        data: {
-          label: hubEntry?.label ?? 'Relie Core',
-          ...(hubData[activeHubId] ?? {}),
-        },
-      };
+  const selectedNode =
+    sessionParam || goalParam != null
+      ? null
+      : {
+          id: activeHubId,
+          data: {
+            label: hubEntry?.label ?? 'Relie Core',
+            ...(hubData[activeHubId] ?? {}),
+          },
+        };
 
   const activeSetup = setup ?? (isSetupTab ? { workspace } : null);
 
@@ -266,7 +315,13 @@ export default function StandaloneDrawerShell() {
       <DetailDrawer
         selectedNode={selectedNode}
         sessionId={sessionParam}
+        goalId={sessionParam ? null : goalParam}
+        goalTitle={goalTitle}
         liveSession={sessionParam ? sessions[sessionParam] : undefined}
+        sessions={sessions}
+        allApprovals={approvals}
+        engine={engine}
+        goalVersion={goalVersion}
         logs={sessionParam ? logs[sessionParam] ?? [] : []}
         approvals={sessionParam ? approvals.filter((a) => a.session === sessionParam) : []}
         actions={actions}
@@ -275,7 +330,11 @@ export default function StandaloneDrawerShell() {
         onChangeViewMode={switchViewMode}
         onOpenSession={openSessionById}
         onSelectHub={selectHub}
+        onSelectGoal={selectGoal}
+        onGoalTitleChange={setGoalTitle}
+        onBackToDetails={backToGoalDetails}
         onClose={handleClose}
+        standalone
       />
 
       {activeSetup && (

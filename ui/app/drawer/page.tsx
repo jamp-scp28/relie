@@ -6,7 +6,7 @@ import MotionGovernor from '@/components/MotionGovernor';
 
 export default function DrawerPage() {
   return (
-    <main className="w-screen h-screen overflow-hidden bg-paper">
+    <main className="w-screen h-screen overflow-hidden bg-[#02040A]">
       <Suspense fallback={null}>
         <StandaloneDrawerShell />
       </Suspense>

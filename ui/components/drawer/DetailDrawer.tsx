@@ -2,9 +2,10 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Brain, Cpu, Sparkles, Target, Terminal, X } from 'lucide-react';
-import type { Session, SessionActions } from '../canvas/CanvasDashboard';
+import type { Engine, Session, SessionActions } from '../canvas/CanvasDashboard';
 import { HUBS } from '../canvas/nodes/CoreNode';
 
+import GoalPanel from './panels/GoalPanel';
 import SessionPanel from './panels/SessionPanel';
 import ProjectsPanel from './panels/ProjectsPanel';
 import JobsPanel from './panels/JobsPanel';
@@ -24,7 +25,13 @@ import type { Approval } from './AgentQuestion';
 interface DetailDrawerProps {
   selectedNode: { id: string; type?: string; data?: { label?: string; rev?: unknown } } | null;
   sessionId: string | null;
+  goalId?: number | null;
+  goalTitle?: string | null;
   liveSession?: Session;
+  sessions?: Record<string, Session>;
+  allApprovals?: Approval[];
+  engine?: Engine;
+  goalVersion?: number;
   logs: string[];
   approvals: Approval[];
   actions: SessionActions;
@@ -33,8 +40,11 @@ interface DetailDrawerProps {
   onChangeViewMode?: (m: 'office' | 'cockpit') => void;
   onOpenSession: (id: string) => void;
   onSelectHub?: (id: string) => void;
+  onSelectGoal?: (id: number) => void;
+  onGoalTitleChange?: (title: string | null) => void;
   onBackToDetails?: (sessionId: string, goalId?: number | null) => void;
   onClose: () => void;
+  standalone?: boolean;
 }
 
 const MODAL_OPTIONS = [
@@ -45,7 +55,13 @@ const MODAL_OPTIONS = [
 export default function DetailDrawer({
   selectedNode,
   sessionId,
+  goalId = null,
+  goalTitle = null,
   liveSession,
+  sessions = {},
+  allApprovals = [],
+  engine = 'claude',
+  goalVersion = 0,
   logs,
   approvals,
   actions,
@@ -54,12 +70,15 @@ export default function DetailDrawer({
   onChangeViewMode,
   onOpenSession,
   onSelectHub,
+  onSelectGoal,
+  onGoalTitleChange,
   onBackToDetails,
   onClose,
+  standalone = false,
 }: DetailDrawerProps) {
   const ref = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const open = !!(selectedNode || sessionId);
+  const open = !!(selectedNode || sessionId || goalId != null);
   const [goalOverride, setGoalOverride] = useState<{ sessionId: string; goalId: number } | null>(null);
   const resolvedGoalId =
     liveSession?.goalId ?? (sessionId && goalOverride?.sessionId === sessionId ? goalOverride.goalId : null);
@@ -67,6 +86,7 @@ export default function DetailDrawer({
   // Press G inside a session drawer to jump back to its Goal / Session details panel.
   useEffect(() => {
     if (!open || !sessionId || !onBackToDetails) return;
+    if (standalone && resolvedGoalId == null) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key !== 'g' && e.key !== 'G') return;
@@ -83,14 +103,14 @@ export default function DetailDrawer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, sessionId, onBackToDetails, resolvedGoalId]);
+  }, [open, sessionId, onBackToDetails, resolvedGoalId, standalone]);
 
   const activeId = selectedNode?.id || 'projects';
 
   // Keyboard navigation inside the Claude Code-style Brain Modal:
   // Up/Down or Left/Right cycles options when not typing in an input; 1-9/0 jumps directly; Esc closes.
   useEffect(() => {
-    if (!open || sessionId || !onSelectHub) return;
+    if (!open || sessionId || goalId != null || !onSelectHub) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       const inInput =
@@ -139,45 +159,72 @@ export default function DetailDrawer({
   return (
     <div
       ref={rootRef}
-      onClick={onClose}
+      onClick={standalone ? undefined : onClose}
       role="dialog"
       aria-modal="true"
-      className="cockpit-theme fixed inset-0 z-50 bg-black/35 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 animate-backdropIn"
+      className={
+        standalone
+          ? 'cockpit-theme fixed inset-0 z-50 bg-[#02040A] flex'
+          : 'cockpit-theme fixed inset-0 z-50 bg-black/35 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 animate-backdropIn'
+      }
     >
       <div
         ref={ref}
-        onClick={(e) => e.stopPropagation()}
-        className="cockpit-glass w-full max-w-5xl h-[min(84vh,780px)] rounded-[26px] overflow-hidden flex flex-col animate-dialogIn text-ink border border-white/14 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.75)]"
+        onClick={standalone ? undefined : (e) => e.stopPropagation()}
+        className={
+          standalone
+            ? 'cockpit-glass w-full h-full overflow-hidden flex flex-col text-ink'
+            : 'cockpit-glass w-full max-w-5xl h-[min(84vh,780px)] rounded-[26px] overflow-hidden flex flex-col animate-dialogIn text-ink border border-white/14 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.75)]'
+        }
       >
         {/* Top Claude Code-style Command Bar Header */}
         <div className="px-5 py-3.5 border-b border-white/10 bg-white/[0.03] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-white/[0.07] border border-white/15 text-[#FE8585] flex items-center justify-center shrink-0">
-              <Brain className="w-4 h-4" />
+            <div
+              className={`w-8 h-8 rounded-xl bg-white/[0.07] border border-white/15 flex items-center justify-center shrink-0 ${
+                !sessionId && goalId != null ? 'text-amber-300' : 'text-[#FE8585]'
+              }`}
+            >
+              {!sessionId && goalId != null ? <Target className="w-4 h-4" /> : <Brain className="w-4 h-4" />}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-white/60">
-                  RELIE BRAIN CONSOLE
+                  {!sessionId && goalId != null ? `RELIE GOAL VIEW · #${goalId}` : 'RELIE BRAIN CONSOLE'}
                 </span>
                 <span className="px-1.5 py-0.2 rounded border border-emerald-400/35 bg-emerald-500/12 font-mono text-[9px] text-emerald-300 uppercase tracking-wider">
                   • Live
                 </span>
               </div>
               <h2 className="text-sm sm:text-base font-light tracking-tight text-white truncate">
-                {sessionId ? liveSession?.title ?? 'Agent Session' : activeOption?.label ?? data.label ?? 'Relie Core'}
+                {sessionId
+                  ? liveSession?.title ?? 'Agent Session'
+                  : goalId != null
+                    ? goalTitle ?? `Goal #${goalId}`
+                    : activeOption?.label ?? data.label ?? 'Relie Core'}
               </h2>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-white/65">
-            {!sessionId && (
+            {!sessionId && goalId == null && (
               <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/10">
                 <Terminal className="w-3 h-3 text-sky-300" />
                 <span>↑/↓ or 1–0 to select</span>
               </span>
             )}
-            {sessionId && onBackToDetails && (
+            {!sessionId && goalId != null && onSelectHub && (
+              <button
+                type="button"
+                onClick={() => onSelectHub('projects')}
+                title="Switch to Relie Brain Console"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/[0.05] hover:bg-white/[0.12] border border-white/12 text-white/80 hover:text-white transition cursor-pointer"
+              >
+                <Brain className="w-3.5 h-3.5 text-[#FE8585]" />
+                <span>Brain</span>
+              </button>
+            )}
+            {sessionId && onBackToDetails && (!standalone || resolvedGoalId != null) && (
               <button
                 type="button"
                 onClick={() => onBackToDetails(sessionId, resolvedGoalId)}
@@ -204,7 +251,7 @@ export default function DetailDrawer({
           </div>
         </div>
 
-        {/* Modal Body: Claude Code-style Left Option Selector + Right Interactive Stage */}
+        {/* Modal Body: Session Console, Goal View, or Brain Hub Selector */}
         {sessionId ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent">
             <SessionPanel
@@ -216,6 +263,20 @@ export default function DetailDrawer({
               actions={actions}
               onGoalChanged={(gid) => setGoalOverride({ sessionId, goalId: gid })}
               onBackToDetails={onBackToDetails}
+            />
+          </div>
+        ) : goalId != null ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent">
+            <GoalPanel
+              key={goalId}
+              goalId={goalId}
+              sessions={sessions}
+              approvals={allApprovals}
+              engine={engine}
+              version={goalVersion}
+              onOpenSession={onOpenSession}
+              onSelectGoal={onSelectGoal}
+              onTitleChange={onGoalTitleChange}
             />
           </div>
         ) : (

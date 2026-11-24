@@ -2149,11 +2149,23 @@ impl ConsoleModel {
                     .session
                     .get_or_insert_with(|| SessionDetailState::for_session(session_id.clone(), None));
                 if detail.session_id == session_id {
+                    let prev_turns = detail.turns.len();
                     if let Some(s) = session {
                         detail.session = Some(s);
                     }
+                    let should_clear_pending = detail.pending_prompt.as_ref().is_some_and(|pending| {
+                        detail.session.as_ref().is_some_and(SessionSummary::is_running)
+                            || turns.len() > prev_turns
+                            || turns
+                                .iter()
+                                .rev()
+                                .take(2)
+                                .any(|t| t.role == TurnRole::User && t.text.trim() == pending.trim())
+                    });
                     detail.turns = turns;
-                    detail.pending_prompt = None;
+                    if should_clear_pending {
+                        detail.pending_prompt = None;
+                    }
                     detail.loading = false;
                     detail.error = None;
                 }
@@ -2718,6 +2730,70 @@ mod tests {
 
         assert!(m.apply_session_ui(SessionUiAction::ToggleLogs));
         assert!(m.session.as_ref().unwrap().logs_expanded);
+    }
+
+    #[test]
+    fn stale_session_detail_keeps_pending_prompt_until_follow_up_turn_starts() {
+        let mut m = ConsoleModel::new(true);
+        m.navigate(ConsoleTarget::Session("s1".into()));
+        let idle = SessionSummary {
+            id: "s1".into(),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let initial_turns = vec![
+            SessionTurn {
+                id: 1,
+                role: TurnRole::User,
+                text: "first".into(),
+                created_at: String::new(),
+            },
+            SessionTurn {
+                id: 2,
+                role: TurnRole::Agent,
+                text: "done".into(),
+                created_at: String::new(),
+            },
+        ];
+        m.apply(ConsoleCommand::SetSessionDetail {
+            session_id: "s1".into(),
+            session: Some(idle.clone()),
+            turns: initial_turns.clone(),
+        });
+
+        // Optimistic state set when replying to a completed session.
+        m.session.as_mut().unwrap().pending_prompt = Some("follow up".into());
+
+        // A stale detail refresh while POST /messages is still starting must not wipe pending_prompt.
+        m.apply(ConsoleCommand::SetSessionDetail {
+            session_id: "s1".into(),
+            session: Some(idle),
+            turns: initial_turns.clone(),
+        });
+        assert_eq!(
+            m.session.as_ref().unwrap().pending_prompt.as_deref(),
+            Some("follow up")
+        );
+
+        // Once the server marks the session running and records the new turn, pending_prompt clears.
+        let mut next_turns = initial_turns;
+        next_turns.push(SessionTurn {
+            id: 3,
+            role: TurnRole::User,
+            text: "follow up".into(),
+            created_at: String::new(),
+        });
+        m.apply(ConsoleCommand::SetSessionDetail {
+            session_id: "s1".into(),
+            session: Some(SessionSummary {
+                id: "s1".into(),
+                status: "running".into(),
+                ..Default::default()
+            }),
+            turns: next_turns,
+        });
+        assert_eq!(m.session.as_ref().unwrap().pending_prompt, None);
+        assert!(m.session.as_ref().unwrap().is_running());
     }
 
     #[test]

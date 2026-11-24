@@ -6,12 +6,12 @@
 //!   Send/Redirect/Queue/Stop/Close composer, queued follow-ups, and permissions bar.
 //! - [`render_goal_panel`]: Goal Inspector with status/scope header, lifecycle controls, commit gates,
 //!   proposals (approve / dismiss / promote), parallel batch progress & launch, linked sessions,
-//!   parked ideas, and event timeline.
+//!   and parked ideas.
 
 use crate::console::model::{
     ApprovalQuestion, BatchDraft, BatchRow, BatchTaskRow, ConsoleDictation, ConsoleEngine,
     ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTarget, DraftBatchTask, GoalChatDraft,
-    GoalDetailState, GoalEventRow, GoalKind, GoalProposal, GoalStatus, GoalSummary, GoalUiAction,
+    GoalDetailState, GoalKind, GoalProposal, GoalStatus, GoalSummary, GoalUiAction,
     ParkedIdea, PermissionMode, ProposalKind, SessionApproval, SessionDetailState,
     SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
 };
@@ -1234,8 +1234,8 @@ fn render_session_panel_with_focus(
 }
 
 /// Renders the native GPUI Goal Inspector: status/scope header, lifecycle controls, commit gates,
-/// proposals (approve / dismiss / promote), parallel batch progress, linked sessions, parked ideas,
-/// and audit timeline.
+/// proposals (approve / dismiss / promote), parallel batch progress, linked sessions, and parked
+/// ideas.
 pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
     render_goal_panel_with_focus(model, sink, None)
 }
@@ -1322,9 +1322,6 @@ fn render_goal_panel_with_focus(
                 .child(render_linked_sessions_section(&linked_sessions, sink))
                 .when(!detail.parked.is_empty(), |d| {
                     d.child(render_parked_section(&detail.parked, sink))
-                })
-                .when(!detail.events.is_empty(), |d| {
-                    d.child(render_events_section(&detail.events, sink))
                 }),
         )
         .into_any_element()
@@ -5094,78 +5091,6 @@ fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div
         }))
 }
 
-fn render_events_section(events: &[GoalEventRow], sink: &ConsoleSink) -> gpui::Div {
-    div()
-        .p(px(12.0))
-        .rounded(px(14.0))
-        .bg(alpha(BG_SURFACE, 0.78))
-        .border_1()
-        .border_color(alpha(0xFFFFFF, 0.08))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(section_heading(
-            format!("GOAL TIMELINE ({})", events.len()),
-            None,
-        ))
-        .children(events.iter().take(20).map(|ev| {
-            let ts = short_timestamp(&ev.at);
-            let sess = ev.session.clone().filter(|s| !s.is_empty());
-            div()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(alpha(BG_WELL, 0.55))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(!ts.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(mono_font())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child(ts),
-                            )
-                        })
-                        .child(badge(ev.kind.clone(), ACCENT_SKY, ACCENT_SKY, ACCENT_SKY))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT_MUTED))
-                                .overflow_hidden()
-                                .child(truncate_chars(&ev.data, 120)),
-                        ),
-                )
-                .when_some(sess, |d, sid| {
-                    let s = sink.clone();
-                    d.child(action_button(
-                        ("event-sess", ev.id as usize),
-                        "↗",
-                        None,
-                        false,
-                        false,
-                        move || {
-                            s.emit(ConsoleEvent::TargetChanged(ConsoleTarget::Session(
-                                sid.clone(),
-                            )));
-                        },
-                    ))
-                })
-        }))
-}
-
 // ───────────────────────────── unit tests ─────────────────────────────
 
 #[cfg(test)]
@@ -5173,6 +5098,7 @@ mod tests {
     use super::*;
     use crate::console::model::{
         ApprovalQuestionOption, AvailableLink, AvailableService, ConsoleCommand, ConsoleTab,
+        GoalEventRow,
     };
 
     fn sample_permissions() -> SessionPermissions {

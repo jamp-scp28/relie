@@ -619,11 +619,12 @@ fn sse_to_console(ev: ConsoleSseEvent) -> Vec<ConsoleCommand> {
         ConsoleSseEvent::SessionLog { session_id, text } => {
             vec![ConsoleCommand::AppendSessionLog { session_id, text }]
         }
-        ConsoleSseEvent::SessionActivity { session_id, activity } => {
-            let reset = activity.bullets.is_empty()
-                && activity.files_changed.is_empty()
-                && activity.active_step.is_none()
-                && activity.logs.is_empty();
+        ConsoleSseEvent::SessionActivity { session_id, activity, reset } => {
+            let reset = reset
+                || (activity.bullets.is_empty()
+                    && activity.files_changed.is_empty()
+                    && activity.active_step.is_none()
+                    && activity.logs.is_empty());
             vec![ConsoleCommand::SetSessionActivity {
                 session_id,
                 bullets: activity.bullets,
@@ -1616,6 +1617,23 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        let reset_sse = parse_sse_event(&json!({
+            "type": "session_activity",
+            "session": "s1",
+            "reset": true,
+            "activity": {
+                "bullets": [],
+                "filesChanged": [],
+                "activeStep": null
+            }
+        }))
+        .unwrap();
+        assert!(matches!(reset_sse, ConsoleSseEvent::SessionActivity { reset: true, .. }));
+        assert!(matches!(
+            one(ConsoleBridgeCommand::SseEvent(reset_sse)),
+            ConsoleCommand::SetSessionActivity { reset: true, .. }
+        ));
 
         let detail = parse_session_detail(
             "s1",

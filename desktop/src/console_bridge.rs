@@ -527,7 +527,7 @@ pub enum ConsoleSseEvent {
     SessionsChanged,
     SessionUpdated { session: ConsoleSessionRow },
     SessionLog { session_id: String, text: String },
-    SessionActivity { session_id: String, activity: ConsoleSessionActivity },
+    SessionActivity { session_id: String, activity: ConsoleSessionActivity, reset: bool },
     SessionQueueUpdated { session_id: String, queue: Vec<String> },
     ApprovalsChanged,
     ProposalsChanged,
@@ -912,6 +912,7 @@ pub fn parse_sse_event(msg: &Value) -> Option<ConsoleSseEvent> {
         "session_activity" => Some(ConsoleSseEvent::SessionActivity {
             session_id: str_field(msg, "session")?,
             activity: msg.get("activity").and_then(parse_session_activity).unwrap_or_default(),
+            reset: msg.get("reset").and_then(Value::as_bool).unwrap_or(false),
         }),
         "queue" => Some(ConsoleSseEvent::SessionQueueUpdated {
             session_id: str_field(msg, "session")?,

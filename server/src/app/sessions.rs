@@ -78,7 +78,12 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
         .unwrap()
         .get(id)
         .map(|a| a.snapshot(true))
-        .filter(|snap| !snap.bullets.is_empty() || !snap.logs.is_empty() || !snap.files_changed.is_empty());
+        .filter(|snap| {
+            !snap.bullets.is_empty()
+                || !snap.logs.is_empty()
+                || !snap.files_changed.is_empty()
+                || snap.active_step.is_some()
+        });
     Ok(json!({
         "session": session_and_turns.0,
         "turns": session_and_turns.1,
@@ -1460,6 +1465,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     emit(s, json!({
         "type": "session_activity",
         "session": id,
+        "reset": true,
         "activity": crate::domain::activity::SessionActivitySnapshot::default()
     }));
     emit_session(s, id);

@@ -745,6 +745,14 @@ impl TurnActivity {
             "{:?}|{:?}|{:?}",
             snap.bullets, snap.files_changed, snap.active_step
         );
+        if self.last_snapshot_sig.is_empty()
+            && snap.bullets.is_empty()
+            && snap.files_changed.is_empty()
+            && snap.active_step.is_none()
+        {
+            self.last_snapshot_sig = sig;
+            return None;
+        }
         if sig == self.last_snapshot_sig {
             None
         } else {
@@ -866,5 +874,21 @@ mod tests {
             bullets,
             vec!["Checking how session updates flow to the console.".to_string()]
         );
+    }
+
+    #[test]
+    fn take_if_changed_skips_initial_empty_snapshot() {
+        let mut act = TurnActivity::new();
+        // Partial chunks before any complete bullet/step must not emit a spurious empty snapshot.
+        act.on_thought_chunk("Thinking");
+        assert!(act.take_if_changed().is_none());
+        act.on_message_chunk("Starting");
+        assert!(act.take_if_changed().is_none());
+
+        // Once real activity appears, take_if_changed emits it.
+        act.on_message_chunk(" investigation into the follow-up live activity bug.\n");
+        let snap = act.take_if_changed().expect("expected non-empty snapshot");
+        assert_eq!(snap.bullets.len(), 1);
+        assert!(act.take_if_changed().is_none());
     }
 }

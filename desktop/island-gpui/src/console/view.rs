@@ -387,12 +387,28 @@ impl ConsoleView {
         let prev_session_id = self.model.session.as_ref().map(|d| d.session_id.clone());
         let prev_loading = self.model.session.as_ref().is_some_and(|d| d.loading);
         let prev_turns = self.model.session.as_ref().map_or(0, |d| d.turns.len());
+        let prev_running = self
+            .model
+            .session
+            .as_ref()
+            .is_some_and(|d| d.is_running());
+        let prev_pending = self
+            .model
+            .session
+            .as_ref()
+            .is_some_and(|d| d.pending_prompt.is_some());
         let was_near_bottom = self.is_session_near_bottom();
+        let is_activity_reset = matches!(
+            &cmd,
+            ConsoleCommand::SetSessionActivity { reset: true, .. }
+        );
         let is_stream_update = matches!(
             &cmd,
             ConsoleCommand::AppendSessionLog { .. }
                 | ConsoleCommand::SetSessionActivity { .. }
                 | ConsoleCommand::SetSessionDetail { .. }
+                | ConsoleCommand::UpsertSession(_)
+                | ConsoleCommand::SetSessions(_)
         );
         let toast = match &cmd {
             ConsoleCommand::SetToast { kind, text } => Some((*kind, text.clone())),
@@ -410,8 +426,12 @@ impl ConsoleView {
                     || prev_session_id.as_deref() != Some(detail.session_id.as_str());
                 let finished_initial_load = prev_loading && !detail.loading;
                 let new_turns = detail.turns.len() > prev_turns;
+                let started_turn = (!prev_running && detail.is_running())
+                    || is_activity_reset
+                    || (new_turns && prev_pending);
                 if entered_session
                     || finished_initial_load
+                    || started_turn
                     || (is_stream_update && (was_near_bottom || (new_turns && prev_turns == 0)))
                 {
                     self.session_scroll.scroll_to_bottom();
@@ -515,7 +535,7 @@ impl ConsoleView {
                 if detail.composer.trim() == prompt.as_str() {
                     detail.composer.clear();
                 }
-                if !*queue {
+                if !*queue || !detail.is_running() {
                     detail.pending_prompt = Some(prompt.clone());
                     detail.activity_bullets.clear();
                     detail.files_changed.clear();

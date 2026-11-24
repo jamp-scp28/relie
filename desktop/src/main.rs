@@ -48,6 +48,7 @@ static OPS_BRIDGE_CMD: OnceLock<async_channel::Sender<ops_bridge::OpsCommand>> =
 static GPUI_CONSOLE_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONSOLE_CMD: OnceLock<async_channel::Sender<island_gpui::ConsoleCommand>> = OnceLock::new();
 static CONSOLE_BRIDGE: OnceLock<async_channel::Sender<console_bridge::ConsoleBridgeEvent>> = OnceLock::new();
+static CONSOLE_CACHE: OnceLock<std::sync::Arc<Mutex<GoalDetailCache>>> = OnceLock::new();
 static SERVER_INFO: OnceLock<(u16, String)> = OnceLock::new();
 
 fn toggle_omnibar() {
@@ -515,6 +516,29 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     attach_origin_guards(builder, *port).build()
 }
 
+/// Dispatches a host-initiated `Open(target)` to the Console, syncs `GoalDetailCache` so the
+/// goal view receives its cached `SetGoalDetail` immediately (and accepts subsequent bridge
+/// slices), and asks the bridge to load the target's fresh data.
+fn send_open_console(
+    target: ConsoleTarget,
+    cmd_tx: &async_channel::Sender<island_gpui::ConsoleCommand>,
+    bridge_tx: Option<&async_channel::Sender<console_bridge::ConsoleBridgeEvent>>,
+    cache: Option<&Mutex<GoalDetailCache>>,
+) {
+    let detail = cache.and_then(|c| c.lock().unwrap().focus(&target));
+    if let Some(bridge_tx) = bridge_tx {
+        if let Some(ev) =
+            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
+        {
+            let _ = bridge_tx.try_send(ev);
+        }
+    }
+    let _ = cmd_tx.try_send(island_gpui::ConsoleCommand::Open(target));
+    if let Some(detail) = detail {
+        let _ = cmd_tx.try_send(detail);
+    }
+}
+
 /// Shows the native Console on `target` and tells the bridge to load that target's data
 /// (host-sent `Open` commands don't echo a `TargetChanged` back from the view).
 fn open_console(app: &AppHandle, target: ConsoleTarget) {
@@ -522,14 +546,12 @@ fn open_console(app: &AppHandle, target: ConsoleTarget) {
         log_island("console not running; cannot open target");
         return;
     };
-    if let Some(bridge_tx) = CONSOLE_BRIDGE.get() {
-        if let Some(ev) =
-            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
-        {
-            let _ = bridge_tx.try_send(ev);
-        }
-    }
-    let _ = tx.try_send(island_gpui::ConsoleCommand::Open(target));
+    send_open_console(
+        target,
+        tx,
+        CONSOLE_BRIDGE.get(),
+        CONSOLE_CACHE.get().map(|c| c.as_ref()),
+    );
     sync_overlays_topmost(app, false);
 }
 
@@ -1069,6 +1091,7 @@ fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -
     let _ = CONSOLE_CMD.set(host_cmd_tx.clone());
 
     let cache = Arc::new(Mutex::new(GoalDetailCache::default()));
+    let _ = CONSOLE_CACHE.set(cache.clone());
 
     // bridge -> Console
     let bridge_cache = cache.clone();
@@ -1282,10 +1305,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{console_target_for_goal, console_target_from_ops_selection, GoalDetailCache};
-    use crate::console_bridge::{parse_goals, ConsoleBridgeCommand};
-    use island_gpui::console::ConsoleTab;
+    use super::{console_target_for_goal, console_target_from_ops_selection, send_open_console, GoalDetailCache};
+    use crate::console_bridge::{
+        parse_batches, parse_goal_events, parse_goals, parse_proposals, parse_sessions, ConsoleBridgeCommand,
+        ConsoleBridgeEvent,
+    };
+    use island_gpui::console::{ConsoleModel, ConsoleTab};
     use island_gpui::{ConsoleCommand, ConsoleTarget};
+    use std::sync::Mutex;
 
     #[test]
     fn ops_selection_routes_goal_ids_to_goal_view() {
@@ -1322,5 +1349,72 @@ mod tests {
         }
         assert!(c.absorb(&ConsoleBridgeCommand::Note("hi".into())).is_none());
         assert!(c.focus(&ConsoleTarget::Session("s".into())).is_none());
+    }
+
+    #[test]
+    fn open_console_from_ops_or_omnibar_loads_goal_detail_immediately() {
+        let mut cache = GoalDetailCache::default();
+        let goals = parse_goals(&serde_json::json!({
+            "goals": [{ "id": 58, "title": "drawer" }]
+        }));
+        let proposals = parse_proposals(&serde_json::json!({
+            "proposals": [{ "id": 7, "goalId": 58, "title": "Verify drawer", "kind": "step", "status": "open" }]
+        }));
+        let sessions = parse_sessions(
+            &serde_json::json!({
+                "sessions": [{ "id": "sess-99", "goalId": 58, "status": "idle", "prompt": "check" }]
+            }),
+            false,
+        );
+        let batches = parse_batches(&serde_json::json!({
+            "batches": [{ "id": 15, "goalId": 58, "title": "Batch #15", "status": "running", "tasks": [] }]
+        }));
+        assert!(cache.absorb(&ConsoleBridgeCommand::SetGoals(goals)).is_none());
+        assert!(cache.absorb(&ConsoleBridgeCommand::SetProposals(proposals)).is_none());
+        assert!(cache.absorb(&ConsoleBridgeCommand::SetSessions(sessions)).is_none());
+        assert!(cache.absorb(&ConsoleBridgeCommand::SetBatches(batches)).is_none());
+        let cache = Mutex::new(cache);
+
+        for target in [
+            console_target_from_ops_selection("goal-58".into()),
+            console_target_for_goal("58"),
+        ] {
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (bridge_tx, bridge_rx) = async_channel::unbounded();
+            send_open_console(target, &cmd_tx, Some(&bridge_tx), Some(&cache));
+
+            assert!(matches!(bridge_rx.try_recv(), Ok(ConsoleBridgeEvent::SelectGoal(Some(58)))));
+
+            let mut model = ConsoleModel::new(false);
+            let open_cmd = cmd_rx.try_recv().expect("expected Open command");
+            assert!(matches!(open_cmd, ConsoleCommand::Open(ConsoleTarget::Goal(58))));
+            model.apply(open_cmd);
+
+            let detail_cmd = cmd_rx.try_recv().expect("expected immediate SetGoalDetail after Open");
+            model.apply(detail_cmd);
+
+            let detail = model.goal.as_ref().expect("goal detail populated immediately");
+            assert_eq!(detail.goal_id, 58);
+            assert!(!detail.loading, "goal view should not remain stuck in loading state");
+            assert_eq!(detail.goal.as_ref().map(|g| g.id), Some(58));
+            assert_eq!(detail.proposals.len(), 1);
+            assert_eq!(detail.sessions.len(), 1);
+            assert_eq!(detail.batches.len(), 1);
+
+            // Async bridge follow-up (goal events + batches) is absorbed without switching sessions.
+            let events = parse_goal_events(
+                58,
+                &serde_json::json!({
+                    "events": [{ "id": 1, "goalId": 58, "kind": "note", "summary": "started batch #15" }]
+                }),
+            );
+            let follow_up = cache
+                .lock()
+                .unwrap()
+                .absorb(&ConsoleBridgeCommand::SetGoalEvents { goal_id: 58, events })
+                .expect("focused cache should emit SetGoalDetail for incoming events");
+            model.apply(follow_up);
+            assert_eq!(model.goal.as_ref().unwrap().events.len(), 1);
+        }
     }
 }

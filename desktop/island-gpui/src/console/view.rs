@@ -30,7 +30,8 @@ use crate::{win32, DICTATION_HOLD};
 use async_channel::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, SharedString, Task, Window,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, SharedString, Subscription,
+    Task, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -204,6 +205,7 @@ pub struct ConsoleView {
     last_hub: ConsoleTarget,
     /// Last session/goal shown, so switching back from the hubs reopens it.
     last_work: Option<ConsoleTarget>,
+    _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -252,6 +254,13 @@ impl ConsoleView {
         let composer_focus = cx.focus_handle();
         let goal_chat_focus = cx.focus_handle();
 
+        let subs = vec![
+            cx.on_focus(&composer_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&composer_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus(&goal_chat_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&goal_chat_focus, window, |_, _, cx| cx.notify()),
+        ];
+
         Self {
             model,
             sink,
@@ -267,6 +276,7 @@ impl ConsoleView {
             next_toast_id: 1,
             last_hub: ConsoleTarget::default(),
             last_work: None,
+            _subs: subs,
             _tasks: vec![command_loop, event_loop],
         }
     }
@@ -312,6 +322,7 @@ impl ConsoleView {
     // ── host commands ──
 
     fn handle_command(&mut self, cmd: ConsoleCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_session_id = self.model.session.as_ref().map(|d| d.session_id.clone());
         let toast = match &cmd {
             ConsoleCommand::SetToast { kind, text } => Some((*kind, text.clone())),
             ConsoleCommand::ClearToast => {
@@ -321,7 +332,18 @@ impl ConsoleView {
             _ => None,
         };
         match self.model.apply(cmd) {
-            ConsoleEffect::None => {}
+            ConsoleEffect::None => {
+                if self.model.visible && self.is_session_open() {
+                    let loaded_new_session = self
+                        .model
+                        .session
+                        .as_ref()
+                        .is_some_and(|d| prev_session_id.as_deref() != Some(d.session_id.as_str()));
+                    if loaded_new_session {
+                        self.focus_active_target(window);
+                    }
+                }
+            }
             ConsoleEffect::Show => {
                 self.focus_active_target(window);
                 window.refresh();

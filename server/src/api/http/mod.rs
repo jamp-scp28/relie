@@ -9,6 +9,7 @@ mod integrations;
 mod jobs;
 mod library;
 mod mcp;
+mod memories;
 mod relie_mcp;
 mod plugins;
 mod planning;
@@ -166,6 +167,10 @@ fn api() -> Router<AppState> {
         .route("/jobs", get(jobs::list).post(jobs::create))
         .route("/jobs/{key}", axum::routing::patch(jobs::update).delete(jobs::delete_job))
         .route("/jobs/{key}/run", post(jobs::run_now))
+
+        // persistent memories
+        .route("/memories", get(memories::list).post(memories::create))
+        .route("/memories/{id}", axum::routing::patch(memories::update).delete(memories::delete_memory))
 
         // library and linked folders
         .route("/library", get(library::documents))

@@ -194,7 +194,7 @@ pub fn is_installed(ws: &Path) -> bool {
 
 pub fn recommended_variant() -> ModelVariant {
     if find_dedicated_gpu().is_some() {
-        ModelVariant::Fp32
+        ModelVariant::Fp16
     } else {
         ModelVariant::Int8
     }
@@ -1248,8 +1248,8 @@ mod tests {
         assert_eq!(st["variants"]["fp32"]["installed"], false);
         assert_eq!(st["variants"]["int8"]["installed"], false);
         if find_dedicated_gpu().is_some() {
-            assert_eq!(recommended_variant(), ModelVariant::Fp32);
-            assert_eq!(st["recommendedVariant"], "fp32");
+            assert_eq!(recommended_variant(), ModelVariant::Fp16);
+            assert_eq!(st["recommendedVariant"], "fp16");
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1377,5 +1377,60 @@ mod tests {
         if find_dedicated_gpu().is_some() {
             assert_eq!(st["executionProvider"], "DirectML", "Kokoro must run on the dedicated GPU");
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_fp16_synthesizes_wav_without_nan() {
+        let Ok(ws_dir) = std::env::var("RELIE_WORKSPACE").or_else(|_| std::env::var("RELIE_WS")) else {
+            eprintln!("Set RELIE_WORKSPACE or RELIE_WS; skipping");
+            return;
+        };
+        let ws = Path::new(&ws_dir);
+        if !is_variant_installed(ws, ModelVariant::Fp16) {
+            install(ws, Some("fp16"))
+                .await
+                .expect("Kokoro FP16 install should succeed");
+        }
+        let t0 = std::time::Instant::now();
+        let wav = synthesize_kokoro_tts(
+            ws,
+            "Hello, testing Kokoro FP16 text to speech.",
+            None,
+            1.0,
+            Some("en"),
+            Some("fp16"),
+        )
+        .await
+        .expect("Kokoro FP16 synthesis should succeed");
+        let elapsed = t0.elapsed();
+        assert!(wav.starts_with(b"RIFF"), "Expected RIFF WAV header");
+        assert!(wav.len() > 10_000, "Expected non-trivial WAV, got {} bytes", wav.len());
+        let pcm = &wav[44..];
+        let mut peak: i32 = 0;
+        let mut sum_sq: f64 = 0.0;
+        let count = pcm.len() / 2;
+        for chunk in pcm.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            peak = peak.max(s.abs());
+            sum_sq += (s as f64) * (s as f64);
+        }
+        let rms = (sum_sq / count.max(1) as f64).sqrt();
+        let st = status(ws, Some("fp16"));
+        eprintln!(
+            "Kokoro FP16 live test: {:?}, {} bytes, peak={}, rms={:.1}, ep={}, loadedVariant={}",
+            elapsed,
+            wav.len(),
+            peak,
+            rms,
+            st["executionProvider"],
+            st["loadedVariant"]
+        );
+        assert!(peak > 500, "Kokoro FP16 output appears silent/NaN-collapsed (peak={peak})");
+        assert!(rms > 50.0, "Kokoro FP16 output RMS too low (rms={rms:.1})");
+        if find_dedicated_gpu().is_some() {
+            assert_eq!(st["executionProvider"], "DirectML", "Kokoro FP16 must run on DirectML");
+        }
+        assert_eq!(st["loadedVariant"], "fp16");
     }
 }

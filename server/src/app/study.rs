@@ -13,9 +13,10 @@ use crate::domain::paths::{safe_name, slug};
 use crate::domain::settings::Settings;
 use crate::infra::db::{self, CardRow};
 use chrono::Local;
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::{collections::VecDeque, path::Path as FsPath, sync::Mutex};
+use std::{collections::VecDeque, path::Path as FsPath};
 
 
 /// The study session in progress (one at a time; Telegram and the UI drive the same one).
@@ -210,8 +211,8 @@ fn view(c: &Connection, st: &Study) -> Value {
 pub fn act(s: &AppState, action: &str, b: &Value, via: &str) -> Result<Value> {
     let now = Local::now().timestamp();
     let cfg = s.settings.read().unwrap().clone();
-    let mut guard = STUDY.lock().unwrap();
-    let c = s.db.lock().unwrap();
+    let mut guard = STUDY.lock();
+    let c = s.db.lock();
     let err = e500;
     if action == "start" {
         let problems = rescan(&c, &s.ws).map_err(err)?;
@@ -291,19 +292,19 @@ pub fn act(s: &AppState, action: &str, b: &Value, via: &str) -> Result<Value> {
 
 /// Whether a Telegram text should be taken as the answer to the current card.
 pub fn awaiting_typed_answer() -> bool {
-    STUDY.lock().unwrap().as_ref().is_some_and(|st| st.via == "telegram" && !st.revealed)
+    STUDY.lock().as_ref().is_some_and(|st| st.via == "telegram" && !st.revealed)
 }
 
 /// The session in progress, or {active: false}.
 pub fn current(s: &AppState) -> Value {
-    let guard = STUDY.lock().unwrap();
-    let c = s.db.lock().unwrap();
+    let guard = STUDY.lock();
+    let c = s.db.lock();
     guard.as_ref().map_or(json!({ "active": false }), |st| view(&c, st))
 }
 
 /// Subjects with their counts and pending sources (the Learn hub).
 pub fn list(s: &AppState) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let problems = rescan(&c, &s.ws).map_err(e500)?;
     let cfg = s.settings.read().unwrap().clone();
     Ok(json!({ "subjects": subjects(&c, &s.ws, Local::now().timestamp(), &cfg).map_err(e500)?, "problems": problems }))

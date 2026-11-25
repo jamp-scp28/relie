@@ -123,9 +123,9 @@ fn question(prompt: &str, cands: &[Candidate]) -> String {
 }
 
 /// What to do with a new prompt in `project`: candidates first, the model only when one passes the threshold.
-pub async fn pick(db_lock: &std::sync::Mutex<Connection>, project: Option<&str>, prompt: &str) -> (Pick, Vec<Candidate>) {
+pub async fn pick(db_lock: &parking_lot::Mutex<Connection>, project: Option<&str>, prompt: &str) -> (Pick, Vec<Candidate>) {
     let cands: Vec<Candidate> = {
-        let c = db_lock.lock().unwrap();
+        let c = db_lock.lock();
         candidates(&c, project, prompt).unwrap_or_default().into_iter().filter(|k| k.score >= THRESHOLD).collect()
     };
     if cands.is_empty() {

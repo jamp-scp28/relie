@@ -36,7 +36,7 @@ impl Opts {
 
 /// GET /brief
 pub fn get(s: &AppState, o: &Opts) -> Result<String> {
-    build(&s.db.lock().unwrap(), o).map_err(e500)
+    build(&s.db.lock(), o).map_err(e500)
 }
 
 fn day(at: &str) -> &str {

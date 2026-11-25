@@ -12,10 +12,11 @@ mod domain;
 mod infra;
 
 use app::AppState;
+use parking_lot::Mutex;
 use std::{
     future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 /// Opens the workspace, binds the port and starts the background jobs. Returns the port it listens on, the launch

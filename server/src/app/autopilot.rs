@@ -9,13 +9,14 @@
 //! pause is a `note` in the goal log; a pause is logged once, not every tick.
 use super::{emit, AppState, Result};
 use crate::infra::db;
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        OnceLock,
     },
     time::Duration,
 };
@@ -116,14 +117,14 @@ fn paused() -> &'static Mutex<HashMap<i64, String>> {
 
 /// Logs a pause in the goal log when it's new for that goal. Returns whether it was new.
 fn note_pause(s: &AppState, goal: i64, reason: &str) -> bool {
-    let mut map = paused().lock().unwrap();
+    let mut map = paused().lock();
     if map.get(&goal).is_some_and(|r| r == reason) {
         return false;
     }
     map.insert(goal, reason.to_string());
     drop(map);
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = db::add_event(&s.db.lock().unwrap(), goal, "note", None, &format!("autopilot paused: {reason}"), &now);
+    let _ = db::add_event(&s.db.lock(), goal, "note", None, &format!("autopilot paused: {reason}"), &now);
     true
 }
 
@@ -146,9 +147,9 @@ pub async fn tick(s: &AppState) -> Result<Value> {
     let _guard = Ticking;
 
     let plans: Vec<(i64, Plan)> = {
-        let live = |sid: &str| s.procs.lock().unwrap().contains_key(sid);
+        let live = |sid: &str| s.procs.lock().contains_key(sid);
         let waiting = |sid: &str| super::approvals::waiting(s, sid);
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let goals = autopilot_goals(&c).map_err(super::e500)?;
         let mut out = Vec::with_capacity(goals.len());
         for (g, status) in goals {
@@ -157,7 +158,7 @@ pub async fn tick(s: &AppState) -> Result<Value> {
         out
     };
     // Goals no longer on autopilot (or closed) forget their last pause.
-    paused().lock().unwrap().retain(|g, _| plans.iter().any(|(p, _)| p == g));
+    paused().lock().retain(|g, _| plans.iter().any(|(p, _)| p == g));
 
     let mut launched = Vec::new();
     let mut paused_now = Vec::new();
@@ -173,7 +174,7 @@ pub async fn tick(s: &AppState) -> Result<Value> {
                 if launched.len() >= MAX_LAUNCHES_PER_TICK {
                     continue;
                 }
-                let meta = db::session_meta(&s.db.lock().unwrap(), &session).ok();
+                let meta = db::session_meta(&s.db.lock(), &session).ok();
                 let (engine, model) = meta.map(|m| (m.engine, m.model)).unwrap_or_else(|| ("claude".into(), None));
                 if let Some(block) = super::limits::gate(s, &engine, model.as_deref()).await {
                     let reason = block.message();
@@ -181,11 +182,11 @@ pub async fn tick(s: &AppState) -> Result<Value> {
                     paused_now.push(json!({ "goal": goal, "reason": reason }));
                     continue;
                 }
-                paused().lock().unwrap().remove(&goal);
+                paused().lock().remove(&goal);
                 let now = chrono::Utc::now().to_rfc3339();
                 match super::sessions::approve_proposal(s, proposal, None, None, false).await {
                     Ok(_) => {
-                        let _ = db::add_event(&s.db.lock().unwrap(), goal, "note", None, &format!("autopilot started: {}", clip(&text, 160)), &now);
+                        let _ = db::add_event(&s.db.lock(), goal, "note", None, &format!("autopilot started: {}", clip(&text, 160)), &now);
                         launched.push(json!({ "goal": goal, "proposal": proposal, "text": text }));
                     }
                     Err(e) => {

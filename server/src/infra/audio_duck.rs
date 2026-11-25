@@ -3,10 +3,11 @@
 //! Lowers non-Relie render audio sessions while Relie is speaking or recording,
 //! and restores their snapshotted volumes when done (or after a safety timeout).
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DUCK_FACTOR: f32 = 0.10;
@@ -75,7 +76,7 @@ pub async fn set_ducked(active: bool, factor: Option<f32>) -> Result<(), String>
 }
 
 fn set_ducked_sync(active: bool, factor: f32) -> Result<(), String> {
-    let mut state = STATE.lock().map_err(|_| "audio_duck mutex poisoned".to_string())?;
+    let mut state = STATE.lock();
     if !state.checked_stale_snapshot {
         state.checked_stale_snapshot = true;
         if state.active_count == 0 {
@@ -115,9 +116,7 @@ fn spawn_safety_watchdog() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(5));
         let to_restore = {
-            let Ok(mut state) = STATE.lock() else {
-                return;
-            };
+            let mut state = STATE.lock();
             if state.active_count == 0 {
                 return;
             }

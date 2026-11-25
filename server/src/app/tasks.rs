@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 pub fn list(s: &AppState, include_archived: bool) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     Ok(json!({ "tasks": db::list_tasks(&c, include_archived).map_err(e500)? }))
 }
 
@@ -32,11 +32,11 @@ pub fn add(s: &AppState, v: &Value) -> Result<Value> {
     let out = match v["source"].as_str().filter(|x| !x.is_empty()) {
         Some(source) => {
             let due = v["due"].as_str().ok_or_else(|| Error::Bad("An imported deadline needs due".into()))?;
-            let state = db::upsert_source_task(&s.db.lock().unwrap(), source, title, due, v["dueTime"].as_str(), project, &now).map_err(e500)?;
+            let state = db::upsert_source_task(&s.db.lock(), source, title, due, v["dueTime"].as_str(), project, &now).map_err(e500)?;
             json!({ "state": state })
         }
         None => {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let id = db::add_task(&c, title, v["due"].as_str(), v["dueTime"].as_str(), v["priority"].as_i64().unwrap_or(2), project, &now).map_err(e500)?;
             json!({ "id": id })
         }
@@ -47,7 +47,7 @@ pub fn add(s: &AppState, v: &Value) -> Result<Value> {
 
 pub fn update(s: &AppState, id: i64, v: &Value) -> Result<Value> {
     validate_task(v).map_err(Error::Bad)?;
-    let found = db::update_task(&s.db.lock().unwrap(), id, v, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+    let found = db::update_task(&s.db.lock(), id, v, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
     if !found {
         return Err(Error::NotFound("No such task".into()));
     }
@@ -57,7 +57,7 @@ pub fn update(s: &AppState, id: i64, v: &Value) -> Result<Value> {
 
 /// False when there was no such task.
 pub fn delete(s: &AppState, id: i64) -> bool {
-    let deleted = db::delete_task(&s.db.lock().unwrap(), id).unwrap_or(false);
+    let deleted = db::delete_task(&s.db.lock(), id).unwrap_or(false);
     if deleted {
         emit(s, json!({ "type": "tasks" }));
     }
@@ -71,7 +71,7 @@ pub fn start_reminder_clock(s: AppState) {
         loop {
             tick.tick().await;
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-            let due = db::take_due_reminders(&s.db.lock().unwrap(), &now).unwrap_or_default();
+            let due = db::take_due_reminders(&s.db.lock(), &now).unwrap_or_default();
             for task in due {
                 println!("[relie] reminder: {}", task["title"].as_str().unwrap_or(""));
                 emit(&s, json!({ "type": "reminder", "task": task }));

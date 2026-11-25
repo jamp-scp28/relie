@@ -15,12 +15,12 @@ pub struct Pending {
 
 /// Every open question, oldest first, for the UI.
 pub fn list(s: &AppState) -> Value {
-    let map = s.approvals.lock().unwrap();
+    let map = s.approvals.lock();
     let mut v: Vec<(&String, &Pending)> = map.iter().collect();
     v.sort_by_key(|(id, _)| id.split('-').nth(1).and_then(|n| n.parse::<u64>().ok()));
 
     let (sess_projects, archived_projects) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let mut sp = std::collections::HashMap::new();
         for (_, p) in &v {
             if !sp.contains_key(&p.session) {
@@ -56,7 +56,7 @@ pub fn list(s: &AppState) -> Value {
 
 /// Whether this session's agent is waiting on the user (its idle clock pauses meanwhile).
 pub fn waiting(s: &AppState, session: &str) -> bool {
-    s.approvals.lock().unwrap().values().any(|p| p.session == session)
+    s.approvals.lock().values().any(|p| p.session == session)
 }
 
 fn changed(s: &AppState) {
@@ -67,7 +67,7 @@ fn changed(s: &AppState) {
 struct Open<'a>(&'a AppState, String);
 impl Drop for Open<'_> {
     fn drop(&mut self) {
-        if self.0.approvals.lock().unwrap().remove(&self.1).is_some() {
+        if self.0.approvals.lock().remove(&self.1).is_some() {
             changed(self.0);
         }
     }
@@ -79,7 +79,7 @@ pub async fn ask(s: &AppState, session: &str, tool: &str, input: Value) -> Value
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let id = format!("ap-{}", SEQ.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = oneshot::channel();
-    s.approvals.lock().unwrap().insert(id.clone(), Pending { session: session.into(), tool: tool.into(), input, reply: tx });
+    s.approvals.lock().insert(id.clone(), Pending { session: session.into(), tool: tool.into(), input, reply: tx });
     let _open = Open(s, id);
     changed(s);
     rx.await.unwrap_or_else(|_| deny("No answer"))
@@ -91,7 +91,7 @@ fn deny(msg: &str) -> Value {
 
 /// The user's answer. `answers` (question text → chosen label or typed text) is for AskUserQuestion.
 pub fn answer(s: &AppState, id: &str, allow: bool, answers: Option<Value>, message: Option<String>) -> Result<Value> {
-    let p = s.approvals.lock().unwrap().remove(id).ok_or_else(|| Error::NotFound("That question was already answered or expired".into()))?;
+    let p = s.approvals.lock().remove(id).ok_or_else(|| Error::NotFound("That question was already answered or expired".into()))?;
     let decision = if !allow {
         deny(message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("The user said no. Don't retry it; ask or do something else."))
     } else {
@@ -113,7 +113,7 @@ mod tests {
     fn state() -> AppState {
         let ws = std::env::temp_dir();
         AppState {
-            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         }
@@ -124,7 +124,7 @@ mod tests {
         let s = state();
         let s2 = s.clone();
         let pending = tokio::spawn(async move { ask(&s2, "sess-1", "Write", json!({ "file_path": "a.md" })).await });
-        while s.approvals.lock().unwrap().is_empty() {
+        while s.approvals.lock().is_empty() {
             tokio::task::yield_now().await;
         }
         let id = list(&s)[0]["id"].as_str().unwrap().to_string();
@@ -137,7 +137,7 @@ mod tests {
         // AskUserQuestion: the answers ride along in updatedInput; a denial carries the reason.
         let s3 = s.clone();
         let q = tokio::spawn(async move { ask(&s3, "sess-1", "AskUserQuestion", json!({ "questions": [] })).await });
-        while s.approvals.lock().unwrap().is_empty() {
+        while s.approvals.lock().is_empty() {
             tokio::task::yield_now().await;
         }
         let id = list(&s)[0]["id"].as_str().unwrap().to_string();
@@ -147,12 +147,12 @@ mod tests {
         // a call that goes away (turn timed out / stopped) takes its card with it
         let s4 = s.clone();
         let gone = tokio::spawn(async move { ask(&s4, "sess-1", "Bash", json!({})).await });
-        while s.approvals.lock().unwrap().is_empty() {
+        while s.approvals.lock().is_empty() {
             tokio::task::yield_now().await;
         }
         gone.abort();
         let _ = gone.await;
-        assert!(s.approvals.lock().unwrap().is_empty());
+        assert!(s.approvals.lock().is_empty());
     }
 
     #[tokio::test]
@@ -162,20 +162,20 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let db = crate::infra::db::open(&ws).unwrap();
         let s = AppState {
-            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             crate::infra::db::create_session(&c, "sess-arch", "Arch Sess", "claude", Some("OldProject"), "now").unwrap();
             crate::infra::db::set_project_meta(&c, "OldProject", None, Some(true), "now").unwrap();
         }
 
         let s2 = s.clone();
         let _p = tokio::spawn(async move { ask(&s2, "sess-arch", "Bash", json!({})).await });
-        while s.approvals.lock().unwrap().is_empty() {
+        while s.approvals.lock().is_empty() {
             tokio::task::yield_now().await;
         }
 
@@ -186,7 +186,7 @@ mod tests {
 
         // Unarchiving the project flips approval archived flag back to false
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             crate::infra::db::set_project_meta(&c, "OldProject", None, Some(false), "now").unwrap();
         }
         let list_val2 = list(&s);
@@ -202,13 +202,13 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let db = crate::infra::db::open(&ws).unwrap();
         let s = AppState {
-            ws: ws.clone(), db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let g_alpha = crate::infra::db::add_goal(&c, Some("Alpha"), "Goal Alpha", "", "", "now").unwrap();
             crate::infra::db::create_session(&c, "sess-goal", "Goal Sess", "claude", None, "now").unwrap();
             crate::infra::db::set_lineage(&c, "sess-goal", Some(g_alpha), None, 0).unwrap();
@@ -227,7 +227,7 @@ mod tests {
         let p2 = tokio::spawn(async move { ask(&s2, "sess-dirs", "Write", json!({})).await });
         let s3 = s.clone();
         let p3 = tokio::spawn(async move { ask(&s3, "sess-none", "Read", json!({})).await });
-        while s.approvals.lock().unwrap().len() < 3 {
+        while s.approvals.lock().len() < 3 {
             tokio::task::yield_now().await;
         }
 

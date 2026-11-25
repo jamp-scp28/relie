@@ -11,6 +11,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
+parking_lot = "0.12"
 # HTTP to Google and Telegram; DPAPI keeps their tokens encrypted for your Windows account.
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

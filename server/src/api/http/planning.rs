@@ -149,7 +149,7 @@ pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>
         crate::infra::os::open_url(t).map_err(e500)?;
         return Ok(Json(json!({ "opened": t })));
     }
-    let links: Vec<std::path::PathBuf> = crate::infra::db::list_links(&s.db.lock().unwrap())
+    let links: Vec<std::path::PathBuf> = crate::infra::db::list_links(&s.db.lock())
         .map_err(e500)?
         .iter()
         .filter_map(|l| l["path"].as_str().map(std::path::PathBuf::from))

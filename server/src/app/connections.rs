@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 pub fn telegram_status(s: &AppState) -> Value {
     let paired = tg::paired_chat(&s.ws).is_some();
-    let code = if paired { None } else { Some(tg::CODE.lock().unwrap().clone()).filter(|c| !c.is_empty()) };
-    let (bot, error, polled) = tg::HEALTH.lock().unwrap().clone();
+    let code = if paired { None } else { Some(tg::CODE.lock().clone()).filter(|c| !c.is_empty()) };
+    let (bot, error, polled) = tg::HEALTH.lock().clone();
     let tok = tg::token(&s.ws);
     json!({
         "configured": tok.is_some(), "paired": paired, "pairCode": code,
@@ -62,7 +62,7 @@ pub fn drive_set_client(s: &AppState, json_bytes: &[u8]) -> Result<Value> {
 /// Forgets the Google sign-in (the next upload asks again).
 pub fn drive_sign_out(s: &AppState) -> Result<Value> {
     let _ = std::fs::remove_file(google_drive::token_file(&s.ws));
-    *google_drive::ACCESS.lock().unwrap() = None;
+    *google_drive::ACCESS.lock() = None;
     emit(s, json!({ "type": "settings" }));
     Ok(drive_status(s))
 }

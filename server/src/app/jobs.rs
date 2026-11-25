@@ -3,14 +3,10 @@
 //! see the results (and the user can @reference them). Jobs an agent creates wait for the user's approval.
 use super::{e500, emit, AppState, Error, Result};
 use crate::infra::db;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::process::Command;
 
 /// Longest a tool run may take before it's stopped.
@@ -22,11 +18,11 @@ const OUTPUT_KEEP: usize = 4000;
 static RUNNING: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
 
 fn claim(id: i64) -> bool {
-    RUNNING.lock().unwrap().get_or_insert_with(HashSet::new).insert(id)
+    RUNNING.lock().get_or_insert_with(HashSet::new).insert(id)
 }
 
 fn release(id: i64) {
-    if let Some(set) = RUNNING.lock().unwrap().as_mut() {
+    if let Some(set) = RUNNING.lock().as_mut() {
         set.remove(&id);
     }
 }
@@ -61,7 +57,7 @@ fn out_dir_for(ws: &Path, req_out: Option<&str>, project: Option<&str>, name: &s
 }
 
 pub fn list(s: &AppState) -> Result<Value> {
-    let jobs = db::list_jobs(&s.db.lock().unwrap()).map_err(e500)?;
+    let jobs = db::list_jobs(&s.db.lock()).map_err(e500)?;
     let tools: Vec<Value> = crate::infra::plugins::scan(&s.ws)
         .iter()
         .flat_map(|p| p.tools.iter().map(move |t| json!({ "name": t.name, "plugin": p.name, "description": t.description })))
@@ -109,7 +105,7 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
     let approved = r.approved.unwrap_or(!from_agent);
     let created_by = r.created_by.as_deref().unwrap_or(if from_agent { "agent" } else { "user" });
     let id = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if db::get_job(&c, name).map_err(e500)?.is_some() {
             return Err(Error::Conflict(format!("A job named \"{name}\" already exists")));
         }
@@ -127,7 +123,7 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
         };
         db::add_job(&c, &job, now.timestamp(), &now.to_rfc3339()).map_err(e500)?
     };
-    let job = db::get_job(&s.db.lock().unwrap(), &id.to_string()).map_err(e500)?.unwrap_or_default();
+    let job = db::get_job(&s.db.lock(), &id.to_string()).map_err(e500)?.unwrap_or_default();
     emit(s, json!({ "type": "jobs", "created": job, "needsApproval": !approved }));
     Ok(json!({
         "job": job,
@@ -136,7 +132,7 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
 }
 
 fn find(s: &AppState, key: &str) -> Result<Value> {
-    db::get_job(&s.db.lock().unwrap(), key).map_err(e500)?.ok_or_else(|| Error::NotFound(format!("No job \"{key}\"")))
+    db::get_job(&s.db.lock(), key).map_err(e500)?.ok_or_else(|| Error::NotFound(format!("No job \"{key}\"")))
 }
 
 /// Patches a job (enabled, approved, everyMin, args, prompt, outDir, project). Approving or re-enabling runs it soon.
@@ -165,7 +161,7 @@ pub fn update(s: &AppState, key: &str, mut patch: Value, from_agent: bool) -> Re
     if patch.get("approved") == Some(&json!(true)) || patch.get("enabled") == Some(&json!(true)) {
         patch["nextRunAt"] = json!(chrono::Utc::now().timestamp());
     }
-    db::update_job(&s.db.lock().unwrap(), id, &patch).map_err(e500)?;
+    db::update_job(&s.db.lock(), id, &patch).map_err(e500)?;
     let job = find(s, &id.to_string())?;
     emit(s, json!({ "type": "jobs" }));
     Ok(json!({ "job": job }))
@@ -173,7 +169,7 @@ pub fn update(s: &AppState, key: &str, mut patch: Value, from_agent: bool) -> Re
 
 pub fn delete(s: &AppState, key: &str) -> Result<Value> {
     let job = find(s, key)?;
-    db::delete_job(&s.db.lock().unwrap(), job["id"].as_i64().unwrap_or_default()).map_err(e500)?;
+    db::delete_job(&s.db.lock(), job["id"].as_i64().unwrap_or_default()).map_err(e500)?;
     emit(s, json!({ "type": "jobs" }));
     Ok(json!({ "deleted": job["name"] }))
 }
@@ -189,7 +185,7 @@ pub fn run_now(s: &AppState, key: &str) -> Result<Value> {
         return Err(Error::Conflict("This job is already running".into()));
     }
     let next = chrono::Utc::now().timestamp() + job["everyMin"].as_i64().unwrap_or(60) * 60;
-    let _ = db::mark_job_started(&s.db.lock().unwrap(), id, next, &chrono::Utc::now().to_rfc3339());
+    let _ = db::mark_job_started(&s.db.lock(), id, next, &chrono::Utc::now().to_rfc3339());
     emit(s, json!({ "type": "jobs" }));
     let s2 = s.clone();
     tokio::spawn(async move { execute(&s2, job).await });
@@ -203,17 +199,17 @@ pub fn start_jobs(s: AppState) {
         loop {
             every.tick().await;
             let now = chrono::Utc::now();
-            let due = db::due_jobs(&s.db.lock().unwrap(), now.timestamp()).unwrap_or_default();
+            let due = db::due_jobs(&s.db.lock(), now.timestamp()).unwrap_or_default();
             for id in due {
                 if !claim(id) {
                     continue;
                 }
-                let Ok(Some(job)) = db::get_job(&s.db.lock().unwrap(), &id.to_string()) else {
+                let Ok(Some(job)) = db::get_job(&s.db.lock(), &id.to_string()) else {
                     release(id);
                     continue;
                 };
                 let next = now.timestamp() + job["everyMin"].as_i64().unwrap_or(60) * 60;
-                let _ = db::mark_job_started(&s.db.lock().unwrap(), id, next, &now.to_rfc3339());
+                let _ = db::mark_job_started(&s.db.lock(), id, next, &now.to_rfc3339());
                 emit(&s, json!({ "type": "jobs" }));
                 let s2 = s.clone();
                 tokio::spawn(async move { execute(&s2, job).await });
@@ -243,7 +239,7 @@ async fn execute(s: &AppState, job: Value) {
         Ok((out, sess)) => ("ok", out, sess),
         Err(e) => ("error", e, None),
     };
-    let _ = db::finish_job(&s.db.lock().unwrap(), id, status, &tail(&output, OUTPUT_KEEP), session.as_deref());
+    let _ = db::finish_job(&s.db.lock(), id, status, &tail(&output, OUTPUT_KEEP), session.as_deref());
     println!("[relie] job {name} → {status}");
     release(id);
     emit(s, json!({ "type": "jobs", "ran": name, "status": status }));
@@ -307,7 +303,7 @@ async fn run_tool(s: &AppState, job: &Value) -> std::result::Result<(String, Opt
     }
     // file the results under the project and index them
     {
-        let mut c = s.db.lock().unwrap();
+        let mut c = s.db.lock();
         if !project.is_empty() {
             let _ = db::tag_project_item(&c, "library", &out_rel, Some(project));
         }
@@ -319,7 +315,7 @@ async fn run_tool(s: &AppState, job: &Value) -> std::result::Result<(String, Opt
 async fn run_agent(s: &AppState, job: &Value) -> std::result::Result<(String, Option<String>), String> {
     // a previous run still working: don't stack another agent on top
     if let Some(prev) = job["lastSession"].as_str() {
-        if s.procs.lock().unwrap().contains_key(prev) {
+        if s.procs.lock().contains_key(prev) {
             return Ok(("Skipped: the previous run's agent is still working".into(), None));
         }
     }
@@ -329,7 +325,7 @@ async fn run_agent(s: &AppState, job: &Value) -> std::result::Result<(String, Op
         let _ = std::fs::create_dir_all(s.ws.join("library").join(out));
         prompt += &format!("\n\nWrite this job's results into library/{out}/ (it's filed under the project).");
         if let Some(p) = job["project"].as_str() {
-            let _ = db::tag_project_item(&s.db.lock().unwrap(), "library", out, Some(p));
+            let _ = db::tag_project_item(&s.db.lock(), "library", out, Some(p));
         }
     }
     let project = job["project"].as_str().map(String::from);

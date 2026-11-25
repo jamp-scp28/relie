@@ -5,10 +5,10 @@
 use super::dpapi;
 use crate::app::{bad, e500, Error, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -87,7 +87,7 @@ pub async fn token_request(form: &[(&str, &str)]) -> Result<Value> {
 pub fn remember_access(v: &Value) -> Option<String> {
     let a = v["access_token"].as_str()?.to_string();
     let ttl = v["expires_in"].as_u64().unwrap_or(3600);
-    *ACCESS.lock().unwrap() = Some((a.clone(), Instant::now() + Duration::from_secs(ttl.saturating_sub(60))));
+    *ACCESS.lock() = Some((a.clone(), Instant::now() + Duration::from_secs(ttl.saturating_sub(60))));
     Some(a)
 }
 
@@ -131,13 +131,13 @@ pub async fn login(ws: &Path) -> Result<String> {
     )
     .map_err(e500)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *PENDING.lock().unwrap() = Some((state, tx));
+    *PENDING.lock() = Some((state, tx));
     open_browser(url.as_str()).map_err(e500)?;
     let code = match tokio::time::timeout(LOGIN_WAIT, rx).await {
         Ok(Ok(code)) => code,
         Ok(Err(_)) => return Err(Error::Unauthorized("Google sign-in was cancelled or blocked".into())),
         Err(_) => {
-            *PENDING.lock().unwrap() = None;
+            *PENDING.lock() = None;
             return Err(Error::Timeout("Google sign-in wasn't finished within 5 minutes".into()));
         }
     };
@@ -158,7 +158,7 @@ pub async fn login(ws: &Path) -> Result<String> {
 
 /// A valid access token, refreshing it (or signing in first, if `can_login`) as needed.
 pub async fn access(ws: &Path, can_login: bool) -> Result<String> {
-    if let Some((a, until)) = ACCESS.lock().unwrap().clone() {
+    if let Some((a, until)) = ACCESS.lock().clone() {
         if Instant::now() < until {
             return Ok(a);
         }
@@ -188,7 +188,7 @@ pub async fn access(ws: &Path, can_login: bool) -> Result<String> {
 /// Google redirects the browser here after consent. Only the flow we started (matching `state`) is accepted.
 /// Returns the message to show in that browser tab.
 pub fn finish_login(state: Option<&str>, code: Option<String>, error: Option<&str>) -> String {
-    let mut pending = PENDING.lock().unwrap();
+    let mut pending = PENDING.lock();
     if !pending.as_ref().is_some_and(|(st, _)| state == Some(st.as_str())) {
         return "This sign-in link is stale. Start again from Relie.".into();
     }

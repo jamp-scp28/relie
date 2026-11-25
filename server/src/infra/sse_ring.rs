@@ -3,8 +3,9 @@
 //! instead of silently missing what happened while it was away. When the client's id has already been evicted
 //! (or comes from an earlier server run), `since` reports a gap and the client should do a full refresh.
 //! Memory is bounded by `capacity` events; nothing else grows.
+use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// What a reconnecting client gets.
@@ -96,7 +97,7 @@ impl SseBus {
 
     /// Stores an event in the replay ring and broadcasts `(id, data)` to live subscribers.
     pub fn publish(&self, data: String) -> u64 {
-        let mut ring = self.ring.lock().unwrap();
+        let mut ring = self.ring.lock();
         let id = ring.push(data.clone());
         let _ = self.tx.send((id, data));
         id
@@ -104,7 +105,7 @@ impl SseBus {
 
     /// Atomically subscribes to live events and returns any missed events since `last_id`.
     pub fn subscribe(&self, last_id: Option<u64>) -> (Replay, u64, broadcast::Receiver<(u64, String)>) {
-        let ring = self.ring.lock().unwrap();
+        let ring = self.ring.lock();
         let rx = self.tx.subscribe();
         let newest = ring.last_id();
         let replay = match last_id {

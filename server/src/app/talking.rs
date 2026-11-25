@@ -9,13 +9,14 @@ use crate::infra::{
     db, voice as infra_voice,
     voice_llm::{Convo, Wire},
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
+        OnceLock,
     },
 };
 
@@ -66,7 +67,7 @@ fn estimate_cost(reply: &infra_voice::CliReply) -> f64 {
 }
 
 fn record_usage(entry: SpokenEntry, reply: Option<&infra_voice::CliReply>) {
-    let mut g = state().lock().unwrap();
+    let mut g = state().lock();
     if let Some(r) = reply {
         g.calls += 1;
         g.input_tokens += r.input_tokens;
@@ -81,7 +82,7 @@ fn record_usage(entry: SpokenEntry, reply: Option<&infra_voice::CliReply>) {
 }
 
 fn record_voice_turn(user_text: &str, reply_text: &str) {
-    let mut g = state().lock().unwrap();
+    let mut g = state().lock();
     g.voice_turns.push_back((user_text.to_string(), reply_text.to_string()));
     while g.voice_turns.len() > 12 {
         g.voice_turns.pop_front();
@@ -90,7 +91,7 @@ fn record_voice_turn(user_text: &str, reply_text: &str) {
 
 /// Formats the last 6 voice turns for single-request API engines so multi-turn follow-ups work.
 fn recent_voice_turns_prompt() -> String {
-    let g = state().lock().unwrap();
+    let g = state().lock();
     if g.voice_turns.is_empty() {
         return String::new();
     }
@@ -108,7 +109,7 @@ fn recent_voice_turns_prompt() -> String {
 /// Builds a compact digest from `TalkingState::history` and recent voice turns to seed a fresh
 /// ACP session after compaction rollover.
 fn compaction_digest() -> String {
-    let g = state().lock().unwrap();
+    let g = state().lock();
     compaction_digest_from(&g)
 }
 
@@ -146,7 +147,7 @@ pub fn resolve_talking_engine_and_model(_s: &AppState, st: &crate::domain::setti
 pub fn status(s: &AppState) -> Value {
     let st = s.settings.read().unwrap().clone();
     let (engine, model) = resolve_talking_engine_and_model(s, &st);
-    let g = state().lock().unwrap();
+    let g = state().lock();
     let history: Vec<SpokenEntry> = g.history.iter().cloned().collect();
     json!({
         "enabled": st.talking_enabled,
@@ -174,7 +175,7 @@ fn next_id() -> String {
 
 fn compact_snapshot(s: &AppState) -> String {
     let (open_goals, goal_projects, sessions_list, session_projects) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let sessions_list = db::list_sessions(&c, true, None, 12).unwrap_or_default();
         let open_goals: Vec<Value> = db::list_goals(&c)
             .map(|gs| {
@@ -240,7 +241,7 @@ fn compact_snapshot(s: &AppState) -> String {
     } else {
         lines.push("pending_approvals: none".into());
     }
-    let missed = MISSED.lock().unwrap();
+    let missed = MISSED.lock();
     if dnd(s) || !missed.is_empty() {
         lines.push(format!("do_not_disturb: {} (narrations held back: {})", if dnd(s) { "on" } else { "off" }, missed.len()));
         for m in missed.iter().rev().take(8) {
@@ -324,11 +325,11 @@ const MEMORIES_MAX_CHARS: usize = 2400;
 static FOCUSED_PROJECT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn set_focused_project(project: Option<&str>) {
-    *FOCUSED_PROJECT.lock().unwrap() = project.map(str::trim).filter(|p| !p.is_empty()).map(String::from);
+    *FOCUSED_PROJECT.lock() = project.map(str::trim).filter(|p| !p.is_empty()).map(String::from);
 }
 
 fn focused_project() -> Option<String> {
-    FOCUSED_PROJECT.lock().unwrap().clone()
+    FOCUSED_PROJECT.lock().clone()
 }
 
 /// Global memories, plus the focused project's (listed first) when one is focused.
@@ -354,7 +355,7 @@ fn system_prompt_with(memories: &str) -> String {
 fn talking_system_prompt(s: &AppState) -> String {
     let project = focused_project();
     let block = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         memories_block(&c, project.as_deref())
     };
     system_prompt_with(&block)
@@ -645,7 +646,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
 /// Gets the talking engine ready before the user finishes speaking.
 pub fn warm(s: &AppState) {
     {
-        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        let mut v = VOICE_ACTIVITY.lock();
         v.warm_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
     }
     let (engine, model) = {
@@ -775,7 +776,7 @@ struct AskGuard(AppState);
 
 impl AskGuard {
     fn enter(s: &AppState) -> Self {
-        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        let mut v = VOICE_ACTIVITY.lock();
         v.active_asks += 1;
         v.warm_until = None;
         Self(s.clone())
@@ -785,7 +786,7 @@ impl AskGuard {
 impl Drop for AskGuard {
     fn drop(&mut self) {
         {
-            let mut v = VOICE_ACTIVITY.lock().unwrap();
+            let mut v = VOICE_ACTIVITY.lock();
             v.active_asks = v.active_asks.saturating_sub(1);
         }
         maybe_schedule_flush(&self.0);
@@ -793,13 +794,13 @@ impl Drop for AskGuard {
 }
 
 pub fn is_user_voice_busy() -> bool {
-    VOICE_ACTIVITY.lock().unwrap().is_busy()
+    VOICE_ACTIVITY.lock().is_busy()
 }
 
 pub fn set_client_voice_state(s: &AppState, state: &str) {
     let idle = state == "idle";
     {
-        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        let mut v = VOICE_ACTIVITY.lock();
         v.client_idle = idle;
         v.client_at = (!idle).then(std::time::Instant::now);
         if idle {
@@ -813,7 +814,7 @@ pub fn set_client_voice_state(s: &AppState, state: &str) {
 
 pub fn set_duck_active(s: &AppState, active: bool) {
     {
-        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        let mut v = VOICE_ACTIVITY.lock();
         v.duck_active = active;
         v.duck_at = active.then(std::time::Instant::now);
     }
@@ -823,7 +824,7 @@ pub fn set_duck_active(s: &AppState, active: bool) {
 }
 
 fn push_deferred(item: PendingNarration) {
-    let mut d = DEFERRED.lock().unwrap();
+    let mut d = DEFERRED.lock();
     d.push_back(item);
     while d.len() > MISSED_CAP {
         d.pop_front();
@@ -831,7 +832,7 @@ fn push_deferred(item: PendingNarration) {
 }
 
 fn push_missed(raw_summary: String, kind: MissedKind, approval_id: Option<String>) {
-    let mut m = MISSED.lock().unwrap();
+    let mut m = MISSED.lock();
     m.push(Missed {
         at: chrono::Local::now().to_rfc3339(),
         summary: raw_summary,
@@ -843,11 +844,11 @@ fn push_missed(raw_summary: String, kind: MissedKind, approval_id: Option<String
 }
 
 fn maybe_schedule_flush(s: &AppState) {
-    if DEFERRED.lock().unwrap().is_empty() {
+    if DEFERRED.lock().is_empty() {
         return;
     }
     {
-        let mut v = VOICE_ACTIVITY.lock().unwrap();
+        let mut v = VOICE_ACTIVITY.lock();
         if v.is_busy() || v.flush_scheduled {
             return;
         }
@@ -857,7 +858,7 @@ fn maybe_schedule_flush(s: &AppState) {
     tokio::spawn(async move {
         tokio::time::sleep(DEFERRED_SETTLE).await;
         {
-            let mut v = VOICE_ACTIVITY.lock().unwrap();
+            let mut v = VOICE_ACTIVITY.lock();
             v.flush_scheduled = false;
             if v.is_busy() {
                 return;
@@ -866,7 +867,7 @@ fn maybe_schedule_flush(s: &AppState) {
         if !s2.settings.read().unwrap().talking_enabled || dnd(&s2) {
             return;
         }
-        let items: Vec<PendingNarration> = DEFERRED.lock().unwrap().drain(..).collect();
+        let items: Vec<PendingNarration> = DEFERRED.lock().drain(..).collect();
         if items.is_empty() {
             return;
         }
@@ -876,7 +877,7 @@ fn maybe_schedule_flush(s: &AppState) {
         } else {
             let _guard = SPEAK_LOCK.lock().await;
             if is_user_voice_busy() {
-                let mut d = DEFERRED.lock().unwrap();
+                let mut d = DEFERRED.lock();
                 for item in items {
                     d.push_back(item);
                 }
@@ -901,7 +902,7 @@ fn maybe_schedule_flush(s: &AppState) {
                 .collect();
             let prompt = format!("While you were talking:\n{}", list.join("\n"));
             if !speak_locked(&s2, SYS_DIGEST, &prompt, fallback, "normal", None, None, true).await {
-                let mut d = DEFERRED.lock().unwrap();
+                let mut d = DEFERRED.lock();
                 for item in items {
                     d.push_back(item);
                 }
@@ -919,7 +920,7 @@ pub fn dnd(s: &AppState) -> bool {
 }
 
 fn missed_count() -> usize {
-    MISSED.lock().unwrap().len()
+    MISSED.lock().len()
 }
 
 /// Turns do-not-disturb on or off. Turning it off speaks one digest of what was held back.
@@ -933,9 +934,9 @@ pub fn set_dnd(s: &AppState, on: bool) -> Value {
         }
     }
     if was && !on {
-        let missed = std::mem::take(&mut *MISSED.lock().unwrap());
+        let missed = std::mem::take(&mut *MISSED.lock());
         // A question answered meanwhile (in the UI, on Telegram) is no longer waiting.
-        let open: HashSet<String> = s.approvals.lock().unwrap().keys().cloned().collect();
+        let open: HashSet<String> = s.approvals.lock().keys().cloned().collect();
         let missed: Vec<Missed> = missed
             .into_iter()
             .filter(|m| m.approval_id.as_ref().is_none_or(|id| open.contains(id)))
@@ -993,7 +994,7 @@ async fn speak_digest(s: &AppState, missed: Vec<Missed>) {
 
 /// The ask-turn context for a reply to the last narration, if it was recent. Taken once: one reply per narration.
 fn take_recent_narrated() -> Option<String> {
-    let n = LAST_NARRATED.lock().unwrap().take()?;
+    let n = LAST_NARRATED.lock().take()?;
     let ago = n.at.elapsed();
     if ago > REPLY_WINDOW {
         return None;
@@ -1173,7 +1174,7 @@ async fn speak_locked(
     }
     if let Some(mut n) = narrated {
         n.at = std::time::Instant::now();
-        *LAST_NARRATED.lock().unwrap() = Some(n);
+        *LAST_NARRATED.lock() = Some(n);
     }
     let id = next_id();
     let entry = SpokenEntry {
@@ -1208,7 +1209,7 @@ async fn speak_locked(
 
 /// A session's Next up steps (its latest finished turn's `<next-steps>`), top first.
 fn session_steps(s: &AppState, session: &str) -> Vec<String> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let Ok(mut st) = c.prepare("SELECT text FROM proposals WHERE session_id = ?1 AND kind = 'step' ORDER BY id LIMIT 3") else {
         return Vec::new();
     };
@@ -1216,7 +1217,7 @@ fn session_steps(s: &AppState, session: &str) -> Vec<String> {
 }
 
 fn session_title(s: &AppState, session: &str) -> Option<String> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     c.query_row("SELECT title FROM sessions WHERE id = ?1", [session], |r| r.get(0)).ok()
 }
 
@@ -1245,7 +1246,7 @@ pub fn start(s: AppState) {
                         let proj = db::non_empty_project(sess["project"].as_str())
                             .map(str::to_string)
                             .or_else(|| {
-                                let c = s.db.lock().unwrap();
+                                let c = s.db.lock();
                                 db::resolve_session_project(&c, id)
                             })
                             .unwrap_or_else(|| "General".to_string());
@@ -1284,7 +1285,7 @@ pub fn start(s: AppState) {
                                 .map(str::to_string)
                                 .or_else(|| {
                                     sid.as_deref().and_then(|x| {
-                                        let c = s.db.lock().unwrap();
+                                        let c = s.db.lock();
                                         db::resolve_session_project(&c, x)
                                     })
                                 })
@@ -1492,7 +1493,7 @@ mod tests {
         let db = crate::infra::db::open(&ws).unwrap();
         let s = AppState {
             ws: ws.clone(),
-            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
             sse: Default::default(),
@@ -1506,7 +1507,7 @@ mod tests {
         };
 
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _loose = db::loose_group(&c, Some("Alpha"), "now").unwrap();
             let g_alpha = db::add_goal(&c, Some("Alpha"), "Real Alpha Goal", "", "", "now").unwrap();
             let g_empty = db::add_goal(&c, Some(""), "Empty Proj Goal", "", "", "now").unwrap();
@@ -1530,7 +1531,7 @@ mod tests {
 
         let s1 = s.clone();
         let p1 = tokio::spawn(async move { super::super::approvals::ask(&s1, "sess-a", "Bash", json!({})).await });
-        while s.approvals.lock().unwrap().is_empty() {
+        while s.approvals.lock().is_empty() {
             tokio::task::yield_now().await;
         }
 
@@ -1557,7 +1558,7 @@ mod tests {
         let db = crate::infra::db::open(&ws).unwrap();
         let s = AppState {
             ws: ws.clone(),
-            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
             sse: Default::default(),
@@ -1574,7 +1575,7 @@ mod tests {
         s.settings.write().unwrap().talking_enabled = true;
         set_client_voice_state(&s, "idle");
         set_duck_active(&s, false);
-        DEFERRED.lock().unwrap().clear();
+        DEFERRED.lock().clear();
         assert!(!is_user_voice_busy());
 
         set_client_voice_state(&s, "listening");
@@ -1582,7 +1583,7 @@ mod tests {
 
         // Narrating while busy defers instead of emitting immediately.
         narrate_event(&s, "Event: test", "Test finished.".into(), "normal", None, MissedKind::Finished, None).await;
-        assert_eq!(DEFERRED.lock().unwrap().len(), 1);
+        assert_eq!(DEFERRED.lock().len(), 1);
 
         set_client_voice_state(&s, "idle");
         assert!(!is_user_voice_busy());
@@ -1598,7 +1599,7 @@ mod tests {
         }
         assert!(!is_user_voice_busy());
 
-        DEFERRED.lock().unwrap().clear();
+        DEFERRED.lock().clear();
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

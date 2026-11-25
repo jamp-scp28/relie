@@ -111,13 +111,13 @@ fn notify(s: &AppState, event: Option<&str>) -> Value {
 /// Runs a user action from the UI or Telegram; returns the new state.
 pub fn apply(s: &AppState, action: &str, note: &str, minutes: Option<i64>) -> Result<Value> {
     let cfg = s.settings.read().unwrap().clone();
-    act(&s.db.lock().unwrap(), action, note, minutes, Local::now().timestamp(), &cfg)?;
+    act(&s.db.lock(), action, note, minutes, Local::now().timestamp(), &cfg)?;
     Ok(notify(s, Some(action)))
 }
 
 pub fn get(s: &AppState) -> Value {
     let cfg = s.settings.read().unwrap().clone();
-    state(&s.db.lock().unwrap(), Local::now().timestamp(), &cfg).unwrap_or_else(|e| json!({ "status": "off", "error": e.to_string() }))
+    state(&s.db.lock(), Local::now().timestamp(), &cfg).unwrap_or_else(|e| json!({ "status": "off", "error": e.to_string() }))
 }
 
 /// Every 20 s: prompt pauses, count ignored ones as missed, end pauses. Telegram gets the prompt with buttons.
@@ -127,7 +127,7 @@ pub fn start_clock(s: AppState) {
         loop {
             every.tick().await;
             let cfg = s.settings.read().unwrap().clone();
-            let event = tick(&s.db.lock().unwrap(), Local::now().timestamp(), &cfg);
+            let event = tick(&s.db.lock(), Local::now().timestamp(), &cfg);
             let Ok(Some(event)) = event else { continue };
             let st = notify(&s, Some(event));
             println!("[relie] clock: {event}");

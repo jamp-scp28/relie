@@ -53,7 +53,7 @@ pub fn available_services(s: &AppState) -> Vec<String> {
 }
 
 pub(crate) fn emit_session(s: &AppState, id: &str) {
-    let session = db::get_session(&s.db.lock().unwrap(), id).ok().flatten();
+    let session = db::get_session(&s.db.lock(), id).ok().flatten();
     if let Some(session) = session {
         emit(s, json!({ "type": "session", "session": session }));
     }
@@ -61,13 +61,13 @@ pub(crate) fn emit_session(s: &AppState, id: &str) {
 
 /// Open sessions (the Office), or closed ones (History) when `closed`, optionally searched.
 pub fn list(s: &AppState, closed: bool, q: Option<&str>) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     Ok(json!({ "sessions": db::list_sessions(&c, !closed, q, 200).map_err(e500)? }))
 }
 
 pub fn get(s: &AppState, id: &str) -> Result<Value> {
     let session_and_turns = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let session = db::get_session(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such session".into()))?;
         let turns = db::get_turns(&c, id).map_err(e500)?;
         (session, turns)
@@ -75,7 +75,6 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
     let activity = s
         .activity
         .lock()
-        .unwrap()
         .get(id)
         .map(|a| a.snapshot(true))
         .filter(|snap| {
@@ -96,7 +95,7 @@ pub fn get(s: &AppState, id: &str) -> Result<Value> {
 /// case-insensitively unique.
 pub fn projects(s: &AppState) -> Result<Value> {
     let (mut names, items, meta_rows, deleted_names, mut db_activity) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let v = db::list_projects(&c).map_err(e500)?;
         let items = db::list_project_items(&c).map_err(e500)?;
         let meta = db::list_project_meta(&c).map_err(e500)?;
@@ -264,7 +263,7 @@ pub fn update_project(s: &AppState, name: &str, category: Option<&str>, archived
     let now = chrono::Utc::now().to_rfc3339();
     let was_archived = archived.is_some();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::set_project_meta(&c, name, cat, archived, &now).map_err(e500)?;
         if let Some(t) = &tools {
             db::set_project_tools(&c, name, t, &now).map_err(e500)?;
@@ -308,7 +307,7 @@ pub fn rename_project(s: &AppState, old_name: &str, new_name: &str, merge: bool)
         })
     };
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let items = db::list_project_items(&c).map_err(e500)?;
         let is_tagged_library = |dir_name: &str| {
             items.iter().any(|it| {
@@ -461,7 +460,7 @@ pub fn delete_project(s: &AppState, name: &str) -> Result<Value> {
     }
     let now = chrono::Utc::now().to_rfc3339();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::delete_project(&c, name, &now).map_err(e500)?;
     }
     emit(s, json!({ "type": "projects" }));
@@ -480,7 +479,7 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
         return Err(Error::Bad("Project: letters, digits, - or _ (it's used as p:Name in prompts)".into()));
     }
     let rf = rf.trim().trim_matches('/');
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let project_opt = Some(project).filter(|p| !p.is_empty());
     if kind == "session" {
         if !db::set_session_project(&c, rf, project_opt).map_err(e500)? {
@@ -624,7 +623,7 @@ async fn create_with(
     let mut project = explicit_proj.filter(|p| !p.trim().is_empty()).or(parsed_proj);
     let run_prompt = if !clean_prompt.trim().is_empty() { clean_prompt } else { prompt.clone() };
     if project.is_none() {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if let Some(g) = lineage.goal {
             project = goal_project(&c, g);
         }
@@ -646,7 +645,7 @@ async fn create_with(
             }
             super::dedup::Pick::Reopen(g) => {
                 let why = format!("a new prompt brought it back: {}", run_prompt.chars().take(120).collect::<String>());
-                db::reopen_goal(&s.db.lock().unwrap(), g, &why, None, &when).map_err(e500)?;
+                db::reopen_goal(&s.db.lock(), g, &why, None, &when).map_err(e500)?;
                 lineage.goal = Some(g);
                 linked_note = Some(format!("🔁 Reopened goal #{g} (the prompt reports a problem in it)"));
             }
@@ -657,7 +656,7 @@ async fn create_with(
     let id = format!("sess-{}-{}", now.timestamp_millis(), SEQ.fetch_add(1, Ordering::Relaxed) % 1000);
     let title: String = run_prompt.trim().chars().take(120).collect();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if project.is_none() {
             if let Some(g) = lineage.goal {
                 project = goal_project(&c, g);
@@ -722,7 +721,7 @@ pub async fn create_batch_worker(
     let id = format!("sess-{}-b{}", now.timestamp_millis(), BSEQ.fetch_add(1, Ordering::Relaxed) % 1000);
     let title: String = prompt.trim().chars().take(120).collect();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::create_session(&c, &id, &title, &engine, project.as_deref(), &now_str).map_err(e500)?;
         db::set_dirs(&c, &id, dirs).map_err(e500)?;
         db::set_mcp(&c, &id, mcp).map_err(e500)?;
@@ -740,13 +739,13 @@ pub async fn create_batch_worker(
 
 /// GET /proposals: next steps agents proposed, waiting for a go.
 pub fn proposals(s: &AppState) -> Result<Value> {
-    Ok(json!({ "proposals": db::list_proposals(&s.db.lock().unwrap()).map_err(e500)? }))
+    Ok(json!({ "proposals": db::list_proposals(&s.db.lock()).map_err(e500)? }))
 }
 
 /// Dismisses a proposed next step and remembers it for the project, so its agents don't propose it again.
 pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if let Some(t) = db::take_proposal(&c, pid).map_err(e500)? {
             let now = chrono::Utc::now().to_rfc3339();
             // A dismissed review / "goal met?" / gate isn't an idea to remember as declined.
@@ -776,12 +775,12 @@ pub fn dismiss_proposal(s: &AppState, pid: i64) -> Result<Value> {
 ///   `[Review]` (kind review) continues with a fresh chain budget.
 pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, engine: Option<String>, fresh: bool) -> Result<Value> {
     let taken =
-        db::take_proposal(&s.db.lock().unwrap(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
+        db::take_proposal(&s.db.lock(), pid).map_err(e500)?.ok_or_else(|| Error::NotFound("That step was already handled".into()))?;
     emit(s, json!({ "type": "proposals" }));
     let from = taken.session.clone();
     if let Some(g) = taken.goal {
         let now = chrono::Utc::now().to_rfc3339();
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::add_event(&c, g, "decision", None, &format!("approved {}: {}", taken.kind, taken.text), &now).map_err(e500)?;
         // Approving the promote gate is the release: later promote gates count from here.
         if let Some(rest) = taken.text.strip_prefix("[Gate] Promote ") {
@@ -803,12 +802,12 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     if taken.kind == "done" {
         if let Some(g) = taken.goal {
             let sids: Vec<String> = {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 let mut st = c.prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'").map_err(e500)?;
                 let rows = st.query_map([g], |r| r.get(0)).map_err(e500)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e500)?
             };
-            db::close_goal(&s.db.lock().unwrap(), g, "done", &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+            db::close_goal(&s.db.lock(), g, "done", &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
             for sid in &sids {
                 signal_stop(s, sid, crate::app::StopReason::UserStop);
                 emit_session(s, sid);
@@ -819,7 +818,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
         return Ok(json!({ "goalDone": taken.goal }));
     }
     let (meta, title, last, (from_goal, _, from_depth)) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let meta = db::session_meta(&c, &from).map_err(|_| Error::NotFound("The session that proposed it is gone".into()))?;
         let title: String = c.query_row("SELECT title FROM sessions WHERE id = ?1", [&from], |r| r.get(0)).unwrap_or_default();
         let turns = db::get_turns(&c, &from).unwrap_or_default();
@@ -851,19 +850,19 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
     // Continue, don't spawn: the goal's live session on this repo already has the context and owns its edits.
     // Non-goal sessions intentionally spawn a new session linked via `parent_id` so the UI can group the thread.
     if let (Some(g), false, true) = (goal, fresh, same_engine) {
-        let target = db::live_goal_session(&s.db.lock().unwrap(), g, &meta.dirs).map_err(e500)?;
+        let target = db::live_goal_session(&s.db.lock(), g, &meta.dirs).map_err(e500)?;
         if let Some(target) = target {
             let extra = details.map(|d| format!("\n\n[User's additional instructions / details:]\n{d}")).unwrap_or_default();
             let prompt = format!("{step}{extra}\n\n[An approved next step for this goal, continued in this session.]");
             {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 if review {
                     db::reset_depth(&c, &target).map_err(e500)?;
                 } else if !gate {
                     db::bump_depth(&c, &target).map_err(e500)?;
                 }
             }
-            let busy = s.procs.lock().unwrap().contains_key(&target);
+            let busy = s.procs.lock().contains_key(&target);
             let mut out = send(s, &target, prompt, None, Some(busy)).await?;
             out["continued"] = json!(target);
             return Ok(out);
@@ -894,7 +893,7 @@ pub async fn approve_proposal(s: &AppState, pid: i64, details: Option<&str>, eng
 /// `model` pins the new chat's model; without one it keeps the last chat's (same engine) or the engine's default.
 pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engine: Option<String>, model: Option<String>) -> Result<Value> {
     let (goal, goal_project, prev) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let g = db::get_goal(&c, goal_id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
         let project: Option<String> = c.query_row("SELECT project FROM goals WHERE id = ?1", [goal_id], |r| r.get(0)).map_err(e500)?;
         let prev: Option<String> = c
@@ -939,7 +938,7 @@ pub async fn start_for_goal(s: &AppState, goal_id: i64, instructions: &str, engi
             let model = pick_model.or(if same_engine { meta.model } else { None });
             let proj = meta.project.or(goal_project);
             let dirs = if let Some(ref p) = proj {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 let items = db::project_items_of(&c, p).unwrap_or_default();
                 let mut valid_names: Vec<String> = items.into_iter().filter(|(k, _)| k == "link").map(|(_, r)| r).collect();
                 if !valid_names.iter().any(|n| n.eq_ignore_ascii_case(p)) {
@@ -974,7 +973,7 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
     // the ones it proposes next belong to the goal. Re-stating the session's current goal only refreshes its text.
     if let Some((title, done, non)) = crate::domain::agents::goal_spec(&prompt) {
         let current = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let g = db::session_lineage(&c, id).ok().and_then(|l| l.0);
             g.and_then(|g| db::get_goal(&c, g).ok().flatten()).filter(|g| g.is_open())
         };
@@ -1000,9 +999,9 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
     // leave the order there forever, so then it runs now instead. Checked and pushed while holding `procs`, so a
     // teardown (which removes its procs entry before popping the queue) either sees the push or we see it gone.
     if queue.unwrap_or(false) {
-        let procs = s.procs.lock().unwrap();
+        let procs = s.procs.lock();
         if procs.contains_key(id) {
-            let mut q = s.queues.lock().unwrap();
+            let mut q = s.queues.lock();
             q.entry(id.to_string()).or_default().push_back(prompt.clone());
             let list: Vec<String> = q.get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default();
             drop(q);
@@ -1017,9 +1016,9 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
     // time out and drop the order. Pushed while holding `procs`, so the teardown (which removes its procs entry
     // before popping the queue) can't miss it.
     {
-        let procs = s.procs.lock().unwrap();
+        let procs = s.procs.lock();
         if procs.contains_key(id) {
-            s.queues.lock().unwrap().entry(id.to_string()).or_default().push_front(prompt);
+            s.queues.lock().entry(id.to_string()).or_default().push_front(prompt);
             drop(procs);
             println!("[relie] midway redirection for session {id}");
             signal_stop(s, id, crate::app::StopReason::Redirect);
@@ -1034,7 +1033,7 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
 /// Cancel the current turn; the session stays open for more orders.
 pub fn stop(s: &AppState, id: &str) {
     signal_stop(s, id, crate::app::StopReason::UserStop);
-    let mut q = s.queues.lock().unwrap();
+    let mut q = s.queues.lock();
     if let Some(list) = q.get_mut(id) {
         list.clear();
         emit(s, json!({ "type": "queue", "session": id, "queue": Vec::<String>::new() }));
@@ -1045,13 +1044,13 @@ pub fn stop(s: &AppState, id: &str) {
 pub fn close(s: &AppState, id: &str) {
     signal_stop(s, id, crate::app::StopReason::UserStop);
     crate::app::surfaces::drop_owner(s, id);
-    let mut q = s.queues.lock().unwrap();
+    let mut q = s.queues.lock();
     if let Some(list) = q.get_mut(id) {
         list.clear();
     }
     let goal_settled = {
         let now = chrono::Utc::now().to_rfc3339();
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let _ = db::set_status(&c, id, "closed", &now);
         let _ = db::release_claims(&c, id);
         if let Ok((Some(g), _, _)) = db::session_lineage(&c, id) {
@@ -1069,17 +1068,17 @@ pub fn close(s: &AppState, id: &str) {
 
 pub(crate) fn signal_stop(s: &AppState, id: &str, reason: crate::app::StopReason) {
     // The entry stays until the turn's task finishes, so no new turn can start mid-teardown.
-    if let Some(tx) = s.procs.lock().unwrap().get_mut(id).and_then(Option::take) {
+    if let Some(tx) = s.procs.lock().get_mut(id).and_then(Option::take) {
         let _ = tx.send(reason);
     }
 }
 
 pub fn get_queue(s: &AppState, id: &str) -> Vec<String> {
-    s.queues.lock().unwrap().get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default()
+    s.queues.lock().get(id).map(|items| items.iter().cloned().collect()).unwrap_or_default()
 }
 
 pub fn remove_from_queue(s: &AppState, id: &str, index: usize) -> Vec<String> {
-    let mut q = s.queues.lock().unwrap();
+    let mut q = s.queues.lock();
     if let Some(list) = q.get_mut(id) {
         if index < list.len() {
             list.remove(index);
@@ -1095,16 +1094,16 @@ pub fn remove_from_queue(s: &AppState, id: &str, index: usize) -> Vec<String> {
 /// MCP servers are listed at startup, so one added later (`claude mcp add ...`) is unknown. An @name that matches
 /// no link and no known service re-lists them once before the turn, so "@drive" works without restarting Relie.
 async fn refresh_mcp_for(s: &AppState, names: &[String]) {
-    let linked = db::links_named(&s.db.lock().unwrap(), names).unwrap_or_default();
+    let linked = db::links_named(&s.db.lock(), names).unwrap_or_default();
     let known = available_services(s);
     let unknown = names
         .iter()
         .any(|n| !linked.iter().any(|(l, _)| l == n) && services_mentioned(std::slice::from_ref(n), &known).is_empty());
     // `claude mcp list` health-checks every server (seconds) and the order isn't saved until it's done. Pasted text is
     // full of @words that aren't servers (emails, @decorators, @someone), so rescan at most every 5 minutes.
-    static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static LAST_SCAN: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
     let due = {
-        let mut last = LAST_SCAN.lock().unwrap();
+        let mut last = LAST_SCAN.lock();
         let due = last.is_none_or(|t| t.elapsed() > Duration::from_secs(300));
         if unknown && due {
             *last = Some(std::time::Instant::now());
@@ -1129,7 +1128,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let names = mentions(&prompt);
     refresh_mcp_for(s, &names).await;
     let (all_links, meta, mut linked) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let all = db::list_links(&c).unwrap_or_default();
         let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
         let lk = db::links_named(&c, &names).map_err(e500)?;
@@ -1168,7 +1167,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let mut ref_projects: Vec<(String, bool, Option<String>)> = Vec::new();
     if let Some(ref p) = project {
         let known = available_services(s);
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let items = db::project_items_of(&c, p).map_err(e500)?;
         let links: Vec<_> = items.iter().filter(|(k, _)| k == "link").map(|(_, r)| r.clone()).collect();
         let files: Vec<_> = items.iter().filter(|(k, _)| k == "library").map(|(_, r)| r.clone()).collect();
@@ -1215,7 +1214,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         if let Some(clean_word) = word.strip_prefix("ref:") {
             let ref_clean = clean_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
             if !ref_clean.is_empty() && !ref_projects.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(ref_clean)) {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 let meta_list = db::list_project_meta(&c).unwrap_or_default();
                 let is_arch = meta_list.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(ref_clean)))
                     .and_then(|m| m["archived"].as_bool()).unwrap_or(false);
@@ -1265,7 +1264,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let mut note = String::new();
     // Right after a redirect the CLI was killed mid-turn, so its transcript can end abruptly (no reply, a tool call
     // without its result). Say so and repeat what it was doing, so it carries on with the change instead of losing the thread.
-    let turns = db::get_turns(&s.db.lock().unwrap(), id).unwrap_or_default();
+    let turns = db::get_turns(&s.db.lock(), id).unwrap_or_default();
     if let Some(prev) = interrupted_order(&turns) {
         note += &format!(
             "\n\n[The user interrupted your previous turn mid-way. You were working on: \"{prev}\". Some of that may already be \
@@ -1320,7 +1319,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     // state, so there's no file for the agent to rewrite.
     let brief_project = project.clone().or_else(|| linked.first().map(|(n, _)| n.clone()));
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let brief = super::brief::build(&c, &super::brief::Opts::for_project(brief_project.as_deref())).unwrap_or_default();
         let key = brief_project.as_deref().unwrap_or("(no project)");
         note += &format!(
@@ -1337,11 +1336,11 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     note += &plugins::skill_note(&s.ws, &prompt).unwrap_or_default();
     // Every turn: end-of-turn continuation steps ("Next up"), kept apart from mid-task AskUserQuestion.
     // ...or, when it works toward a goal, the goal's scope and caps (enforced again in Rust when the turn ends).
-    note += &super::goals::turn_rule_for_prompt(&s.db.lock().unwrap(), id, &prompt);
+    note += &super::goals::turn_rule_for_prompt(&s.db.lock(), id, &prompt);
     // Parallel sessions on the same repo: what the others have uncommitted edits in.
-    note += &super::goals::claims_note(&s.db.lock().unwrap(), id, &dirs);
+    note += &super::goals::claims_note(&s.db.lock(), id, &dirs);
     // Pending priorities and open decisions so the agent avoids proposing duplicates
-    let pending_items = db::list_pending_items(&s.db.lock().unwrap(), project.as_deref()).unwrap_or_default();
+    let pending_items = db::list_pending_items(&s.db.lock(), project.as_deref()).unwrap_or_default();
     if !pending_items.is_empty() {
         let list: Vec<String> = pending_items.iter().take(15).map(|item| format!("- {item}")).collect();
         note += &format!(
@@ -1357,7 +1356,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let turns = if !prompt.trim_start().starts_with("/compact") && compaction_due(&turns) {
         let hist_rel = archive_turns_for_rollover(s, id);
         let now = chrono::Utc::now().to_rfc3339();
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::add_turn(&c, id, "agent", &format!("{COMPACTED} automatically (it grew long; full transcript at `{hist_rel}`)."), &now)
             .map_err(e500)?;
         let turns = db::get_turns(&c, id).unwrap_or_default();
@@ -1376,7 +1375,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     if compact {
         let hist_rel = archive_turns_for_rollover(s, id);
         let now = chrono::Utc::now().to_rfc3339();
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::add_turn(&c, id, "user", &prompt, &now).map_err(e500)?;
         db::add_turn(
             &c,
@@ -1406,7 +1405,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     }
     let mut briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
     let mem_block = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::list_memories(&c, project.as_deref())
             .ok()
             .map(|ms| db::format_memories_block(&ms, 2400))
@@ -1438,7 +1437,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let started = std::time::SystemTime::now();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
-        let mut procs = s.procs.lock().unwrap();
+        let mut procs = s.procs.lock();
         if procs.contains_key(id) {
             return Err(Error::Conflict("This agent is still working; stop it or wait".into()));
         }
@@ -1448,7 +1447,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let procs_guard = ProcsGuard::new(s, id);
     {
         let now = chrono::Utc::now().to_rfc3339();
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::add_turn(&c, id, "user", &prompt, &now).map_err(e500)?;
         db::set_dirs(&c, id, &dirs).map_err(e500)?;
         db::set_mcp(&c, id, &services).map_err(e500)?;
@@ -1459,7 +1458,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         }
     }
     {
-        let mut map = s.activity.lock().unwrap();
+        let mut map = s.activity.lock();
         map.insert(id.to_string(), crate::domain::activity::TurnActivity::new());
     }
     emit(s, json!({
@@ -1480,7 +1479,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     println!("[relie] {id} (ACP {tag}) ← {} chars", prompt.len());
 
     // expose all registered links to plugin tools via RELIE_LINKS.
-    let links_env = db::all_links_json(&s.db.lock().unwrap()).map_err(e500)?;
+    let links_env = db::all_links_json(&s.db.lock()).map_err(e500)?;
     let (s, id) = (s.clone(), id.to_string());
     tokio::spawn(async move {
         let procs_guard = procs_guard; // owned by the task, so a panic anywhere below still frees the slot
@@ -1543,7 +1542,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         // Hashed before taking the db lock: the walk is disk I/O, and most turns leave the library untouched.
         let library_fp = db::library_fingerprint(&s.ws);
         {
-            let mut c = s.db.lock().unwrap();
+            let mut c = s.db.lock();
             // A finished turn's <next-steps> become Decisions (replacing this session's older ones); the reply keeps the rest.
             let (reply, steps) = match &outcome {
                 Ok(out) => crate::domain::agents::split_next_steps(out),
@@ -1602,8 +1601,8 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             }
             // The agent may have filed new PDFs: rescan unless the library is as the last turn's rescan saw it.
             // (Startup, the Index button and jobs rescan on their own, so a skip never leaves the index older than disk.)
-            static LAST_LIBRARY: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-            let mut last = LAST_LIBRARY.lock().unwrap();
+            static LAST_LIBRARY: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
+            let mut last = LAST_LIBRARY.lock();
             if *last != Some(library_fp) {
                 match db::rescan_library(&mut c, &s.ws) {
                     Ok(_) => *last = Some(library_fp),
@@ -1615,7 +1614,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         // Commits/pushes become events, gates become Decisions, and the goal settles (waiting / open).
         super::gates::after_turn(&s, &id, heads_before).await;
         let final_snap = {
-            let mut map = s.activity.lock().unwrap();
+            let mut map = s.activity.lock();
             map.get_mut(&id).and_then(|act| {
                 act.finish_turn();
                 act.take_if_changed()
@@ -1636,9 +1635,9 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
         });
 
         // Check if there is a queued follow-up prompt to run next
-        let next_queued = s.queues.lock().unwrap().get_mut(&id).and_then(|q| q.pop_front());
+        let next_queued = s.queues.lock().get_mut(&id).and_then(|q| q.pop_front());
         if let Some(next_p) = next_queued {
-            let remaining: Vec<String> = s.queues.lock().unwrap().get(&id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
+            let remaining: Vec<String> = s.queues.lock().get(&id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
             emit(&s, json!({ "type": "queue", "session": id, "queue": remaining }));
             spawn_queued_turn(s.clone(), id.clone(), next_p);
         } else if outcome.is_ok() {
@@ -1719,7 +1718,7 @@ impl ProcsGuard {
     /// Frees the slot (normal teardown).
     fn release(mut self) {
         self.armed = false;
-        self.s.procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.id);
+        self.s.procs.lock().remove(&self.id);
     }
 }
 
@@ -1728,12 +1727,12 @@ impl Drop for ProcsGuard {
         if !self.armed {
             return;
         }
-        self.s.procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.id);
+        self.s.procs.lock().remove(&self.id);
         let panicked = std::thread::panicking();
         eprintln!("[relie] {}: turn ended without teardown{}; freed its slot", self.id, if panicked { " (panic)" } else { "" });
         let now = chrono::Utc::now().to_rfc3339();
         let session = {
-            let c = self.s.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let c = self.s.db.lock();
             let running = c
                 .query_row("SELECT status FROM sessions WHERE id = ?1", [&self.id], |r| r.get::<_, String>(0))
                 .is_ok_and(|st| st == "running");
@@ -1763,7 +1762,7 @@ fn spawn_queued_turn(s: AppState, id: String, prompt: String) {
 
 /// Returns the current permissions granted to session `id`, plus all available links and services.
 pub fn get_permissions(s: &AppState, id: &str) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
     let available_links = db::list_links(&c).map_err(e500)?;
     let available_services: Vec<_> = available_services(s)
@@ -1809,7 +1808,7 @@ pub async fn update_permissions(
         }
     }
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let _ = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
         if let Some(ref d) = dirs {
             db::set_dirs(&c, id, d).map_err(e500)?;
@@ -1823,7 +1822,7 @@ pub async fn update_permissions(
     }
     emit_session(s, id);
     if let Some(prompt) = resume_prompt {
-        let is_running = s.procs.lock().unwrap().contains_key(id);
+        let is_running = s.procs.lock().contains_key(id);
         if !is_running && !prompt.trim().is_empty() {
             start_turn(s.clone(), id.to_string(), prompt).await?;
         }
@@ -1847,13 +1846,13 @@ mod tests {
     #[tokio::test]
     async fn redirect_jumps_the_queue_and_stops_the_turn() {
         let (s, ws) = test_app_state("redirect");
-        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-r", "R", "claude", None, "now").unwrap();
+        crate::infra::db::create_session(&s.db.lock(), "sess-r", "R", "claude", None, "now").unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        s.procs.lock().unwrap().insert("sess-r".into(), Some(tx));
-        s.queues.lock().unwrap().entry("sess-r".into()).or_default().push_back("queued later".into());
+        s.procs.lock().insert("sess-r".into(), Some(tx));
+        s.queues.lock().entry("sess-r".into()).or_default().push_back("queued later".into());
         send(&s, "sess-r", "use Postgres instead".into(), Some(true), None).await.unwrap();
         assert!(matches!(rx.await, Ok(crate::app::StopReason::Redirect)));
-        let q: Vec<String> = s.queues.lock().unwrap()["sess-r"].iter().cloned().collect();
+        let q: Vec<String> = s.queues.lock()["sess-r"].iter().cloned().collect();
         assert_eq!(q, ["use Postgres instead", "queued later"], "the redirect runs next, the queue keeps its order");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1861,9 +1860,9 @@ mod tests {
     #[tokio::test]
     async fn queue_waits_behind_a_running_turn_without_stopping_it() {
         let (s, ws) = test_app_state("queue-busy");
-        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-q", "Q", "claude", None, "now").unwrap();
+        crate::infra::db::create_session(&s.db.lock(), "sess-q", "Q", "claude", None, "now").unwrap();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        s.procs.lock().unwrap().insert("sess-q".into(), Some(tx));
+        s.procs.lock().insert("sess-q".into(), Some(tx));
         let out = send(&s, "sess-q", "then bump the version".into(), None, Some(true)).await.unwrap();
         assert_eq!(out["queued"], true);
         assert_eq!(get_queue(&s, "sess-q"), ["then bump the version"]);
@@ -1874,26 +1873,26 @@ mod tests {
     #[test]
     fn procs_guard_frees_the_slot_on_release() {
         let (s, ws) = test_app_state("guard-release");
-        s.procs.lock().unwrap().insert("sess-g".into(), None);
+        s.procs.lock().insert("sess-g".into(), None);
         ProcsGuard::new(&s, "sess-g").release();
-        assert!(!s.procs.lock().unwrap().contains_key("sess-g"));
+        assert!(!s.procs.lock().contains_key("sess-g"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
     async fn procs_guard_frees_the_slot_when_the_turn_panics() {
         let (s, ws) = test_app_state("guard-panic");
-        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-p", "P", "claude", None, "now").unwrap();
-        crate::infra::db::set_status(&s.db.lock().unwrap(), "sess-p", "running", "now").unwrap();
-        s.procs.lock().unwrap().insert("sess-p".into(), None);
+        crate::infra::db::create_session(&s.db.lock(), "sess-p", "P", "claude", None, "now").unwrap();
+        crate::infra::db::set_status(&s.db.lock(), "sess-p", "running", "now").unwrap();
+        s.procs.lock().insert("sess-p".into(), None);
         let guard = ProcsGuard::new(&s, "sess-p");
         let task = tokio::spawn(async move {
             let _guard = guard;
             panic!("boom");
         });
         assert!(task.await.unwrap_err().is_panic());
-        assert!(!s.procs.lock().unwrap().contains_key("sess-p"), "a panic must not wedge the session");
-        let status: String = s.db.lock().unwrap().query_row("SELECT status FROM sessions WHERE id = 'sess-p'", [], |r| r.get(0)).unwrap();
+        assert!(!s.procs.lock().contains_key("sess-p"), "a panic must not wedge the session");
+        let status: String = s.db.lock().query_row("SELECT status FROM sessions WHERE id = 'sess-p'", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "error");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1901,11 +1900,11 @@ mod tests {
     #[test]
     fn procs_guard_dropped_early_leaves_an_idle_session_alone() {
         let (s, ws) = test_app_state("guard-early");
-        crate::infra::db::create_session(&s.db.lock().unwrap(), "sess-e", "E", "claude", None, "now").unwrap();
-        s.procs.lock().unwrap().insert("sess-e".into(), None);
+        crate::infra::db::create_session(&s.db.lock(), "sess-e", "E", "claude", None, "now").unwrap();
+        s.procs.lock().insert("sess-e".into(), None);
         drop(ProcsGuard::new(&s, "sess-e"));
-        assert!(!s.procs.lock().unwrap().contains_key("sess-e"));
-        let status: String = s.db.lock().unwrap().query_row("SELECT status FROM sessions WHERE id = 'sess-e'", [], |r| r.get(0)).unwrap();
+        assert!(!s.procs.lock().contains_key("sess-e"));
+        let status: String = s.db.lock().query_row("SELECT status FROM sessions WHERE id = 'sess-e'", [], |r| r.get(0)).unwrap();
         assert_ne!(status, "error", "only a session left `running` is marked failed");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1919,7 +1918,7 @@ mod tests {
         let db = crate::infra::db::open(&ws).unwrap();
         let s = AppState {
             ws: ws.clone(),
-            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
             sse: Default::default(),
@@ -1964,7 +1963,7 @@ mod tests {
         assert_eq!(tag_res["project"], "Alpha");
 
         // Verify it shows in project_items
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let items = db::project_items_of(&c, "Alpha").unwrap();
         assert!(items.iter().any(|(k, r)| k == "project" && r == "Legacy"));
 
@@ -2017,7 +2016,7 @@ mod tests {
         let (s, ws) = test_app_state("close-goal");
         let mut rx = s.events.subscribe();
         let g = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let g = db::add_goal(&c, Some("Alpha"), "Goal", "", "", "t0").unwrap();
             db::create_session(&c, "sess-1", "t", "claude", Some("Alpha"), "t0").unwrap();
             db::set_lineage(&c, "sess-1", Some(g), None, 0).unwrap();
@@ -2028,7 +2027,7 @@ mod tests {
 
         close(&s, "sess-1");
 
-        let goal = db::get_goal(&s.db.lock().unwrap(), g).unwrap().unwrap();
+        let goal = db::get_goal(&s.db.lock(), g).unwrap().unwrap();
         assert_eq!(goal.status, "open");
         let mut types = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -2064,7 +2063,7 @@ mod tests {
     async fn approving_non_goal_step_spawns_child_linked_to_originator() {
         let (s, ws) = test_app_state("approve-non-goal");
         let pid = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             crate::infra::db::create_session(&c, "sess-nongoal", "Explore", "claude", Some("relie"), "now").unwrap();
             let end = super::super::goals::TurnEnd {
                 steps: vec!["Check the logs".into()],
@@ -2082,9 +2081,9 @@ mod tests {
         assert_eq!(out["session"]["parentId"], "sess-nongoal");
         assert!(out["session"]["goalId"].is_null());
 
-        let count: i64 = s.db.lock().unwrap().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        let count: i64 = s.db.lock().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2, "should spawn a new child session linked to the originator");
-        let (goal_id, parent_id, depth) = crate::infra::db::session_lineage(&s.db.lock().unwrap(), &child_id).unwrap();
+        let (goal_id, parent_id, depth) = crate::infra::db::session_lineage(&s.db.lock(), &child_id).unwrap();
         assert_eq!(goal_id, None);
         assert_eq!(parent_id.as_deref(), Some("sess-nongoal"));
         assert_eq!(depth, 1);
@@ -2096,7 +2095,7 @@ mod tests {
     fn infer_project_from_links_and_dirs_cases() {
         let (s, ws) = test_app_state("infer-proj");
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             db::add_link(&c, "Relie", r"C:\repos\relie", "now").unwrap();
             db::add_link(&c, "RelieUI", r"C:\repos\relie\ui", "now").unwrap();
             db::add_link(&c, "Emagnas", r"C:\repos\Emagnas", "now").unwrap();
@@ -2148,7 +2147,7 @@ mod tests {
     async fn create_with_infers_from_link_and_inherits_from_goal() {
         let (s, ws) = test_app_state("create-infer");
         let goal_id = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             db::add_link(&c, "Relie", r"C:\repos\relie", "now").unwrap();
             db::tag_project_item(&c, "link", "Relie", Some("Engineering")).unwrap();
             db::add_goal(&c, Some("Engineering"), "Ship fix", "tests pass", "", "now").unwrap()

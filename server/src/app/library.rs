@@ -78,7 +78,7 @@ pub fn gaps(s: &AppState) -> Value {
 
 /// Rebuilds the documents index from disk and tells the UI.
 pub fn reindex(s: &AppState) -> Result<()> {
-    db::rescan_library(&mut s.db.lock().unwrap(), &s.ws).map_err(e500)?;
+    db::rescan_library(&mut s.db.lock(), &s.ws).map_err(e500)?;
     emit(s, json!({ "type": "library" }));
     Ok(())
 }
@@ -105,7 +105,7 @@ pub fn move_doc(s: &AppState, from_rel: &str, to_rel: &str) -> Result<Value> {
     }
     std::fs::rename(&from, &to).map_err(e500)?;
     // ponytail: only an exact file tag follows; folder tags stay put (folders aren't moved from the UI)
-    let _ = db::move_project_item(&s.db.lock().unwrap(), "library", from_rel.trim(), to_rel.trim());
+    let _ = db::move_project_item(&s.db.lock(), "library", from_rel.trim(), to_rel.trim());
 
     // a PDF's summary goes with it; "notes.txt" must not drag an unrelated "notes.md" along
     let md = from.with_extension("md");
@@ -136,7 +136,7 @@ pub fn trash_doc(s: &AppState, rel: &str) -> Result<Value> {
     let name = from.file_name().unwrap_or_default().to_string_lossy().to_string();
     let to = trash.join(format!("{stamp}-{name}"));
     std::fs::rename(&from, &to).map_err(e500)?;
-    let _ = db::tag_project_item(&s.db.lock().unwrap(), "library", rel.trim(), None);
+    let _ = db::tag_project_item(&s.db.lock(), "library", rel.trim(), None);
     // a PDF's summary goes with it; "notes.txt" must not drag an unrelated "notes.md" along
     let md = from.with_extension("md");
     if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && md.exists() {
@@ -174,7 +174,7 @@ pub fn documents(s: &AppState) -> Result<Value> {
     let mut dirs = Vec::new();
     folders(&lib, &lib, &mut dirs);
     dirs.sort();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     Ok(json!({ "documents": db::list_documents(&c).map_err(e500)?, "folders": dirs }))
 }
 
@@ -237,13 +237,13 @@ pub fn reveal(s: &AppState, rel: &str) -> Result<Value> {
 }
 
 pub fn search(s: &AppState, q: &str) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     Ok(json!({ "results": db::search(&c, q).map_err(e500)? }))
 }
 
 /// Counts for the hubs: open and closed agent sessions, documents.
 pub fn stats(s: &AppState) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let (open, closed, documents) = db::counts(&c).map_err(e500)?;
     Ok(json!({ "open": open, "closed": closed, "documents": documents }))
 }

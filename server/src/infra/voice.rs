@@ -1503,7 +1503,7 @@ pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str
         if status.as_u16() == 429 {
             let (wait, reason) = gemini_quota_info(&raw);
             errors.push(format!("{m}: {reason} Retry in {}", human_wait(wait)));
-            let mut blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+            let mut blocked = GEMINI_TTS_BLOCKED.lock();
             blocked.retain(|(name, _, _)| name != m);
             blocked.push((*m, Instant::now() + wait, reason));
             continue;
@@ -1536,11 +1536,11 @@ pub async fn synthesize_gemini_tts(text: &str, api_key: &str, voice: Option<&str
 /// Gemini TTS models that answered 429, and when each may be tried again. The free tier allows 10 speech
 /// requests per day per model (measured 2026-11); once they are spent every further request is a wasted
 /// round trip before the fallback voice can start.
-static GEMINI_TTS_BLOCKED: std::sync::Mutex<Vec<(&'static str, Instant, String)>> = std::sync::Mutex::new(Vec::new());
+static GEMINI_TTS_BLOCKED: parking_lot::Mutex<Vec<(&'static str, Instant, String)>> = parking_lot::Mutex::new(Vec::new());
 
 fn gemini_tts_wait(model: &str) -> Option<Duration> {
     let now = Instant::now();
-    let mut blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+    let mut blocked = GEMINI_TTS_BLOCKED.lock();
     blocked.retain(|(_, until, _)| *until > now);
     blocked.iter().find(|(name, _, _)| *name == model).map(|(_, until, _)| *until - now)
 }
@@ -1548,7 +1548,7 @@ fn gemini_tts_wait(model: &str) -> Option<Duration> {
 /// Some((time until the first model is back, which quota ran out)) while every Gemini TTS model is out of quota.
 pub fn gemini_tts_blocked() -> Option<(Duration, String)> {
     let now = Instant::now();
-    let blocked = GEMINI_TTS_BLOCKED.lock().unwrap();
+    let blocked = GEMINI_TTS_BLOCKED.lock();
     let live = || blocked.iter().filter(|(_, until, _)| *until > now);
     if !GEMINI_TTS_MODELS.iter().all(|m| live().any(|(name, _, _)| name == m)) {
         return None;

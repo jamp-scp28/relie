@@ -1,11 +1,12 @@
 //! Guided walkthrough overlay state and NŪS-style 3-stage fading guidance (full -> ring -> solo).
 use super::{emit, screen::Rect, AppState};
 use crate::infra::db;
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock,
+    OnceLock,
 };
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ fn slot() -> &'static Mutex<Option<ActiveGuide>> {
 }
 
 pub fn current() -> Option<ActiveGuide> {
-    slot().lock().unwrap().clone()
+    slot().lock().clone()
 }
 
 fn spawn_dismiss_watcher(state: AppState, gen: u64, rect: Rect) {
@@ -115,7 +116,7 @@ pub fn show(
     force: bool,
 ) -> ActiveGuide {
     let level = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::get_guide_level(&c, step_key).unwrap_or(0)
     };
     let guide = ActiveGuide {
@@ -129,7 +130,7 @@ pub fn show(
         force,
     };
     let gen = GUIDE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    *slot().lock().unwrap() = Some(guide.clone());
+    *slot().lock() = Some(guide.clone());
     emit(s, json!({ "type": "guide", "guide": guide }));
     if guide.level < 2 || guide.force {
         spawn_dismiss_watcher(s.clone(), gen, rect);
@@ -139,16 +140,16 @@ pub fn show(
 
 pub fn clear(s: &AppState) {
     GUIDE_GEN.fetch_add(1, Ordering::AcqRel);
-    *slot().lock().unwrap() = None;
+    *slot().lock() = None;
     emit(s, json!({ "type": "guide", "guide": Value::Null }));
 }
 
 pub fn feedback(s: &AppState, keep: bool) -> Option<i64> {
     GUIDE_GEN.fetch_add(1, Ordering::AcqRel);
-    let active = slot().lock().unwrap().take()?;
+    let active = slot().lock().take()?;
     let now = chrono::Utc::now().to_rfc3339();
     let next_level = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::record_guide_feedback(&c, &active.step_key, keep, &now).unwrap_or(0)
     };
     emit(

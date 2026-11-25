@@ -25,13 +25,13 @@ fn changed(s: &AppState) {
 
 /// GET /goals: goals and groups with progress, and the parked ideas.
 pub fn list(s: &AppState) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     Ok(json!({ "goals": db::list_goals(&c).map_err(e500)?, "parked": db::list_parked(&c).map_err(e500)? }))
 }
 
 /// GET /goals/{id}/events: the goal's log, oldest first.
 pub fn events(s: &AppState, id: i64) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
     Ok(json!({ "events": db::goal_events_json(&c, id).map_err(e500)? }))
 }
@@ -43,7 +43,7 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
         return Err(Error::Bad("A goal needs a title".into()));
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let project = project.map(str::trim).filter(|p| !p.is_empty()).map(String::from).or_else(|| {
         session.and_then(|sid| db::session_meta(&c, sid).ok()).and_then(|m| m.project)
     });
@@ -63,7 +63,7 @@ pub fn create(s: &AppState, project: Option<&str>, title: &str, done_when: &str,
 /// POST /sessions/{id}/goal {goalId}: links a session to an existing open goal (or unlinks when null).
 pub fn link_session(s: &AppState, session_id: &str, goal_id: Option<i64>) -> Result<Value> {
     let now = chrono::Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let sess = db::get_session(&c, session_id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such session".into()))?;
     let prev_goal = sess["goalId"].as_i64();
     if let Some(gid) = goal_id {
@@ -95,7 +95,7 @@ pub fn create_group(s: &AppState, project: Option<&str>, title: &str) -> Result<
         return Err(Error::Bad("A group needs a name".into()));
     }
     let project = project.map(str::trim).filter(|p| !p.is_empty());
-    let id = db::group(&s.db.lock().unwrap(), project, title, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
+    let id = db::group(&s.db.lock(), project, title, &chrono::Utc::now().to_rfc3339()).map_err(e500)?;
     changed(s);
     Ok(json!({ "id": id }))
 }
@@ -105,7 +105,7 @@ pub fn create_group(s: &AppState, project: Option<&str>, title: &str) -> Result<
 /// working and waiting are Rust's to set.
 pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
     let now = chrono::Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let g = db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
     let str_of = |k: &str| r[k].as_str();
     db::update_goal(&c, id, str_of("title"), str_of("doneWhen"), str_of("nonGoals"), r["maxOpen"].as_i64().map(|n| n.clamp(1, 10)), r["autopilot"].as_bool())
@@ -124,7 +124,7 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
                 if prev_status == "running" {
                     crate::app::sessions::signal_stop(s, sid, crate::app::StopReason::UserStop);
                 }
-                if let Some(list) = s.queues.lock().unwrap().get_mut(sid.as_str()) {
+                if let Some(list) = s.queues.lock().get_mut(sid.as_str()) {
                     list.clear();
                 }
                 crate::app::sessions::emit_session(s, sid);
@@ -153,7 +153,7 @@ pub fn update(s: &AppState, id: i64, r: &Value) -> Result<Value> {
 
 /// POST /goals/{id}/reopen {reason}: a bug after done brings the same goal back (its history stays in one row).
 pub fn reopen(s: &AppState, id: i64, reason: &str) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let g = db::get_goal(&c, id).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
     if g.kind != "goal" {
         return Err(Error::Bad("Groups don't close, so they can't be reopened".into()));
@@ -166,7 +166,7 @@ pub fn reopen(s: &AppState, id: i64, reason: &str) -> Result<Value> {
 
 /// POST /goals/{id}/items {kind: task|proposal|parked, id}: moves an item into this goal or group.
 pub fn move_into(s: &AppState, goal: i64, kind: &str, item: i64) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::get_goal(&c, goal).map_err(e500)?.ok_or_else(|| Error::NotFound("No such goal".into()))?;
     if !db::move_item(&c, kind, item, goal, &chrono::Utc::now().to_rfc3339()).map_err(e500)? {
         return Err(Error::NotFound(format!("No such {kind}")));
@@ -180,7 +180,7 @@ pub fn move_into(s: &AppState, goal: i64, kind: &str, item: i64) -> Result<Value
 /// POST /proposals/{id}/goal: "make this a goal". The step becomes a goal's title and stays as its first Decision.
 pub fn promote_proposal(s: &AppState, pid: i64, done_when: &str, non_goals: &str) -> Result<Value> {
     let now = chrono::Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let (session, text): (String, String) = c
         .query_row("SELECT session_id, text FROM proposals WHERE id = ?1", [pid], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| Error::NotFound("That step was already handled".into()))?;
@@ -202,7 +202,7 @@ pub fn promote_proposal(s: &AppState, pid: i64, done_when: &str, non_goals: &str
 
 /// DELETE /parked/{id}
 pub fn dismiss_parked(s: &AppState, id: i64) -> Result<Value> {
-    db::take_parked(&s.db.lock().unwrap(), id).map_err(e500)?;
+    db::take_parked(&s.db.lock(), id).map_err(e500)?;
     emit(s, json!({ "type": "goals" }));
     Ok(json!({ "ok": true }))
 }
@@ -394,7 +394,7 @@ pub async fn snapshot(dirs: &[String]) -> HashMap<String, HashSet<String>> {
 pub async fn record_claims(s: &AppState, session: &str, before: HashMap<String, HashSet<String>>, started: SystemTime) {
     let found = tokio::task::spawn_blocking(move || changes_since(before, started)).await.unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
-    save_claims(&s.db.lock().unwrap(), session, found, &now);
+    save_claims(&s.db.lock(), session, found, &now);
 }
 
 /// Per repo of the snapshot: (repo, dirty now, touched by this turn).

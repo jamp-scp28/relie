@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
@@ -346,7 +346,7 @@ static BUILDING: Mutex<()> = Mutex::new(());
 /// same mtime and size as last time is left alone (a stat per file: milliseconds). Otherwise only the changed files
 /// are parsed again.
 pub fn build(repo: &Path, title: &str, out_dir: &Path, tokens: usize, force: bool) -> Result<Built, String> {
-    let _one = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = BUILDING.lock();
     let started = Instant::now();
     if !repo.is_dir() {
         return Err(format!("{} isn't a folder", repo.display()));

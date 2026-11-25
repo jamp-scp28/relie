@@ -1,18 +1,19 @@
 //! Parallel batch runner & git worktree orchestration.
 use super::{e500, emit, sessions, AppState, Error, Result};
 use crate::infra::{db, gitstatus, worktree};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 const RESOLVER_PREFIX: &str = "[Resolve & Unblock]";
 
 fn batch_lock(batch_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = map.lock().unwrap();
+    let mut g = map.lock();
     g.entry(batch_id)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
@@ -58,13 +59,13 @@ pub struct StartBatchRequest {
 }
 
 pub fn list(s: &AppState, goal_id: Option<i64>) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let batches = db::list_batches(&c, goal_id).map_err(e500)?;
     Ok(json!({ "batches": batches }))
 }
 
 pub fn get(s: &AppState, batch_id: i64) -> Result<Value> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let b = db::get_batch_row(&c, batch_id)
         .map_err(e500)?
         .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
@@ -82,7 +83,7 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
 
     // Resolve source session, project, dirs, mcp, goal_id
     let (source_sid, goal_id, project, dirs, _mcp) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let src_sid = if let Some(ref sid) = req.source_session_id {
             sid.clone()
         } else if let Some(gid) = req.goal_id {
@@ -138,7 +139,7 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
         .to_string();
 
     let batch_id = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let bid = db::create_batch(
             &c,
             goal_id,
@@ -202,7 +203,7 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
     // Create the integration branch from base_branch
     if !repo_root.is_empty() {
         let int_branch = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             db::get_batch_row(&c, batch_id).map_err(e500)?.map(|b| b.integration_branch).unwrap_or_default()
         };
         let r = repo_root.clone();
@@ -213,7 +214,7 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
             .map_err(e500)?;
         if let Err(e) = res {
             let now = chrono::Utc::now().to_rfc3339();
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _ = db::update_batch_status(&c, batch_id, "failed", &now);
             return Err(Error::Bad(format!("Failed to create integration branch {int_branch}: {e}")));
         }
@@ -232,7 +233,7 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
     Box::pin(async move {
     loop {
         let (batch, tasks, source_meta) = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let Some(b) = db::get_batch_row(&c, batch_id).ok().flatten() else {
                 return;
             };
@@ -302,14 +303,14 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
                 }
                 Ok(Err(e)) => {
                     let now = chrono::Utc::now().to_rfc3339();
-                    let c = s.db.lock().unwrap();
+                    let c = s.db.lock();
                     let _ = db::update_task_status(&c, next_task.id, "failed", Some(&format!("Worktree error: {e}")), &now);
                     emit(s, json!({ "type": "batches" }));
                     continue;
                 }
                 Err(e) => {
                     let now = chrono::Utc::now().to_rfc3339();
-                    let c = s.db.lock().unwrap();
+                    let c = s.db.lock();
                     let _ = db::update_task_status(&c, next_task.id, "failed", Some(&format!("Worktree join error: {e}")), &now);
                     emit(s, json!({ "type": "batches" }));
                     continue;
@@ -380,7 +381,7 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
                     })
                     .await;
                 }
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 let _ = db::update_task_status(&c, next_task.id, "failed", Some(&e.to_string()), &now);
                 emit(s, json!({ "type": "batches" }));
             }
@@ -391,7 +392,7 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
 
 pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: Option<&str>) {
     let (task, batch) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let Some(t) = db::find_task_by_session(&c, session_id).ok().flatten() else {
             return;
         };
@@ -413,7 +414,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
             let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&w))).await;
         }
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _ = db::update_task_status(&c, task.id, "failed", err_msg, &now);
         }
         emit(s, json!({ "type": "batches" }));
@@ -425,7 +426,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
         let lock = batch_lock(batch.id);
         let _guard = lock.lock().await;
         let all_tasks = {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             db::list_batch_tasks(&c, batch.id).unwrap_or_default()
         };
         if !task.worktree_path.is_empty() && !batch.repo_root.is_empty() {
@@ -453,7 +454,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
             .await;
             if let Ok(Err(e)) = commit_res {
                 {
-                    let c = s.db.lock().unwrap();
+                    let c = s.db.lock();
                     let _ = db::update_task_status(&c, task.id, "failed", Some(&format!("Auto-commit failed: {e}")), &now);
                 }
                 drop(_guard);
@@ -464,7 +465,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
         }
         let now2 = chrono::Utc::now().to_rfc3339();
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _ = db::update_task_status(&c, task.id, "done", None, &now2);
             for t in &all_tasks {
                 if t.id != task.id && (t.status == "failed" || t.status == "conflict") {
@@ -480,7 +481,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
 
     if task.worktree_path.is_empty() || batch.repo_root.is_empty() {
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _ = db::update_task_status(&c, task.id, "merged", None, &now);
         }
         emit(s, json!({ "type": "batches" }));
@@ -489,7 +490,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
     }
 
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let _ = db::update_task_status(&c, task.id, "merging", None, &now);
     }
     emit(s, json!({ "type": "batches" }));
@@ -499,7 +500,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
 
     // Re-read integration_worktree under the per-batch lock so concurrent workers don't race.
     let current_int_wt = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::get_batch_row(&c, batch.id)
             .ok()
             .flatten()
@@ -568,7 +569,7 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
 
     let now2 = chrono::Utc::now().to_rfc3339();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         match merge_res {
             Ok(Ok((new_int_wt, Ok(new_status)))) => {
                 if !new_int_wt.is_empty() && new_int_wt != current_int_wt {
@@ -599,7 +600,7 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
     let lock = batch_lock(batch_id);
     let _guard = lock.lock().await;
     let (batch, tasks) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let Some(b) = db::get_batch_row(&c, batch_id).ok().flatten() else {
             return;
         };
@@ -627,7 +628,7 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
     };
     let now = chrono::Utc::now().to_rfc3339();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let _ = db::set_batch_integration_worktree(&c, batch_id, "", &now);
         let _ = db::update_batch_status(&c, batch_id, new_status, &now);
         if has_int_commits {
@@ -653,7 +654,7 @@ pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {
     let lock = batch_lock(batch_id);
     let _guard = lock.lock().await;
     let batch = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::get_batch_row(&c, batch_id)
             .map_err(e500)?
             .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?
@@ -679,7 +680,7 @@ pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {
     match res {
         Ok(msg) => {
             let now = chrono::Utc::now().to_rfc3339();
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             db::update_batch_status(&c, batch_id, "merged", &now).map_err(e500)?;
             db::set_batch_integration_worktree(&c, batch_id, "", &now).map_err(e500)?;
             // Also clear any matching gate proposal
@@ -709,7 +710,7 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
     let _guard = lock.lock().await;
 
     let (batch, tasks, source_meta) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let b = db::get_batch_row(&c, batch_id)
             .map_err(e500)?
             .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
@@ -761,7 +762,7 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
         .map_err(e500)?
         .map_err(Error::Bad)?;
 
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         db::set_batch_integration_worktree(&c, batch_id, &int_wt, &now).map_err(e500)?;
     }
 
@@ -809,7 +810,7 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
 
     let resolver_title = format!("{RESOLVER_PREFIX} Audit and resolve batch #{batch_id} issues");
     let resolver_task_id = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let tid = db::add_batch_task(
             &c,
             batch_id,
@@ -863,7 +864,7 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
     if let Err(e) = spawn_res {
         let now2 = chrono::Utc::now().to_rfc3339();
         {
-            let c = s.db.lock().unwrap();
+            let c = s.db.lock();
             let _ = db::update_task_status(&c, resolver_task_id, "failed", Some(&e.to_string()), &now2);
         }
         drop(_guard);
@@ -877,7 +878,7 @@ pub async fn resolve_batch(s: &AppState, batch_id: i64) -> Result<Value> {
 
 pub async fn cancel_batch(s: &AppState, batch_id: i64) -> Result<Value> {
     let (batch, tasks) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let b = db::get_batch_row(&c, batch_id)
             .map_err(e500)?
             .ok_or_else(|| Error::NotFound(format!("Batch #{batch_id} not found")))?;
@@ -922,7 +923,7 @@ pub async fn cancel_batch(s: &AppState, batch_id: i64) -> Result<Value> {
 
     let now = chrono::Utc::now().to_rfc3339();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         for t in &tasks {
             if t.status == "queued" || t.status == "running" || t.status == "merging" {
                 let _ = db::update_task_status(&c, t.id, "skipped", Some("Batch cancelled"), &now);

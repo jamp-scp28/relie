@@ -4,9 +4,10 @@
 //! downloaded on demand. Pipeline: NeMo 128-bin log-mel features (computed here) → FastConformer encoder →
 //! greedy TDT decoding with the decoder/joint network.
 use super::kokoro::{self, DownloadProgress, GpuAdapter, ModelVariant};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
@@ -53,11 +54,11 @@ static PROGRESS: OnceLock<Mutex<Option<DownloadProgress>>> = OnceLock::new();
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 
 fn set_last_error(err: Option<String>) {
-    *LAST_ERROR.get_or_init(|| Mutex::new(None)).lock().unwrap() = err;
+    *LAST_ERROR.get_or_init(|| Mutex::new(None)).lock() = err;
 }
 
 fn set_progress(p: Option<DownloadProgress>) {
-    *PROGRESS.get_or_init(|| Mutex::new(None)).lock().unwrap() = p;
+    *PROGRESS.get_or_init(|| Mutex::new(None)).lock() = p;
 }
 
 fn engine_lock() -> &'static Mutex<Option<Engine>> {
@@ -124,12 +125,12 @@ pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
     let int8_ok = is_variant_installed(ws, ModelVariant::Int8);
     let active_variant = resolve_variant(ws, preferred);
     let (loaded, ep, loaded_variant) = match engine_lock().try_lock() {
-        Ok(g) => (
+        Some(g) => (
             g.is_some(),
             g.as_ref().map(|e| e.ep_name),
             g.as_ref().map(|e| e.variant.as_str()),
         ),
-        Err(_) => (true, None, None),
+        None => (true, None, None),
     };
     let encoder_ok = match active_variant {
         ModelVariant::Fp32 => dir.join(ENCODER_FILE).is_file() && dir.join(ENCODER_DATA_FILE).is_file(),
@@ -154,7 +155,7 @@ pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
             "int8": { "installed": int8_ok },
         },
         "downloading": DOWNLOADING.load(Ordering::Relaxed),
-        "progress": PROGRESS.get_or_init(|| Mutex::new(None)).lock().unwrap().clone(),
+        "progress": PROGRESS.get_or_init(|| Mutex::new(None)).lock().clone(),
         "gpuName": gpu.as_ref().map(|g| g.name.as_str()),
         "gpuIndex": gpu.as_ref().map(|g| g.index),
         "gpuVramMb": gpu.as_ref().map(|g| g.vram_mb),
@@ -165,7 +166,7 @@ pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
             "vocab": dir.join(VOCAB_FILE).is_file(),
             "runtime": runtime_dll(ws).is_file(),
         },
-        "error": LAST_ERROR.get_or_init(|| Mutex::new(None)).lock().unwrap().clone(),
+        "error": LAST_ERROR.get_or_init(|| Mutex::new(None)).lock().clone(),
     })
 }
 
@@ -241,7 +242,7 @@ pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String
 /// discrete GPU can power down and the VRAM is freed (see [`kokoro::unload_if_idle`]). The next [`warm`] or
 /// transcription reloads it; a CPU engine or one busy transcribing is left alone.
 pub fn unload_if_idle(idle: Duration) -> bool {
-    let Ok(mut guard) = engine_lock().try_lock() else { return false };
+    let Some(mut guard) = engine_lock().try_lock() else { return false };
     let stale = guard.as_ref().is_some_and(|e| e.ep_name != "CPU" && e.last_used.elapsed() >= idle);
     if stale {
         *guard = None;
@@ -324,7 +325,7 @@ fn load_vocab(path: &Path) -> Result<(Vec<String>, usize), String> {
 
 fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
     {
-        let mut guard = engine_lock().lock().unwrap();
+        let mut guard = engine_lock().lock();
         if let Some(e) = guard.as_mut().filter(|e| e.variant == variant) {
             e.last_used = Instant::now();
             return Ok(());
@@ -337,7 +338,7 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
         ));
     }
     let env = kokoro::ensure_ort_env(&runtime_dll(ws))?;
-    let mut guard = engine_lock().lock().unwrap();
+    let mut guard = engine_lock().lock();
     if guard.as_ref().is_some_and(|e| e.variant == variant) {
         return Ok(());
     }
@@ -650,7 +651,7 @@ pub async fn transcribe(ws: &Path, samples: Vec<f32>, preferred_variant: Option<
     let ws = ws.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<String, String> {
         ensure_engine_loaded(&ws, variant)?;
-        let mut guard = engine_lock().lock().unwrap();
+        let mut guard = engine_lock().lock();
         let e = guard.as_mut().ok_or("Parakeet engine not loaded")?;
         e.last_used = Instant::now();
         let mut parts = Vec::new();
@@ -690,7 +691,7 @@ mod tests {
         println!("start: {}", own_vram_mb());
         let t = Instant::now();
         ensure_engine_loaded(&ws, resolve_variant(&ws, None)).unwrap();
-        let ep = engine_lock().lock().unwrap().as_ref().map(|e| (e.ep_name, e.device.clone()));
+        let ep = engine_lock().lock().as_ref().map(|e| (e.ep_name, e.device.clone()));
         println!("parakeet loaded in {:?} on {ep:?}: {}", t.elapsed(), own_vram_mb());
         let t = Instant::now();
         kokoro::ensure_engine_loaded_for_test(&ws);

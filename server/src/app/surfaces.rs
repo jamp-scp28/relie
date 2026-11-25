@@ -7,11 +7,9 @@
 //!
 //! The store is process-wide (like guide/talking state): one local user, a handful of live surfaces.
 use super::{bad, emit, AppState, Error, Result};
+use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use std::{
-    collections::VecDeque,
-    sync::{Mutex, OnceLock},
-};
+use std::{collections::VecDeque, sync::OnceLock};
 
 pub const VERSION: &str = "v0.9";
 /// Relie's catalog id when the agent doesn't name one (basic catalog + Relie's own components).
@@ -363,16 +361,16 @@ fn store() -> &'static Mutex<Store> {
 
 /// Live surfaces for the UI (optionally only one owner's).
 pub fn list(owner: Option<&str>) -> Value {
-    json!(store().lock().unwrap().list(owner).into_iter().map(Surface::to_json).collect::<Vec<_>>())
+    json!(store().lock().list(owner).into_iter().map(Surface::to_json).collect::<Vec<_>>())
 }
 
 pub fn get(id: &str) -> Result<Value> {
-    store().lock().unwrap().get(id).map(Surface::to_json).ok_or_else(|| Error::NotFound(format!("no surface {id}")))
+    store().lock().get(id).map(Surface::to_json).ok_or_else(|| Error::NotFound(format!("no surface {id}")))
 }
 
 /// Snapshot of `(components, data, rev)` for a live surface, used by Telegram serialization.
 pub fn snapshot(id: &str) -> Option<(Vec<Value>, Value, u64)> {
-    store().lock().unwrap().get(id).map(|sf| (sf.components.clone(), sf.data.clone(), sf.rev))
+    store().lock().get(id).map(|sf| (sf.components.clone(), sf.data.clone(), sf.rev))
 }
 
 /// Applies the agent's messages in order and streams each to the UI. Stops at the first bad one
@@ -383,7 +381,7 @@ pub fn apply(s: &AppState, owner: Option<&str>, messages: &[Value]) -> Result<Va
     }
     let mut touched = Vec::new();
     for (i, m) in messages.iter().enumerate() {
-        let done = store().lock().unwrap().apply(owner, m).map_err(|e| match e {
+        let done = store().lock().apply(owner, m).map_err(|e| match e {
             Error::Bad(x) => bad(format!("message {i}: {x}")),
             other => other,
         })?;
@@ -393,7 +391,7 @@ pub fn apply(s: &AppState, owner: Option<&str>, messages: &[Value]) -> Result<Va
         };
         let surface_owner = match &done {
             Applied::Deleted(_) => owner.map(str::to_string),
-            _ => store().lock().unwrap().get(&id).and_then(|x| x.owner.clone()),
+            _ => store().lock().get(&id).and_then(|x| x.owner.clone()),
         };
         let mut m = m.clone();
         m["version"] = json!(VERSION);
@@ -408,7 +406,7 @@ pub fn apply(s: &AppState, owner: Option<&str>, messages: &[Value]) -> Result<Va
 /// The user acted on a surface (button, form submit): queue it for the owner and announce it.
 pub fn action(s: &AppState, id: &str, msg: &Value) -> Result<Value> {
     let (action, owner) = {
-        let mut st = store().lock().unwrap();
+        let mut st = store().lock();
         let a = st.action(id, msg)?;
         (a, st.get(id).and_then(|x| x.owner.clone()))
     };
@@ -418,7 +416,7 @@ pub fn action(s: &AppState, id: &str, msg: &Value) -> Result<Value> {
 
 /// The owner collects what the user did since last time.
 pub fn take_actions(owner: Option<&str>, surface: Option<&str>) -> Vec<Value> {
-    store().lock().unwrap().take_actions(owner, surface)
+    store().lock().take_actions(owner, surface)
 }
 
 /// Deletes one surface (the user dismissed it) and tells the UI.
@@ -428,7 +426,7 @@ pub fn delete(s: &AppState, id: &str) -> Result<Value> {
 
 /// A session ended: its surfaces go with it.
 pub fn drop_owner(s: &AppState, owner: &str) {
-    let gone = store().lock().unwrap().drop_owner(owner);
+    let gone = store().lock().drop_owner(owner);
     for id in gone {
         emit(s, json!({ "type": "a2ui", "session": owner, "message": { "version": VERSION, "deleteSurface": { "surfaceId": id } } }));
     }

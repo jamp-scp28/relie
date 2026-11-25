@@ -449,7 +449,7 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 let (project, session) = (opt_text(args, "project"), opt_text(args, "session"));
                 let now = chrono::Utc::now().to_rfc3339();
                 let mem = {
-                    let c = s.db.lock().unwrap();
+                    let c = s.db.lock();
                     db::upsert_memory(&c, &key, &content, &text(args, "kind"), project.as_deref(), session.as_deref(), &now)
                         .map_err(|e| e.to_string())?
                 };
@@ -459,7 +459,7 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
             "memory_delete" => {
                 let project = opt_text(args, "project");
                 let deleted = {
-                    let c = s.db.lock().unwrap();
+                    let c = s.db.lock();
                     match (args["id"].as_i64(), opt_text(args, "key")) {
                         (Some(id), _) => db::delete_memory(&c, id),
                         (None, Some(key)) => db::delete_memory_by_key(&c, &key, project.as_deref()),
@@ -473,7 +473,7 @@ pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value
                 Ok(json!({ "ok": true, "deleted": deleted }))
             }
             "memory_list" => {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 let list = db::list_memories(&c, opt_text(args, "project").as_deref()).map_err(|e| e.to_string())?;
                 Ok(json!({ "memories": list }))
             }
@@ -562,7 +562,7 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("relie-tools-{}", std::process::id()));
         std::fs::create_dir_all(&ws).unwrap();
         AppState {
-            ws, db: std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            ws, db: std::sync::Arc::new(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
             token: "t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         }
@@ -573,7 +573,7 @@ mod tests {
         let mut s = state();
         s.ws = s.ws.join("mem-skill");
         std::fs::create_dir_all(&s.ws).unwrap();
-        db::ensure_memories_table(&s.db.lock().unwrap()).unwrap();
+        db::ensure_memories_table(&s.db.lock()).unwrap();
         let mut rx = s.events.subscribe();
         let names: Vec<_> = list(&s, Audience::Agent).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         for n in ["memory_save", "memory_delete", "memory_list", "skill_save", "skill_delete"] {

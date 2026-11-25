@@ -1,11 +1,11 @@
 //! The Telegram Bot API: the bot token (encrypted with DPAPI), pairing with one chat, sending messages.
 use super::dpapi;
 use crate::domain::markdown;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 /// Bot API file downloads stop at 20 MB.

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn list(s: &AppState) -> Result<Value> {
-    let mut links = db::list_links(&s.db.lock().unwrap()).map_err(e500)?;
+    let mut links = db::list_links(&s.db.lock()).map_err(e500)?;
     // For the Map button: has a code map (workspace/maps/<name>/), has an ARCHITECTURE.md (in the repo).
     for l in links.iter_mut() {
         let (name, path) = (l["name"].as_str().unwrap_or_default().to_string(), l["path"].as_str().unwrap_or_default().to_string());
@@ -31,7 +31,7 @@ pub fn add(s: &AppState, name: &str, path: &str) -> Result<Value> {
         return Err(bad(r"Path must be an existing folder, written in full (e.g. C:\Users\you\repo)"));
     }
     let path = std::path::absolute(&path).map_err(e500)?.display().to_string();
-    if !db::add_link(&s.db.lock().unwrap(), &name, &path, &chrono::Utc::now().to_rfc3339()).map_err(e500)? {
+    if !db::add_link(&s.db.lock(), &name, &path, &chrono::Utc::now().to_rfc3339()).map_err(e500)? {
         return Err(Error::Conflict(format!("@{name} already exists")));
     }
     emit(s, json!({ "type": "links" }));
@@ -56,7 +56,7 @@ pub fn add_each(s: &AppState, parent: &str) -> Result<Value> {
         .map(|e| e.path())
         .collect();
     dirs.sort();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let existing: Vec<(String, String)> = db::list_links(&c)
         .map_err(e500)?
         .iter()
@@ -127,7 +127,7 @@ fn plan_links(existing: &[(String, String)], dirs: &[PathBuf]) -> (Vec<(String, 
 
 /// False when there was no such link.
 pub fn delete(s: &AppState, name: &str) -> bool {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     let deleted = db::delete_link(&c, name).unwrap_or(false);
     let _ = db::tag_project_item(&c, "link", name, None);
     drop(c);
@@ -195,7 +195,7 @@ pub async fn refresh_maps(s: &AppState, linked: &[(String, String)]) -> Vec<Stri
 
 /// The linked folder's path on disk.
 pub fn root(s: &AppState, name: &str) -> Result<PathBuf> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::get_link(&c, name).map_err(e500)?.map(PathBuf::from).ok_or_else(|| Error::NotFound("No such link".into()))
 }
 

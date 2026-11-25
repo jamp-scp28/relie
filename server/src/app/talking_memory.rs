@@ -14,11 +14,8 @@
 //! `note_reply` after it; `note_event` where events are narrated; `alias_for(id)` when listing sessions/approvals in
 //! the snapshot; `resolve_id` on action ids; then `compact_with(|sys, user| run_talking_turn(..))` after replying.
 use chrono::{DateTime, Duration, Utc};
-use std::{
-    collections::VecDeque,
-    future::Future,
-    sync::{Mutex, OnceLock},
-};
+use parking_lot::Mutex;
+use std::{collections::VecDeque, future::Future, sync::OnceLock};
 
 /// Turns kept verbatim in the prompt.
 pub const WINDOW: usize = 8;
@@ -289,7 +286,7 @@ fn mem() -> &'static Mutex<Memory> {
 }
 
 pub fn note_user(text: &str) {
-    mem().lock().unwrap().push(Role::User, text, None, Utc::now());
+    mem().lock().push(Role::User, text, None, Utc::now());
 }
 
 pub fn note_reply(text: &str, action_taken: Option<&str>) {
@@ -297,40 +294,40 @@ pub fn note_reply(text: &str, action_taken: Option<&str>) {
         Some(a) if !a.is_empty() => format!("{text} (did: {a})"),
         _ => text.to_string(),
     };
-    mem().lock().unwrap().push(Role::Agent, &line, None, Utc::now());
+    mem().lock().push(Role::Agent, &line, None, Utc::now());
 }
 
 /// A narrated event (session finished, approval waiting...). It becomes the focus.
 pub fn note_event(text: &str, session_id: Option<&str>, title: &str) {
-    mem().lock().unwrap().push(Role::Event, text, session_id.map(|id| (id, title)), Utc::now());
+    mem().lock().push(Role::Event, text, session_id.map(|id| (id, title)), Utc::now());
 }
 
 /// Puts a session in focus without a turn (e.g. the user clicked/pinned it).
 pub fn pin(id: &str, title: &str) {
-    let mut g = mem().lock().unwrap();
+    let mut g = mem().lock();
     g.touch(Utc::now());
     g.focus(id, title);
 }
 
 pub fn alias_for(id: &str) -> usize {
-    mem().lock().unwrap().alias(id)
+    mem().lock().alias(id)
 }
 
 pub fn resolve_id(token: &str) -> String {
-    mem().lock().unwrap().resolve(token)
+    mem().lock().resolve(token)
 }
 
 pub fn context_block() -> String {
-    mem().lock().unwrap().context_block(Utc::now())
+    mem().lock().context_block(Utc::now())
 }
 
 pub fn reset() {
-    mem().lock().unwrap().reset();
+    mem().lock().reset();
 }
 
 /// `(turns in window, summary chars)` for the status endpoint.
 pub fn stats() -> (usize, usize) {
-    let g = mem().lock().unwrap();
+    let g = mem().lock();
     (g.turn_count(), g.summary().chars().count())
 }
 
@@ -341,10 +338,10 @@ where
     F: FnOnce(String, String) -> Fut,
     Fut: Future<Output = std::result::Result<String, String>>,
 {
-    let job = mem().lock().unwrap().begin_compaction();
+    let job = mem().lock().begin_compaction();
     let Some((generation, system, user)) = job else { return };
     let res = run(system, user).await;
-    mem().lock().unwrap().finish_compaction(generation, res);
+    mem().lock().finish_compaction(generation, res);
 }
 
 #[cfg(test)]

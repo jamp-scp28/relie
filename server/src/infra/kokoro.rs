@@ -2,12 +2,13 @@
 //! DLL is present, else DirectML (on a rewritten model copy, see `kokoro_dml`), else CPU.
 //! Model weights, voice embeddings, and `onnxruntime.dll` live under `workspace/models/kokoro/`
 //! (downloaded on demand so `relie.exe` stays lightweight).
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
@@ -154,7 +155,7 @@ fn last_error_lock() -> &'static Mutex<Option<String>> {
 }
 
 fn set_last_error(err: Option<String>) {
-    *last_error_lock().lock().unwrap() = err;
+    *last_error_lock().lock() = err;
 }
 
 fn progress_lock() -> &'static Mutex<Option<DownloadProgress>> {
@@ -162,7 +163,7 @@ fn progress_lock() -> &'static Mutex<Option<DownloadProgress>> {
 }
 
 fn set_progress(p: Option<DownloadProgress>) {
-    *progress_lock().lock().unwrap() = p;
+    *progress_lock().lock() = p;
 }
 
 fn engine_lock() -> &'static Mutex<Option<KokoroEngine>> {
@@ -226,15 +227,15 @@ pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
     let ort_ok = dir.join(ORT_DLL_FILE).is_file();
     let gpu = find_dedicated_gpu();
     let (loaded, ep, loaded_variant) = match engine_lock().try_lock() {
-        Ok(guard) => (
+        Some(guard) => (
             guard.is_some(),
             guard.as_ref().map(|e| e.ep_name),
             guard.as_ref().map(|e| e.variant.as_str()),
         ),
-        Err(_) => (true, None, None),
+        None => (true, None, None),
     };
-    let err = last_error_lock().lock().unwrap().clone();
-    let progress = progress_lock().lock().unwrap().clone();
+    let err = last_error_lock().lock().clone();
+    let progress = progress_lock().lock().clone();
     json!({
         "installed": model_ok && voices_ok && ort_ok,
         "loaded": loaded,
@@ -600,7 +601,7 @@ fn build_dml_session(
 
 pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, String> {
     let env_lock = ORT_ENV.get_or_init(|| Mutex::new(None));
-    let mut env_guard = env_lock.lock().unwrap();
+    let mut env_guard = env_lock.lock();
     if env_guard.is_none() {
         let env = ort::init_from(dll_path)
             .map_err(|e| format!("Load onnxruntime.dll failed: {e}"))?
@@ -614,7 +615,7 @@ pub(crate) fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Enviro
 
 fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> {
     {
-        let mut guard = engine_lock().lock().unwrap();
+        let mut guard = engine_lock().lock();
         if let Some(e) = guard.as_mut().filter(|e| e.variant == variant) {
             e.last_used = Instant::now();
             return Ok(());
@@ -632,7 +633,7 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
     // Clone the Environment and drop ORT_ENV before acquiring ENGINE so lock order is always leaf-only.
     let env = ensure_ort_env(&dll_path)?;
 
-    let mut guard = engine_lock().lock().unwrap();
+    let mut guard = engine_lock().lock();
     if guard.as_ref().is_some_and(|e| e.variant == variant) {
         return Ok(());
     }
@@ -663,7 +664,7 @@ fn ensure_engine_loaded(ws: &Path, variant: ModelVariant) -> Result<(), String> 
 /// buffers in RAM. The next [`warm`] or synthesis reloads it. A busy engine (lock held by a synthesis)
 /// is left alone.
 pub fn unload_if_idle(idle: Duration) -> bool {
-    let Ok(mut guard) = engine_lock().try_lock() else { return false };
+    let Some(mut guard) = engine_lock().try_lock() else { return false };
     let stale = guard.as_ref().is_some_and(|e| e.last_used.elapsed() >= idle);
     if stale {
         *guard = None;
@@ -1116,7 +1117,7 @@ pub async fn synthesize_kokoro_tts(
         }
 
         let speed = rate.clamp(0.5, 2.0);
-        let mut guard = engine_lock().lock().unwrap();
+        let mut guard = engine_lock().lock();
         let engine = guard.as_mut().ok_or_else(|| "Kokoro engine not loaded".to_string())?;
         engine.last_used = Instant::now();
         let chunk_styles = build_chunk_styles(&engine.voices, &parsed_voice, &chunks)?;
@@ -1171,7 +1172,7 @@ pub async fn synthesize_kokoro_tts(
 pub(crate) fn ensure_engine_loaded_for_test(ws: &Path) {
     let v = resolve_variant(ws, None);
     ensure_engine_loaded(ws, v).unwrap();
-    let ep = engine_lock().lock().unwrap().as_ref().map(|e| e.ep_name);
+    let ep = engine_lock().lock().as_ref().map(|e| e.ep_name);
     println!("kokoro {} on {ep:?}", v.as_str());
 }
 

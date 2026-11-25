@@ -81,14 +81,14 @@ fn shape(all: Vec<Memory>, q: Option<&str>) -> serde_json::Value {
 
 /// GET /memories?q=&project=
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQ>) -> Answer {
-    let all = db::list_memories(&s.db.lock().unwrap(), q.project.as_deref()).map_err(e500)?;
+    let all = db::list_memories(&s.db.lock(), q.project.as_deref()).map_err(e500)?;
     Ok(Json(shape(all, q.q.as_deref())))
 }
 
 /// POST /memories: upsert by (project, key).
 pub async fn create(State(s): State<AppState>, Json(r): Json<CreateReq>) -> Answer {
     let m = db::upsert_memory(
-        &s.db.lock().unwrap(),
+        &s.db.lock(),
         &r.key,
         &r.content,
         &r.kind,
@@ -104,7 +104,7 @@ pub async fn create(State(s): State<AppState>, Json(r): Json<CreateReq>) -> Answ
 /// PATCH /memories/{id}
 pub async fn update(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Json<PatchReq>) -> Answer {
     let m = db::update_memory_by_id(
-        &s.db.lock().unwrap(),
+        &s.db.lock(),
         id,
         r.key.as_deref(),
         r.content.as_deref(),
@@ -120,7 +120,7 @@ pub async fn update(State(s): State<AppState>, Path(id): Path<i64>, Json(r): Jso
 
 /// DELETE /memories/{id}: 204, or 404 when there was no such memory.
 pub async fn delete_memory(State(s): State<AppState>, Path(id): Path<i64>) -> Result<StatusCode, Error> {
-    let found = db::delete_memory(&s.db.lock().unwrap(), id).map_err(e500)?;
+    let found = db::delete_memory(&s.db.lock(), id).map_err(e500)?;
     if found {
         emit(&s, json!({ "type": "memories_changed" }));
     }

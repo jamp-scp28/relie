@@ -466,7 +466,7 @@ pub async fn try_handle(s: &AppState, user_text: &str) -> Option<ReflexHit> {
         },
         ReflexIntent::FocusProject(target) => {
             let projects: Vec<String> = {
-                let c = s.db.lock().unwrap();
+                let c = s.db.lock();
                 db::list_projects(&c).unwrap_or_default()
             };
             let target_norm = normalize(&target);

@@ -55,7 +55,7 @@ impl Block {
 pub fn record_claude(s: &AppState, info: &Value) {
     let Some(p) = limits::parse_claude(info) else { return };
     let changed = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let before = db::list_limits(&c).unwrap_or_default().into_iter().find(|(o, _)| o.engine == p.engine && o.pool == p.pool && o.window == p.window);
         if let Err(e) = db::upsert_limit(&c, &p, now()) {
             eprintln!("[relie] limits: {e}");
@@ -74,7 +74,7 @@ pub async fn poll_agy(s: &AppState) -> Result<()> {
     let started = now();
     let _one = RUNNING.lock().await;
     // Someone else polled while this call waited: their read is as fresh as ours would be.
-    if db::limits_checked_at(&s.db.lock().unwrap(), "agy").ok().flatten().is_some_and(|t| t >= started) {
+    if db::limits_checked_at(&s.db.lock(), "agy").ok().flatten().is_some_and(|t| t >= started) {
         return Ok(());
     }
     let run = tokio::process::Command::new(cli::agy_bin())
@@ -95,7 +95,7 @@ pub async fn poll_agy(s: &AppState) -> Result<()> {
         let err = String::from_utf8_lossy(&out.stderr);
         e502(format!("agy /usage gave no quota data: {}", err.trim().chars().take(200).collect::<String>()))
     })?;
-    db::replace_limits(&mut s.db.lock().unwrap(), "agy", &pools, now()).map_err(super::e500)?;
+    db::replace_limits(&mut s.db.lock(), "agy", &pools, now()).map_err(super::e500)?;
     emit(s, json!({ "type": "limits" }));
     Ok(())
 }
@@ -129,7 +129,7 @@ pub fn blocking(rows: &[(Pool, i64)], engine: &str, model: Option<&str>, at: i64
 
 async fn ensure_fresh(s: &AppState, engine: &str, model: Option<&str>) {
     if engine == "agy" && model.is_some() {
-        let checked = db::limits_checked_at(&s.db.lock().unwrap(), "agy").ok().flatten();
+        let checked = db::limits_checked_at(&s.db.lock(), "agy").ok().flatten();
         if checked.map_or(true, |t| now() - t > FRESH_SECS) {
             if let Err(e) = poll_agy(s).await {
                 eprintln!("[relie] limits: {e}"); // no fresh data: decide on what's known
@@ -141,7 +141,7 @@ async fn ensure_fresh(s: &AppState, engine: &str, model: Option<&str>) {
 /// Whether a turn on `engine` with `model` must wait. For agy, a stale read is refreshed first.
 pub async fn gate(s: &AppState, engine: &str, model: Option<&str>) -> Option<Block> {
     ensure_fresh(s, engine, model).await;
-    let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
+    let rows = db::list_limits(&s.db.lock()).unwrap_or_default();
     blocking(&rows, engine, model, now())
 }
 
@@ -184,7 +184,7 @@ pub fn fallback_for(rows: &[(Pool, i64)], models: &[Model], engine: &str, prefer
 /// Quota-aware model fallback for `engine` when `model` is blocked; refreshes stale agy limits first.
 pub async fn fallback(s: &AppState, engine: &str, model: Option<&str>) -> Option<String> {
     ensure_fresh(s, engine, model).await;
-    let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
+    let rows = db::list_limits(&s.db.lock()).unwrap_or_default();
     let models = super::models::for_engine(s, engine);
     fallback_for(&rows, &models, engine, model, now())
 }
@@ -194,21 +194,21 @@ pub async fn on_turn_error(s: &AppState, engine: &str, model: Option<&str>, err:
     let Some(window) = limits::limit_error(engine, err) else { return };
     if engine == "agy" {
         let _ = poll_agy(s).await; // the real numbers, if agy reports the pool empty
-        let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
+        let rows = db::list_limits(&s.db.lock()).unwrap_or_default();
         if blocking(&rows, engine, model, now()).is_some() {
             return;
         }
         // Not empty per /usage (e.g. out of AI credits): hold the model's pool for a while.
         let Some(pool) = rows.iter().find(|(p, _)| p.engine == "agy" && p.applies_to(model)).map(|(p, _)| p.clone()) else { return };
         let hold = Pool { window: window.into(), remaining: None, status: "rejected".into(), resets_at: None, ..pool };
-        let _ = db::upsert_limit(&s.db.lock().unwrap(), &hold, now());
+        let _ = db::upsert_limit(&s.db.lock(), &hold, now());
     } else {
-        let rows = db::list_limits(&s.db.lock().unwrap()).unwrap_or_default();
+        let rows = db::list_limits(&s.db.lock()).unwrap_or_default();
         if blocking(&rows, engine, model, now()).is_some() {
             return; // the stream's rate-limit event already said when it resets
         }
         let p = Pool { engine: engine.into(), pool: "all".into(), window: window.into(), remaining: Some(0.0), status: "rejected".into(), resets_at: None, models: vec![] };
-        let _ = db::upsert_limit(&s.db.lock().unwrap(), &p, now());
+        let _ = db::upsert_limit(&s.db.lock(), &p, now());
     }
     emit(s, json!({ "type": "limits" }));
 }
@@ -229,7 +229,7 @@ fn pool_json(p: &Pool, seen: i64, at: i64) -> Value {
 /// GET /api/limits: per engine, its windows, the configured model, whether that model is held now, and the lowest
 /// window (for a one-chip badge).
 pub fn status(s: &AppState) -> Result<Value> {
-    let rows = db::list_limits(&s.db.lock().unwrap()).map_err(super::e500)?;
+    let rows = db::list_limits(&s.db.lock()).map_err(super::e500)?;
     let at = now();
     let mut engines = serde_json::Map::new();
     for engine in ["claude", "agy"] {
@@ -241,7 +241,7 @@ pub fn status(s: &AppState) -> Result<Value> {
             .min_by(|a, b| a.0.remaining.partial_cmp(&b.0.remaining).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(p, seen)| pool_json(p, *seen, at));
         let checked = if engine == "agy" {
-            db::limits_checked_at(&s.db.lock().unwrap(), engine).ok().flatten()
+            db::limits_checked_at(&s.db.lock(), engine).ok().flatten()
         } else {
             mine.iter().map(|(_, seen)| *seen).max()
         };

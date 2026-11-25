@@ -85,7 +85,7 @@ pub struct AcpClient {
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     rpc_seq: i64,
-    stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+    stderr_tail: std::sync::Arc<parking_lot::Mutex<String>>,
 }
 
 impl AcpClient {
@@ -119,7 +119,7 @@ impl AcpClient {
         let stdout = child.stdout.take().ok_or_else(|| "Failed to open ACP stdout".to_string())?;
         let stderr = child.stderr.take();
 
-        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_tail = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
         if let Some(mut se) = stderr {
             let tail = stderr_tail.clone();
             tokio::spawn(async move {
@@ -129,7 +129,7 @@ impl AcpClient {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let chunk = String::from_utf8_lossy(&buf[..n]);
-                            let mut g = tail.lock().unwrap();
+                            let mut g = tail.lock();
                             g.push_str(&chunk);
                             if g.len() > 4096 {
                                 let drain = g.len() - 4096;
@@ -379,7 +379,7 @@ impl AcpClient {
             let line = match tokio::time::timeout(idle, self.lines.next_line()).await {
                 Ok(Ok(Some(l))) => l,
                 Ok(Ok(None)) => {
-                    let tail = self.stderr_tail.lock().unwrap().trim().to_string();
+                    let tail = self.stderr_tail.lock().trim().to_string();
                     return Err(if tail.is_empty() {
                         "ACP stream closed unexpectedly".into()
                     } else {
@@ -767,7 +767,7 @@ fn process_session_update(
                 return;
             }
             reply.push_str(text);
-            let mut map = s.activity.lock().unwrap();
+            let mut map = s.activity.lock();
             let act = map.entry(session_id.to_string()).or_default();
             act.on_message_chunk(text);
             (None, act.take_if_changed())
@@ -780,14 +780,14 @@ fn process_session_update(
             if text.is_empty() {
                 return;
             }
-            let mut map = s.activity.lock().unwrap();
+            let mut map = s.activity.lock();
             let act = map.entry(session_id.to_string()).or_default();
             act.on_thought_chunk(text);
             (None, act.take_if_changed())
         }
         "plan" | "plan_update" => {
             let entries = update["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let mut map = s.activity.lock().unwrap();
+            let mut map = s.activity.lock();
             let act = map.entry(session_id.to_string()).or_default();
             let log = act.on_plan_update(entries);
             let snap = act.take_if_changed();
@@ -822,7 +822,7 @@ fn process_session_update(
                 .as_str()
                 .or_else(|| update["error"].as_str());
 
-            let mut map = s.activity.lock().unwrap();
+            let mut map = s.activity.lock();
             let act = map.entry(session_id.to_string()).or_default();
             let log = act.on_tool_update(
                 &tc_id,
@@ -863,7 +863,7 @@ pub async fn run_turn_with_cmd(
     cfg: AcpTurnConfig<'_>,
 ) -> Result<String, String> {
     let cargo_target = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         crate::infra::db::batch_cargo_target_dir(&c, session_id)
     };
     let mut child = spawn_acp(bin, args, cfg.links_env, s, cargo_target.as_deref())?;
@@ -1063,7 +1063,7 @@ pub async fn run_turn_with_cmd(
         .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
         .to_string();
 
-    let _ = crate::infra::db::set_cli_id(&s.db.lock().unwrap(), session_id, &acp_sid);
+    let _ = crate::infra::db::set_cli_id(&s.db.lock(), session_id, &acp_sid);
 
     let available_modes: Vec<String> = new_res["modes"]["availableModes"]
         .as_array()
@@ -1297,7 +1297,7 @@ async fn wait_for_response(
                     let parsed = format_tool_call(&tool_name, &input, params["title"].as_str(), None, None);
                     {
                         let snap = {
-                            let mut map = s.activity.lock().unwrap();
+                            let mut map = s.activity.lock();
                             let act = map.entry(session_id.to_string()).or_default();
                             act.set_waiting_approval(Some(parsed.active_label.clone()));
                             act.take_if_changed()
@@ -1312,7 +1312,7 @@ async fn wait_for_response(
                     let decision = approvals::ask(s, session_id, &tool_name, input).await;
                     {
                         let snap = {
-                            let mut map = s.activity.lock().unwrap();
+                            let mut map = s.activity.lock();
                             let act = map.entry(session_id.to_string()).or_default();
                             act.set_waiting_approval(None);
                             act.take_if_changed()
@@ -1501,7 +1501,7 @@ mod tests {
         crate::infra::db::create_session(&db, "sess-acp", "ACP Test", "agy", None, "now").unwrap();
         let s = AppState {
             ws: ws.clone(),
-            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(),
             events: tokio::sync::broadcast::channel(32).0,
             sse: Default::default(),
@@ -1602,7 +1602,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(out, "Approved with allow_once_id");
-        let meta = crate::infra::db::session_meta(&s.db.lock().unwrap(), "sess-acp").unwrap();
+        let meta = crate::infra::db::session_meta(&s.db.lock(), "sess-acp").unwrap();
         assert_eq!(meta.cli_id.as_deref(), Some("acp-sess-42"));
         let _ = std::fs::remove_dir_all(&ws);
     }

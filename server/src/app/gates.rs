@@ -105,7 +105,7 @@ struct RepoNow {
 pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
     let now = chrono::Utc::now().to_rfc3339();
     let asks = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if db::is_batch_worker(&c, session) {
             return;
         }
@@ -116,7 +116,7 @@ pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
     };
     let (goal, asks) = asks;
     let found: Vec<RepoNow> = tokio::task::spawn_blocking(move || asks.into_iter().map(look).collect()).await.unwrap_or_default();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     if let Err(e) = record(&c, session, goal, &before, &found, &now) {
         eprintln!("[relie] gates for {session}: {e}");
     }
@@ -380,7 +380,7 @@ fn diff_of(root: &Path, files: &[String]) -> Result<(String, bool), String> {
 /// Err when the proposal isn't an open commit gate or its repo can't be found.
 pub async fn diff_for_proposal(s: &AppState, id: i64) -> Result<serde_json::Value, String> {
     let (goal, _, ask) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         commit_target_ask(&c, &s.ws, id)?
     };
     tokio::task::spawn_blocking(move || {
@@ -422,7 +422,7 @@ fn commit_files(root: &Path, files: &[String], message: &str) -> Result<String, 
 /// Returns `{ id, goal, repo, sha, files, message }`.
 pub async fn commit_gate_proposal(s: &AppState, id: i64, message: Option<String>) -> Result<serde_json::Value, String> {
     let (goal, session, ask, title) = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let (goal, session, ask) = commit_target_ask(&c, &s.ws, id)?;
         let title = db::get_goal(&c, goal).ok().flatten().map(|g| g.title).unwrap_or_default();
         (goal, session, ask, title)
@@ -446,12 +446,12 @@ pub async fn commit_gate_proposal(s: &AppState, id: i64, message: Option<String>
 
     // The same pass a turn's end runs, so events, gates and status stay in one place.
     let asks = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         gather(&c, &s.ws, &session).map(|(_, a)| a).unwrap_or_default()
     };
     let found: Vec<RepoNow> = tokio::task::spawn_blocking(move || asks.into_iter().map(look).collect()).await.unwrap_or_default();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let now = chrono::Utc::now().to_rfc3339();
         if let Err(e) = record(&c, &session, goal, &before, &found, &now) {
             eprintln!("[relie] gate {id} commit in {root}: {e}");

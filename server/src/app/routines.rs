@@ -5,11 +5,9 @@ use super::{
 };
 use crate::infra::db::{self, RoutineStep, VoiceRoutine};
 use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::{
-    collections::VecDeque,
-    sync::{Mutex, OnceLock},
-};
+use std::{collections::VecDeque, sync::OnceLock};
 
 #[derive(Clone)]
 struct RecordedStep {
@@ -37,7 +35,7 @@ pub fn record_step(tool: &str, args: &Value) {
         return;
     }
     let now = Utc::now();
-    let mut g = recent().lock().unwrap();
+    let mut g = recent().lock();
     g.push_back(RecordedStep {
         at: now,
         step: RoutineStep {
@@ -52,7 +50,7 @@ pub fn record_step(tool: &str, args: &Value) {
 
 pub fn recent_steps_snapshot() -> Vec<RoutineStep> {
     let cutoff = Utc::now() - Duration::minutes(10);
-    let g = recent().lock().unwrap();
+    let g = recent().lock();
     g.iter()
         .filter(|r| r.at >= cutoff)
         .map(|r| r.step.clone())
@@ -69,7 +67,7 @@ pub fn save_recent(s: &AppState, name: &str) -> Result<VoiceRoutine, String> {
         return Err("No recent actions to save into a routine yet".into());
     }
     let now = Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::save_routine(&c, name, &steps, &now).map_err(|e| e.to_string())?;
     db::get_routine(&c, name)
         .map_err(|e| e.to_string())?
@@ -85,7 +83,7 @@ pub fn save_explicit(s: &AppState, name: &str, steps: &[RoutineStep]) -> Result<
         return Err("At least one step is required".into());
     }
     let now = Utc::now().to_rfc3339();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::save_routine(&c, name, steps, &now).map_err(|e| e.to_string())?;
     db::get_routine(&c, name)
         .map_err(|e| e.to_string())?
@@ -93,18 +91,18 @@ pub fn save_explicit(s: &AppState, name: &str, steps: &[RoutineStep]) -> Result<
 }
 
 pub fn list(s: &AppState) -> Result<Vec<VoiceRoutine>, String> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::list_routines(&c).map_err(|e| e.to_string())
 }
 
 pub fn delete(s: &AppState, name: &str) -> Result<bool, String> {
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     db::delete_routine(&c, name).map_err(|e| e.to_string())
 }
 
 pub async fn run(s: &AppState, name: &str) -> Result<Value, String> {
     let routine = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         if let Some(r) = db::get_routine(&c, name).map_err(|e| e.to_string())? {
             Some(r)
         } else {
@@ -127,7 +125,7 @@ pub async fn run(s: &AppState, name: &str) -> Result<Value, String> {
     }
     let now = Utc::now().to_rfc3339();
     {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let _ = db::mark_routine_run(&c, &routine.name, &now);
     }
     let ok_count = results.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();

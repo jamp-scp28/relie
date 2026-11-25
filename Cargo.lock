@@ -5734,6 +5734,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ort",
+ "parking_lot",
  "reqwest 0.12.28",
  "ring",
  "rusqlite",

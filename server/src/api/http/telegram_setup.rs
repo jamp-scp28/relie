@@ -22,11 +22,11 @@ fn esc(s: &str) -> String {
 
 /// GET /telegram/setup: paste the BotFather token here (instead of making a file), see the pairing code.
 pub async fn setup_page(State(s): State<AppState>) -> axum::response::Html<String> {
-    let bot = HEALTH.lock().unwrap().0.clone();
+    let bot = HEALTH.lock().0.clone();
     let state = if paired_chat(&s.ws).is_some() {
         format!("<p>✅ Connected{}. You can close this page.</p>", if bot.is_empty() { String::new() } else { format!(" as <b>@{}</b>", esc(&bot)) })
     } else if !bot.is_empty() {
-        let code = CODE.lock().unwrap().clone();
+        let code = CODE.lock().clone();
         format!("<p>Token OK: <b>@{}</b>. Now send this to your bot in Telegram:</p><p style=\"font-size:1.6em\"><code>/pair {code}</code></p><p>Then reload this page.</p>", esc(&bot))
     } else {
         "<p>Not connected yet.</p>".into()

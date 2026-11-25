@@ -113,7 +113,7 @@ pub(super) fn archive_turns_for_rollover(s: &AppState, session_id: &str) -> Stri
     let _ = std::fs::create_dir_all(&dir);
     let file_name = format!("{session_id}-history.md");
     let rel_path = format!("downloads/prompts/{file_name}");
-    let turns = db::get_turns(&s.db.lock().unwrap(), session_id).unwrap_or_default();
+    let turns = db::get_turns(&s.db.lock(), session_id).unwrap_or_default();
     let mut md = format!("# Archived Conversation History ({session_id})\n\n");
     for t in turns {
         let role = t["role"].as_str().unwrap_or("turn").to_uppercase();

@@ -12,13 +12,11 @@ use crate::domain::{
     paths::safe_name,
 };
 use crate::infra::{db, telegram_bot::*};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -33,7 +31,7 @@ fn register_a2ui_markup(keyboard: &[Vec<TelegramButton>]) -> Option<Value> {
     if keyboard.is_empty() {
         return None;
     }
-    let mut map = A2UI_BUTTONS.lock().unwrap();
+    let mut map = A2UI_BUTTONS.lock();
     let store = map.get_or_insert_with(HashMap::new);
     if store.len() > 1000 {
         store.clear();
@@ -60,7 +58,7 @@ pub async fn send_surface(bot: &Bot, chat: i64, surface_id: &str) {
     if rendered.markdown.is_empty() && rendered.keyboard.is_empty() {
         return;
     }
-    let prev = A2UI_SENT.lock().unwrap().as_ref().and_then(|m| m.get(surface_id).copied());
+    let prev = A2UI_SENT.lock().as_ref().and_then(|m| m.get(surface_id).copied());
     if let Some((_, last_rev)) = prev {
         if last_rev == rev {
             return;
@@ -81,12 +79,12 @@ pub async fn send_surface(bot: &Bot, chat: i64, surface_id: &str) {
             edit["reply_markup"] = m.clone();
         }
         if bot.call("editMessageText", edit).await.is_ok() {
-            A2UI_SENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
+            A2UI_SENT.lock().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
             return;
         }
     }
     if let Some(msg_id) = bot.say_markdown_markup(chat, &md, markup).await {
-        A2UI_SENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
+        A2UI_SENT.lock().get_or_insert_with(HashMap::new).insert(surface_id.to_string(), (msg_id, rev));
     }
 }
 
@@ -269,7 +267,7 @@ async fn on_button(s: &AppState, bot: &Bot, chat: i64, q: &Value) {
     let _ = bot.call("answerCallbackQuery", json!({ "callback_query_id": q["id"] })).await;
     let msg_id = q["message"]["message_id"].as_i64();
     let data = q["data"].as_str().unwrap_or("");
-    if let Some(action) = data.strip_prefix("a2ui:").and_then(|_| A2UI_BUTTONS.lock().unwrap().as_ref()?.get(data).cloned()) {
+    if let Some(action) = data.strip_prefix("a2ui:").and_then(|_| A2UI_BUTTONS.lock().as_ref()?.get(data).cloned()) {
         match action {
             TelegramAction::Event { surface_id, source_component_id, name, context } => {
                 let msg = json!({
@@ -382,12 +380,12 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
         }
     };
     let _ = std::fs::write(current_file(&s.ws), &id); // where the next message goes
-    TELEGRAM_SESSIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(id.clone());
+    TELEGRAM_SESSIONS.lock().get_or_insert_with(HashSet::new).insert(id.clone());
     // The agent's status leaves "running" when it's done (idle) or failed (error).
     let mut session = None;
     for _ in 0..(30 * 60 / 3) {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        session = db::get_session(&s.db.lock().unwrap(), &id).ok().flatten();
+        session = db::get_session(&s.db.lock(), &id).ok().flatten();
         if session.as_ref().is_some_and(|v| v["status"] != "running") {
             break;
         }
@@ -399,7 +397,7 @@ async fn run(s: AppState, bot: &Bot, chat: i64, prompt: String, session: Option<
         None => "⚠️ Lost track of the agent.".to_string(),
     };
     if let Some(msg) = bot.say_markdown(chat, &answer).await {
-        THREADS.lock().unwrap().get_or_insert_with(HashMap::new).insert(msg, id);
+        THREADS.lock().get_or_insert_with(HashMap::new).insert(msg, id);
     }
 }
 
@@ -408,11 +406,11 @@ async fn handle(s: AppState, bot: &Bot, chat: i64, m: &Value) {
     let mut caption = m["caption"].as_str().or(m["text"].as_str()).unwrap_or("").trim().to_string();
     // Replying to one of the bot's answers picks that conversation; otherwise the current one (if its engine matches
     // the active engine setting), until /new or an engine switch.
-    let replied = m["reply_to_message"]["message_id"].as_i64().and_then(|r| THREADS.lock().unwrap().as_ref()?.get(&r).cloned());
+    let replied = m["reply_to_message"]["message_id"].as_i64().and_then(|r| THREADS.lock().as_ref()?.get(&r).cloned());
     let mut follow = replied.or_else(|| {
         let cur = current(&s.ws)?;
         let want_engine = s.settings.read().unwrap().engine.clone();
-        let cur_engine = db::get_session(&s.db.lock().unwrap(), &cur).ok().flatten().and_then(|v| v["engine"].as_str().map(String::from));
+        let cur_engine = db::get_session(&s.db.lock(), &cur).ok().flatten().and_then(|v| v["engine"].as_str().map(String::from));
         if cur_engine.as_deref() == Some(want_engine.as_str()) {
             Some(cur)
         } else {
@@ -587,13 +585,13 @@ pub fn start(s: AppState) {
                 };
                 match bot.call("getMe", json!({})).await {
                     Ok(me) => {
-                        let mut h = HEALTH.lock().unwrap();
+                        let mut h = HEALTH.lock();
                         h.0 = me["username"].as_str().unwrap_or_default().to_string();
                         h.1.clear();
                         break std::sync::Arc::new(bot);
                     }
                     // "Not Found" / "Unauthorized" = Telegram doesn't know this token
-                    Err(e) => HEALTH.lock().unwrap().1 = format!("Telegram rejected the token ({e}); fix secrets/telegram.token"),
+                    Err(e) => HEALTH.lock().1 = format!("Telegram rejected the token ({e}); fix secrets/telegram.token"),
                 }
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -609,7 +607,7 @@ pub fn start(s: AppState) {
                 c
             });
             println!("[relie] Telegram: send \"/pair {code}\" to your bot to connect it");
-            *CODE.lock().unwrap() = code;
+            *CODE.lock() = code;
         }
         let _ = BOT.set(bot.clone());
         {
@@ -622,13 +620,13 @@ pub fn start(s: AppState) {
                         continue;
                     }
                     let Some(sess) = ev["session"].as_str() else { continue };
-                    if !TELEGRAM_SESSIONS.lock().unwrap().as_ref().is_some_and(|set| set.contains(sess)) {
+                    if !TELEGRAM_SESSIONS.lock().as_ref().is_some_and(|set| set.contains(sess)) {
                         continue;
                     }
                     let Some(chat) = paired_chat(&s.ws) else { continue };
                     let msg = &ev["message"];
                     if let Some(del_id) = msg["deleteSurface"]["surfaceId"].as_str() {
-                        let removed = A2UI_SENT.lock().unwrap().as_mut().and_then(|m| m.remove(del_id));
+                        let removed = A2UI_SENT.lock().as_mut().and_then(|m| m.remove(del_id));
                         if let Some((msg_id, _)) = removed {
                             let _ = bot.call("editMessageReplyMarkup", json!({ "chat_id": chat, "message_id": msg_id })).await;
                         }
@@ -670,7 +668,7 @@ pub fn start(s: AppState) {
             let updates = bot.call("getUpdates", json!({ "offset": offset, "timeout": 50, "allowed_updates": ["message", "callback_query"] })).await;
             let updates = match updates {
                 Ok(u) => {
-                    let mut h = HEALTH.lock().unwrap();
+                    let mut h = HEALTH.lock();
                     h.1.clear();
                     h.2 = chrono::Local::now().format("%H:%M:%S").to_string();
                     u
@@ -680,7 +678,7 @@ pub fn start(s: AppState) {
                     if !transient {
                         eprintln!("[relie] Telegram: {e}");
                     }
-                    HEALTH.lock().unwrap().1 = e;
+                    HEALTH.lock().1 = e;
                     tokio::time::sleep(Duration::from_secs(if transient { 5 } else { 10 })).await;
                     continue;
                 }
@@ -704,11 +702,11 @@ pub fn start(s: AppState) {
                     }
                     Some(_) => {} // someone else's chat: ignored
                     None => {
-                        let code = CODE.lock().unwrap().clone();
+                        let code = CODE.lock().clone();
                         if m["text"].as_str().map(str::trim) == Some(format!("/pair {code}").as_str()) && !code.is_empty() {
                             let _ = std::fs::write(secrets(&s.ws).join("telegram.chat"), chat.to_string());
                             let _ = std::fs::remove_file(secrets(&s.ws).join("telegram.paircode")); // used up
-                            CODE.lock().unwrap().clear();
+                            CODE.lock().clear();
                             bot.say(chat, "✅ Paired with Relie. Send me a PDF, a text or a voice note.").await;
                         } else {
                             // only while nobody is paired; once paired, other chats get silence

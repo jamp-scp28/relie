@@ -34,11 +34,12 @@ pub mod talking_memory;
 pub mod tasks;
 pub mod voice;
 
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -88,7 +89,7 @@ pub fn emit_session_log(s: &AppState, session_id: &str, text: impl Into<String>)
         return;
     }
     let changed = {
-        let mut map = s.activity.lock().unwrap();
+        let mut map = s.activity.lock();
         let act = map.entry(session_id.to_string()).or_default();
         act.push_log(text.clone());
         act.take_if_changed()

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub fn local_file(s: &AppState, link: Option<&str>, path: &str) -> Result<PathBuf> {
     let full = match link.map(|l| l.trim().trim_start_matches('@').to_ascii_lowercase()).filter(|l| !l.is_empty()) {
         Some(name) => {
-            let found = db::links_named(&s.db.lock().unwrap(), std::slice::from_ref(&name)).map_err(e500)?;
+            let found = db::links_named(&s.db.lock(), std::slice::from_ref(&name)).map_err(e500)?;
             let (_, base) = found.into_iter().next().ok_or_else(|| bad(format!("No linked folder named @{name}")))?;
             inside_link(Path::new(&base), path).map_err(Error::Bad)?
         }
@@ -102,7 +102,7 @@ pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBu
 /// A file an agent pointed at in a reply, for the viewer: workspace-relative ("output/report.md"),
 /// repository-relative ("source/.../file.md"), linked folder, or absolute.
 pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
-    let links: Vec<PathBuf> = db::list_links(&s.db.lock().unwrap())
+    let links: Vec<PathBuf> = db::list_links(&s.db.lock())
         .map_err(e500)?
         .iter()
         .filter_map(|l| l["path"].as_str().map(PathBuf::from))

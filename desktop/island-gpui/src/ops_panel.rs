@@ -26,6 +26,12 @@ use std::sync::Arc;
 
 /// Panel width in logical pixels.
 pub const OPS_PANEL_WIDTH: f32 = 312.0;
+/// Width of the sector focus card docked beside the focused ring.
+pub const OPS_FOCUS_CARD_WIDTH: f32 = 404.0;
+/// Typical rendered height of the focus card, used to centre it on the ring.
+pub const OPS_FOCUS_CARD_EST_HEIGHT: f32 = 400.0;
+/// Y offset (from the card top) of the goal title row, where the tactical connector lands.
+pub const OPS_FOCUS_CARD_ANCHOR_Y: f32 = 128.0;
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -1232,16 +1238,18 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
 
     let mut card = div()
         .id("ops-focus-card")
-        .w(px(OPS_PANEL_WIDTH))
-        .rounded(px(10.0))
+        .w(px(OPS_FOCUS_CARD_WIDTH))
+        .rounded(px(12.0))
         .border_1()
-        .border_color(rgba_u32(accent, 0.28))
-        .bg(rgba_u32(0x020617, 0.86))
+        .border_color(rgba_u32(accent, 0.34))
+        .bg(rgba_u32(0x020617, 0.9))
         .shadow_lg()
         .flex()
         .flex_col()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // Accent hairline across the top edge ties the card to the selected node's colour.
+        .child(div().h(px(2.0)).w_full().bg(rgba_u32(accent, 0.75)))
         .child(render_focus_top(props))
         .child(render_focus_filter_bar(props));
 
@@ -1249,14 +1257,18 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
         Some(goal) => card.child(render_focus_goal(&goal, props)),
         None => card.child(
             div()
-                .px(px(12.0))
-                .py(px(18.0))
+                .mx(px(14.0))
+                .mb(px(12.0))
+                .py(px(28.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba_u32(0xFFFFFF, 0.06))
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family("Cascadia Mono")
-                .text_size(px(10.5))
-                .text_color(rgba_u32(OPEN_SLATE, 0.75))
+                .text_size(px(11.5))
+                .text_color(rgba_u32(OPEN_SLATE, 0.8))
                 .child(match props.filter {
                     OpsFocusFilter::All => "NO GOALS IN SECTOR",
                     OpsFocusFilter::Active => "NOTHING RUNNING",
@@ -1277,17 +1289,22 @@ fn focus_icon_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .size(px(20.0))
-        .rounded(px(4.0))
+        .size(px(26.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgba_u32(0xFFFFFF, if enabled { 0.1 } else { 0.04 }))
         .flex()
         .items_center()
         .justify_center()
         .font_family("Cascadia Mono")
-        .text_size(px(11.0))
-        .text_color(rgba_u32(0xCBD5E1, if enabled { 0.8 } else { 0.3 }))
+        .text_size(px(13.0))
+        .text_color(rgba_u32(0xCBD5E1, if enabled { 0.85 } else { 0.3 }))
         .when(enabled, |d| {
-            d.cursor(CursorStyle::PointingHand)
-                .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.08)).text_color(rgb(0xFFFFFF)))
+            d.cursor(CursorStyle::PointingHand).hover(|s| {
+                s.bg(rgba_u32(0xFFFFFF, 0.08))
+                    .border_color(rgba_u32(0xFFFFFF, 0.3))
+                    .text_color(rgb(0xFFFFFF))
+            })
         })
         .on_click(move |_: &ClickEvent, _w, _cx| {
             if enabled {
@@ -1311,30 +1328,45 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
     } else {
         props.sector.to_uppercase()
     };
+    let n = props.goals.len();
+    let eyebrow = format!("SECTOR · {n} GOAL{}", if n == 1 { "" } else { "S" });
 
     div()
-        .px(px(12.0))
-        .pt(px(9.0))
-        .pb(px(4.0))
+        .px(px(16.0))
+        .pt(px(12.0))
+        .pb(px(10.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             div()
                 .min_w_0()
                 .flex_1()
-                .font_family("Cascadia Mono")
-                .text_size(px(9.5))
-                .text_color(rgba_u32(0x7DD3FC, 0.85))
-                .truncate()
-                .child(format!("SECTOR · {sector}")),
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.0))
+                        .text_color(rgba_u32(0x7DD3FC, 0.8))
+                        .child(eyebrow),
+                )
+                .child(
+                    div()
+                        .text_size(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .truncate()
+                        .child(sector),
+                ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(4.0))
                 .child(focus_icon_button(
                     "ops-focus-prev",
                     "‹",
@@ -1344,12 +1376,12 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
                 ))
                 .child(
                     div()
-                        .min_w(px(36.0))
+                        .min_w(px(44.0))
                         .flex()
                         .justify_center()
                         .font_family("Cascadia Mono")
-                        .text_size(px(10.0))
-                        .text_color(rgba_u32(0xE2E8F0, 0.85))
+                        .text_size(px(11.5))
+                        .text_color(rgba_u32(0xE2E8F0, 0.9))
                         .child(stepper_label),
                 )
                 .child(focus_icon_button(
@@ -1359,6 +1391,7 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
                     props.on_action.clone(),
                     OpsFocusAction::Step(1),
                 ))
+                .child(div().w(px(4.0)))
                 .child(focus_icon_button(
                     "ops-focus-close",
                     "✕",
@@ -1370,8 +1403,9 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
         .into_any_element()
 }
 
+/// Segmented `All / [A] Running / [W] Waiting` filter row, each segment with its live count.
 fn render_focus_filter_bar(props: &OpsFocusCardProps) -> AnyElement {
-    let mut bar = div().px(px(12.0)).pb(px(8.0)).flex().items_center().gap(px(5.0));
+    let mut bar = div().px(px(16.0)).pb(px(12.0)).flex().items_center().gap(px(6.0));
     for filter in OpsFocusFilter::ALL {
         let active = props.filter == filter;
         let col = filter.color();
@@ -1381,29 +1415,65 @@ fn render_focus_filter_bar(props: &OpsFocusCardProps) -> AnyElement {
         bar = bar.child(
             div()
                 .id(SharedString::from(format!("ops-focus-filter-{}", filter.key())))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(10.0))
+                .flex_1()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
                 .border_1()
-                .border_color(rgba_u32(col, if active { 0.8 } else { 0.22 }))
-                .bg(rgba_u32(col, if active { 0.18 } else { 0.0 }))
+                .border_color(rgba_u32(col, if active { 0.85 } else { 0.2 }))
+                .bg(rgba_u32(col, if active { 0.16 } else { 0.03 }))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .font_family("Cascadia Mono")
-                .text_size(px(9.5))
-                .text_color(rgba_u32(col, if active { 1.0 } else { 0.7 }))
+                .justify_between()
+                .gap(px(6.0))
                 .when(!parked, |d| {
                     d.cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.border_color(rgba_u32(col, 0.8)))
+                        .hover(move |s| s.border_color(rgba_u32(col, 0.8)).bg(rgba_u32(col, 0.1)))
                 })
                 .on_click(move |_: &ClickEvent, _w, _cx| {
                     emit_focus(cb.as_ref(), parked, OpsFocusAction::SetFilter(filter));
                 })
-                .child(filter.key())
                 .child(
                     div()
-                        .text_color(rgba_u32(0xE2E8F0, if active { 0.9 } else { 0.55 }))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(filter != OpsFocusFilter::All, |d| {
+                            d.child(
+                                div()
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(rgba_u32(col, if active { 0.9 } else { 0.45 }))
+                                    .font_family("Cascadia Mono")
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(col))
+                                    .child(filter.key()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgba_u32(0xE2E8F0, if active { 1.0 } else { 0.7 }))
+                                .child(filter.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba_u32(
+                            col,
+                            if active {
+                                1.0
+                            } else if count > 0 {
+                                0.8
+                            } else {
+                                0.4
+                            },
+                        ))
                         .child(count.to_string()),
                 ),
         );
@@ -1422,17 +1492,18 @@ fn focus_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .h(px(24.0))
-        .px(px(10.0))
-        .rounded(px(5.0))
+        .h(px(30.0))
+        .px(px(14.0))
+        .rounded(px(7.0))
         .border_1()
-        .border_color(rgba_u32(color, if primary { 0.7 } else { 0.35 }))
-        .bg(rgba_u32(color, if primary { 0.2 } else { 0.06 }))
+        .border_color(rgba_u32(color, if primary { 0.7 } else { 0.32 }))
+        .bg(rgba_u32(color, if primary { 0.2 } else { 0.05 }))
         .flex()
         .items_center()
         .justify_center()
         .font_family("Cascadia Mono")
-        .text_size(px(10.0))
+        .text_size(px(11.5))
+        .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
         .text_color(rgb(if primary { 0xF8FAFC } else { color }))
         .when(!parked, |d| {
             d.cursor(CursorStyle::PointingHand).hover(move |s| {
@@ -1447,12 +1518,14 @@ fn focus_button(
         .into_any_element()
 }
 
+const FOCUS_CARD_MAX_SESSIONS: usize = 4;
+
 fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyElement {
     let col = goal.accent_color();
     let parked = props.parked;
     let cb = props.on_action.clone();
 
-    let mut badges = div().flex().flex_wrap().gap(px(5.0));
+    let mut badges = div().flex().flex_wrap().items_center().gap(px(6.0));
     badges = badges
         .child(pill_badge(status_label(goal.status, goal.wave), status_color(goal.status, goal.wave)))
         .child(pill_badge(ring_label(goal.ring), 0x7DD3FC));
@@ -1465,33 +1538,49 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
         }
     }
 
-    let mut sessions_col = div().flex().flex_col().gap(px(3.0));
-    for sess in goal.sessions.iter().take(3) {
+    // Sessions: one row each (`>_`, title, state chip) inside a subtle well.
+    let mut sessions_col = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .bg(rgba_u32(0x020617, 0.55))
+        .border_1()
+        .border_color(rgba_u32(0xFFFFFF, 0.05));
+    for sess in goal.sessions.iter().take(FOCUS_CARD_MAX_SESSIONS) {
         let sid = sess.id.clone();
         let scol = sess.accent_color();
         let scb = cb.clone();
         sessions_col = sessions_col.child(
             div()
                 .id(SharedString::from(format!("ops-focus-sess-{}", sess.id)))
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .when(!parked, |d| {
                     d.cursor(CursorStyle::PointingHand)
-                        .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.05)))
+                        .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.06)))
                 })
                 .on_click(move |_: &ClickEvent, _w, _cx| {
                     emit_focus(scb.as_ref(), parked, OpsFocusAction::OpenSession(sid.clone()));
                 })
-                .child(div().size(px(6.0)).flex_none().rounded_full().bg(rgb(scol)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.5))
+                        .text_color(rgb(scol))
+                        .child(">_"),
+                )
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(10.5))
+                        .text_size(px(12.0))
                         .text_color(rgb(0xE2E8F0))
                         .truncate()
                         .child(if sess.title.is_empty() {
@@ -1503,21 +1592,25 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
                 .child(
                     div()
                         .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(rgba_u32(scol, 0.12))
                         .font_family("Cascadia Mono")
-                        .text_size(px(9.0))
-                        .text_color(rgba_u32(scol, 0.85))
+                        .text_size(px(9.5))
+                        .text_color(rgba_u32(scol, 0.95))
                         .child(sess.state_label()),
                 ),
         );
     }
-    if goal.sessions.len() > 3 {
+    if goal.sessions.len() > FOCUS_CARD_MAX_SESSIONS {
         sessions_col = sessions_col.child(
             div()
-                .pl(px(6.0))
+                .px(px(8.0))
+                .py(px(3.0))
                 .font_family("Cascadia Mono")
-                .text_size(px(9.0))
-                .text_color(rgba_u32(OPEN_SLATE, 0.8))
-                .child(format!("+{} more", goal.sessions.len() - 3)),
+                .text_size(px(10.0))
+                .text_color(rgba_u32(OPEN_SLATE, 0.85))
+                .child(format!("+{} more", goal.sessions.len() - FOCUS_CARD_MAX_SESSIONS)),
         );
     }
 
@@ -1525,10 +1618,10 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
     let decision = goal
         .approval
         .as_ref()
-        .map(|a| ("NEEDS APPROVAL", a.summary.clone()))
-        .or_else(|| goal.proposal.as_ref().map(|p| ("PROPOSAL", p.summary.clone())));
+        .map(|a| ("NEEDS YOUR APPROVAL", a.summary.clone()))
+        .or_else(|| goal.proposal.as_ref().map(|p| ("NEXT STEP PROPOSED", p.summary.clone())));
 
-    let mut actions = div().flex().flex_wrap().gap(px(5.0));
+    let mut actions = div().flex().items_center().gap(px(6.0));
     if let Some(approval) = &goal.approval {
         actions = actions
             .child(focus_button(
@@ -1579,6 +1672,7 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
             cb.clone(),
             OpsFocusAction::OpenGoal(goal.id.clone()),
         ))
+        .child(div().flex_1())
         .child(focus_button(
             "ops-focus-close-btn".into(),
             "Close",
@@ -1589,57 +1683,86 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
             OpsFocusAction::Close,
         ));
 
+    let sessions_label = format!("SESSIONS · {}", goal.sessions_summary().to_uppercase());
+
     div()
-        .mx(px(8.0))
-        .mb(px(8.0))
-        .px(px(10.0))
-        .py(px(9.0))
-        .rounded(px(7.0))
-        .bg(rgba_u32(0x0B1528, 0.6))
-        .border_l_2()
-        .border_color(rgba_u32(col, 0.85))
+        .mx(px(12.0))
+        .mb(px(12.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(10.0))
+        .bg(rgba_u32(0x0B1528, 0.72))
+        .border_1()
+        .border_color(rgba_u32(col, 0.22))
         .flex()
         .flex_col()
-        .gap(px(7.0))
+        .gap(px(10.0))
         .child(
             div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xF8FAFC))
-                .truncate()
-                .child(goal.title.clone()),
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .size(px(9.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(rgb(col)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(14.5))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .line_clamp(2)
+                        .child(goal.title.clone()),
+                ),
         )
         .child(badges)
         .child(
             div()
-                .font_family("Cascadia Mono")
-                .text_size(px(9.5))
-                .text_color(rgba_u32(0x94A3B8, 0.9))
-                .child(goal.sessions_summary()),
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(9.5))
+                        .text_color(rgba_u32(0x94A3B8, 0.8))
+                        .child(sessions_label),
+                )
+                .when(!goal.sessions.is_empty(), |d| d.child(sessions_col)),
         )
-        .when(!goal.sessions.is_empty(), |d| d.child(sessions_col))
         .when_some(decision, |d, (eyebrow, summary)| {
             d.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(5.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .border_l_2()
+                    .border_color(rgba_u32(NEED_AMBER, 0.85))
                     .bg(rgba_u32(NEED_AMBER, 0.08))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         div()
                             .font_family("Cascadia Mono")
-                            .text_size(px(9.0))
+                            .text_size(px(9.5))
                             .text_color(rgb(NEED_AMBER))
                             .child(eyebrow),
                     )
                     .when(!summary.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
                                 .text_color(rgb(0xE2E8F0))
+                                .line_clamp(3)
                                 .child(summary),
                         )
                     }),
@@ -1651,14 +1774,15 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
 
 fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
     let mut row = div()
-        .px(px(12.0))
-        .py(px(6.0))
+        .px(px(16.0))
+        .py(px(9.0))
         .border_t_1()
         .border_color(rgba_u32(0xFFFFFF, 0.06))
+        .bg(rgba_u32(0x000000, 0.18))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(4.0));
+        .gap(px(6.0));
 
     for hint in ops_focus_hints(props) {
         let action = hint.action.clone();
@@ -1670,7 +1794,7 @@ fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
                 .id(SharedString::from(format!("ops-focus-hint-{}", hint.key)))
                 .flex()
                 .items_center()
-                .gap(px(3.0))
+                .gap(px(5.0))
                 .when(!parked, |d| {
                     d.cursor(CursorStyle::PointingHand)
                         .hover(|s| s.text_color(rgb(0xFFFFFF)))
@@ -1680,21 +1804,21 @@ fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
                 })
                 .child(
                     div()
-                        .px(px(4.0))
+                        .px(px(5.0))
                         .rounded(px(3.0))
                         .border_1()
                         .border_color(rgba_u32(key_col, if hint.active { 0.8 } else { 0.38 }))
                         .bg(rgba_u32(key_col, if hint.active { 0.18 } else { 0.0 }))
                         .font_family("Cascadia Mono")
-                        .text_size(px(9.0))
+                        .text_size(px(10.0))
                         .text_color(rgb(key_col))
                         .child(hint.key),
                 )
                 .child(
                     div()
                         .font_family("Cascadia Mono")
-                        .text_size(px(9.0))
-                        .text_color(rgba_u32(0xCBD5E1, 0.72))
+                        .text_size(px(10.0))
+                        .text_color(rgba_u32(0xCBD5E1, 0.75))
                         .child(hint.label),
                 ),
         );

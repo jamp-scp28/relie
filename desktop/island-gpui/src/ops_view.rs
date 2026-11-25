@@ -14,7 +14,8 @@ use crate::ops_model::{
 };
 use crate::ops_panel::{
     render_ops_focus_card, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps, OpsFocusFilter,
-    OpsFocusGoal, OpsFocusProposal, OPS_PANEL_WIDTH,
+    OpsFocusGoal, OpsFocusProposal, OPS_FOCUS_CARD_ANCHOR_Y, OPS_FOCUS_CARD_EST_HEIGHT,
+    OPS_FOCUS_CARD_WIDTH,
 };
 use crate::console::ConsoleView;
 use crate::win32;
@@ -34,7 +35,6 @@ const SWEEP_R: f32 = SCOPE_R_IDLE as f32 + 0.04;
 const BEAM_BASE: f32 = 0.075;
 const OPS_FRAME: Duration = Duration::from_millis(16);
 const PANEL_MARGIN_PX: f32 = 16.0;
-const PANEL_ZOOM_GAP_PX: f32 = 12.0;
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -582,9 +582,9 @@ impl OpsView {
 
         // 7. Tactical connector from the 3-o'clock selected circle to the focus card anchor.
         if let Some((cx, cy, reticle_r, accent)) = connector_target {
-            let card_left_x =
-                f32::from(origin.x) + f32::from(bounds.size.width) - PANEL_MARGIN_PX - OPS_PANEL_WIDTH;
-            let card_anchor_y = f32::from(origin.y) + PANEL_MARGIN_PX + 76.0;
+            let (card_x, card_y) = focus_card_origin(&self.model).unwrap_or((0.0, 0.0));
+            let card_left_x = f32::from(origin.x) + card_x;
+            let card_anchor_y = f32::from(origin.y) + card_y + OPS_FOCUS_CARD_ANCHOR_Y;
             if let Some(pts) =
                 tactical_connector_points(cx, cy, reticle_r, card_left_x, card_anchor_y)
             {
@@ -1226,11 +1226,12 @@ impl OpsView {
         props.on_action = Some(Arc::new(move |action| {
             let _ = tx.try_send(action);
         }));
+        let (left, top) = focus_card_origin(&self.model)?;
         Some(
             div()
                 .absolute()
-                .top(px(PANEL_MARGIN_PX))
-                .right(px(PANEL_MARGIN_PX))
+                .top(px(top))
+                .left(px(left))
                 .child(render_ops_focus_card(&props))
                 .into_any_element(),
         )
@@ -1301,12 +1302,24 @@ impl OpsView {
     }
 }
 
-fn zoom_controls_right_px(sector_focused: bool) -> f32 {
-    if sector_focused {
-        PANEL_MARGIN_PX + OPS_PANEL_WIDTH + PANEL_ZOOM_GAP_PX
-    } else {
-        PANEL_MARGIN_PX
-    }
+/// Space kept free under the docked focus card for the bottom zoom controls.
+const FOCUS_CARD_BOTTOM_RESERVE_PX: f32 = 60.0;
+
+/// Screen-space top-left of the focus card, docked beside the focused ring.
+fn focus_card_origin(model: &OpsModel) -> Option<(f32, f32)> {
+    model
+        .focus_card_origin(
+            OPS_FOCUS_CARD_WIDTH as f64,
+            OPS_FOCUS_CARD_EST_HEIGHT as f64,
+            FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
+        )
+        .map(|(x, y)| (x as f32, y as f32))
+}
+
+/// The focus card floats beside the ring and stops `FOCUS_CARD_BOTTOM_RESERVE_PX` above the
+/// bottom edge, so the zoom controls keep their corner in both modes.
+fn zoom_controls_right_px(_sector_focused: bool) -> f32 {
+    PANEL_MARGIN_PX
 }
 
 fn goal_base_radius(status: Status) -> f32 {
@@ -2132,13 +2145,10 @@ mod tests {
     }
 
     #[test]
-    fn zoom_controls_stay_clear_of_ops_panel() {
-        let overview_right = zoom_controls_right_px(false);
-        let focused_right = zoom_controls_right_px(true);
-        assert_eq!(overview_right, PANEL_MARGIN_PX);
-        assert!(
-            focused_right >= PANEL_MARGIN_PX + OPS_PANEL_WIDTH + PANEL_ZOOM_GAP_PX,
-            "zoom controls must sit left of the right-side panel: {focused_right}"
-        );
+    fn zoom_controls_stay_in_corner_below_docked_card() {
+        assert_eq!(zoom_controls_right_px(false), PANEL_MARGIN_PX);
+        assert_eq!(zoom_controls_right_px(true), PANEL_MARGIN_PX);
+        // Zoom row (bottom 16 px + ~26 px tall) fits inside the reserve kept under the card.
+        assert!(FOCUS_CARD_BOTTOM_RESERVE_PX >= 16.0 + 26.0 + 8.0);
     }
 }

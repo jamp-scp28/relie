@@ -517,8 +517,31 @@ pub fn place_sessions(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> Vec<
     });
 
     let n = raw.len();
+    // Start the sweep right after the widest angular gap instead of at the fixed ±π seam, so the
+    // order (and the min-gap push below) is invariant while the ring rotates: a node crossing
+    // 9 o'clock no longer jumps from first to last and shoves its neighbours around.
+    if n > 1 {
+        let gap_after = |i: usize| -> f64 {
+            let a = normalize_angle(raw[i].desired);
+            let b = normalize_angle(raw[(i + 1) % n].desired);
+            if i + 1 == n { b + PI * 2.0 - a } else { b - a }
+        };
+        let widest = (0..n)
+            .max_by(|&i, &j| gap_after(i).total_cmp(&gap_after(j)).then(j.cmp(&i)))
+            .unwrap_or(n - 1);
+        raw.rotate_left((widest + 1) % n);
+    }
     let min_gap = (0.32_f64).min((PI * 2.0) / n as f64);
-    let mut angles: Vec<f64> = raw.iter().map(|r| normalize_angle(r.desired)).collect();
+    let mut angles: Vec<f64> = Vec::with_capacity(n);
+    for r in &raw {
+        let mut a = normalize_angle(r.desired);
+        if let Some(&prev) = angles.last() {
+            while a < prev {
+                a += PI * 2.0;
+            }
+        }
+        angles.push(a);
+    }
 
     for i in 1..n {
         if angles[i] - angles[i - 1] < min_gap {
@@ -552,13 +575,14 @@ pub fn place_sessions(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> Vec<
                 let h = vx.hypot(vz);
                 if h == 0.0 { 1.0 } else { h }
             };
-            let mut px = -vz / len;
-            let mut pz = vx / len;
-            if px * (mx - zone.cx) + pz * (mz - zone.cz) < 0.0 {
-                px = -px;
-                pz = -pz;
-            }
-            let bend = (0.28_f64).min(len * 0.22);
+            let px = -vz / len;
+            let pz = vx / len;
+            // Bulge away from the sector centre, but fade the bend to zero as the link becomes
+            // radial. A hard sign flip here made single-session (goal-less) links, which sit exactly
+            // radially outward from their body, snap side to side every frame while the ring rotates.
+            let outward = px * (mx - zone.cx) + pz * (mz - zone.cz);
+            let side = (outward / 0.12).clamp(-1.0, 1.0);
+            let bend = (0.28_f64).min(len * 0.22) * side;
             PlacedSession {
                 moon: item.moon,
                 body: item.body.clone(),
@@ -671,6 +695,9 @@ pub const DRAG_PX: f64 = 4.0;
 /// Fraction of `focus_span` to shift the focus camera right in world space so the focused ring
 /// sits left-of-center, leaving room for the right-side inspector panel.
 pub const FOCUS_CAM_SHIFT_X: f64 = 0.16;
+/// World-space clearance past `SCOPE_R_IDLE` that the focus card keeps from the sector centre
+/// (covers the `>_` session nodes on the outer ring).
+pub const FOCUS_CARD_RING_CLEARANCE: f64 = 0.62;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cam {
@@ -1271,6 +1298,22 @@ impl OpsModel {
             y: fz.cz,
             span,
         }
+    }
+
+    /// Top-left screen position of the focus card: docked just right of the focused sector's
+    /// outermost session ring and vertically centred on the scope, clamped inside the viewport
+    /// (leaving `bottom_reserve` px free for the zoom controls). `None` when no sector is focused.
+    pub fn focus_card_origin(&self, card_w: f64, card_h: f64, bottom_reserve: f64) -> Option<(f64, f64)> {
+        let fz = self.focused_zone()?;
+        let (w, h) = self.viewport;
+        let margin = 16.0;
+        let (cx, cy) = self.world_to_screen(fz.cx, fz.cz);
+        let (edge_x, _) = self.world_to_screen(fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
+        let left = (edge_x + 28.0).max(cx).min(w - card_w - margin).max(margin);
+        let top = (cy - card_h / 2.0)
+            .min(h - card_h - bottom_reserve)
+            .max(margin);
+        Some((left, top))
     }
 
     pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
@@ -1886,6 +1929,80 @@ mod tests {
         for i in 1..placed.len() {
             assert!(placed[i].angle - placed[i - 1].angle >= 0.239);
         }
+    }
+
+    /// Rotating the ring must move session nodes and their link control points continuously:
+    /// no side-flip of a radial (goal-less) link, no reorder jump when crossing the ±π seam.
+    #[test]
+    fn place_sessions_is_continuous_while_ring_rotates() {
+        let mut solo = body("solo", "Relie", CosmicRing::Idle);
+        solo.moons = vec![moon("s0", true, false, false, false)];
+        let mut g = body("g", "Relie", CosmicRing::Idle);
+        g.moons = (0..2).map(|i| moon(&format!("g{i}"), false, false, false, false)).collect();
+        let z = Zone {
+            name: "Relie".into(),
+            cx: 0.0,
+            cz: 0.0,
+            bodies: vec![solo, g],
+            ..Default::default()
+        };
+        let at = |theta: f64| {
+            let mut pos = HashMap::new();
+            pos.insert("solo".to_string(), [0.6 * theta.cos(), 0.02, 0.6 * theta.sin()]);
+            let t2 = theta + 2.0;
+            pos.insert("g".to_string(), [0.6 * t2.cos(), 0.02, 0.6 * t2.sin()]);
+            let mut out: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
+            for p in place_sessions(&z, &pos) {
+                out.insert(p.moon.id.clone(), (p.x, p.z, p.cx, p.cz));
+            }
+            out
+        };
+        let steps = 720;
+        let mut prev = at(0.0);
+        for k in 1..=steps {
+            let cur = at(k as f64 * PI * 2.0 / steps as f64);
+            for (id, &(x, z, cx, cz)) in &cur {
+                let (px0, pz0, pcx, pcz) = prev[id];
+                let node = (x - px0).hypot(z - pz0);
+                let ctrl = (cx - pcx).hypot(cz - pcz);
+                assert!(node < 0.05, "{id} node jumped {node} at step {k}");
+                assert!(ctrl < 0.05, "{id} link control jumped {ctrl} at step {k}");
+            }
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn focus_card_docks_right_of_focused_ring() {
+        let mut m = OpsModel::default();
+        m.apply(OpsCommand::SetData {
+            bodies: vec![body("a", "Relie", CosmicRing::Idle)],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1536.0,
+            height: 800.0,
+        });
+        assert!(m.focus_card_origin(404.0, 400.0, 60.0).is_none());
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        for _ in 0..400 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        let fz = m.focused_zone().unwrap().clone();
+        let (left, top) = m.focus_card_origin(404.0, 400.0, 60.0).unwrap();
+        let (cx, cy) = m.world_to_screen(fz.cx, fz.cz);
+        let (ring_edge, _) =
+            m.world_to_screen(fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
+        assert!(left >= ring_edge, "card overlaps the ring: {left} < {ring_edge}");
+        assert!(left - ring_edge < 80.0, "card too far from the ring: {left} vs {ring_edge}");
+        assert!(left + 404.0 <= 1536.0 - 16.0);
+        assert!(top >= 16.0 && top + 400.0 <= 800.0 - 60.0);
+        assert!(((top + 200.0) - cy).abs() < 1.0, "card not centred on ring ({top}, {cy})");
+        assert!(left > cx);
     }
 
     #[test]

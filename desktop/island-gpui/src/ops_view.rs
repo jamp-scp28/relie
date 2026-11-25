@@ -8,19 +8,22 @@
 
 use crate::ops_ground::{self, paint_ground, paint_wave, wave_radius, Ground, GroundView};
 use crate::ops_model::{
-    ago, place_side_hub_box, status_color, status_of, zone_tint, CosmicBody, OpsCommand, OpsEvent,
-    OpsModel, PlacedSession, Side, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE,
-    SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
+    status_color, status_of, zone_tint, CosmicBody, InspectorMode, OpsCommand, OpsEvent, OpsModel,
+    PlacedSession, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE, SCOPE_R_IDLE,
+    SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
+};
+use crate::ops_panel::{
+    render_ops_panel, OpsPanelAction, OpsPanelItem, OpsPanelMode, OpsPanelProps, OPS_PANEL_WIDTH,
 };
 use crate::console::ConsoleView;
 use crate::win32;
 use async_channel::{Receiver, Sender};
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black, BorderStyle,
-    Bounds, ClickEvent, Context, Corners, CursorStyle, Edges, Entity, FocusHandle, FontWeight,
-    HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString, Subscription,
-    Task, Window,
+    canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black, AnyElement,
+    BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Edges, Entity, FocusHandle,
+    FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString,
+    Subscription, Task, Window,
 };
 use std::f32::consts::{PI, SQRT_2};
 use std::sync::Arc;
@@ -29,9 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SWEEP_R: f32 = SCOPE_R_IDLE as f32 + 0.04;
 const BEAM_BASE: f32 = 0.075;
 const OPS_FRAME: Duration = Duration::from_millis(16);
-const HUB_BOX_W: f32 = 220.0;
-const HUB_ROW_H: f32 = 26.0;
-const HUB_ROW_GAP: f32 = 5.0;
+const PANEL_MARGIN_PX: f32 = 16.0;
+const PANEL_ZOOM_GAP_PX: f32 = 12.0;
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -231,8 +233,8 @@ pub struct OpsView {
     console: Option<Entity<ConsoleView>>,
     console_was_open: bool,
     last_console_show_seq: u64,
-    /// Goal body currently hovered in one of the side title hubs.
-    hover_hub_body_id: Option<String>,
+    /// Channel used by `render_ops_panel` click callbacks to dispatch actions onto `OpsView`.
+    panel_actions: Sender<OpsPanelAction>,
     _console_sub: Option<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -349,6 +351,18 @@ impl OpsView {
             })
         });
 
+        let (panel_tx, panel_rx) = async_channel::unbounded::<OpsPanelAction>();
+        let panel_loop = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(action) = panel_rx.recv().await {
+                if this
+                    .update_in(cx, |view, _window, cx| view.handle_panel_action(action, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let now = Instant::now();
         Self {
             model,
@@ -364,9 +378,9 @@ impl OpsView {
             console,
             console_was_open: false,
             last_console_show_seq: 0,
-            hover_hub_body_id: None,
+            panel_actions: panel_tx,
             _console_sub: console_sub,
-            _tasks: vec![command_loop, ticker],
+            _tasks: vec![command_loop, ticker, panel_loop],
         }
     }
 
@@ -431,23 +445,8 @@ impl OpsView {
                 return;
             }
             other => {
-                if matches!(
-                    other,
-                    OpsCommand::SetFocusSector(_) | OpsCommand::ResetView | OpsCommand::SetParked(true)
-                ) {
-                    self.hover_hub_body_id = None;
-                }
                 let evs = self.model.apply(other);
                 self.emit_all(evs);
-                if let Some(hid) = self.hover_hub_body_id.as_deref() {
-                    let still_focused = self
-                        .model
-                        .focused_zone()
-                        .is_some_and(|z| z.bodies.iter().any(|b| b.id == hid));
-                    if !still_focused {
-                        self.hover_hub_body_id = None;
-                    }
-                }
                 let needed_r = self.model.ground_r() as f32;
                 if (needed_r - self.ground.radius).abs() > 0.5 && needed_r > self.ground.radius {
                     if let Some(old) = self.land_image.take() {
@@ -529,12 +528,10 @@ impl OpsView {
         // 5. Intake pad.
         self.paint_intake_pad(window, origin, &view, ppu, elapsed);
 
-        // 5b. Connecting leader line from a hovered side-hub title (or hovered goal) to its goal circle.
-        self.paint_hover_leader(window, origin, &view, ppu);
-
-        // 6. Goal markers (halo, ripples, core/ring, spinning beam emitter, lock frame).
+        // 6. Goal markers (halo, ripples, core/ring, spinning beam emitter, lock frame, 3 o'clock selection).
         let positions = self.model.body_positions();
-        let hover_body = self.active_hover_body_id();
+        let hover_body = self.model.hover_body_id();
+        let selected_body = self.model.selected_body_id();
         for z in self.model.zones() {
             let dim = self.model.is_dim(&z.name);
             for b in &z.bodies {
@@ -542,6 +539,7 @@ impl OpsView {
                     continue;
                 };
                 let hovered = hover_body.is_some_and(|id| id == b.id);
+                let selected = !dim && selected_body.is_some_and(|id| id == b.id);
                 self.paint_goal_marker(
                     window,
                     origin,
@@ -551,6 +549,7 @@ impl OpsView {
                     bx as f32,
                     bz as f32,
                     hovered,
+                    selected,
                     dim,
                     elapsed,
                 );
@@ -711,16 +710,27 @@ impl OpsView {
             }
         }
 
-        // Focused outer highlight ring.
+        // Focused outer highlight ring + 3 o'clock index tick.
         if focused {
+            let ring_r = r_idle + 0.19;
             stroke_circle(
                 window,
                 cx,
                 cy,
-                (r_idle + 0.19) * ppu,
+                ring_r * ppu,
                 (0.02 * ppu).max(1.2),
                 rgba_u32(lighten_rgb(RUN_BLUE, 1.8), 0.85),
             );
+            let tx = cx + ring_r * ppu;
+            let tick_w = (0.09 * ppu).max(6.0);
+            let tick_h = (0.024 * ppu).max(2.0);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(tx - tick_w * 0.5), px(cy - tick_h * 0.5)),
+                    size(px(tick_w), px(tick_h)),
+                ),
+                rgba_u32(0xF8FAFC, 0.9),
+            ));
         }
     }
 
@@ -777,6 +787,7 @@ impl OpsView {
         bx: f32,
         bz: f32,
         hover: bool,
+        selected: bool,
         dim: bool,
         elapsed: f32,
     ) {
@@ -789,7 +800,7 @@ impl OpsView {
             Status::Open => 0.045_f32,
             _ => 0.05_f32,
         };
-        let hot = hover || body.locked;
+        let hot = hover || selected || body.locked;
         let glow = lighten_rgb(color, if status == Status::Open { 1.15 } else { 1.8 });
         let fade = if dim { 0.25_f32 } else { 1.0_f32 };
 
@@ -862,6 +873,26 @@ impl OpsView {
         if body.locked {
             let half = s * 2.32 * ppu;
             stroke_square(window, cx, cy, half, (s * 0.15 * ppu).max(1.0), rgba_u32(0xFFFFFF, 0.92));
+        }
+
+        // 3 o'clock selected-node highlight reticle.
+        if selected {
+            stroke_circle(
+                window,
+                cx,
+                cy,
+                s * 2.55 * ppu,
+                (s * 0.18 * ppu).max(1.3),
+                rgba_u32(0xF8FAFC, 0.95),
+            );
+            stroke_circle(
+                window,
+                cx,
+                cy,
+                s * 3.05 * ppu,
+                (s * 0.12 * ppu).max(1.0),
+                rgba_u32(lighten_rgb(RUN_BLUE, 1.6), 0.78),
+            );
         }
     }
 
@@ -1024,7 +1055,9 @@ impl OpsView {
             }
             return;
         }
-        if (ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && ev.keystroke.key.eq_ignore_ascii_case("b"))
+        if (ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+            && ev.keystroke.key.eq_ignore_ascii_case("b"))
             || (!ev.keystroke.modifiers.control
                 && !ev.keystroke.modifiers.alt
                 && !ev.keystroke.modifiers.platform
@@ -1033,32 +1066,23 @@ impl OpsView {
             self.emit(OpsEvent::OpenDrawer);
             return;
         }
-        match ev.keystroke.key.as_str() {
-            "+" | "=" => {
-                let evs = self.model.apply(OpsCommand::ZoomIn);
-                self.emit_all(evs);
-                cx.notify();
-            }
-            "-" | "_" => {
-                let evs = self.model.apply(OpsCommand::ZoomOut);
-                self.emit_all(evs);
-                cx.notify();
-            }
-            "0" => {
+        let mods_active = ev.keystroke.modifiers.control
+            || ev.keystroke.modifiers.alt
+            || ev.keystroke.modifiers.platform;
+        if let Some(cmd) = ops_command_for_key(&ev.keystroke.key, mods_active) {
+            let evs = self.model.apply(cmd);
+            self.emit_all(evs);
+            cx.notify();
+            return;
+        }
+        if ev.keystroke.key == "escape" {
+            if self.model.focus_sector().is_some() {
                 let evs = self.model.apply(OpsCommand::ResetView);
                 self.emit_all(evs);
                 cx.notify();
+            } else {
+                self.set_visible(false, window, cx);
             }
-            "escape" => {
-                if self.model.focus_sector().is_some() {
-                    let evs = self.model.apply(OpsCommand::ResetView);
-                    self.emit_all(evs);
-                    cx.notify();
-                } else {
-                    self.set_visible(false, window, cx);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1142,193 +1166,36 @@ impl OpsView {
         out
     }
 
-    fn active_hover_body_id(&self) -> Option<&str> {
-        self.hover_hub_body_id
-            .as_deref()
-            .or_else(|| self.model.hover_body_id())
+    fn handle_panel_action(&mut self, action: OpsPanelAction, cx: &mut Context<Self>) {
+        let evs = apply_panel_action(&mut self.model, action);
+        self.emit_all(evs);
+        cx.notify();
     }
 
-    fn paint_hover_leader(
-        &self,
-        window: &mut Window,
-        origin: Point<Pixels>,
-        view: &GroundView,
-        ppu: f32,
-    ) {
-        let Some(target_id) = self.active_hover_body_id() else {
-            return;
-        };
-        let hub = self.model.side_hub();
-        let found = hub
-            .left
-            .iter()
-            .enumerate()
-            .find(|(_, b)| b.id == target_id)
-            .map(|(i, b)| (Side::Left, i, hub.left.len(), b))
-            .or_else(|| {
-                hub.right
-                    .iter()
-                    .enumerate()
-                    .find(|(_, b)| b.id == target_id)
-                    .map(|(i, b)| (Side::Right, i, hub.right.len(), b))
-            });
-        let Some((side, idx, count, body)) = found else {
-            return;
-        };
-        let Some(&[bx, _, bz]) = self.model.body_positions().get(target_id) else {
-            return;
-        };
-        let Some((hub_x, top_y, _box_h)) = side_hub_box_for_model(&self.model, side, count) else {
-            return;
-        };
-
-        let (ax, ay) = leader_anchor_for_row(side, hub_x, top_y, idx);
-        let tx = f32::from(origin.x) + ax;
-        let ty = f32::from(origin.y) + ay;
-        let goal_pt = world_to_screen(bx as f32, bz as f32, view, origin, ppu);
-        let gx = f32::from(goal_pt.x);
-        let gy = f32::from(goal_pt.y);
-
-        let col_hex = status_color(status_of(body), body.wave);
-        let bright = lighten_rgb(col_hex, 1.45);
-        let dx = tx - gx;
-        let cx1 = gx + dx * 0.45;
-        let cx2 = gx + dx * 0.55;
-
-        let sample = |t: f32| -> Point<Pixels> {
-            let u = 1.0 - t;
-            let u2 = u * u;
-            let t2 = t * t;
-            let x = u2 * u * gx + 3.0 * u2 * t * cx1 + 3.0 * u * t2 * cx2 + t2 * t * tx;
-            let y = u2 * u * gy + 3.0 * u2 * t * gy + 3.0 * u * t2 * ty + t2 * t * ty;
-            point(px(x), px(y))
-        };
-
-        let steps = 24;
-        let mut glow_pb = PathBuilder::stroke(px(4.0));
-        let mut line_pb = PathBuilder::stroke(px(1.5));
-        let p0 = sample(0.0);
-        glow_pb.move_to(p0);
-        line_pb.move_to(p0);
-        for i in 1..=steps {
-            let pt = sample(i as f32 / steps as f32);
-            glow_pb.line_to(pt);
-            line_pb.line_to(pt);
-        }
-        if let Ok(path) = glow_pb.build() {
-            window.paint_path(path, rgba_u32(col_hex, 0.22));
-        }
-        if let Ok(path) = line_pb.build() {
-            window.paint_path(path, rgba_u32(bright, 0.9));
-        }
-        fill_circle(window, gx, gy, 3.0, rgba_u32(bright, 0.95));
-        fill_circle(window, tx, ty, 2.5, rgba_u32(bright, 0.95));
-    }
-
-    fn side_hubs(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
-        let mut out = Vec::new();
-        let Some(_fz) = self.model.focused_zone() else {
-            return out;
-        };
+    fn ops_panel_layer(&self) -> Option<AnyElement> {
+        let mode = build_ops_panel_mode(&self.model)?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let hub = self.model.side_hub();
-        let hover_id = self.active_hover_body_id();
-        let parked = self.model.parked();
-
-        for (side, list) in [(Side::Left, &hub.left), (Side::Right, &hub.right)] {
-            if list.is_empty() {
-                continue;
-            }
-            let Some((hub_x, top_y, _box_h)) = side_hub_box_for_model(&self.model, side, list.len())
-            else {
-                continue;
-            };
-            let mut col = div()
+        let tx = self.panel_actions.clone();
+        let props = OpsPanelProps {
+            mode,
+            now_ms,
+            parked: self.model.parked(),
+            pinned: false,
+            on_action: Some(Arc::new(move |action| {
+                let _ = tx.try_send(action);
+            })),
+        };
+        Some(
+            div()
                 .absolute()
-                .left(px(hub_x))
-                .top(px(top_y))
-                .w(px(HUB_BOX_W))
-                .when(side == Side::Left, |d| d.items_end())
-                .when(side == Side::Right, |d| d.items_start())
-                .flex()
-                .flex_col()
-                .gap(px(HUB_ROW_GAP));
-            for b in list {
-                let st = status_of(b);
-                let col_hex = status_color(st, b.wave);
-                let hot = hover_id.is_some_and(|id| id == b.id) || b.locked;
-                let id = b.id.clone();
-                let hover_target = b.id.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("hub-{}", b.id)))
-                    .h(px(HUB_ROW_H))
-                    .max_w(px(HUB_BOX_W))
-                    .px(px(8.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgba_u32(col_hex, if hot { 0.92 } else { 0.45 }))
-                    .bg(rgba_u32(if hot { 0x0B1528 } else { 0x020617 }, if hot { 0.95 } else { 0.8 }))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(if hot { rgb(0xFFFFFF) } else { rgb(0xF1F5F9) })
-                    .when(!parked, |d| {
-                        d.cursor_pointer().hover(move |s| {
-                            s.border_color(rgba_u32(col_hex, 0.95))
-                                .bg(rgba_u32(0x0B1528, 0.95))
-                        })
-                    })
-                    .child(
-                        div()
-                            .size(px(6.0))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(rgb(col_hex)),
-                    )
-                    .child(div().truncate().child(b.title.clone()));
-                if st == Status::Done {
-                    if let Some(done_at) = b.done_at {
-                        row = row.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(9.0))
-                                .font_family("Cascadia Mono")
-                                .text_color(rgba_u32(col_hex, 0.85))
-                                .child(ago(done_at, now_ms)),
-                        );
-                    }
-                }
-                col = col.child(
-                    row.on_hover(cx.listener(move |view, hovered: &bool, _w, cx| {
-                        if view.model.parked() {
-                            return;
-                        }
-                        if *hovered {
-                            if view.hover_hub_body_id.as_deref() != Some(hover_target.as_str()) {
-                                view.hover_hub_body_id = Some(hover_target.clone());
-                                cx.notify();
-                            }
-                        } else if view.hover_hub_body_id.as_deref() == Some(hover_target.as_str()) {
-                            view.hover_hub_body_id = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _w, cx| {
-                        if !view.model.parked() {
-                            view.emit(OpsEvent::SelectGoal(id.clone()));
-                            cx.notify();
-                        }
-                    })),
-                );
-            }
-            out.push(col);
-        }
-        out
+                .top(px(PANEL_MARGIN_PX))
+                .right(px(PANEL_MARGIN_PX))
+                .child(render_ops_panel(&props))
+                .into_any_element(),
+        )
     }
 
     fn hovered_session_label(&self) -> Option<impl IntoElement> {
@@ -1396,40 +1263,79 @@ impl OpsView {
     }
 }
 
-fn side_hub_box_for_model(model: &OpsModel, side: Side, count: usize) -> Option<(f32, f32, f32)> {
-    if count == 0 {
-        return None;
+fn zoom_controls_right_px(sector_focused: bool) -> f32 {
+    if sector_focused {
+        PANEL_MARGIN_PX + OPS_PANEL_WIDTH + PANEL_ZOOM_GAP_PX
+    } else {
+        PANEL_MARGIN_PX
     }
-    let (cx, cz, hr) = model.focus_hub_ring()?;
-    let (view_w, view_h) = model.viewport();
-    if view_w < 2.0 || view_h < 2.0 {
-        return None;
-    }
-    let sign = match side {
-        Side::Left => -1.0,
-        Side::Right => 1.0,
-    };
-    let (edge_x, center_y) = model.world_to_screen(cx + sign * hr, cz);
-    let box_h = count as f32 * HUB_ROW_H + count.saturating_sub(1) as f32 * HUB_ROW_GAP;
-    let (x, y) = place_side_hub_box(
-        side,
-        edge_x,
-        center_y,
-        HUB_BOX_W as f64,
-        box_h as f64,
-        view_w,
-        view_h,
-    );
-    Some((x as f32, y as f32 - box_h * 0.5, box_h))
 }
 
-fn leader_anchor_for_row(side: Side, hub_x: f32, top_y: f32, idx: usize) -> (f32, f32) {
-    let x = match side {
-        Side::Left => hub_x + HUB_BOX_W,
-        Side::Right => hub_x,
-    };
-    let y = top_y + idx as f32 * (HUB_ROW_H + HUB_ROW_GAP) + HUB_ROW_H * 0.5;
-    (x, y)
+fn ops_command_for_key(key: &str, mods_active: bool) -> Option<OpsCommand> {
+    if mods_active {
+        return None;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "+" | "=" => Some(OpsCommand::ZoomIn),
+        "-" | "_" => Some(OpsCommand::ZoomOut),
+        "0" => Some(OpsCommand::ResetView),
+        "up" | "w" => Some(OpsCommand::PrevBody),
+        "down" | "s" => Some(OpsCommand::NextBody),
+        "f" => Some(OpsCommand::Focus),
+        "d" => Some(OpsCommand::ToggleDetail),
+        "v" => Some(OpsCommand::Overview),
+        _ => None,
+    }
+}
+
+fn build_ops_panel_mode(model: &OpsModel) -> Option<OpsPanelMode> {
+    let fz = model.focused_zone()?;
+    if model.inspector_mode() == InspectorMode::Detail {
+        if let Some(body) = model.selected_body() {
+            return Some(OpsPanelMode::GoalDetail {
+                item: OpsPanelItem::from_body(body),
+            });
+        }
+    }
+    let items = model
+        .focused_bodies_ordered()
+        .into_iter()
+        .map(OpsPanelItem::from_body)
+        .collect();
+    Some(OpsPanelMode::SectorList {
+        sector: fz.name.clone(),
+        items,
+        selected_id: model.selected_body_id().map(str::to_string),
+    })
+}
+
+fn apply_panel_action(model: &mut OpsModel, action: OpsPanelAction) -> Vec<OpsEvent> {
+    match action {
+        OpsPanelAction::SelectGoal(id) => {
+            let mut evs = model.apply(OpsCommand::SelectBody(Some(id.clone())));
+            evs.extend(model.apply(OpsCommand::SetInspectorMode(InspectorMode::Detail)));
+            evs.push(OpsEvent::SelectGoal(id));
+            evs
+        }
+        OpsPanelAction::OpenSession(id) => vec![OpsEvent::OpenSession(id)],
+        OpsPanelAction::FocusSector(sector) => {
+            let already_focused = model
+                .focus_sector()
+                .is_some_and(|f| f.eq_ignore_ascii_case(&sector));
+            if sector.is_empty() || already_focused {
+                model.apply(OpsCommand::Focus)
+            } else {
+                let mut evs = model.apply(OpsCommand::SetFocusSector(Some(sector.clone())));
+                evs.push(OpsEvent::FocusSector(Some(sector)));
+                evs
+            }
+        }
+        OpsPanelAction::BackToSector(_) => {
+            model.apply(OpsCommand::SetInspectorMode(InspectorMode::List))
+        }
+        OpsPanelAction::OpenDrawer => vec![OpsEvent::OpenDrawer],
+        OpsPanelAction::ToggleView | OpsPanelAction::Close => model.apply(OpsCommand::Overview),
+    }
 }
 
 impl Render for OpsView {
@@ -1465,6 +1371,7 @@ impl Render for OpsView {
         let (intake_x, intake_y) = self.model.world_to_screen(0.0, self.model.intake_y() + 0.32);
         let unsorted = self.model.unsorted_count();
         let focus_hud = self.model.focus_sector().map(|s| s.to_string());
+        let sector_focused = focus_hud.is_some();
         let zones_empty = self.model.zones().is_empty();
 
         div()
@@ -1532,7 +1439,7 @@ impl Render for OpsView {
             }))
             .child(canvas_el)
             .children(self.zone_pills(cx))
-            .children(self.side_hubs(cx))
+            .children(self.ops_panel_layer())
             .children(self.hovered_session_label())
             .when(zones_empty, |d| {
                 d.child(
@@ -1683,7 +1590,7 @@ impl Render for OpsView {
             .child(
                 div()
                     .absolute()
-                    .right(px(16.0))
+                    .right(px(zoom_controls_right_px(sector_focused)))
                     .bottom(px(16.0))
                     .flex()
                     .items_center()
@@ -1813,7 +1720,77 @@ mod tests {
     }
 
     #[test]
-    fn side_hub_box_hugs_focused_ring_and_anchors_inner_edges() {
+    fn ops_panel_only_shown_when_sector_focused() {
+        let mut model = OpsModel::default();
+        model.apply(OpsCommand::SetData {
+            bodies: vec![
+                CosmicBody {
+                    id: "g1".into(),
+                    title: "Goal 1".into(),
+                    sector: "Relie".into(),
+                    ..Default::default()
+                },
+                CosmicBody {
+                    id: "g2".into(),
+                    title: "Goal 2".into(),
+                    sector: "Relie".into(),
+                    ..Default::default()
+                },
+            ],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        model.apply(OpsCommand::Resize {
+            width: 1440.0,
+            height: 800.0,
+        });
+
+        assert!(build_ops_panel_mode(&model).is_none());
+
+        model.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        match build_ops_panel_mode(&model) {
+            Some(OpsPanelMode::SectorList {
+                sector,
+                items,
+                selected_id,
+            }) => {
+                assert_eq!(sector, "Relie");
+                assert_eq!(items.len(), 2);
+                assert_eq!(selected_id, None);
+            }
+            other => panic!("expected SectorList, got {other:?}"),
+        }
+
+        model.apply(OpsCommand::ToggleDetail);
+        match build_ops_panel_mode(&model) {
+            Some(OpsPanelMode::GoalDetail { item }) => {
+                assert_eq!(item.id, "g1");
+            }
+            other => panic!("expected GoalDetail, got {other:?}"),
+        }
+
+        model.apply(OpsCommand::Overview);
+        assert!(build_ops_panel_mode(&model).is_none());
+    }
+
+    #[test]
+    fn key_bindings_map_navigation_and_inspector_commands() {
+        assert!(matches!(ops_command_for_key("up", false), Some(OpsCommand::PrevBody)));
+        assert!(matches!(ops_command_for_key("w", false), Some(OpsCommand::PrevBody)));
+        assert!(matches!(ops_command_for_key("W", false), Some(OpsCommand::PrevBody)));
+        assert!(matches!(ops_command_for_key("down", false), Some(OpsCommand::NextBody)));
+        assert!(matches!(ops_command_for_key("s", false), Some(OpsCommand::NextBody)));
+        assert!(matches!(ops_command_for_key("S", false), Some(OpsCommand::NextBody)));
+        assert!(matches!(ops_command_for_key("f", false), Some(OpsCommand::Focus)));
+        assert!(matches!(ops_command_for_key("d", false), Some(OpsCommand::ToggleDetail)));
+        assert!(matches!(ops_command_for_key("v", false), Some(OpsCommand::Overview)));
+        assert!(ops_command_for_key("w", true).is_none());
+        assert!(ops_command_for_key("f", true).is_none());
+    }
+
+    #[test]
+    fn panel_actions_update_model_and_emit_events() {
         let mut model = OpsModel::default();
         model.apply(OpsCommand::SetData {
             bodies: vec![CosmicBody {
@@ -1827,28 +1804,45 @@ mod tests {
             any_running: false,
         });
         model.apply(OpsCommand::Resize {
-            width: 1440.0,
+            width: 1200.0,
             height: 800.0,
         });
-        model.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
-        for _ in 0..200 {
-            if !model.tick_glide(0.016) {
-                break;
-            }
-        }
 
-        let (lx, ltop, _) = side_hub_box_for_model(&model, Side::Left, 2).expect("left box");
-        let (rx, rtop, _) = side_hub_box_for_model(&model, Side::Right, 2).expect("right box");
-        // On a 1440px wide viewport, both hubs should sit close to the centered ring, not pinned to window edges.
-        assert!(lx > 180.0, "expected left hub near ring, got x={lx}");
-        assert!(rx + HUB_BOX_W < 1260.0, "expected right hub near ring, got rx={rx}");
-        assert!((ltop - rtop).abs() < 1e-3);
+        let evs = apply_panel_action(&mut model, OpsPanelAction::FocusSector("Relie".into()));
+        assert_eq!(model.focus_sector(), Some("Relie"));
+        assert_eq!(evs, vec![OpsEvent::FocusSector(Some("Relie".into()))]);
 
-        let (lax, lay) = leader_anchor_for_row(Side::Left, lx, ltop, 1);
-        let (rax, ray) = leader_anchor_for_row(Side::Right, rx, rtop, 1);
-        assert_eq!(lax, lx + HUB_BOX_W);
-        assert_eq!(rax, rx);
-        assert_eq!(lay, ltop + HUB_ROW_H + HUB_ROW_GAP + HUB_ROW_H * 0.5);
-        assert_eq!(ray, lay);
+        let evs = apply_panel_action(&mut model, OpsPanelAction::SelectGoal("g1".into()));
+        assert_eq!(model.selected_body_id(), Some("g1"));
+        assert_eq!(model.inspector_mode(), InspectorMode::Detail);
+        assert_eq!(evs, vec![OpsEvent::SelectGoal("g1".into())]);
+
+        let evs = apply_panel_action(&mut model, OpsPanelAction::BackToSector("Relie".into()));
+        assert!(evs.is_empty());
+        assert_eq!(model.inspector_mode(), InspectorMode::List);
+
+        assert_eq!(
+            apply_panel_action(&mut model, OpsPanelAction::OpenSession("s1".into())),
+            vec![OpsEvent::OpenSession("s1".into())]
+        );
+        assert_eq!(
+            apply_panel_action(&mut model, OpsPanelAction::OpenDrawer),
+            vec![OpsEvent::OpenDrawer]
+        );
+
+        let evs = apply_panel_action(&mut model, OpsPanelAction::ToggleView);
+        assert_eq!(model.focus_sector(), None);
+        assert_eq!(evs, vec![OpsEvent::FocusSector(None)]);
+    }
+
+    #[test]
+    fn zoom_controls_stay_clear_of_ops_panel() {
+        let overview_right = zoom_controls_right_px(false);
+        let focused_right = zoom_controls_right_px(true);
+        assert_eq!(overview_right, PANEL_MARGIN_PX);
+        assert!(
+            focused_right >= PANEL_MARGIN_PX + OPS_PANEL_WIDTH + PANEL_ZOOM_GAP_PX,
+            "zoom controls must sit left of the right-side panel: {focused_right}"
+        );
     }
 }

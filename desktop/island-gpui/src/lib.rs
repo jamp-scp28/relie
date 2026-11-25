@@ -22,6 +22,7 @@ pub mod omnibar_model;
 pub mod omnibar_view;
 pub mod ops_ground;
 pub mod ops_model;
+pub mod ops_panel;
 pub mod ops_view;
 pub mod selectable;
 pub mod text_input;

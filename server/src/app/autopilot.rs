@@ -240,11 +240,32 @@ mod tests {
     use super::*;
     use crate::infra::db::{add_goal, create_session, put_special_proposal, replace_proposals_in_goal, set_lineage, update_goal};
 
-    fn db() -> (Connection, std::path::PathBuf) {
-        let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let ws = std::env::temp_dir().join(format!("relie-autopilot-{}-{tag}", std::process::id()));
+    struct TestDb {
+        conn: Option<Connection>,
+        ws: std::path::PathBuf,
+    }
+
+    impl std::ops::Deref for TestDb {
+        type Target = Connection;
+        fn deref(&self) -> &Connection {
+            self.conn.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            self.conn.take();
+            let _ = std::fs::remove_dir_all(&self.ws);
+        }
+    }
+
+    fn db() -> TestDb {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ws = std::env::temp_dir().join(format!("relie-autopilot-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
-        (db::open(&ws).unwrap(), ws)
+        TestDb { conn: Some(db::open(&ws).unwrap()), ws }
     }
 
     fn goal_with_steps(c: &Connection, steps: &[&str]) -> i64 {
@@ -262,7 +283,7 @@ mod tests {
 
     #[test]
     fn picks_the_first_open_step() {
-        let (c, ws) = db();
+        let c = db();
         let g = goal_with_steps(&c, &["[Immediate] Write the tick loop", "[Next] Add a test for pauses"]);
         assert_eq!(autopilot_goals(&c).unwrap(), vec![(g, "open".to_string())]);
         match plan_goal(&c, g, "open", NO, NO).unwrap() {
@@ -272,12 +293,11 @@ mod tests {
             }
             other => panic!("expected Run, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn pauses_on_gates_reviews_and_questions() {
-        let (c, ws) = db();
+        let c = db();
         let g = goal_with_steps(&c, &["[Next] Add a test for pauses"]);
         let yes: &dyn Fn(&str) -> bool = &|_| true;
         assert!(matches!(plan_goal(&c, g, "open", NO, yes).unwrap(), Plan::Pause(r) if r.contains("waiting on your answer")));
@@ -288,12 +308,11 @@ mod tests {
         assert!(matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Pause(r) if r.contains("budget")));
         put_special_proposal(&c, "s1", Some(g), "gate", "[Gate] Commit 2 files", "now").unwrap();
         assert!(matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Pause(r) if r.starts_with("gate")));
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn skips_goals_off_autopilot_or_closed_and_running_sessions() {
-        let (c, ws) = db();
+        let c = db();
         let g = goal_with_steps(&c, &["[Next] Add a test"]);
         c.execute("UPDATE sessions SET status = 'running' WHERE id = 's1'", []).unwrap();
         assert_eq!(plan_goal(&c, g, "working", NO, NO).unwrap(), Plan::Idle);
@@ -302,12 +321,11 @@ mod tests {
         update_goal(&c, g, None, None, None, None, Some(true)).unwrap();
         c.execute("UPDATE goals SET status = 'done' WHERE id = ?1", [g]).unwrap();
         assert!(autopilot_goals(&c).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn pauses_on_gate_done_and_review_even_when_session_is_closed() {
-        let (c, ws) = db();
+        let c = db();
         let g = goal_with_steps(&c, &["[Next] Closed step should not run"]);
         c.execute("UPDATE sessions SET status = 'closed' WHERE id = 's1'", []).unwrap();
         assert_eq!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Idle, "plain steps on closed sessions stay ignored");
@@ -323,12 +341,11 @@ mod tests {
                 "expected Pause containing {expected:?} for closed session {kind}"
             );
         }
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn defaults_off_persists_toggle_and_resumes_after_running_session() {
-        let (c, ws) = db();
+        let c = db();
         let g = add_goal(&c, Some("relie"), "Toggle test", "autopilot persists", "", "now").unwrap();
         let listed = db::list_goals(&c).unwrap();
         let row = listed.iter().find(|v| v["id"] == g).unwrap();
@@ -356,13 +373,11 @@ mod tests {
         let listed = db::list_goals(&c).unwrap();
         assert_eq!(listed.iter().find(|v| v["id"] == g).unwrap()["autopilot"], json!(false));
         assert!(autopilot_goals(&c).unwrap().is_empty());
-
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn pauses_on_wave_plan_steps_and_active_batches() {
-        let (c, ws) = db();
+        let c = db();
         let g = goal_with_steps(&c, &["[Wave 1] Task A", "[W2] Task B"]);
         assert!(
             matches!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Pause(r) if r.contains("Run All in Parallel")),
@@ -382,7 +397,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan_goal(&c, g, "open", NO, NO).unwrap(), Plan::Idle);
-
-        let _ = std::fs::remove_dir_all(ws);
     }
 }

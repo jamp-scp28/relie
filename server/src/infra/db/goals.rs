@@ -467,18 +467,37 @@ mod tests {
     use super::*;
     use crate::infra::db::{create_session, replace_proposals_in_goal, set_dirs, set_status, take_proposal};
 
-    fn db() -> (Connection, std::path::PathBuf) {
-        let ws = std::env::temp_dir().join(format!("relie-goals-{}-{}", std::process::id(), rand_tag()));
-        std::fs::create_dir_all(&ws).unwrap();
-        (crate::infra::db::open(&ws).unwrap(), ws)
+    struct TestDb {
+        conn: Option<Connection>,
+        ws: std::path::PathBuf,
     }
-    fn rand_tag() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+
+    impl std::ops::Deref for TestDb {
+        type Target = Connection;
+        fn deref(&self) -> &Connection {
+            self.conn.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            self.conn.take();
+            let _ = std::fs::remove_dir_all(&self.ws);
+        }
+    }
+
+    fn db() -> TestDb {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ws = std::env::temp_dir().join(format!("relie-goals-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        TestDb { conn: Some(crate::infra::db::open(&ws).unwrap()), ws }
     }
 
     #[test]
     fn joining_a_goal_claims_open_steps_and_resets_the_chain() {
-        let (c, ws) = db();
+        let c = db();
         create_session(&c, "s", "t", "claude", Some("relie"), "now").unwrap();
         set_lineage(&c, "s", None, Some("p"), 3).unwrap();
         let steps: Vec<String> = ["Add goals table", "Write UI badge"].iter().map(|s| s.to_string()).collect();
@@ -490,12 +509,11 @@ mod tests {
         assert_eq!(loose, 2, "without claim_open the open steps stay as they were");
         join_goal(&c, "s", g, true).unwrap();
         assert_eq!(open_proposals_for_goal(&c, g, "other").unwrap(), 2);
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn goal_caps_open_proposals_and_closing_clears_them() {
-        let (c, ws) = db();
+        let c = db();
         let g = add_goal(&c, Some("relie"), "Ship goals", "tests pass", "worktrees", "now").unwrap();
         for s in ["a", "b"] {
             create_session(&c, s, "t", "claude", Some("relie"), "now").unwrap();
@@ -519,13 +537,11 @@ mod tests {
         let sess_a_status: String = c.query_row("SELECT status FROM sessions WHERE id = 'a'", [], |r| r.get(0)).unwrap();
         assert_eq!(sess_a_status, "closed");
         assert_eq!(list_goals(&c).unwrap()[0]["sessions"], 2);
-        drop(c);
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn closing_loose_group_marks_it_closed_clears_proposals_and_opens_fresh_bucket() {
-        let (c, ws) = db();
+        let c = db();
         let loose1 = loose_group(&c, Some("Engineering"), "t1").unwrap();
         create_session(&c, "s1", "Loose work", "claude", Some("Engineering"), "t1").unwrap();
         replace_proposals_in_goal(&c, "s1", &["[Next] Clean up".into()], &[], Some(loose1), 3, "t1").unwrap();
@@ -542,13 +558,11 @@ mod tests {
         let loose2 = loose_group(&c, Some("Engineering"), "t4").unwrap();
         assert_ne!(loose2, loose1);
         assert_eq!(get_goal(&c, loose2).unwrap().unwrap().status, "open");
-        drop(c);
-        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
     fn claims_are_seen_by_other_live_sessions_only() {
-        let (c, ws) = db();
+        let c = db();
         let g = add_goal(&c, None, "G", "", "", "now").unwrap();
         create_session(&c, "a", "Fix parser", "claude", None, "now").unwrap();
         create_session(&c, "b", "Add UI", "claude", None, "now").unwrap();
@@ -583,7 +597,5 @@ mod tests {
         assert!(!add_parked(&c, Some("RELIE"), None, "b", "Try worktrees", "now").unwrap());
         let id = list_parked(&c).unwrap()[0]["id"].as_i64().unwrap();
         assert_eq!(take_parked(&c, id).unwrap().unwrap().1, "Try worktrees");
-        drop(c);
-        let _ = std::fs::remove_dir_all(ws);
     }
 }

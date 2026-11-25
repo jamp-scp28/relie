@@ -261,7 +261,15 @@ fn session_on(
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     if let Some(g) = gpu {
         let gpu_try = builder()?
-            .with_execution_providers([ort::ep::DirectML::default().with_device_id(g.index as i32).build().error_on_failure()])
+            .with_config_entry("session.use_device_allocator_for_initializers", "1")
+            .map_err(|e| format!("ORT config_entry: {e}"))?
+            .with_execution_providers([
+                ort::ep::DirectML::default()
+                    .with_device_id(g.index as i32)
+                    .build()
+                    .error_on_failure(),
+                ort::ep::CPU::default().with_arena_allocator(false).build(),
+            ])
             .map_err(|e| format!("DirectML ({}) failed: {e}", g.name))
             .and_then(|mut b| b.commit_from_file(path).map_err(|e| format!("Load {name} on {} (DirectML): {e}", g.name)));
         match gpu_try {
@@ -274,6 +282,8 @@ fn session_on(
         .map_err(|e| format!("ORT session builder: {e}"))?
         .with_intra_threads(threads)
         .map_err(|e| format!("ORT intra_threads: {e}"))?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|e| format!("ORT CPU execution provider: {e}"))?
         .commit_from_file(path)
         .map_err(|e| format!("Load {name} (CPU): {e}"))?;
     Ok((s, "CPU", "CPU".into()))

@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(st["files"]["vocab"], true);
         assert_eq!(st["files"]["runtime"], true);
         if kokoro::find_dedicated_gpu().is_some() {
-            assert_eq!(st["recommendedVariant"], "fp32");
+            assert_eq!(st["recommendedVariant"], "fp16");
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -821,5 +821,99 @@ mod tests {
             }
         }
         eprintln!("status: {}", status(ws, None));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_fp16_transcribes_cleanly_with_lower_vram() {
+        let Ok(ws_dir) = std::env::var("PARAKEET_WS")
+            .or_else(|_| std::env::var("RELIE_WORKSPACE"))
+            .or_else(|_| std::env::var("RELIE_WS"))
+        else {
+            eprintln!("Set PARAKEET_WS, RELIE_WORKSPACE, or RELIE_WS; skipping");
+            return;
+        };
+        let ws = Path::new(&ws_dir);
+        if !is_variant_installed(ws, ModelVariant::Fp16) {
+            install(ws, Some("fp16"))
+                .await
+                .expect("Parakeet FP16 install should succeed");
+        }
+
+        if is_variant_installed(ws, ModelVariant::Fp32) {
+            let _ = unload_if_idle(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(500));
+            let baseline = own_vram_mb();
+            ensure_engine_loaded(ws, ModelVariant::Fp32).expect("FP32 load");
+            let fp32_vram = own_vram_mb();
+            eprintln!("Parakeet FP32 VRAM: baseline=({baseline}) -> loaded=({fp32_vram})");
+            let _ = unload_if_idle(Duration::ZERO);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+
+        let before_fp16 = own_vram_mb();
+        let t_load = Instant::now();
+        ensure_engine_loaded(ws, ModelVariant::Fp16).expect("Parakeet FP16 load should succeed");
+        let load_elapsed = t_load.elapsed();
+        let fp16_vram = own_vram_mb();
+        eprintln!(
+            "Parakeet FP16 loaded in {:?}: before=({before_fp16}) -> loaded=({fp16_vram})",
+            load_elapsed
+        );
+
+        let st = status(ws, Some("fp16"));
+        eprintln!("Parakeet FP16 status: {st}");
+        if kokoro::find_dedicated_gpu().is_some() {
+            assert_eq!(st["executionProvider"], "DirectML", "Parakeet FP16 encoder must run on DirectML");
+        }
+        assert_eq!(st["loadedVariant"], "fp16");
+
+        // Synthesize a clean English test phrase with Kokoro (24 kHz WAV -> 16 kHz f32) if available,
+        // otherwise fall back to PARAKEET_CLIPS.
+        let samples_16k: Vec<f32> = if kokoro::is_installed(ws) {
+            let wav = kokoro::synthesize_kokoro_tts(
+                ws,
+                "Hello, testing Parakeet speech recognition in half precision.",
+                None,
+                1.0,
+                Some("en"),
+                None,
+            )
+            .await
+            .expect("Kokoro TTS for Parakeet test input");
+            let pcm_24k: Vec<f32> = wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect();
+            let out_len = pcm_24k.len() * 16_000 / 24_000;
+            (0..out_len)
+                .map(|i| {
+                    let pos = i as f64 * 24_000.0 / 16_000.0;
+                    let idx = (pos as usize).min(pcm_24k.len().saturating_sub(2));
+                    let frac = (pos - idx as f64) as f32;
+                    pcm_24k[idx] * (1.0 - frac) + pcm_24k[idx + 1] * frac
+                })
+                .collect()
+        } else {
+            let dir = std::env::var("PARAKEET_CLIPS").unwrap_or_default();
+            let p = Path::new(&dir).join("clip_en_short_16k.f32");
+            let bytes = std::fs::read(&p).expect("Need Kokoro installed or PARAKEET_CLIPS/clip_en_short_16k.f32");
+            bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+
+        let t0 = Instant::now();
+        let text = transcribe(ws, samples_16k, Some("fp16"))
+            .await
+            .expect("Parakeet FP16 transcribe should succeed");
+        let elapsed = t0.elapsed();
+        eprintln!("Parakeet FP16 transcribed in {:?}: {:?}", elapsed, text);
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("hello") && (lower.contains("testing") || lower.contains("speech") || lower.contains("recognition")),
+            "Unexpected Parakeet FP16 transcription: {text:?}"
+        );
     }
 }

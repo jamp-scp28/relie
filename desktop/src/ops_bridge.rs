@@ -774,18 +774,7 @@ impl OpsRadarState {
             let moons: Vec<CosmicMoon> = own
                 .iter()
                 .take(6)
-                .map(|s| {
-                    let running = s.status == "running";
-                    let error = s.status == "error";
-                    CosmicMoon {
-                        id: s.id.clone(),
-                        title: s.title.clone(),
-                        running,
-                        error,
-                        unseen: !running && !error && self.unseen.contains_key(&s.id),
-                        wave: false,
-                    }
-                })
+                .map(|s| build_moon(s, &self.unseen))
                 .collect();
 
             let unseen = own
@@ -798,7 +787,16 @@ impl OpsRadarState {
                 .filter_map(|s| self.unseen.get(&s.id).copied())
                 .max();
 
+            let own_ids: HashSet<&str> = own.iter().map(|s| s.id.as_str()).collect();
             let has_approval = own.iter().any(|s| approval_sessions.contains(s.id.as_str()));
+            let approvals = self
+                .approvals
+                .iter()
+                .filter(|a| a.session_id.as_deref().is_some_and(|id| own_ids.contains(id)))
+                .count() as u32;
+            let summary = own
+                .iter()
+                .find_map(|s| s.last.as_deref().and_then(non_empty));
             let running = g.status == "working"
                 || g.live_sessions > 0
                 || moons.iter().any(|m| m.running);
@@ -840,6 +838,21 @@ impl OpsRadarState {
                 moons,
                 done_at,
                 wave: false,
+                kind: if g.kind.is_empty() {
+                    "goal".to_string()
+                } else {
+                    g.kind.clone()
+                },
+                status: g.status.clone(),
+                summary,
+                goal_id: Some(g.id),
+                autopilot: g.autopilot,
+                gates: count_u32(g.gates),
+                open_proposals: count_u32(g.open_proposals),
+                tasks: count_u32(g.tasks),
+                parked: count_u32(g.parked),
+                approvals,
+                last_event_at: g.last_event_at.clone(),
             });
         }
 
@@ -852,6 +865,11 @@ impl OpsRadarState {
             }
 
             let has_approval = approval_sessions.contains(s.id.as_str());
+            let approvals = self
+                .approvals
+                .iter()
+                .filter(|a| a.session_id.as_deref() == Some(s.id.as_str()))
+                .count() as u32;
             let running = s.status == "running";
             let project = s
                 .project
@@ -890,16 +908,20 @@ impl OpsRadarState {
                 unseen: u32::from(unseen_done),
                 locked: false,
                 queue_rank: None,
-                moons: vec![CosmicMoon {
-                    id: s.id.clone(),
-                    title: s.title.clone(),
-                    running,
-                    error: s.status == "error",
-                    unseen: unseen_done,
-                    wave: false,
-                }],
+                moons: vec![build_moon(s, &self.unseen)],
                 done_at,
                 wave: false,
+                kind: "session".to_string(),
+                status: s.status.clone(),
+                summary: s.last.as_deref().and_then(non_empty),
+                goal_id: None,
+                autopilot: false,
+                gates: 0,
+                open_proposals: 0,
+                tasks: 0,
+                parked: 0,
+                approvals,
+                last_event_at: non_empty(&s.updated_at),
             });
         }
 
@@ -912,6 +934,32 @@ impl OpsRadarState {
             unsorted_count,
             any_running,
         }
+    }
+}
+
+fn count_u32(v: i64) -> u32 {
+    u32::try_from(v.max(0)).unwrap_or(u32::MAX)
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn build_moon(s: &OpsSessionRow, unseen_map: &HashMap<String, u64>) -> CosmicMoon {
+    let running = s.status == "running";
+    let error = s.status == "error";
+    CosmicMoon {
+        id: s.id.clone(),
+        title: s.title.clone(),
+        running,
+        error,
+        unseen: !running && !error && unseen_map.contains_key(&s.id),
+        wave: false,
+        engine: s.engine.clone(),
+        status: s.status.clone(),
+        last: s.last.as_deref().and_then(non_empty),
+        updated_at: non_empty(&s.updated_at),
     }
 }
 
@@ -1211,5 +1259,102 @@ mod tests {
         assert_eq!(data.bodies[0].unseen, 0);
         assert!(data.bodies[0].done_at.is_none());
         assert!(!data.bodies[0].moons[0].unseen);
+    }
+
+    #[test]
+    fn build_ops_data_populates_body_and_moon_metadata() {
+        let mut state = OpsRadarState::default();
+        assert!(state.apply(OpsCommand::SetProjects(OpsProjects {
+            projects: vec!["Engineering".into()],
+            archived: vec![],
+            activity: HashMap::new(),
+        })));
+        assert!(state.apply(OpsCommand::SetGoals(vec![OpsGoalRow {
+            id: 64,
+            title: "Inspector".into(),
+            status: "waiting".into(),
+            kind: "goal".into(),
+            project: Some("Engineering".into()),
+            autopilot: true,
+            sessions: 2,
+            live_sessions: 1,
+            open_proposals: 2,
+            gates: 1,
+            tasks: 4,
+            parked: 3,
+            last_event_at: Some("2026-11-24T20:10:00Z".into()),
+            created_at: "2026-11-24T19:00:00Z".into(),
+            closed_at: None,
+        }])));
+        assert!(state.apply(OpsCommand::SetSessions(vec![
+            OpsSessionRow {
+                id: "sess-goal".into(),
+                title: "Wire bridge".into(),
+                engine: "gemini".into(),
+                status: "running".into(),
+                project: Some("Engineering".into()),
+                goal_id: Some(64),
+                last: Some("Populating metadata".into()),
+                created_at: "2026-11-24T19:30:00Z".into(),
+                updated_at: "2026-11-24T20:11:00Z".into(),
+            },
+            OpsSessionRow {
+                id: "sess-solo".into(),
+                title: "Quick fix".into(),
+                engine: "codex".into(),
+                status: "idle".into(),
+                project: Some("Engineering".into()),
+                goal_id: None,
+                last: Some("Finished check".into()),
+                created_at: "2026-11-24T18:00:00Z".into(),
+                updated_at: "2026-11-24T18:30:00Z".into(),
+            },
+        ])));
+        assert!(state.apply(OpsCommand::SetApprovals(vec![PendingApproval {
+            id: "ap-1".into(),
+            session_id: Some("sess-goal".into()),
+            tool: Some("Bash".into()),
+            summary: None,
+            prompt: None,
+        }])));
+
+        let data = state.build_ops_data();
+        assert_eq!(data.bodies.len(), 2);
+
+        let goal = &data.bodies[0];
+        assert_eq!(goal.id, "goal-64");
+        assert_eq!(goal.kind, "goal");
+        assert_eq!(goal.status, "waiting");
+        assert_eq!(goal.summary.as_deref(), Some("Populating metadata"));
+        assert_eq!(goal.goal_id, Some(64));
+        assert!(goal.autopilot);
+        assert_eq!(goal.gates, 1);
+        assert_eq!(goal.open_proposals, 2);
+        assert_eq!(goal.tasks, 4);
+        assert_eq!(goal.parked, 3);
+        assert_eq!(goal.approvals, 1);
+        assert_eq!(goal.last_event_at.as_deref(), Some("2026-11-24T20:10:00Z"));
+        assert_eq!(goal.moons[0].engine, "gemini");
+        assert_eq!(goal.moons[0].status, "running");
+        assert_eq!(goal.moons[0].last.as_deref(), Some("Populating metadata"));
+        assert_eq!(goal.moons[0].updated_at.as_deref(), Some("2026-11-24T20:11:00Z"));
+
+        let solo = &data.bodies[1];
+        assert_eq!(solo.id, "sess-solo");
+        assert_eq!(solo.kind, "session");
+        assert_eq!(solo.status, "idle");
+        assert_eq!(solo.summary.as_deref(), Some("Finished check"));
+        assert_eq!(solo.goal_id, None);
+        assert!(!solo.autopilot);
+        assert_eq!(solo.gates, 0);
+        assert_eq!(solo.open_proposals, 0);
+        assert_eq!(solo.tasks, 0);
+        assert_eq!(solo.parked, 0);
+        assert_eq!(solo.approvals, 0);
+        assert_eq!(solo.last_event_at.as_deref(), Some("2026-11-24T18:30:00Z"));
+        assert_eq!(solo.moons[0].engine, "codex");
+        assert_eq!(solo.moons[0].status, "idle");
+        assert_eq!(solo.moons[0].last.as_deref(), Some("Finished check"));
+        assert_eq!(solo.moons[0].updated_at.as_deref(), Some("2026-11-24T18:30:00Z"));
     }
 }

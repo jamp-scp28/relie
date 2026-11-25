@@ -8,12 +8,13 @@
 
 use crate::ops_ground::{self, paint_ground, paint_wave, wave_radius, Ground, GroundView};
 use crate::ops_model::{
-    status_color, status_of, zone_tint, CosmicBody, InspectorMode, OpsCommand, OpsEvent, OpsModel,
-    PlacedSession, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE, SCOPE_R_IDLE,
-    SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
+    status_color, status_of, zone_tint, CosmicBody, OpsCommand, OpsEvent, OpsModel,
+    PlacedSession, SectorFilter, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE,
+    SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
 };
 use crate::ops_panel::{
-    render_ops_panel, OpsPanelAction, OpsPanelItem, OpsPanelMode, OpsPanelProps, OPS_PANEL_WIDTH,
+    render_ops_focus_card, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps, OpsFocusFilter,
+    OpsFocusGoal, OpsFocusProposal, OPS_PANEL_WIDTH,
 };
 use crate::console::ConsoleView;
 use crate::win32;
@@ -233,8 +234,8 @@ pub struct OpsView {
     console: Option<Entity<ConsoleView>>,
     console_was_open: bool,
     last_console_show_seq: u64,
-    /// Channel used by `render_ops_panel` click callbacks to dispatch actions onto `OpsView`.
-    panel_actions: Sender<OpsPanelAction>,
+    /// Channel used by `render_ops_focus_card` click callbacks to dispatch actions onto `OpsView`.
+    panel_actions: Sender<OpsFocusAction>,
     _console_sub: Option<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -351,7 +352,7 @@ impl OpsView {
             })
         });
 
-        let (panel_tx, panel_rx) = async_channel::unbounded::<OpsPanelAction>();
+        let (panel_tx, panel_rx) = async_channel::unbounded::<OpsFocusAction>();
         let panel_loop = cx.spawn_in(window, async move |this, cx| {
             while let Ok(action) = panel_rx.recv().await {
                 if this
@@ -532,14 +533,19 @@ impl OpsView {
         let positions = self.model.body_positions();
         let hover_body = self.model.hover_body_id();
         let selected_body = self.model.selected_body_id();
+        let sector_focused = focus_sector.is_some();
+        let active_filter = self.model.sector_filter();
+        let mut connector_target: Option<(f32, f32, f32, u32)> = None;
         for z in self.model.zones() {
             let dim = self.model.is_dim(&z.name);
             for b in &z.bodies {
                 let Some(&[bx, _, bz]) = positions.get(&b.id) else {
                     continue;
                 };
+                let filtered_out = !dim && sector_focused && !active_filter.matches(b);
+                let node_dim = dim || filtered_out;
                 let hovered = hover_body.is_some_and(|id| id == b.id);
-                let selected = !dim && selected_body.is_some_and(|id| id == b.id);
+                let selected = !node_dim && selected_body.is_some_and(|id| id == b.id);
                 self.paint_goal_marker(
                     window,
                     origin,
@@ -550,13 +556,53 @@ impl OpsView {
                     bz as f32,
                     hovered,
                     selected,
-                    dim,
+                    node_dim,
+                    sector_focused,
                     elapsed,
                 );
+                if selected && sector_focused {
+                    let status = status_of(b);
+                    let s = goal_base_radius(status);
+                    let reticle_r = s * 1.65 * 2.45 * ppu;
+                    let center = world_to_screen(bx as f32, bz as f32, &view, origin, ppu);
+                    let accent = if !b.proposals.is_empty() || !b.approval_requests.is_empty() {
+                        NEED_AMBER
+                    } else {
+                        status_color(status, b.wave)
+                    };
+                    connector_target = Some((
+                        f32::from(center.x),
+                        f32::from(center.y),
+                        reticle_r,
+                        accent,
+                    ));
+                }
             }
         }
 
-        // 7. Focused session `>_` markers + curved dotted links.
+        // 7. Tactical connector from the 3-o'clock selected circle to the focus card anchor.
+        if let Some((cx, cy, reticle_r, accent)) = connector_target {
+            let card_left_x =
+                f32::from(origin.x) + f32::from(bounds.size.width) - PANEL_MARGIN_PX - OPS_PANEL_WIDTH;
+            let card_anchor_y = f32::from(origin.y) + PANEL_MARGIN_PX + 76.0;
+            if let Some(pts) =
+                tactical_connector_points(cx, cy, reticle_r, card_left_x, card_anchor_y)
+            {
+                let line_col = rgba_u32(lighten_rgb(accent, 1.5), 0.65);
+                let mut pb = PathBuilder::stroke(px(1.25));
+                pb.move_to(pts[0]);
+                pb.line_to(pts[1]);
+                pb.line_to(pts[2]);
+                pb.line_to(pts[3]);
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, line_col);
+                }
+                fill_circle(window, f32::from(pts[0].x), f32::from(pts[0].y), 2.5, line_col);
+                fill_circle(window, f32::from(pts[3].x), f32::from(pts[3].y), 2.5, line_col);
+            }
+        }
+
+        // 8. Focused session `>_` markers + curved dotted links.
         let hover_moon = self.model.hover_moon_id();
         for s in self.model.focused_sessions() {
             let held = hover_moon.is_some_and(|id| id == s.moon.id);
@@ -777,6 +823,7 @@ impl OpsView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn paint_goal_marker(
         &self,
         window: &mut Window,
@@ -789,18 +836,14 @@ impl OpsView {
         hover: bool,
         selected: bool,
         dim: bool,
+        sector_focused: bool,
         elapsed: f32,
     ) {
         let status = status_of(body);
         let color = status_color(status, body.wave);
         let run_color = if body.wave { WAVE_RUN } else { RUN_BLUE };
         let done_color = if body.wave { WAVE_DONE } else { DONE_GREEN };
-        let s = match status {
-            Status::Now => 0.055_f32,
-            Status::Open => 0.045_f32,
-            _ => 0.05_f32,
-        };
-        let hot = hover || selected || body.locked;
+        let s = goal_base_radius(status);
         let glow = lighten_rgb(color, if status == Status::Open { 1.15 } else { 1.8 });
         let fade = if dim { 0.25_f32 } else { 1.0_f32 };
 
@@ -852,7 +895,7 @@ impl OpsView {
         }
 
         // Core marker + outer ring.
-        let scale = if hot { 1.35_f32 } else { 1.0_f32 };
+        let scale = goal_marker_scale(sector_focused, selected, hover, body.locked);
         let r_px = s * scale * ppu;
         fill_circle(window, cx, cy, r_px, rgba_u32(glow, fade));
         stroke_circle(
@@ -872,7 +915,7 @@ impl OpsView {
         // Locked square frame (instanced quad outline).
         if body.locked {
             let half = s * 2.32 * ppu;
-            stroke_square(window, cx, cy, half, (s * 0.15 * ppu).max(1.0), rgba_u32(0xFFFFFF, 0.92));
+            stroke_square(window, cx, cy, half, (s * 0.15 * ppu).max(1.0), rgba_u32(0xFFFFFF, 0.92 * fade));
         }
 
         // 3 o'clock selected-node highlight reticle.
@@ -881,7 +924,7 @@ impl OpsView {
                 window,
                 cx,
                 cy,
-                s * 2.55 * ppu,
+                r_px * 2.05,
                 (s * 0.18 * ppu).max(1.3),
                 rgba_u32(0xF8FAFC, 0.95),
             );
@@ -889,7 +932,7 @@ impl OpsView {
                 window,
                 cx,
                 cy,
-                s * 3.05 * ppu,
+                r_px * 2.45,
                 (s * 0.12 * ppu).max(1.0),
                 rgba_u32(lighten_rgb(RUN_BLUE, 1.6), 0.78),
             );
@@ -1069,15 +1112,16 @@ impl OpsView {
         let mods_active = ev.keystroke.modifiers.control
             || ev.keystroke.modifiers.alt
             || ev.keystroke.modifiers.platform;
-        if let Some(cmd) = ops_command_for_key(&ev.keystroke.key, mods_active) {
+        let sector_focused = self.model.focus_sector().is_some();
+        if let Some(cmd) = ops_command_for_key(&ev.keystroke.key, mods_active, sector_focused) {
             let evs = self.model.apply(cmd);
             self.emit_all(evs);
             cx.notify();
             return;
         }
         if ev.keystroke.key == "escape" {
-            if self.model.focus_sector().is_some() {
-                let evs = self.model.apply(OpsCommand::ResetView);
+            if sector_focused {
+                let evs = self.model.apply(OpsCommand::Overview);
                 self.emit_all(evs);
                 cx.notify();
             } else {
@@ -1166,34 +1210,28 @@ impl OpsView {
         out
     }
 
-    fn handle_panel_action(&mut self, action: OpsPanelAction, cx: &mut Context<Self>) {
-        let evs = apply_panel_action(&mut self.model, action);
+    fn handle_panel_action(&mut self, action: OpsFocusAction, cx: &mut Context<Self>) {
+        let evs = apply_focus_action(&mut self.model, action);
         self.emit_all(evs);
         cx.notify();
     }
 
     fn ops_panel_layer(&self) -> Option<AnyElement> {
-        let mode = build_ops_panel_mode(&self.model)?;
-        let now_ms = SystemTime::now()
+        let mut props = build_ops_focus_props(&self.model)?;
+        props.now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let tx = self.panel_actions.clone();
-        let props = OpsPanelProps {
-            mode,
-            now_ms,
-            parked: self.model.parked(),
-            pinned: false,
-            on_action: Some(Arc::new(move |action| {
-                let _ = tx.try_send(action);
-            })),
-        };
+        props.on_action = Some(Arc::new(move |action| {
+            let _ = tx.try_send(action);
+        }));
         Some(
             div()
                 .absolute()
                 .top(px(PANEL_MARGIN_PX))
                 .right(px(PANEL_MARGIN_PX))
-                .child(render_ops_panel(&props))
+                .child(render_ops_focus_card(&props))
                 .into_any_element(),
         )
     }
@@ -1271,54 +1309,204 @@ fn zoom_controls_right_px(sector_focused: bool) -> f32 {
     }
 }
 
-fn ops_command_for_key(key: &str, mods_active: bool) -> Option<OpsCommand> {
+fn goal_base_radius(status: Status) -> f32 {
+    match status {
+        Status::Now => 0.055,
+        Status::Open => 0.045,
+        _ => 0.05,
+    }
+}
+
+fn goal_marker_scale(sector_focused: bool, selected: bool, hover: bool, locked: bool) -> f32 {
+    if sector_focused {
+        if selected {
+            1.65
+        } else if hover {
+            1.0
+        } else {
+            0.7
+        }
+    } else if hover || selected || locked {
+        1.35
+    } else {
+        1.0
+    }
+}
+
+fn tactical_connector_points(
+    cx: f32,
+    cy: f32,
+    reticle_r: f32,
+    card_left_x: f32,
+    card_anchor_y: f32,
+) -> Option<[Point<Pixels>; 4]> {
+    let start_x = cx + reticle_r + 4.0;
+    if card_left_x <= start_x + 12.0 {
+        return None;
+    }
+    let elbow_x = card_left_x - 14.0;
+    let mid_x = (start_x + (card_left_x - start_x) * 0.45).min(elbow_x);
+    Some([
+        point(px(start_x), px(cy)),
+        point(px(mid_x), px(cy)),
+        point(px(elbow_x), px(card_anchor_y)),
+        point(px(card_left_x), px(card_anchor_y)),
+    ])
+}
+
+fn ops_command_for_key(key: &str, mods_active: bool, sector_focused: bool) -> Option<OpsCommand> {
     if mods_active {
         return None;
     }
     match key.to_ascii_lowercase().as_str() {
         "+" | "=" => Some(OpsCommand::ZoomIn),
         "-" | "_" => Some(OpsCommand::ZoomOut),
-        "0" => Some(OpsCommand::ResetView),
-        "up" | "w" => Some(OpsCommand::PrevBody),
+        "0" => Some(OpsCommand::Overview),
+        "up" => Some(OpsCommand::PrevBody),
         "down" | "s" => Some(OpsCommand::NextBody),
-        "f" => Some(OpsCommand::Focus),
-        "d" => Some(OpsCommand::ToggleDetail),
-        "v" => Some(OpsCommand::Overview),
+        "f" => Some(if sector_focused {
+            OpsCommand::NextBody
+        } else {
+            OpsCommand::Focus
+        }),
+        "d" => Some(OpsCommand::PrevBody),
+        "v" | "enter" => Some(OpsCommand::OpenSelected),
+        "a" => Some(OpsCommand::ToggleFilter(SectorFilter::Running)),
+        "w" => Some(OpsCommand::ToggleFilter(SectorFilter::Waiting)),
         _ => None,
     }
 }
 
-fn build_ops_panel_mode(model: &OpsModel) -> Option<OpsPanelMode> {
-    let fz = model.focused_zone()?;
-    if model.inspector_mode() == InspectorMode::Detail {
-        if let Some(body) = model.selected_body() {
-            return Some(OpsPanelMode::GoalDetail {
-                item: OpsPanelItem::from_body(body),
-            });
-        }
+fn focus_filter_from_sector(f: SectorFilter) -> OpsFocusFilter {
+    match f {
+        SectorFilter::All => OpsFocusFilter::All,
+        SectorFilter::Running => OpsFocusFilter::Active,
+        SectorFilter::Waiting => OpsFocusFilter::Waiting,
     }
-    let items = model
+}
+
+fn sector_filter_from_focus(f: OpsFocusFilter) -> SectorFilter {
+    match f {
+        OpsFocusFilter::All => SectorFilter::All,
+        OpsFocusFilter::Active => SectorFilter::Running,
+        OpsFocusFilter::Waiting => SectorFilter::Waiting,
+    }
+}
+
+fn focus_goal_from_body(body: &CosmicBody) -> OpsFocusGoal {
+    let mut goal = OpsFocusGoal::from_body(body);
+    goal.proposal = body.proposals.first().map(|p| OpsFocusProposal {
+        id: p.id.to_string(),
+        summary: p.title.clone(),
+    });
+    goal.approval = body.approval_requests.first().map(|a| OpsFocusApproval {
+        id: a.id.clone(),
+        summary: if a.summary.is_empty() {
+            a.tool.clone()
+        } else {
+            a.summary.clone()
+        },
+        session_id: (!a.session.is_empty()).then(|| a.session.clone()),
+    });
+    goal
+}
+
+fn build_ops_focus_props(model: &OpsModel) -> Option<OpsFocusCardProps> {
+    let fz = model.focused_zone()?;
+    let goals: Vec<OpsFocusGoal> = model
         .focused_bodies_ordered()
         .into_iter()
-        .map(OpsPanelItem::from_body)
+        .map(focus_goal_from_body)
         .collect();
-    Some(OpsPanelMode::SectorList {
+    let filter = focus_filter_from_sector(model.sector_filter());
+    let index = model
+        .selected_body_id()
+        .and_then(|sel| {
+            model
+                .filtered_bodies_ordered()
+                .iter()
+                .position(|b| b.id == sel)
+        })
+        .unwrap_or(0);
+    Some(OpsFocusCardProps {
         sector: fz.name.clone(),
-        items,
-        selected_id: model.selected_body_id().map(str::to_string),
+        goals,
+        filter,
+        index,
+        now_ms: 0,
+        parked: model.parked(),
+        on_action: None,
     })
 }
 
-fn apply_panel_action(model: &mut OpsModel, action: OpsPanelAction) -> Vec<OpsEvent> {
+fn apply_focus_action(model: &mut OpsModel, action: OpsFocusAction) -> Vec<OpsEvent> {
     match action {
-        OpsPanelAction::SelectGoal(id) => {
-            let mut evs = model.apply(OpsCommand::SelectBody(Some(id.clone())));
-            evs.extend(model.apply(OpsCommand::SetInspectorMode(InspectorMode::Detail)));
-            evs.push(OpsEvent::SelectGoal(id));
+        OpsFocusAction::SetFilter(filter) => {
+            model.apply(OpsCommand::SetFilter(sector_filter_from_focus(filter)))
+        }
+        OpsFocusAction::Step(delta) => {
+            let mut evs = Vec::new();
+            let steps = delta.unsigned_abs();
+            let cmd = if delta >= 0 {
+                OpsCommand::NextBody
+            } else {
+                OpsCommand::PrevBody
+            };
+            for _ in 0..steps {
+                evs.extend(model.apply(cmd.clone()));
+            }
             evs
         }
-        OpsPanelAction::OpenSession(id) => vec![OpsEvent::OpenSession(id)],
-        OpsPanelAction::FocusSector(sector) => {
+        OpsFocusAction::ApproveProposal {
+            goal_id,
+            proposal_id,
+        } => {
+            if model.parked() {
+                return Vec::new();
+            }
+            match proposal_id.parse::<i64>() {
+                Ok(pid) => vec![OpsEvent::ApproveProposal {
+                    body_id: goal_id,
+                    proposal_id: pid,
+                }],
+                Err(_) => Vec::new(),
+            }
+        }
+        OpsFocusAction::AllowApproval { approval_id, .. } => {
+            if model.parked() {
+                Vec::new()
+            } else {
+                vec![OpsEvent::AnswerApproval {
+                    approval_id,
+                    allow: true,
+                }]
+            }
+        }
+        OpsFocusAction::DenyApproval { approval_id, .. } => {
+            if model.parked() {
+                Vec::new()
+            } else {
+                vec![OpsEvent::AnswerApproval {
+                    approval_id,
+                    allow: false,
+                }]
+            }
+        }
+        OpsFocusAction::OpenGoal(id) => {
+            if model.parked() {
+                Vec::new()
+            } else {
+                vec![OpsEvent::SelectGoal(id)]
+            }
+        }
+        OpsFocusAction::OpenSession(id) => {
+            if model.parked() {
+                Vec::new()
+            } else {
+                vec![OpsEvent::OpenSession(id)]
+            }
+        }
+        OpsFocusAction::FocusSector(sector) => {
             let already_focused = model
                 .focus_sector()
                 .is_some_and(|f| f.eq_ignore_ascii_case(&sector));
@@ -1330,11 +1518,8 @@ fn apply_panel_action(model: &mut OpsModel, action: OpsPanelAction) -> Vec<OpsEv
                 evs
             }
         }
-        OpsPanelAction::BackToSector(_) => {
-            model.apply(OpsCommand::SetInspectorMode(InspectorMode::List))
-        }
-        OpsPanelAction::OpenDrawer => vec![OpsEvent::OpenDrawer],
-        OpsPanelAction::ToggleView | OpsPanelAction::Close => model.apply(OpsCommand::Overview),
+        OpsFocusAction::OpenDrawer => vec![OpsEvent::OpenDrawer],
+        OpsFocusAction::ToggleView | OpsFocusAction::Close => model.apply(OpsCommand::Overview),
     }
 }
 
@@ -1721,6 +1906,118 @@ mod tests {
 
     #[test]
     fn ops_panel_only_shown_when_sector_focused() {
+        use crate::ops_model::{CosmicApproval, CosmicProposal, CosmicRing};
+
+        let mut model = OpsModel::default();
+        model.apply(OpsCommand::SetData {
+            bodies: vec![
+                CosmicBody {
+                    id: "g1".into(),
+                    title: "Goal 1".into(),
+                    sector: "Relie".into(),
+                    ring: CosmicRing::Now,
+                    proposals: vec![CosmicProposal {
+                        id: 42,
+                        title: "Ship it".into(),
+                        kind: "immediate".into(),
+                    }],
+                    ..Default::default()
+                },
+                CosmicBody {
+                    id: "g2".into(),
+                    title: "Goal 2".into(),
+                    sector: "Relie".into(),
+                    ring: CosmicRing::Run,
+                    running: true,
+                    approval_requests: vec![CosmicApproval {
+                        id: "ap-1".into(),
+                        session: "s1".into(),
+                        tool: "Bash".into(),
+                        summary: "Run cargo test".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        model.apply(OpsCommand::Resize {
+            width: 1440.0,
+            height: 800.0,
+        });
+
+        assert!(build_ops_focus_props(&model).is_none());
+
+        model.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        let props = build_ops_focus_props(&model).expect("focus props when sector focused");
+        assert_eq!(props.sector, "Relie");
+        assert_eq!(props.goals.len(), 2);
+        assert_eq!(props.filter, OpsFocusFilter::All);
+        assert_eq!(props.index, 0);
+        assert_eq!(
+            props.goals[0].proposal.as_ref().map(|p| p.id.as_str()),
+            Some("42")
+        );
+        assert_eq!(
+            props.goals[1].approval.as_ref().map(|a| a.id.as_str()),
+            Some("ap-1")
+        );
+
+        model.apply(OpsCommand::ToggleFilter(SectorFilter::Running));
+        let props_run = build_ops_focus_props(&model).expect("filtered focus props");
+        assert_eq!(props_run.filter, OpsFocusFilter::Active);
+        assert_eq!(props_run.filtered().len(), 1);
+        assert_eq!(props_run.current().map(|g| g.id.as_str()), Some("g2"));
+
+        model.apply(OpsCommand::Overview);
+        assert!(build_ops_focus_props(&model).is_none());
+    }
+
+    #[test]
+    fn key_bindings_map_navigation_and_inspector_commands() {
+        assert!(matches!(
+            ops_command_for_key("f", false, false),
+            Some(OpsCommand::Focus)
+        ));
+        assert!(matches!(
+            ops_command_for_key("F", false, true),
+            Some(OpsCommand::NextBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("d", false, true),
+            Some(OpsCommand::PrevBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("v", false, true),
+            Some(OpsCommand::OpenSelected)
+        ));
+        assert!(matches!(
+            ops_command_for_key("a", false, true),
+            Some(OpsCommand::ToggleFilter(SectorFilter::Running))
+        ));
+        assert!(matches!(
+            ops_command_for_key("w", false, true),
+            Some(OpsCommand::ToggleFilter(SectorFilter::Waiting))
+        ));
+        assert!(matches!(
+            ops_command_for_key("0", false, true),
+            Some(OpsCommand::Overview)
+        ));
+        assert!(matches!(
+            ops_command_for_key("up", false, true),
+            Some(OpsCommand::PrevBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("down", false, true),
+            Some(OpsCommand::NextBody)
+        ));
+        assert!(ops_command_for_key("w", true, true).is_none());
+        assert!(ops_command_for_key("f", true, false).is_none());
+    }
+
+    #[test]
+    fn panel_actions_update_model_and_emit_events() {
         let mut model = OpsModel::default();
         model.apply(OpsCommand::SetData {
             bodies: vec![
@@ -1734,105 +2031,104 @@ mod tests {
                     id: "g2".into(),
                     title: "Goal 2".into(),
                     sector: "Relie".into(),
+                    running: true,
                     ..Default::default()
                 },
             ],
             sectors: vec!["Relie".into()],
             unsorted_count: 0,
-            any_running: false,
-        });
-        model.apply(OpsCommand::Resize {
-            width: 1440.0,
-            height: 800.0,
-        });
-
-        assert!(build_ops_panel_mode(&model).is_none());
-
-        model.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
-        match build_ops_panel_mode(&model) {
-            Some(OpsPanelMode::SectorList {
-                sector,
-                items,
-                selected_id,
-            }) => {
-                assert_eq!(sector, "Relie");
-                assert_eq!(items.len(), 2);
-                assert_eq!(selected_id, None);
-            }
-            other => panic!("expected SectorList, got {other:?}"),
-        }
-
-        model.apply(OpsCommand::ToggleDetail);
-        match build_ops_panel_mode(&model) {
-            Some(OpsPanelMode::GoalDetail { item }) => {
-                assert_eq!(item.id, "g1");
-            }
-            other => panic!("expected GoalDetail, got {other:?}"),
-        }
-
-        model.apply(OpsCommand::Overview);
-        assert!(build_ops_panel_mode(&model).is_none());
-    }
-
-    #[test]
-    fn key_bindings_map_navigation_and_inspector_commands() {
-        assert!(matches!(ops_command_for_key("up", false), Some(OpsCommand::PrevBody)));
-        assert!(matches!(ops_command_for_key("w", false), Some(OpsCommand::PrevBody)));
-        assert!(matches!(ops_command_for_key("W", false), Some(OpsCommand::PrevBody)));
-        assert!(matches!(ops_command_for_key("down", false), Some(OpsCommand::NextBody)));
-        assert!(matches!(ops_command_for_key("s", false), Some(OpsCommand::NextBody)));
-        assert!(matches!(ops_command_for_key("S", false), Some(OpsCommand::NextBody)));
-        assert!(matches!(ops_command_for_key("f", false), Some(OpsCommand::Focus)));
-        assert!(matches!(ops_command_for_key("d", false), Some(OpsCommand::ToggleDetail)));
-        assert!(matches!(ops_command_for_key("v", false), Some(OpsCommand::Overview)));
-        assert!(ops_command_for_key("w", true).is_none());
-        assert!(ops_command_for_key("f", true).is_none());
-    }
-
-    #[test]
-    fn panel_actions_update_model_and_emit_events() {
-        let mut model = OpsModel::default();
-        model.apply(OpsCommand::SetData {
-            bodies: vec![CosmicBody {
-                id: "g1".into(),
-                title: "Goal 1".into(),
-                sector: "Relie".into(),
-                ..Default::default()
-            }],
-            sectors: vec!["Relie".into()],
-            unsorted_count: 0,
-            any_running: false,
+            any_running: true,
         });
         model.apply(OpsCommand::Resize {
             width: 1200.0,
             height: 800.0,
         });
 
-        let evs = apply_panel_action(&mut model, OpsPanelAction::FocusSector("Relie".into()));
+        let evs = apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
         assert_eq!(model.focus_sector(), Some("Relie"));
         assert_eq!(evs, vec![OpsEvent::FocusSector(Some("Relie".into()))]);
-
-        let evs = apply_panel_action(&mut model, OpsPanelAction::SelectGoal("g1".into()));
         assert_eq!(model.selected_body_id(), Some("g1"));
-        assert_eq!(model.inspector_mode(), InspectorMode::Detail);
-        assert_eq!(evs, vec![OpsEvent::SelectGoal("g1".into())]);
 
-        let evs = apply_panel_action(&mut model, OpsPanelAction::BackToSector("Relie".into()));
-        assert!(evs.is_empty());
-        assert_eq!(model.inspector_mode(), InspectorMode::List);
+        apply_focus_action(&mut model, OpsFocusAction::Step(1));
+        assert_eq!(model.selected_body_id(), Some("g2"));
+        apply_focus_action(&mut model, OpsFocusAction::Step(-1));
+        assert_eq!(model.selected_body_id(), Some("g1"));
+
+        apply_focus_action(&mut model, OpsFocusAction::SetFilter(OpsFocusFilter::Active));
+        assert_eq!(model.sector_filter(), SectorFilter::Running);
+        assert_eq!(model.selected_body_id(), Some("g2"));
 
         assert_eq!(
-            apply_panel_action(&mut model, OpsPanelAction::OpenSession("s1".into())),
+            apply_focus_action(
+                &mut model,
+                OpsFocusAction::ApproveProposal {
+                    goal_id: "g1".into(),
+                    proposal_id: "42".into(),
+                }
+            ),
+            vec![OpsEvent::ApproveProposal {
+                body_id: "g1".into(),
+                proposal_id: 42,
+            }]
+        );
+        assert_eq!(
+            apply_focus_action(
+                &mut model,
+                OpsFocusAction::AllowApproval {
+                    goal_id: "g2".into(),
+                    approval_id: "ap-1".into(),
+                }
+            ),
+            vec![OpsEvent::AnswerApproval {
+                approval_id: "ap-1".into(),
+                allow: true,
+            }]
+        );
+        assert_eq!(
+            apply_focus_action(
+                &mut model,
+                OpsFocusAction::DenyApproval {
+                    goal_id: "g2".into(),
+                    approval_id: "ap-1".into(),
+                }
+            ),
+            vec![OpsEvent::AnswerApproval {
+                approval_id: "ap-1".into(),
+                allow: false,
+            }]
+        );
+        assert_eq!(
+            apply_focus_action(&mut model, OpsFocusAction::OpenGoal("g1".into())),
+            vec![OpsEvent::SelectGoal("g1".into())]
+        );
+        assert_eq!(
+            apply_focus_action(&mut model, OpsFocusAction::OpenSession("s1".into())),
             vec![OpsEvent::OpenSession("s1".into())]
         );
         assert_eq!(
-            apply_panel_action(&mut model, OpsPanelAction::OpenDrawer),
+            apply_focus_action(&mut model, OpsFocusAction::OpenDrawer),
             vec![OpsEvent::OpenDrawer]
         );
 
-        let evs = apply_panel_action(&mut model, OpsPanelAction::ToggleView);
+        let evs = apply_focus_action(&mut model, OpsFocusAction::ToggleView);
         assert_eq!(model.focus_sector(), None);
         assert_eq!(evs, vec![OpsEvent::FocusSector(None)]);
+    }
+
+    #[test]
+    fn focused_scaling_and_tactical_connector_geometry() {
+        assert!((goal_marker_scale(true, true, false, false) - 1.65).abs() < 1e-6);
+        assert!((goal_marker_scale(true, false, false, false) - 0.7).abs() < 1e-6);
+        assert!((goal_marker_scale(false, false, true, false) - 1.35).abs() < 1e-6);
+
+        let pts = tactical_connector_points(420.0, 300.0, 24.0, 1112.0, 92.0)
+            .expect("connector when card is right of reticle");
+        assert!((f32::from(pts[0].x) - 448.0).abs() < 1e-4);
+        assert!((f32::from(pts[0].y) - 300.0).abs() < 1e-4);
+        assert!((f32::from(pts[3].x) - 1112.0).abs() < 1e-4);
+        assert!((f32::from(pts[3].y) - 92.0).abs() < 1e-4);
+
+        assert!(tactical_connector_points(1100.0, 300.0, 24.0, 1112.0, 92.0).is_none());
     }
 
     #[test]

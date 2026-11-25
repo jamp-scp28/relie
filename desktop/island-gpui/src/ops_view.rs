@@ -2187,6 +2187,7 @@ mod tests {
                         id: 42,
                         title: "Ship it".into(),
                         kind: "immediate".into(),
+                        ..Default::default()
                     }],
                     ..Default::default()
                 },

@@ -8,15 +8,18 @@
 
 use crate::ops_ground::{self, paint_ground, paint_wave, wave_radius, Ground, GroundView};
 use crate::ops_model::{
-    status_color, status_of, zone_tint, CosmicBody, DockSector, OpsCommand, OpsEvent, OpsModel,
-    PlacedSession, SectorFilter, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE,
-    SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
+    status_color, status_of, triage_queue, zone_tint, CosmicBody, DockSector,
+    OpsCommand, OpsEvent, OpsModel, PlacedSession, SectorFilter, Status, Triage, Zone, DONE_GREEN,
+    NEED_AMBER, OPEN_SLATE, RUN_BLUE, SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
 };
 use crate::ops_panel::{
-    render_ops_focus_card, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps, OpsFocusFilter,
-    OpsFocusGoal, OpsFocusProposal, OPS_FOCUS_CARD_ANCHOR_Y, OPS_FOCUS_CARD_EST_HEIGHT,
-    OPS_FOCUS_CARD_WIDTH, OPS_QUICK_CHAT_MIN_HEIGHT, OPS_QUICK_CHAT_WIDTH,
+    render_minimap_legend, render_ops_focus_card, render_ops_overview_tiles, render_ops_queue,
+    why_line_for_body, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps, OpsFocusFilter,
+    OpsFocusGoal, OpsFocusProposal, OpsQueueAction, OpsQueueProps, OpsQueueRow, OpsSectorTile,
+    OPS_FOCUS_CARD_EST_HEIGHT, OPS_FOCUS_CARD_WIDTH,
+    OPS_MINIMAP_SIZE_PX, OPS_QUEUE_WIDTH_FRAC, OPS_QUICK_CHAT_MIN_HEIGHT, OPS_QUICK_CHAT_WIDTH,
 };
+use crate::text_input::{TextBuffer, TextKeyAction, TextKeyConfig};
 use crate::console::ConsoleTarget;
 use crate::console::ConsoleView;
 use crate::win32;
@@ -28,12 +31,11 @@ use gpui::{
     MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString,
     Subscription, Task, Window,
 };
+use std::collections::HashSet;
 use std::f32::consts::{PI, SQRT_2};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SWEEP_R: f32 = SCOPE_R_IDLE as f32 + 0.04;
-const BEAM_BASE: f32 = 0.075;
 const OPS_FRAME: Duration = Duration::from_millis(16);
 const PANEL_MARGIN_PX: f32 = 16.0;
 
@@ -99,6 +101,7 @@ fn append_arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) 
     pb.arc_to(point(px(r), px(r)), px(0.0), large, true, p1);
 }
 
+#[cfg(test)]
 #[inline]
 fn append_wedge(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
     if r <= 0.0 {
@@ -236,7 +239,14 @@ pub struct OpsView {
     console_was_open: bool,
     last_console_show_seq: u64,
     /// Channel used by `render_ops_focus_card` click callbacks to dispatch actions onto `OpsView`.
+    #[allow(dead_code)]
     panel_actions: Sender<OpsFocusAction>,
+    /// Channel used by `render_ops_queue` / `render_ops_overview_tiles` click callbacks.
+    queue_actions: Sender<OpsQueueAction>,
+    expanded_rows: HashSet<String>,
+    full_prompt_id: Option<String>,
+    rename: Option<(String, String, TextBuffer)>,
+    minimap_bounds: Bounds<Pixels>,
     _console_sub: Option<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -365,6 +375,18 @@ impl OpsView {
             }
         });
 
+        let (queue_tx, queue_rx) = async_channel::unbounded::<OpsQueueAction>();
+        let queue_loop = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(action) = queue_rx.recv().await {
+                if this
+                    .update_in(cx, |view, _window, cx| view.handle_queue_action(action, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let now = Instant::now();
         Self {
             model,
@@ -381,8 +403,13 @@ impl OpsView {
             console_was_open: false,
             last_console_show_seq: 0,
             panel_actions: panel_tx,
+            queue_actions: queue_tx,
+            expanded_rows: HashSet::new(),
+            full_prompt_id: None,
+            rename: None,
+            minimap_bounds: Bounds::default(),
             _console_sub: console_sub,
-            _tasks: vec![command_loop, ticker, panel_loop],
+            _tasks: vec![command_loop, ticker, panel_loop, queue_loop],
         }
     }
 
@@ -494,7 +521,6 @@ impl OpsView {
     }
 
     fn paint_scene(&self, window: &mut Window, bounds: Bounds<Pixels>, cx: &gpui::App) {
-        let quick_chat_open = self.quick_chat_target(cx).is_some();
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let view = self.ground_view();
         if view.w <= 1.0 || view.h <= 1.0 || view.vw <= 0.0 || view.vh <= 0.0 {
@@ -547,13 +573,12 @@ impl OpsView {
         // 5. Intake pad.
         self.paint_intake_pad(window, origin, &view, ppu, elapsed);
 
-        // 6. Goal markers (halo, ripples, core/ring, spinning beam emitter, lock frame, 3 o'clock selection).
+        // 6. Goal markers (halo, ripples, core/ring, lock frame, 3 o'clock selection; node size = running sessions).
         let positions = self.model.body_positions();
         let hover_body = self.model.hover_body_id();
         let selected_body = self.model.selected_body_id();
         let sector_focused = focus_sector.is_some();
         let active_filter = self.model.sector_filter();
-        let mut connector_target: Option<(f32, f32, f32, u32)> = None;
         for z in self.model.zones() {
             let dim = self.model.is_dim(&z.name);
             for b in &z.bodies {
@@ -578,50 +603,10 @@ impl OpsView {
                     sector_focused,
                     elapsed,
                 );
-                if selected && sector_focused {
-                    let status = status_of(b);
-                    let s = goal_base_radius(status);
-                    let reticle_r = s * 1.65 * 2.45 * ppu;
-                    let center = world_to_screen(bx as f32, bz as f32, &view, origin, ppu);
-                    let accent = if !b.proposals.is_empty() || !b.approval_requests.is_empty() {
-                        NEED_AMBER
-                    } else {
-                        status_color(status, b.wave)
-                    };
-                    connector_target = Some((
-                        f32::from(center.x),
-                        f32::from(center.y),
-                        reticle_r,
-                        accent,
-                    ));
-                }
             }
         }
 
-        // 7. Tactical connector from the 3-o'clock selected circle to the focus card anchor.
-        if let Some((cx, cy, reticle_r, accent)) = connector_target {
-            let (card_x, card_y) =
-                focus_card_origin(&self.model, quick_chat_open).unwrap_or((0.0, 0.0));
-            let card_left_x = f32::from(origin.x) + card_x;
-            let card_anchor_y = f32::from(origin.y) + card_y + OPS_FOCUS_CARD_ANCHOR_Y;
-            if let Some(pts) =
-                tactical_connector_points(cx, cy, reticle_r, card_left_x, card_anchor_y)
-            {
-                let line_col = rgba_u32(lighten_rgb(accent, 1.5), 0.65);
-                let mut pb = PathBuilder::stroke(px(1.25));
-                pb.move_to(pts[0]);
-                pb.line_to(pts[1]);
-                pb.line_to(pts[2]);
-                pb.line_to(pts[3]);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, line_col);
-                }
-                fill_circle(window, f32::from(pts[0].x), f32::from(pts[0].y), 2.5, line_col);
-                fill_circle(window, f32::from(pts[3].x), f32::from(pts[3].y), 2.5, line_col);
-            }
-        }
-
-        // 8. Focused session `>_` markers + curved dotted links.
+        // 7. Focused session `>_` markers + curved dotted links.
         let hover_moon = self.model.hover_moon_id();
         for s in self.model.focused_sessions() {
             let held = hover_moon.is_some_and(|id| id == s.moon.id);
@@ -749,31 +734,7 @@ impl OpsView {
             window.paint_path(path, dash_c);
         }
 
-        // Rotating radar sweep.
-        if !dim && !quiet {
-            let speed = if zone.working > 0 { 0.65_f32 } else { 0.25_f32 };
-            let head = elapsed * speed;
-            let sweep_c = lighten_rgb(tint, 1.4);
-            let sweep_r_px = SWEEP_R * ppu;
-            for (i, o) in [0.2_f32, 0.14, 0.09, 0.05, 0.025].iter().enumerate() {
-                let mut w_pb = PathBuilder::fill();
-                let a0 = head - (i as f32 + 1.0) * 0.12;
-                let a1 = head - (i as f32) * 0.12;
-                append_wedge(&mut w_pb, cx, cy, sweep_r_px, a0, a1);
-                if let Ok(path) = w_pb.build() {
-                    window.paint_path(path, rgba_u32(sweep_c, o * 1.25));
-                }
-            }
-            let mut line_pb = PathBuilder::stroke(px(1.0));
-            line_pb.move_to(point(px(cx), px(cy)));
-            line_pb.line_to(point(
-                px(cx + head.cos() * sweep_r_px),
-                px(cy + head.sin() * sweep_r_px),
-            ));
-            if let Ok(path) = line_pb.build() {
-                window.paint_path(path, rgba_u32(sweep_c, 0.7));
-            }
-        }
+        let _ = (quiet, elapsed);
 
         // Focused outer highlight ring + 3 o'clock index tick.
         if focused {
@@ -891,7 +852,7 @@ impl OpsView {
             paint_halo(window, cx, cy, halo_r * ppu, color, strength);
 
             if body.running {
-                paint_ripple(window, cx, cy, BEAM_BASE * ppu, 2.6, 3.6, 0.0, elapsed, run_color);
+                paint_ripple(window, cx, cy, s * 1.8 * ppu, 2.6, 3.6, 0.0, elapsed, run_color);
             }
             if status == Status::Now {
                 let need_c = lighten_rgb(NEED_AMBER, 1.6);
@@ -913,9 +874,10 @@ impl OpsView {
             }
         }
 
-        // Core marker + outer ring.
+        // Core marker + outer ring (node size scales with running sessions).
         let scale = goal_marker_scale(sector_focused, selected, hover, body.locked);
-        let r_px = s * scale * ppu;
+        let running_sessions = body.moons.iter().filter(|m| m.running).count();
+        let r_px = s * scale * goal_running_size_boost(running_sessions) * ppu;
         fill_circle(window, cx, cy, r_px, rgba_u32(glow, fade));
         stroke_circle(
             window,
@@ -925,11 +887,6 @@ impl OpsView {
             (s * 0.2 * scale * ppu).max(0.9),
             rgba_u32(glow, 0.75 * fade),
         );
-
-        // Spinning hexagonal beam emitter for running goals.
-        if !dim && body.running {
-            self.paint_beam_emitter(window, cx, cy, ppu, run_color, elapsed);
-        }
 
         // Locked square frame (instanced quad outline).
         if body.locked {
@@ -956,51 +913,6 @@ impl OpsView {
                 rgba_u32(lighten_rgb(RUN_BLUE, 1.6), 0.78),
             );
         }
-    }
-
-    /// The working goal's light column, seen from above: breathing glow, spinning hexagon + arc, hot core.
-    fn paint_beam_emitter(
-        &self,
-        window: &mut Window,
-        cx: f32,
-        cy: f32,
-        ppu: f32,
-        hex_color: u32,
-        elapsed: f32,
-    ) {
-        let ec = lighten_rgb(hex_color, 2.0);
-        let b = BEAM_BASE * ppu;
-
-        // Breathing glow.
-        let pulse = 0.5 + 0.5 * (elapsed * (PI * 2.0 / 2.8)).sin();
-        paint_halo(window, cx, cy, b * 3.2, hex_color, 0.45 + 0.45 * pulse);
-
-        // Spinning hexagon + outer arc (14s period).
-        let rot = elapsed * (PI * 2.0 / 14.0);
-        let hex_r = b * 1.075;
-        let mut hex_pb = PathBuilder::stroke(px((b * 0.35).max(1.0)));
-        for i in 0..6 {
-            let a = rot + (i as f32) * (PI / 3.0);
-            let pt = point(px(cx + a.cos() * hex_r), px(cy + a.sin() * hex_r));
-            if i == 0 {
-                hex_pb.move_to(pt);
-            } else {
-                hex_pb.line_to(pt);
-            }
-        }
-        hex_pb.close();
-        if let Ok(path) = hex_pb.build() {
-            window.paint_path(path, rgba_u32(ec, 0.9));
-        }
-
-        let mut arc_pb = PathBuilder::stroke(px((b * 0.1).max(0.8)));
-        append_arc(&mut arc_pb, cx, cy, b * 1.65, rot, rot + PI * 1.3);
-        if let Ok(path) = arc_pb.build() {
-            window.paint_path(path, rgba_u32(ec, 0.5));
-        }
-
-        // Hot core.
-        fill_circle(window, cx, cy, (b * 0.35).max(1.2), rgba_u32(0xF0F9FF, 1.0));
     }
 
     fn paint_session_node(
@@ -1108,6 +1020,250 @@ impl OpsView {
         }
     }
 
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn build_queue_props(&self, cx: &gpui::App) -> Option<OpsQueueProps> {
+        let fz = self.model.focused_zone()?;
+        let now_ms = Self::now_epoch_ms();
+        let rows: Vec<OpsQueueRow> = self
+            .model
+            .triage_queue(Some(&fz.name), now_ms)
+            .into_iter()
+            .map(|item| OpsQueueRow::from_body(item.body, item.triage, item.waiting_since, now_ms))
+            .collect();
+        let rename = self
+            .rename
+            .as_ref()
+            .map(|(id, _, buf)| (id.clone(), buf.clone()));
+        let tx = self.queue_actions.clone();
+        Some(OpsQueueProps {
+            sector: fz.name.clone(),
+            rows,
+            filter: focus_filter_from_sector(self.model.sector_filter()),
+            selected_id: self.model.selected_body_id().map(|s| s.to_string()),
+            expanded_ids: self.expanded_rows.clone(),
+            full_prompt_id: self.full_prompt_id.clone(),
+            rename,
+            now_ms,
+            parked: self.model.parked(),
+            chat_target: self.quick_chat_target(cx),
+            on_action: Some(Arc::new(move |action| {
+                let _ = tx.try_send(action);
+            })),
+        })
+    }
+
+    fn build_overview_tiles(&self) -> Vec<OpsSectorTile> {
+        let now_ms = Self::now_epoch_ms();
+        let dock = self.model.sector_dock();
+        self.model
+            .zones()
+            .iter()
+            .filter(|z| !z.bodies.is_empty())
+            .map(|z| {
+                let items = triage_queue(&z.bodies, None, now_ms);
+                let needs_you = items.iter().filter(|i| i.triage.needs_you()).count();
+                let running = items.iter().filter(|i| i.triage == Triage::Running).count();
+                let done = items.iter().filter(|i| i.triage == Triage::Done).count();
+                let preview = items
+                    .iter()
+                    .take(3)
+                    .map(|i| {
+                        let title = if !i.body.title.is_empty() {
+                            i.body.title.clone()
+                        } else if !i.body.label.is_empty() {
+                            i.body.label.clone()
+                        } else {
+                            i.body.id.clone()
+                        };
+                        let why = why_line_for_body(i.body, i.triage, i.waiting_since, now_ms);
+                        (i.triage, title, why)
+                    })
+                    .collect();
+                let dock_slot = dock
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&z.name))
+                    .map(|d| d.slot);
+                OpsSectorTile {
+                    name: z.name.clone(),
+                    tint: zone_tint(z),
+                    dock_slot,
+                    total_goals: z.bodies.len(),
+                    needs_you,
+                    running,
+                    done,
+                    preview,
+                }
+            })
+            .collect()
+    }
+
+    fn step_queue_selection(&mut self, delta: i32) {
+        let Some(fz) = self.model.focused_zone() else {
+            return;
+        };
+        let now_ms = Self::now_epoch_ms();
+        let filter = focus_filter_from_sector(self.model.sector_filter());
+        let ids: Vec<String> = self
+            .model
+            .triage_queue(Some(&fz.name), now_ms)
+            .into_iter()
+            .map(|item| OpsQueueRow::from_body(item.body, item.triage, item.waiting_since, now_ms))
+            .filter(|r| r.matches_filter(filter))
+            .map(|r| r.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let cur = self
+            .model
+            .selected_body_id()
+            .and_then(|sel| ids.iter().position(|id| id == sel))
+            .unwrap_or(0);
+        let len = ids.len() as i64;
+        let next = ((cur as i64 + delta as i64).rem_euclid(len)) as usize;
+        let evs = self.model.apply(OpsCommand::SelectBody(Some(ids[next].clone())));
+        self.emit_all(evs);
+    }
+
+    fn start_rename_for(&mut self, id: &str) {
+        if self.model.parked() {
+            return;
+        }
+        let Some(fz) = self.model.focused_zone() else {
+            return;
+        };
+        let Some(body) = fz.bodies.iter().find(|b| b.id == id) else {
+            return;
+        };
+        let title = if !body.title.is_empty() {
+            body.title.clone()
+        } else if !body.label.is_empty() {
+            body.label.clone()
+        } else {
+            body.id.clone()
+        };
+        let kind = if body.kind.is_empty() {
+            "goal".to_string()
+        } else {
+            body.kind.clone()
+        };
+        self.rename = Some((id.to_string(), kind, TextBuffer::new(title)));
+    }
+
+    fn commit_rename(&mut self) {
+        let Some((id, kind, buf)) = self.rename.take() else {
+            return;
+        };
+        let title = buf.trim().to_string();
+        if !title.is_empty() {
+            self.emit(OpsEvent::RenameTitle { kind, id, title });
+        }
+    }
+
+    fn handle_queue_action(&mut self, action: OpsQueueAction, cx: &mut Context<Self>) {
+        match action {
+            OpsQueueAction::SetFilter(f) => {
+                let evs = self.model.apply(OpsCommand::SetFilter(sector_filter_from_focus(f)));
+                self.emit_all(evs);
+            }
+            OpsQueueAction::Select(id) => {
+                let evs = self.model.apply(OpsCommand::SelectBody(Some(id)));
+                self.emit_all(evs);
+            }
+            OpsQueueAction::ToggleExpand(id) => {
+                if !self.expanded_rows.remove(&id) {
+                    self.expanded_rows.insert(id);
+                }
+            }
+            OpsQueueAction::ToggleFullPrompt(id) => {
+                if self.full_prompt_id.as_deref() == Some(id.as_str()) {
+                    self.full_prompt_id = None;
+                } else {
+                    self.full_prompt_id = Some(id);
+                }
+            }
+            OpsQueueAction::StartRename(id) => {
+                let evs = self.model.apply(OpsCommand::SelectBody(Some(id.clone())));
+                self.emit_all(evs);
+                self.start_rename_for(&id);
+            }
+            OpsQueueAction::CommitRename => self.commit_rename(),
+            OpsQueueAction::CancelRename => {
+                self.rename = None;
+            }
+            OpsQueueAction::ApproveProposal {
+                goal_id,
+                proposal_id,
+            } => {
+                if !self.model.parked() {
+                    if let Ok(pid) = proposal_id.parse::<i64>() {
+                        self.emit(OpsEvent::ApproveProposal {
+                            body_id: goal_id,
+                            proposal_id: pid,
+                        });
+                    }
+                }
+            }
+            OpsQueueAction::AllowApproval { approval_id, .. } => {
+                if !self.model.parked() {
+                    self.emit(OpsEvent::AnswerApproval {
+                        approval_id,
+                        allow: true,
+                    });
+                }
+            }
+            OpsQueueAction::DenyApproval { approval_id, .. } => {
+                if !self.model.parked() {
+                    self.emit(OpsEvent::AnswerApproval {
+                        approval_id,
+                        allow: false,
+                    });
+                }
+            }
+            OpsQueueAction::OpenGoal(id) => {
+                if !self.model.parked() {
+                    self.emit(OpsEvent::SelectGoal(id));
+                }
+            }
+            OpsQueueAction::OpenSession(id) => {
+                if !self.model.parked() {
+                    self.emit(OpsEvent::OpenSession(id));
+                }
+            }
+            OpsQueueAction::QuickChat(id) => {
+                if !self.model.parked() && !id.is_empty() {
+                    self.emit(OpsEvent::QuickChat(id));
+                }
+            }
+            OpsQueueAction::FocusSector(sector) => {
+                self.rename = None;
+                self.full_prompt_id = None;
+                let evs = self.model.apply(OpsCommand::SetFocusSector(Some(sector.clone())));
+                self.emit_all(evs);
+                self.emit(OpsEvent::FocusSector(Some(sector)));
+            }
+            OpsQueueAction::ClickIntake => {
+                if !self.model.parked() && self.model.unsorted_count() > 0 {
+                    self.emit(OpsEvent::ClickIntake);
+                }
+            }
+            OpsQueueAction::Overview => {
+                self.rename = None;
+                self.full_prompt_id = None;
+                let evs = self.model.apply(OpsCommand::Overview);
+                self.emit_all(evs);
+            }
+            OpsQueueAction::OpenDrawer => self.emit(OpsEvent::OpenDrawer),
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Keys typed into the Console bubble up here; the radar ignores them while it is open.
         if self.console_modal(cx) {
@@ -1115,6 +1271,33 @@ impl OpsView {
                 self.close_console(cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        // Inline rename captures keystrokes via TextBuffer (`text_input.rs`).
+        if let Some((_, _, ref mut buf)) = self.rename {
+            let ctrl = ev.keystroke.modifiers.control;
+            let alt = ev.keystroke.modifiers.alt;
+            let shift = ev.keystroke.modifiers.shift;
+            match buf.handle_key(
+                &ev.keystroke.key,
+                ev.keystroke.key_char.as_deref(),
+                ctrl,
+                alt,
+                shift,
+                TextKeyConfig::single_line(),
+            ) {
+                TextKeyAction::Submit => {
+                    self.commit_rename();
+                    cx.notify();
+                }
+                TextKeyAction::Edited => cx.notify(),
+                TextKeyAction::Ignored if ev.keystroke.key == "escape" => {
+                    self.rename = None;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
             return;
         }
         // Quick chat docked: typing in it stays there; with the radar focused, Esc closes it
@@ -1147,14 +1330,42 @@ impl OpsView {
             || ev.keystroke.modifiers.alt
             || ev.keystroke.modifiers.platform;
         let sector_focused = self.model.focus_sector().is_some();
+        if !mods_active && sector_focused {
+            if ev.keystroke.key.eq_ignore_ascii_case("e") {
+                if let Some(sel) = self.model.selected_body_id().map(|s| s.to_string()) {
+                    if self.full_prompt_id.as_deref() == Some(sel.as_str()) {
+                        self.full_prompt_id = None;
+                    } else {
+                        self.full_prompt_id = Some(sel);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if ev.keystroke.key.eq_ignore_ascii_case("r") && !self.model.parked() {
+                if let Some(sel) = self.model.selected_body_id().map(|s| s.to_string()) {
+                    self.start_rename_for(&sel);
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if let Some(cmd) = ops_command_for_key(&ev.keystroke.key, mods_active, sector_focused) {
-            let evs = self.model.apply(cmd);
-            self.emit_all(evs);
+            match cmd {
+                OpsCommand::NextBody if sector_focused => self.step_queue_selection(1),
+                OpsCommand::PrevBody if sector_focused => self.step_queue_selection(-1),
+                _ => {
+                    let evs = self.model.apply(cmd);
+                    self.emit_all(evs);
+                }
+            }
             cx.notify();
             return;
         }
         if ev.keystroke.key == "escape" {
             if sector_focused {
+                self.rename = None;
+                self.full_prompt_id = None;
                 let evs = self.model.apply(OpsCommand::Overview);
                 self.emit_all(evs);
                 cx.notify();
@@ -1244,12 +1455,14 @@ impl OpsView {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn handle_panel_action(&mut self, action: OpsFocusAction, cx: &mut Context<Self>) {
         let evs = apply_focus_action(&mut self.model, action);
         self.emit_all(evs);
         cx.notify();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn ops_panel_layer(&self, cx: &gpui::App) -> Option<AnyElement> {
         let chat_target = self.quick_chat_target(cx);
         let chat_panel = chat_target
@@ -1381,6 +1594,7 @@ struct FocusColumnLayout {
     height: Option<f32>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn focus_column_layout(model: &OpsModel, chat_open: bool) -> Option<FocusColumnLayout> {
     if !chat_open {
         let (left, top) = model.focus_card_origin(
@@ -1412,6 +1626,7 @@ fn focus_column_layout(model: &OpsModel, chat_open: bool) -> Option<FocusColumnL
 }
 
 /// Screen-space top-left of the focus card (top of the right-hand column).
+#[cfg_attr(not(test), allow(dead_code))]
 fn focus_card_origin(model: &OpsModel, chat_open: bool) -> Option<(f32, f32)> {
     focus_column_layout(model, chat_open).map(|l| (l.left, l.top))
 }
@@ -1448,6 +1663,7 @@ fn render_quick_chat_panel(console: Entity<ConsoleView>) -> AnyElement {
 
 /// The focus card floats beside the ring and stops `FOCUS_CARD_BOTTOM_RESERVE_PX` above the
 /// bottom edge, so the zoom controls keep their corner in both modes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn zoom_controls_right_px(_sector_focused: bool) -> f32 {
     PANEL_MARGIN_PX
 }
@@ -1476,6 +1692,12 @@ fn goal_marker_scale(sector_focused: bool, selected: bool, hover: bool, locked: 
     }
 }
 
+/// Node radius multiplier scaled by the number of running sessions on a goal.
+pub(crate) fn goal_running_size_boost(running_sessions: usize) -> f32 {
+    1.0 + (running_sessions.min(4) as f32) * 0.28
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn tactical_connector_points(
     cx: f32,
     cy: f32,
@@ -1505,8 +1727,8 @@ fn ops_command_for_key(key: &str, mods_active: bool, sector_focused: bool) -> Op
         "+" | "=" => Some(OpsCommand::ZoomIn),
         "-" | "_" => Some(OpsCommand::ZoomOut),
         "0" => Some(OpsCommand::Overview),
-        "up" => Some(OpsCommand::PrevBody),
-        "down" | "s" => Some(OpsCommand::NextBody),
+        "up" | "k" => Some(OpsCommand::PrevBody),
+        "down" | "s" | "j" => Some(OpsCommand::NextBody),
         "f" => Some(if sector_focused {
             OpsCommand::NextBody
         } else {
@@ -1683,6 +1905,7 @@ impl Render for OpsView {
         let canvas_el = canvas(
             move |bounds, window, cx| {
                 let clickable = view_entity.update(cx, |v, _| {
+                    v.minimap_bounds = bounds;
                     let w = f32::from(bounds.size.width) as f64;
                     let h = f32::from(bounds.size.height) as f64;
                     let (cur_w, cur_h) = v.model.viewport();
@@ -1707,21 +1930,45 @@ impl Render for OpsView {
         .absolute()
         .size_full();
 
-        let (intake_x, intake_y) = self.model.world_to_screen(0.0, self.model.intake_y() + 0.32);
         let unsorted = self.model.unsorted_count();
         let focus_hud = self.model.focus_sector().map(|s| s.to_string());
         let sector_focused = focus_hud.is_some();
-        let zones_empty = self.model.zones().is_empty();
+        let chat_panel = self
+            .quick_chat_target(cx)
+            .and(self.console.clone())
+            .map(render_quick_chat_panel);
+        let (vw_f64, _) = self.model.viewport();
+        let vw = (vw_f64 as f32).max(960.0);
+        let queue_w = ((vw - 48.0) * OPS_QUEUE_WIDTH_FRAC)
+            .min((vw - OPS_MINIMAP_SIZE_PX - 48.0).max(360.0))
+            .max(360.0);
 
-        div()
-            .id("ops-root")
-            .track_focus(&self.focus)
-            .size_full()
+        let left_pane: AnyElement = if let Some(qprops) = self.build_queue_props(cx) {
+            render_ops_queue(&qprops)
+        } else {
+            let tiles = self.build_overview_tiles();
+            let tx = self.queue_actions.clone();
+            render_ops_overview_tiles(
+                &tiles,
+                unsorted,
+                self.model.parked(),
+                Some(Arc::new(move |action| {
+                    let _ = tx.try_send(action);
+                })),
+            )
+        };
+
+        let minimap_box = div()
+            .id("ops-radar-minimap")
             .relative()
+            .w(px(OPS_MINIMAP_SIZE_PX))
+            .h(px(OPS_MINIMAP_SIZE_PX))
+            .flex_none()
+            .rounded(px(12.0))
             .overflow_hidden()
+            .border_1()
+            .border_color(rgba_u32(RUN_BLUE, 0.3))
             .bg(rgb(0x02040A))
-            .font_family("Segoe UI")
-            .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, ev: &MouseDownEvent, window, cx| {
@@ -1729,8 +1976,9 @@ impl Render for OpsView {
                         return;
                     }
                     view.focus.focus(window);
-                    view.model
-                        .pointer_down(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
+                    let lx = f32::from(ev.position.x - view.minimap_bounds.origin.x) as f64;
+                    let ly = f32::from(ev.position.y - view.minimap_bounds.origin.y) as f64;
+                    view.model.pointer_down(lx, ly);
                     cx.notify();
                 }),
             )
@@ -1738,9 +1986,9 @@ impl Render for OpsView {
                 if view.console_modal(cx) {
                     return;
                 }
-                let evs = view
-                    .model
-                    .pointer_move(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
+                let lx = f32::from(ev.position.x - view.minimap_bounds.origin.x) as f64;
+                let ly = f32::from(ev.position.y - view.minimap_bounds.origin.y) as f64;
+                let evs = view.model.pointer_move(lx, ly);
                 let dirty = !evs.is_empty();
                 view.emit_all(evs);
                 if dirty {
@@ -1753,9 +2001,9 @@ impl Render for OpsView {
                     if view.console_modal(cx) {
                         return;
                     }
-                    let evs = view
-                        .model
-                        .pointer_up(f32::from(ev.position.x) as f64, f32::from(ev.position.y) as f64);
+                    let lx = f32::from(ev.position.x - view.minimap_bounds.origin.x) as f64;
+                    let ly = f32::from(ev.position.y - view.minimap_bounds.origin.y) as f64;
+                    let evs = view.model.pointer_up(lx, ly);
                     view.emit_all(evs);
                     cx.notify();
                 }),
@@ -1767,135 +2015,136 @@ impl Render for OpsView {
                 let delta = ev.delta.pixel_delta(px(1.0));
                 let dy = f32::from(delta.y) as f64;
                 if dy.abs() > 0.01 {
-                    let evs = view.model.wheel(
-                        -dy,
-                        f32::from(ev.position.x) as f64,
-                        f32::from(ev.position.y) as f64,
-                    );
+                    let lx = f32::from(ev.position.x - view.minimap_bounds.origin.x) as f64;
+                    let ly = f32::from(ev.position.y - view.minimap_bounds.origin.y) as f64;
+                    let evs = view.model.wheel(-dy, lx, ly);
                     view.emit_all(evs);
                     cx.notify();
                 }
             }))
             .child(canvas_el)
             .children(self.zone_pills(cx))
-            .children(self.ops_panel_layer(cx))
             .children(self.hovered_session_label())
-            .when(zones_empty, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .font_family("Cascadia Mono")
-                        .text_color(rgba_u32(0xCBD5E1, 0.5))
-                        .child("NO OPEN GOALS"),
-                )
-            })
             .child(
                 div()
                     .absolute()
-                    .left(px(intake_x as f32 - 72.0))
-                    .top(px(intake_y as f32))
-                    .w(px(144.0))
+                    .top(px(8.0))
+                    .left(px(10.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba_u32(0x020617, 0.82))
+                    .border_1()
+                    .border_color(rgba_u32(0xFFFFFF, 0.1))
+                    .font_family("Cascadia Mono")
+                    .text_size(px(9.5))
+                    .text_color(rgba_u32(0x7DD3FC, 0.9))
+                    .child(match &focus_hud {
+                        Some(s) => format!("MINIMAP · {}", s.to_uppercase()),
+                        None => "RADAR MINIMAP · NOW / RUN / IDLE".to_string(),
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(8.0))
+                    .bottom(px(8.0))
                     .flex()
-                    .justify_center()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(Self::zoom_btn("zoom-in", "+", cx, |_| OpsCommand::ZoomIn))
+                    .child(Self::zoom_btn("zoom-out", "−", cx, |_| OpsCommand::ZoomOut))
+                    .child(Self::zoom_btn("zoom-reset", "⌖", cx, |_| OpsCommand::ResetView)),
+            );
+
+        let top_bar = div()
+            .flex_none()
+            .h(px(46.0))
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .id("intake-label")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(if unsorted > 0 {
-                                rgba_u32(NEED_AMBER, 0.45)
-                            } else {
-                                rgba_u32(0xFFFFFF, 0.1)
-                            })
-                            .bg(rgba_u32(0x000000, 0.78))
                             .font_family("Cascadia Mono")
-                            .text_size(px(10.0))
-                            .text_color(if unsorted > 0 {
-                                rgb(0xFFEDD5)
-                            } else {
-                                rgba_u32(0xFFFFFF, 0.35)
-                            })
-                            .when(unsorted > 0 && !self.model.parked(), |d| {
-                                d.cursor_pointer().hover(|s| {
-                                    s.border_color(rgba_u32(NEED_AMBER, 0.85))
-                                        .bg(rgba_u32(0x1C1917, 0.92))
-                                        .text_color(rgb(0xFFFFFF))
-                                })
-                            })
-                            .child(if unsorted > 0 {
-                                format!("INTAKE · {unsorted} UNSORTED")
-                            } else {
-                                "INTAKE · CLEAR".to_string()
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
-                                if !view.model.parked() && view.model.unsorted_count() > 0 {
-                                    view.emit(OpsEvent::ClickIntake);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .when_some(focus_hud, |d, sector| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(14.0))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x7DD3FC))
+                            .child("RELIE OPS"),
+                    )
+                    .when_some(focus_hud.clone(), |d, sector| {
+                        d.child(
                             div()
-                                .px(px(14.0))
-                                .py(px(5.0))
+                                .px(px(10.0))
+                                .py(px(3.0))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(rgba_u32(RUN_BLUE, 0.45))
-                                .bg(rgba_u32(0x020617, 0.92))
-                                .cursor(CursorStyle::Arrow)
+                                .bg(rgba_u32(0x020617, 0.9))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
                                 .font_family("Cascadia Mono")
-                                .text_size(px(11.0))
+                                .text_size(px(10.5))
                                 .child(
                                     div()
-                                        .text_color(rgb(0x7DD3FC))
+                                        .text_color(rgb(0xE2E8F0))
                                         .child(format!("SECTOR: {}", sector.to_uppercase())),
                                 )
-                                .child(div().text_color(rgba_u32(0xFFFFFF, 0.3)).child("•"))
                                 .child(
                                     div()
                                         .id("hud-overview")
                                         .cursor_pointer()
-                                        .text_color(rgba_u32(0xFFFFFF, 0.75))
+                                        .text_color(rgba_u32(0x7DD3FC, 0.9))
                                         .hover(|s| s.text_color(rgb(0xFFFFFF)))
                                         .child("✕ OVERVIEW")
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
-                                            let evs = view.model.apply(OpsCommand::ResetView);
+                                            view.rename = None;
+                                            view.full_prompt_id = None;
+                                            let evs = view.model.apply(OpsCommand::Overview);
                                             view.emit_all(evs);
                                             cx.notify();
                                         })),
                                 ),
-                        ),
-                )
-            })
+                        )
+                    }),
+            )
             .child(
                 div()
-                    .absolute()
-                    .left(px(16.0))
-                    .bottom(px(16.0))
                     .flex()
                     .items_center()
+                    .gap(px(8.0))
+                    .when(unsorted > 0, |d| {
+                        d.child(
+                            div()
+                                .id("intake-label")
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(rgba_u32(NEED_AMBER, 0.5))
+                                .bg(rgba_u32(NEED_AMBER, 0.12))
+                                .font_family("Cascadia Mono")
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xFFEDD5))
+                                .when(!self.model.parked(), |d| d.cursor_pointer())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _: &ClickEvent, _w, cx| {
+                                    if !view.model.parked() && view.model.unsorted_count() > 0 {
+                                        view.emit(OpsEvent::ClickIntake);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(format!("INTAKE · {unsorted} UNSORTED")),
+                        )
+                    })
                     .child(
                         div()
                             .id("open-drawer-btn")
@@ -1925,18 +2174,55 @@ impl Render for OpsView {
                                     .child("Ctrl+B"),
                             ),
                     ),
+            );
+
+        div()
+            .id("ops-root")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(0x02040A))
+            .font_family("Segoe UI")
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_view, _ev: &MouseDownEvent, window, _cx| {
+                    _view.focus.focus(window);
+                }),
             )
+            .child(top_bar)
             .child(
                 div()
-                    .absolute()
-                    .right(px(zoom_controls_right_px(sector_focused)))
-                    .bottom(px(16.0))
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(16.0))
+                    .pb(if sector_focused { px(48.0) } else { px(16.0) })
                     .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(Self::zoom_btn("zoom-in", "+", cx, |_| OpsCommand::ZoomIn))
-                    .child(Self::zoom_btn("zoom-out", "−", cx, |_| OpsCommand::ZoomOut))
-                    .child(Self::zoom_btn("zoom-reset", "⌖", cx, |_| OpsCommand::ResetView)),
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .w(px(queue_w))
+                            .h_full()
+                            .min_h_0()
+                            .flex_none()
+                            .child(left_pane),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(OPS_MINIMAP_SIZE_PX))
+                            .h_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(minimap_box)
+                            .child(render_minimap_legend())
+                            .when_some(chat_panel, |d, chat| d.child(chat)),
+                    ),
             )
             .when(sector_focused, |d| d.child(self.sector_dock_bar(cx)))
             .children(self.console_layer(cx))
@@ -2187,6 +2473,7 @@ mod tests {
                         id: 42,
                         title: "Ship it".into(),
                         kind: "immediate".into(),
+                        ..Default::default()
                     }],
                     ..Default::default()
                 },
@@ -2279,6 +2566,37 @@ mod tests {
             ops_command_for_key("down", false, true),
             Some(OpsCommand::NextBody)
         ));
+        assert!(matches!(
+            ops_command_for_key("j", false, true),
+            Some(OpsCommand::NextBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("J", false, true),
+            Some(OpsCommand::NextBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("k", false, true),
+            Some(OpsCommand::PrevBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("K", false, true),
+            Some(OpsCommand::PrevBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("s", false, true),
+            Some(OpsCommand::NextBody)
+        ));
+        assert!(matches!(
+            ops_command_for_key("enter", false, true),
+            Some(OpsCommand::OpenSelected)
+        ));
+        assert!(matches!(
+            ops_command_for_key("n", false, true),
+            Some(OpsCommand::QuickChat)
+        ));
+        assert!(ops_command_for_key("n", false, false).is_none());
+        assert!(ops_command_for_key("j", true, true).is_none());
+        assert!(ops_command_for_key("k", true, true).is_none());
         assert!(ops_command_for_key("w", true, true).is_none());
         assert!(ops_command_for_key("f", true, false).is_none());
         assert!(matches!(
@@ -2496,5 +2814,13 @@ mod tests {
         assert!(chat.top + h <= 860.0 - FOCUS_CARD_BOTTOM_RESERVE_PX + 0.5);
         assert!(chat.left + chat.width <= 1400.0);
         assert_eq!(focus_card_origin(&model, true), Some((chat.left, chat.top)));
+    }
+
+    #[test]
+    fn goal_running_size_boost_scales_with_running_sessions_and_caps() {
+        assert!((goal_running_size_boost(0) - 1.0).abs() < 1e-6);
+        assert!(goal_running_size_boost(1) > goal_running_size_boost(0));
+        assert!(goal_running_size_boost(2) > goal_running_size_boost(1));
+        assert_eq!(goal_running_size_boost(4), goal_running_size_boost(10));
     }
 }

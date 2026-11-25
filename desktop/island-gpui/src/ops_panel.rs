@@ -14,13 +14,16 @@
 //! Deny / Open / Close buttons and an `F` / `D` / `V` / `A` / `W` footer.
 
 use crate::ops_model::{
-    ago, status_color, status_of, CosmicBody, CosmicMoon, CosmicRing, Status, DONE_GREEN,
-    ERROR_RED, NEED_AMBER, OPEN_SLATE, RUN_BLUE, WAVE_DONE, WAVE_RUN,
+    ago, is_running_body, is_waiting_body, status_color, status_of,
+    CosmicBody, CosmicMoon, CosmicRing, Status, Triage, DONE_GREEN, ERROR_RED, NEED_AMBER,
+    OPEN_SLATE, RUN_BLUE, WAVE_DONE, WAVE_RUN,
 };
+use crate::text_input::{render_text_buffer, TextBuffer, TextInputRenderStyle};
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, CursorStyle, FontWeight, MouseButton, Rgba,
     SharedString,
 };
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -36,6 +39,10 @@ pub const OPS_FOCUS_CARD_ANCHOR_Y: f32 = 128.0;
 pub const OPS_QUICK_CHAT_WIDTH: f32 = 440.0;
 /// Smallest useful height for the docked quick chat (transcript + composer).
 pub const OPS_QUICK_CHAT_MIN_HEIGHT: f32 = 260.0;
+/// Target width fraction for the triage queue column in sector focus view (~62%).
+pub const OPS_QUEUE_WIDTH_FRAC: f32 = 0.62;
+/// Width and height in logical pixels of the labeled radar minimap.
+pub const OPS_MINIMAP_SIZE_PX: f32 = 340.0;
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -1886,6 +1893,1185 @@ fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
     row.into_any_element()
 }
 
+// ───────────────────────────── Triage Queue Column & Overview Tiles ─────────────────────────────
+
+/// Uppercase chip label for a [`Triage`] state.
+pub fn triage_label(triage: Triage) -> &'static str {
+    match triage {
+        Triage::NeedsAnswer => "NEEDS ANSWER",
+        Triage::NeedsApprove => "APPROVE",
+        Triage::Failed => "FAILED",
+        Triage::Stalled => "STALLED",
+        Triage::Running => "RUNNING",
+        Triage::Done => "DONE",
+        Triage::NotStarted => "IDLE",
+    }
+}
+
+/// Accent color for a [`Triage`] state.
+pub fn triage_color(triage: Triage) -> u32 {
+    match triage {
+        Triage::NeedsAnswer | Triage::NeedsApprove => NEED_AMBER,
+        Triage::Failed => ERROR_RED,
+        Triage::Stalled => 0xF97316,
+        Triage::Running => RUN_BLUE,
+        Triage::Done => DONE_GREEN,
+        Triage::NotStarted => OPEN_SLATE,
+    }
+}
+
+/// One-line explanation of why a goal sits in its current [`Triage`] bucket.
+pub fn why_line_for_body(
+    body: &CosmicBody,
+    triage: Triage,
+    waiting_since: Option<u64>,
+    now_ms: u64,
+) -> String {
+    if let Some(a) = body.approval_requests.first() {
+        return if a.summary.is_empty() {
+            format!("Waiting on {}", a.tool)
+        } else {
+            format!("{}: {}", a.tool, a.summary)
+        };
+    }
+    if let Some(p) = body.proposals.first() {
+        let title = p
+            .full_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&p.title);
+        return format!("Proposed: {title}");
+    }
+    let summary = body
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match triage {
+        Triage::Failed => summary.unwrap_or("Error / failed").to_string(),
+        Triage::Stalled => {
+            let age = waiting_since
+                .map(|ws| ago(ws, now_ms))
+                .unwrap_or_else(|| "10m+".to_string());
+            match summary {
+                Some(s) => format!("Stalled {age} · {s}"),
+                None => format!("Stalled · waiting {age}"),
+            }
+        }
+        Triage::NeedsAnswer => summary.unwrap_or("Waiting for your answer").to_string(),
+        Triage::NeedsApprove => summary.unwrap_or("Needs approval or gate check").to_string(),
+        Triage::Running => {
+            let run_n = body.moons.iter().filter(|m| m.running).count();
+            match (run_n, summary) {
+                (n, Some(s)) if n > 0 => format!("{n} running >_ · {s}"),
+                (n, None) if n > 0 => format!("{n} running >_"),
+                (_, Some(s)) => s.to_string(),
+                _ => "Agent working".to_string(),
+            }
+        }
+        Triage::Done => summary.unwrap_or("Completed").to_string(),
+        Triage::NotStarted => summary.unwrap_or("Ready / not started").to_string(),
+    }
+}
+
+/// One goal row inside the triage-first queue column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpsQueueRow {
+    pub id: String,
+    pub title: String,
+    pub full_prompt: String,
+    pub sector: String,
+    pub kind: String,
+    pub triage: Triage,
+    pub why: String,
+    pub waiting_since: Option<u64>,
+    pub wave: bool,
+    pub running_sessions: usize,
+    pub sessions: Vec<OpsPanelSession>,
+    pub proposal: Option<OpsFocusProposal>,
+    pub approval: Option<OpsFocusApproval>,
+    pub is_running: bool,
+    pub is_waiting: bool,
+}
+
+impl OpsQueueRow {
+    /// Builds a queue row from a [`CosmicBody`] and its computed [`Triage`].
+    pub fn from_body(
+        body: &CosmicBody,
+        triage: Triage,
+        waiting_since: Option<u64>,
+        now_ms: u64,
+    ) -> Self {
+        let title = if !body.title.is_empty() {
+            body.title.clone()
+        } else if !body.label.is_empty() {
+            body.label.clone()
+        } else {
+            body.id.clone()
+        };
+        let full_prompt = body
+            .full_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&title)
+            .to_string();
+        let sessions: Vec<OpsPanelSession> = body
+            .moons
+            .iter()
+            .map(|m| OpsPanelSession::from_moon(m, Some(body.id.clone()), Some(title.clone())))
+            .collect();
+        let running_sessions = sessions.iter().filter(|s| s.running).count();
+        let proposal = body.proposals.first().map(|p| OpsFocusProposal {
+            id: p.id.to_string(),
+            summary: p
+                .full_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&p.title)
+                .to_string(),
+        });
+        let approval = body.approval_requests.first().map(|a| OpsFocusApproval {
+            id: a.id.clone(),
+            summary: if a.summary.is_empty() {
+                a.tool.clone()
+            } else {
+                a.summary.clone()
+            },
+            session_id: (!a.session.is_empty()).then(|| a.session.clone()),
+        });
+        let kind = if body.kind.is_empty() {
+            "goal".to_string()
+        } else {
+            body.kind.clone()
+        };
+        Self {
+            id: body.id.clone(),
+            title,
+            full_prompt,
+            sector: body.sector.clone(),
+            kind,
+            triage,
+            why: why_line_for_body(body, triage, waiting_since, now_ms),
+            waiting_since,
+            wave: body.wave,
+            running_sessions,
+            sessions,
+            proposal,
+            approval,
+            is_running: is_running_body(body),
+            is_waiting: is_waiting_body(body) || triage.needs_you(),
+        }
+    }
+
+    pub fn matches_filter(&self, filter: OpsFocusFilter) -> bool {
+        match filter {
+            OpsFocusFilter::All => true,
+            OpsFocusFilter::Active => self.is_running,
+            OpsFocusFilter::Waiting => self.is_waiting,
+        }
+    }
+
+    pub fn quick_chat_target(&self) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.unseen && !s.running)
+            .or_else(|| self.sessions.iter().find(|s| s.running))
+            .or_else(|| self.sessions.first())
+            .map_or_else(|| self.id.clone(), |s| s.id.clone())
+    }
+}
+
+/// Actions emitted by [`render_ops_queue`] and [`render_ops_overview_tiles`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpsQueueAction {
+    SetFilter(OpsFocusFilter),
+    Select(String),
+    ToggleExpand(String),
+    ToggleFullPrompt(String),
+    StartRename(String),
+    CommitRename,
+    CancelRename,
+    ApproveProposal { goal_id: String, proposal_id: String },
+    AllowApproval { goal_id: String, approval_id: String },
+    DenyApproval { goal_id: String, approval_id: String },
+    OpenGoal(String),
+    OpenSession(String),
+    QuickChat(String),
+    FocusSector(String),
+    ClickIntake,
+    Overview,
+    OpenDrawer,
+}
+
+pub type OpsQueueActionHandler = Arc<dyn Fn(OpsQueueAction) + Send + Sync>;
+
+/// Input properties for [`render_ops_queue`].
+#[derive(Clone, Default)]
+pub struct OpsQueueProps {
+    pub sector: String,
+    pub rows: Vec<OpsQueueRow>,
+    pub filter: OpsFocusFilter,
+    pub selected_id: Option<String>,
+    pub expanded_ids: HashSet<String>,
+    pub full_prompt_id: Option<String>,
+    pub rename: Option<(String, TextBuffer)>,
+    pub now_ms: u64,
+    pub parked: bool,
+    pub chat_target: Option<String>,
+    pub on_action: Option<OpsQueueActionHandler>,
+}
+
+impl fmt::Debug for OpsQueueProps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpsQueueProps")
+            .field("sector", &self.sector)
+            .field("rows", &self.rows.len())
+            .field("filter", &self.filter)
+            .field("selected_id", &self.selected_id)
+            .field("expanded_ids", &self.expanded_ids.len())
+            .field("full_prompt_id", &self.full_prompt_id)
+            .field("renaming", &self.rename.as_ref().map(|(id, _)| id))
+            .field("parked", &self.parked)
+            .finish()
+    }
+}
+
+impl OpsQueueProps {
+    pub fn count(&self, filter: OpsFocusFilter) -> usize {
+        self.rows.iter().filter(|r| r.matches_filter(filter)).count()
+    }
+
+    pub fn filtered_rows(&self) -> Vec<&OpsQueueRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.matches_filter(self.filter))
+            .collect()
+    }
+}
+
+fn emit_queue(handler: Option<&OpsQueueActionHandler>, parked: bool, action: OpsQueueAction) {
+    if !parked {
+        if let Some(cb) = handler {
+            cb(action);
+        }
+    }
+}
+
+fn queue_btn(
+    id: SharedString,
+    label: &str,
+    color: u32,
+    primary: bool,
+    parked: bool,
+    handler: Option<OpsQueueActionHandler>,
+    action: OpsQueueAction,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgba_u32(color, if primary { 0.72 } else { 0.3 }))
+        .bg(rgba_u32(color, if primary { 0.2 } else { 0.06 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Cascadia Mono")
+        .text_size(px(10.5))
+        .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+        .text_color(rgb(if primary { 0xF8FAFC } else { color }))
+        .when(!parked, |d| {
+            d.cursor(CursorStyle::PointingHand).hover(move |s| {
+                s.border_color(rgba_u32(color, 0.95))
+                    .bg(rgba_u32(color, 0.28))
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_: &ClickEvent, _w, _cx| {
+            emit_queue(handler.as_ref(), parked, action.clone());
+        })
+        .child(label.to_string())
+        .into_any_element()
+}
+
+/// Renders the triage-first queue column (~62% width) with expandable rows, status chips,
+/// why-line, full-prompt tooltip/E, and inline rename with R (`text_input.rs`).
+pub fn render_ops_queue(props: &OpsQueueProps) -> AnyElement {
+    let parked = props.parked;
+    let cb = props.on_action.clone();
+    let total = props.rows.len();
+    let sector = if props.sector.is_empty() {
+        "ALL SECTORS".to_string()
+    } else {
+        props.sector.to_uppercase()
+    };
+
+    // Header bar
+    let header = div()
+        .px(px(16.0))
+        .pt(px(12.0))
+        .pb(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_baseline()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .truncate()
+                        .child(sector),
+                )
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.5))
+                        .text_color(rgba_u32(0x7DD3FC, 0.8))
+                        .child(format!("{total} GOAL{}", if total == 1 { "" } else { "S" })),
+                ),
+        )
+        .child(queue_btn(
+            "ops-queue-overview".into(),
+            "✕ OVERVIEW",
+            0x94A3B8,
+            false,
+            false,
+            cb.clone(),
+            OpsQueueAction::Overview,
+        ));
+
+    // Filter bar (ALL / A Running / W Waiting)
+    let mut filter_bar = div()
+        .px(px(16.0))
+        .pb(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0));
+    for filter in OpsFocusFilter::ALL {
+        let active = props.filter == filter;
+        let col = filter.color();
+        let count = props.count(filter);
+        let fcb = cb.clone();
+        filter_bar = filter_bar.child(
+            div()
+                .id(SharedString::from(format!("ops-queue-filter-{}", filter.key())))
+                .flex_1()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgba_u32(col, if active { 0.85 } else { 0.2 }))
+                .bg(rgba_u32(col, if active { 0.16 } else { 0.03 }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.border_color(rgba_u32(col, 0.8)).bg(rgba_u32(col, 0.1)))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_queue(fcb.as_ref(), parked, OpsQueueAction::SetFilter(filter));
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(filter != OpsFocusFilter::All, |d| {
+                            d.child(
+                                div()
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(rgba_u32(col, 0.5))
+                                    .font_family("Cascadia Mono")
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(col))
+                                    .child(filter.key()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgba_u32(0xE2E8F0, if active { 1.0 } else { 0.72 }))
+                                .child(filter.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(col))
+                        .child(count.to_string()),
+                ),
+        );
+    }
+
+    // Scrollable rows
+    let filtered = props.filtered_rows();
+    let mut list = div()
+        .id("ops-queue-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(12.0))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    if filtered.is_empty() {
+        list = list.child(
+            div()
+                .py(px(32.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba_u32(0xFFFFFF, 0.06))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Cascadia Mono")
+                .text_size(px(11.5))
+                .text_color(rgba_u32(OPEN_SLATE, 0.85))
+                .child(match props.filter {
+                    OpsFocusFilter::All => "NO GOALS IN SECTOR",
+                    OpsFocusFilter::Active => "NOTHING RUNNING",
+                    OpsFocusFilter::Waiting => "NOTHING WAITING ON YOU",
+                }),
+        );
+    } else {
+        for row in filtered {
+            let selected = props.selected_id.as_deref() == Some(row.id.as_str());
+            let expanded = props.expanded_ids.contains(&row.id);
+            let show_prompt = props.full_prompt_id.as_deref() == Some(row.id.as_str());
+            let rename_buf = props
+                .rename
+                .as_ref()
+                .and_then(|(rid, buf)| (rid == &row.id).then_some(buf));
+            list = list.child(render_queue_row(
+                row,
+                selected,
+                expanded,
+                show_prompt,
+                rename_buf,
+                props,
+            ));
+        }
+    }
+
+    // Footer hints
+    let footer = div()
+        .px(px(16.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(rgba_u32(0xFFFFFF, 0.06))
+        .bg(rgba_u32(0x000000, 0.22))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.0))
+        .font_family("Cascadia Mono")
+        .text_size(px(10.0))
+        .text_color(rgba_u32(0xCBD5E1, 0.72))
+        .child("J/K · ↑/↓ Nav")
+        .child("Enter Open")
+        .child("E Full prompt")
+        .child("R Rename")
+        .child("N Chat")
+        .child("A/W Filter")
+        .child("0/Esc Overview");
+
+    div()
+        .id("ops-queue-column")
+        .size_full()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(rgba_u32(RUN_BLUE, 0.3))
+        .bg(rgba_u32(0x020617, 0.92))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(div().h(px(2.0)).w_full().bg(rgba_u32(RUN_BLUE, 0.7)))
+        .child(header)
+        .child(filter_bar)
+        .child(list)
+        .child(footer)
+        .into_any_element()
+}
+
+fn render_queue_row(
+    row: &OpsQueueRow,
+    selected: bool,
+    expanded: bool,
+    show_prompt: bool,
+    rename_buf: Option<&TextBuffer>,
+    props: &OpsQueueProps,
+) -> AnyElement {
+    let col = triage_color(row.triage);
+    let parked = props.parked;
+    let cb = props.on_action.clone();
+    let rid = row.id.clone();
+    let rid_exp = row.id.clone();
+    let rid_prompt = row.id.clone();
+    let rid_rename = row.id.clone();
+
+    let age_chip = row
+        .waiting_since
+        .filter(|_| row.triage.needs_you())
+        .map(|ws| ago(ws, props.now_ms));
+
+    let title_el: AnyElement = if let Some(buf) = rename_buf {
+        div()
+            .flex_1()
+            .min_w_0()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(rgba_u32(RUN_BLUE, 0.85))
+            .bg(rgba_u32(0x0F172A, 0.95))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div().min_w_0().flex_1().text_size(px(13.0)).child(
+                    render_text_buffer(
+                        buf,
+                        "Goal title...",
+                        TextInputRenderStyle {
+                            focused: true,
+                            caret_visible: true,
+                            line_height: 18.0,
+                            text_color: 0xF8FAFC,
+                            placeholder_color: 0x64748B,
+                            caret_color: RUN_BLUE,
+                        },
+                    ),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family("Cascadia Mono")
+                    .text_size(px(9.5))
+                    .text_color(rgba_u32(0x7DD3FC, 0.85))
+                    .child("Enter ✓ · Esc ✕"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xF8FAFC))
+                    .truncate()
+                    .child(row.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgba_u32(0xCBD5E1, 0.78))
+                    .truncate()
+                    .child(row.why.clone()),
+            )
+            .into_any_element()
+    };
+
+    let mut card = div()
+        .id(SharedString::from(format!("ops-qrow-{}", row.id)))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(rgba_u32(
+            col,
+            if selected {
+                0.78
+            } else if row.triage.needs_you() {
+                0.36
+            } else {
+                0.14
+            },
+        ))
+        .bg(rgba_u32(
+            if selected { 0x0F1E36 } else { 0x0B1528 },
+            if selected { 0.92 } else { 0.72 },
+        ))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("ops-qrow-hdr-{}", row.id)))
+                .px(px(10.0))
+                .py(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.03)))
+                })
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_queue(cb.as_ref(), parked, OpsQueueAction::Select(rid.clone()));
+                    emit_queue(cb.as_ref(), parked, OpsQueueAction::ToggleExpand(rid.clone()));
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("ops-qrow-chev-{}", row.id)))
+                        .flex_none()
+                        .w(px(16.0))
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.0))
+                        .text_color(rgba_u32(0x94A3B8, 0.9))
+                        .child(if expanded { "▾" } else { "▸" })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click({
+                            let cb = props.on_action.clone();
+                            move |_: &ClickEvent, _w, _cx| {
+                                emit_queue(
+                                    cb.as_ref(),
+                                    parked,
+                                    OpsQueueAction::ToggleExpand(rid_exp.clone()),
+                                );
+                            }
+                        }),
+                )
+                .child(pill_badge(triage_label(row.triage), col))
+                .when_some(age_chip, |d, age| {
+                    d.child(pill_badge(&age, col))
+                })
+                .child(title_el)
+                .when(!row.sessions.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgba_u32(0xFFFFFF, 0.05))
+                            .font_family("Cascadia Mono")
+                            .text_size(px(10.0))
+                            .text_color(if row.running_sessions > 0 {
+                                rgb(RUN_BLUE)
+                            } else {
+                                rgba_u32(0xCBD5E1, 0.75)
+                            })
+                            .child(if row.running_sessions > 0 {
+                                format!("{}/{} >_", row.running_sessions, row.sessions.len())
+                            } else {
+                                format!("{} >_", row.sessions.len())
+                            }),
+                    )
+                })
+                .child(queue_btn(
+                    SharedString::from(format!("ops-qrow-e-{}", row.id)),
+                    "E",
+                    if show_prompt { 0x38BDF8 } else { 0x94A3B8 },
+                    show_prompt,
+                    parked,
+                    props.on_action.clone(),
+                    OpsQueueAction::ToggleFullPrompt(rid_prompt),
+                ))
+                .child(queue_btn(
+                    SharedString::from(format!("ops-qrow-r-{}", row.id)),
+                    "R",
+                    if rename_buf.is_some() { 0x38BDF8 } else { 0x94A3B8 },
+                    rename_buf.is_some(),
+                    parked,
+                    props.on_action.clone(),
+                    OpsQueueAction::StartRename(rid_rename),
+                )),
+        );
+
+    if show_prompt {
+        card = card.child(
+            div()
+                .mx(px(12.0))
+                .mb(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgba_u32(0x38BDF8, 0.35))
+                .bg(rgba_u32(0x020617, 0.85))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(9.5))
+                        .text_color(rgb(0x7DD3FC))
+                        .child("FULL PROMPT / TITLE"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(rgb(0xE2E8F0))
+                        .child(row.full_prompt.clone()),
+                ),
+        );
+    }
+
+    if expanded {
+        let ecb = props.on_action.clone();
+        let chat_target = props.chat_target.as_deref();
+        let mut body_col = div()
+            .px(px(12.0))
+            .pb(px(10.0))
+            .pt(px(2.0))
+            .border_t_1()
+            .border_color(rgba_u32(0xFFFFFF, 0.06))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if let Some(a) = &row.approval {
+            body_col = body_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_l_2()
+                    .border_color(rgba_u32(NEED_AMBER, 0.85))
+                    .bg(rgba_u32(NEED_AMBER, 0.08))
+                    .text_size(px(12.0))
+                    .text_color(rgb(0xFDE68A))
+                    .child(format!("Approval: {}", a.summary)),
+            );
+        } else if let Some(p) = &row.proposal {
+            body_col = body_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_l_2()
+                    .border_color(rgba_u32(NEED_AMBER, 0.85))
+                    .bg(rgba_u32(NEED_AMBER, 0.08))
+                    .text_size(px(12.0))
+                    .text_color(rgb(0xFDE68A))
+                    .child(format!("Proposed: {}", p.summary)),
+            );
+        }
+
+        if !row.sessions.is_empty() {
+            let mut sess_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(4.0))
+                .rounded(px(6.0))
+                .bg(rgba_u32(0x020617, 0.55));
+            for sess in &row.sessions {
+                let scol = sess.accent_color();
+                let scb = ecb.clone();
+                let sid = sess.id.clone();
+                let act = if chat_target.is_some() {
+                    OpsQueueAction::QuickChat(sid.clone())
+                } else {
+                    OpsQueueAction::OpenSession(sid.clone())
+                };
+                sess_box = sess_box.child(
+                    div()
+                        .id(SharedString::from(format!("ops-qrow-sess-{}-{}", row.id, sess.id)))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(!parked, |d| {
+                            d.cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.06)))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_: &ClickEvent, _w, _cx| {
+                            emit_queue(scb.as_ref(), parked, act.clone());
+                        })
+                        .child(
+                            div()
+                                .font_family("Cascadia Mono")
+                                .text_size(px(10.0))
+                                .text_color(rgb(scol))
+                                .child(">_"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xE2E8F0))
+                                .truncate()
+                                .child(if sess.title.is_empty() {
+                                    sess.id.clone()
+                                } else {
+                                    sess.title.clone()
+                                }),
+                        )
+                        .child(pill_badge(sess.state_label(), scol)),
+                );
+            }
+            body_col = body_col.child(sess_box);
+        }
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if let Some(a) = &row.approval {
+            actions = actions
+                .child(queue_btn(
+                    SharedString::from(format!("ops-qrow-allow-{}", row.id)),
+                    "Allow",
+                    DONE_GREEN,
+                    true,
+                    parked,
+                    ecb.clone(),
+                    OpsQueueAction::AllowApproval {
+                        goal_id: row.id.clone(),
+                        approval_id: a.id.clone(),
+                    },
+                ))
+                .child(queue_btn(
+                    SharedString::from(format!("ops-qrow-deny-{}", row.id)),
+                    "Deny",
+                    ERROR_RED,
+                    false,
+                    parked,
+                    ecb.clone(),
+                    OpsQueueAction::DenyApproval {
+                        goal_id: row.id.clone(),
+                        approval_id: a.id.clone(),
+                    },
+                ));
+        } else if let Some(p) = &row.proposal {
+            actions = actions.child(queue_btn(
+                SharedString::from(format!("ops-qrow-approve-{}", row.id)),
+                "Approve",
+                NEED_AMBER,
+                true,
+                parked,
+                ecb.clone(),
+                OpsQueueAction::ApproveProposal {
+                    goal_id: row.id.clone(),
+                    proposal_id: p.id.clone(),
+                },
+            ));
+        }
+        actions = actions
+            .child(queue_btn(
+                SharedString::from(format!("ops-qrow-open-{}", row.id)),
+                "Open · Enter",
+                0x7DD3FC,
+                row.approval.is_none() && row.proposal.is_none(),
+                parked,
+                ecb.clone(),
+                OpsQueueAction::OpenGoal(row.id.clone()),
+            ))
+            .child(queue_btn(
+                SharedString::from(format!("ops-qrow-chat-{}", row.id)),
+                "Chat · N",
+                0x38BDF8,
+                false,
+                parked,
+                ecb,
+                OpsQueueAction::QuickChat(row.quick_chat_target()),
+            ));
+        body_col = body_col.child(actions);
+        card = card.child(body_col);
+    }
+
+    card.into_any_element()
+}
+
+/// Summary card data for one sector tile in the Overview screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsSectorTile {
+    pub name: String,
+    pub tint: u32,
+    pub dock_slot: Option<usize>,
+    pub total_goals: usize,
+    pub needs_you: usize,
+    pub running: usize,
+    pub done: usize,
+    /// Top urgent goals: `(triage, title, why)`.
+    pub preview: Vec<(Triage, String, String)>,
+}
+
+/// Renders the Overview sector-tiles grid.
+pub fn render_ops_overview_tiles(
+    tiles: &[OpsSectorTile],
+    unsorted_count: u32,
+    parked: bool,
+    on_action: Option<OpsQueueActionHandler>,
+) -> AnyElement {
+    let mut grid = div()
+        .id("ops-overview-tiles-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(12.0));
+
+    if tiles.is_empty() {
+        grid = grid.child(
+            div()
+                .w_full()
+                .py(px(40.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgba_u32(0xFFFFFF, 0.08))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Cascadia Mono")
+                .text_size(px(12.0))
+                .text_color(rgba_u32(OPEN_SLATE, 0.85))
+                .child("NO OPEN GOALS"),
+        );
+    } else {
+        for tile in tiles {
+            let tname = tile.name.clone();
+            let tcb = on_action.clone();
+            let border_col = if tile.needs_you > 0 {
+                NEED_AMBER
+            } else if tile.running > 0 {
+                RUN_BLUE
+            } else {
+                tile.tint
+            };
+            let mut card = div()
+                .id(SharedString::from(format!("ops-sector-tile-{}", tile.name)))
+                .min_w(px(250.0))
+                .flex_1()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgba_u32(border_col, if tile.needs_you > 0 { 0.45 } else { 0.22 }))
+                .bg(rgba_u32(0x0B1528, 0.78))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand).hover(move |s| {
+                        s.border_color(rgba_u32(border_col, 0.85))
+                            .bg(rgba_u32(0x0F1E36, 0.92))
+                    })
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_queue(
+                        tcb.as_ref(),
+                        parked,
+                        OpsQueueAction::FocusSector(tname.clone()),
+                    );
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(div().size(px(8.0)).rounded_full().bg(rgb(tile.tint)))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .truncate()
+                                        .child(tile.name.clone()),
+                                ),
+                        )
+                        .when_some(tile.dock_slot, |d, slot| {
+                            d.child(pill_badge(&format!("KEY {slot}"), 0x7DD3FC))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when(tile.needs_you > 0, |d| {
+                            d.child(pill_badge(&format!("{} NEEDS YOU", tile.needs_you), NEED_AMBER))
+                        })
+                        .when(tile.running > 0, |d| {
+                            d.child(pill_badge(&format!("{} RUNNING", tile.running), RUN_BLUE))
+                        })
+                        .when(tile.done > 0, |d| {
+                            d.child(pill_badge(&format!("{} DONE", tile.done), DONE_GREEN))
+                        })
+                        .child(pill_badge(
+                            &format!("{} TOTAL", tile.total_goals),
+                            OPEN_SLATE,
+                        )),
+                );
+
+            for (triage, gtitle, why) in &tile.preview {
+                let gcol = triage_color(*triage);
+                card = card.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgba_u32(0x020617, 0.58))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().size(px(6.0)).rounded_full().bg(rgb(gcol)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xE2E8F0))
+                                        .truncate()
+                                        .child(gtitle.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgba_u32(0x94A3B8, 0.85))
+                                .truncate()
+                                .child(why.clone()),
+                        ),
+                );
+            }
+
+            grid = grid.child(card);
+        }
+    }
+
+    let mut container = div()
+        .id("ops-overview-tiles")
+        .size_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(rgba_u32(0xFFFFFF, 0.1))
+        .bg(rgba_u32(0x020617, 0.88))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.0))
+                        .text_color(rgba_u32(0x7DD3FC, 0.85))
+                        .child(format!("SECTORS · {} ACTIVE", tiles.len())),
+                )
+                .when(unsorted_count > 0, |d| {
+                    d.child(queue_btn(
+                        "ops-overview-intake".into(),
+                        &format!("INTAKE · {unsorted_count} UNSORTED"),
+                        NEED_AMBER,
+                        true,
+                        parked,
+                        on_action.clone(),
+                        OpsQueueAction::ClickIntake,
+                    ))
+                }),
+        )
+        .child(grid);
+
+    container = container.child(
+        div()
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(rgba_u32(0xFFFFFF, 0.06))
+            .font_family("Cascadia Mono")
+            .text_size(px(10.0))
+            .text_color(rgba_u32(0xCBD5E1, 0.72))
+            .child("Click a sector or press 1..4 / F to focus · B Drawer · Esc Hide"),
+    );
+
+    container.into_any_element()
+}
+
+/// Compact legend docked beneath the ~340px labeled radar minimap.
+pub fn render_minimap_legend() -> AnyElement {
+    let items = [
+        ("Needs You", NEED_AMBER),
+        ("Failed", ERROR_RED),
+        ("Running", RUN_BLUE),
+        ("Done", DONE_GREEN),
+        ("Idle", OPEN_SLATE),
+    ];
+    let mut row = div()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba_u32(0xFFFFFF, 0.1))
+        .bg(rgba_u32(0x020617, 0.88))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0));
+    for (label, col) in items {
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().size(px(7.0)).rounded_full().bg(rgb(col)))
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.0))
+                        .text_color(rgba_u32(0xCBD5E1, 0.85))
+                        .child(label),
+                ),
+        );
+    }
+    row = row.child(
+        div()
+            .font_family("Cascadia Mono")
+            .text_size(px(10.0))
+            .text_color(rgba_u32(0x7DD3FC, 0.85))
+            .child("● size = running >_"),
+    );
+    row.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2177,5 +3363,81 @@ mod tests {
                 let _docked = render_ops_focus_card(&chat);
             }
         }
+    }
+
+    #[test]
+    fn triage_labels_colors_and_why_lines_cover_states() {
+        assert_eq!(triage_label(Triage::NeedsAnswer), "NEEDS ANSWER");
+        assert_eq!(triage_label(Triage::NeedsApprove), "APPROVE");
+        assert_eq!(triage_label(Triage::Failed), "FAILED");
+        assert_eq!(triage_label(Triage::Stalled), "STALLED");
+        assert_eq!(triage_label(Triage::Running), "RUNNING");
+        assert_eq!(triage_label(Triage::Done), "DONE");
+        assert_eq!(triage_label(Triage::NotStarted), "IDLE");
+
+        assert_eq!(triage_color(Triage::NeedsAnswer), NEED_AMBER);
+        assert_eq!(triage_color(Triage::Failed), ERROR_RED);
+        assert_eq!(triage_color(Triage::Running), RUN_BLUE);
+        assert_eq!(triage_color(Triage::Done), DONE_GREEN);
+
+        let mut b = sample_body("g1", CosmicRing::Run, true, 0);
+        assert_eq!(why_line_for_body(&b, Triage::Running, None, 100_000), "1 running >_");
+
+        b.approval_requests.push(crate::ops_model::CosmicApproval {
+            id: "ap-1".into(),
+            session: "s1".into(),
+            tool: "Bash".into(),
+            summary: "Run cargo test".into(),
+        });
+        assert_eq!(
+            why_line_for_body(&b, Triage::NeedsApprove, None, 100_000),
+            "Bash: Run cargo test"
+        );
+
+        let stalled = sample_body("g2", CosmicRing::Idle, false, 0);
+        assert_eq!(
+            why_line_for_body(&stalled, Triage::Stalled, Some(0), 15 * 60_000),
+            "Stalled · waiting 15m"
+        );
+    }
+
+    #[test]
+    fn render_ops_queue_overview_and_legend_build_cleanly() {
+        let mut b1 = sample_body("g1", CosmicRing::Now, false, 0);
+        b1.full_title = Some("Full untruncated prompt for g1".into());
+        let b2 = sample_body("g2", CosmicRing::Run, true, 0);
+        let rows = vec![
+            OpsQueueRow::from_body(&b1, Triage::NeedsAnswer, Some(60_000), 120_000),
+            OpsQueueRow::from_body(&b2, Triage::Running, None, 120_000),
+        ];
+        let mut expanded_ids = HashSet::new();
+        expanded_ids.insert("g1".to_string());
+        let props = OpsQueueProps {
+            sector: "Engineering".into(),
+            rows,
+            filter: OpsFocusFilter::All,
+            selected_id: Some("g1".into()),
+            expanded_ids,
+            full_prompt_id: Some("g1".into()),
+            rename: Some(("g2".into(), TextBuffer::new("Renamed Goal 2"))),
+            now_ms: 120_000,
+            parked: false,
+            chat_target: None,
+            on_action: None,
+        };
+        let _queue = render_ops_queue(&props);
+
+        let tiles = vec![OpsSectorTile {
+            name: "Engineering".into(),
+            tint: RUN_BLUE,
+            dock_slot: Some(1),
+            total_goals: 2,
+            needs_you: 1,
+            running: 1,
+            done: 0,
+            preview: vec![(Triage::NeedsAnswer, "Goal g1".into(), "Waiting for your answer".into())],
+        }];
+        let _overview = render_ops_overview_tiles(&tiles, 2, false, None);
+        let _legend = render_minimap_legend();
     }
 }

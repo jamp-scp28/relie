@@ -422,12 +422,22 @@ pub async fn transcribe_whisper_api(
 
 /// Direct Gemini REST text completion for the talking agent (fast, no CLI boot).
 pub async fn talk_gemini(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+    talk_gemini_with_max_tokens(api_key, model, system_prompt, user_prompt, 256).await
+}
+
+pub async fn talk_gemini_with_max_tokens(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<CliReply, String> {
     let started = Instant::now();
     let parsed = gemini_generate(api_key, model, "talking", |m| {
         json!({
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
             "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
-            "generationConfig": gemini_gen_cfg(m, json!({ "temperature": 0.3, "maxOutputTokens": 256 })),
+            "generationConfig": gemini_gen_cfg(m, json!({ "temperature": 0.3, "maxOutputTokens": max_tokens })),
         })
     })
     .await?;
@@ -454,11 +464,23 @@ pub async fn talk_openai_compat(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<CliReply, String> {
+    talk_openai_compat_with_max_tokens(endpoint, label, api_key, model, system_prompt, user_prompt, 256).await
+}
+
+pub async fn talk_openai_compat_with_max_tokens(
+    endpoint: &str,
+    label: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<CliReply, String> {
     let started = Instant::now();
     let body = json!({
         "model": model,
         "temperature": 0.3,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
@@ -489,10 +511,17 @@ pub async fn talk_openai_compat(
     })
 }
 
-fn anthropic_request(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str, stream: bool) -> reqwest::RequestBuilder {
+fn anthropic_request(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    stream: bool,
+) -> reqwest::RequestBuilder {
     let body = json!({
         "model": model,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "temperature": 0.3,
         "stream": stream,
         "system": system_prompt,
@@ -509,8 +538,18 @@ fn anthropic_request(api_key: &str, model: &str, system_prompt: &str, user_promp
 
 /// Direct Anthropic Messages API completion for the talking agent.
 pub async fn talk_anthropic(api_key: &str, model: &str, system_prompt: &str, user_prompt: &str) -> Result<CliReply, String> {
+    talk_anthropic_with_max_tokens(api_key, model, system_prompt, user_prompt, 256).await
+}
+
+pub async fn talk_anthropic_with_max_tokens(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<CliReply, String> {
     let started = Instant::now();
-    let res = anthropic_request(api_key, model, system_prompt, user_prompt, false)
+    let res = anthropic_request(api_key, model, system_prompt, user_prompt, max_tokens, false)
         .send()
         .await
         .map_err(|e| format!("Anthropic talking request failed: {}", e.without_url()))?;

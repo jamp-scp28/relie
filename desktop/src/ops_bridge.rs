@@ -72,6 +72,12 @@ pub enum OpsEvent {
     CloseGoal { id: i64 },
     /// Close an agent session (`POST /api/sessions/{id}/close`).
     CloseSession { session_id: String },
+    /// Rename a goal, session, or proposal short title (`PUT /api/titles/{kind}/{id}`).
+    RenameTitle {
+        kind: String,
+        id: String,
+        title: String,
+    },
 }
 
 /// What the bridge pushes into the Ops view.
@@ -100,6 +106,7 @@ pub enum OpsCommand {
 pub struct OpsGoalRow {
     pub id: i64,
     pub title: String,
+    pub short_title: Option<String>,
     pub status: String,
     pub kind: String,
     pub project: Option<String>,
@@ -119,6 +126,7 @@ pub struct OpsGoalRow {
 pub struct OpsSessionRow {
     pub id: String,
     pub title: String,
+    pub short_title: Option<String>,
     pub engine: String,
     pub status: String,
     pub project: Option<String>,
@@ -137,6 +145,7 @@ pub struct OpsProposalRow {
     /// step | done | review | gate
     pub kind: String,
     pub title: String,
+    pub short_title: Option<String>,
     pub project: Option<String>,
     pub engine: Option<String>,
     pub goal_id: Option<i64>,
@@ -164,6 +173,7 @@ pub enum OpsSseEvent {
     ProposalsChanged,
     BatchesChanged,
     TasksChanged,
+    TitlesChanged,
     ClockChanged(Value),
     SessionLog { session_id: String, text: String },
 }
@@ -193,6 +203,7 @@ pub fn parse_goals(v: &Value) -> Vec<OpsGoalRow> {
                     Some(OpsGoalRow {
                         id: g.get("id")?.as_i64()?,
                         title: str_field(g, "title")?,
+                        short_title: non_empty_str(g, "shortTitle"),
                         status: str_field(g, "status").unwrap_or_default(),
                         kind: str_field(g, "kind").unwrap_or_else(|| "goal".into()),
                         project: non_empty_str(g, "project"),
@@ -217,6 +228,7 @@ pub fn parse_session(s: &Value) -> Option<OpsSessionRow> {
     Some(OpsSessionRow {
         id: str_field(s, "id")?,
         title: str_field(s, "title").unwrap_or_default(),
+        short_title: non_empty_str(s, "shortTitle"),
         engine: str_field(s, "engine").unwrap_or_else(|| "claude".into()),
         status: str_field(s, "status").unwrap_or_default(),
         project: non_empty_str(s, "project"),
@@ -288,6 +300,7 @@ pub fn parse_proposals(v: &Value) -> Vec<OpsProposalRow> {
                         text: str_field(p, "text").unwrap_or_default(),
                         kind: non_empty_str(p, "kind").unwrap_or_else(|| "step".into()),
                         title: str_field(p, "title").unwrap_or_default(),
+                        short_title: non_empty_str(p, "shortTitle"),
                         project: non_empty_str(p, "project"),
                         engine: non_empty_str(p, "engine"),
                         goal_id: p.get("goal").and_then(Value::as_i64),
@@ -316,6 +329,7 @@ pub fn parse_sse_event(msg: &Value) -> Option<OpsSseEvent> {
         "proposals" => Some(OpsSseEvent::ProposalsChanged),
         "batches" => Some(OpsSseEvent::BatchesChanged),
         "tasks" => Some(OpsSseEvent::TasksChanged),
+        "titles" => Some(OpsSseEvent::TitlesChanged),
         "clock" => Some(OpsSseEvent::ClockChanged(msg.clone())),
         "log" => Some(OpsSseEvent::SessionLog {
             session_id: str_field(msg, "session")?,
@@ -433,6 +447,18 @@ impl OpsClient {
         Ok(resp.json().await.unwrap_or(Value::Null))
     }
 
+    async fn put(&self, path: &str, body: Value) -> reqwest::Result<Value> {
+        let resp = self
+            .http
+            .put(self.url(path))
+            .header(TOKEN_HEADER, &self.token)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await.unwrap_or(Value::Null))
+    }
+
     pub async fn goals(&self) -> reqwest::Result<Vec<OpsGoalRow>> {
         Ok(parse_goals(&self.get("/goals").await?))
     }
@@ -507,20 +533,38 @@ impl OpsClient {
         let path = format!("/sessions/{}/goal", encode_segment(session_id));
         self.post(&path, json!({ "goalId": goal_id })).await.map(|_| ())
     }
+
+    /// `POST /api/titles/refresh` (202 Accepted, background).
+    pub async fn refresh_titles(&self) -> reqwest::Result<()> {
+        self.post("/titles/refresh", json!({})).await.map(|_| ())
+    }
+
+    /// `PUT /api/titles/{kind}/{id}` (`manual = 1`, or empty `title` clears).
+    pub async fn rename_title(&self, kind: &str, id: &str, title: &str) -> reqwest::Result<()> {
+        let ref_id = if kind == "goal" {
+            id.strip_prefix("goal-").unwrap_or(id)
+        } else {
+            id
+        };
+        let path = format!("/titles/{}/{}", encode_segment(kind), encode_segment(ref_id));
+        self.put(&path, json!({ "title": title })).await.map(|_| ())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Bridge
 // ---------------------------------------------------------------------------------------------
 
-/// Polls `/api/goals`, `/api/sessions`, `/api/projects`, `/api/approvals`, and `/api/proposals` in parallel.
+/// Polls `/api/goals`, `/api/sessions`, `/api/projects`, `/api/approvals`, and `/api/proposals` in parallel,
+/// and triggers a single background title refresh per pass.
 async fn refresh_all(client: &OpsClient, out: &Sender<OpsCommand>) {
-    let (goals, sessions, projects, approvals, proposals) = tokio::join!(
+    let (goals, sessions, projects, approvals, proposals, _) = tokio::join!(
         client.goals(),
         client.sessions(),
         client.projects(),
         client.approvals(),
         client.proposals(),
+        client.refresh_titles(),
     );
     if let Ok(g) = goals {
         let _ = out.try_send(OpsCommand::SetGoals(g));
@@ -589,6 +633,9 @@ async fn handle_sse_value(val: &Value, client: &OpsClient, out: &Sender<OpsComma
             if let Ok(p) = client.proposals().await {
                 let _ = out.try_send(OpsCommand::SetProposals(p));
             }
+        }
+        OpsSseEvent::TitlesChanged => {
+            refresh_goals_sessions_proposals(client, out).await;
         }
         OpsSseEvent::BatchesChanged
         | OpsSseEvent::TasksChanged
@@ -733,6 +780,16 @@ fn handle_event(ev: OpsEvent, client: &OpsClient, out: &Sender<OpsCommand>, acti
                 }
             });
         }
+        OpsEvent::RenameTitle { kind, id, title } => {
+            tauri::async_runtime::spawn(async move {
+                match c.rename_title(&kind, &id, &title).await {
+                    Ok(()) => refresh_goals_sessions_proposals(&c, &tx).await,
+                    Err(e) => {
+                        let _ = tx.try_send(OpsCommand::Error(short_err(&e)));
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -798,6 +855,7 @@ pub struct OpsRadarState {
     pub seen_initial_sessions: bool,
     pub prev_running: HashSet<String>,
     pub unseen: HashMap<String, u64>,
+    pub approval_first_seen: HashMap<String, u64>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -841,6 +899,13 @@ impl OpsRadarState {
                 true
             }
             OpsCommand::SetApprovals(a) => {
+                let now = now_epoch_ms();
+                let current_ids: HashSet<&str> = a.iter().map(|ap| ap.id.as_str()).collect();
+                self.approval_first_seen
+                    .retain(|id, _| current_ids.contains(id.as_str()));
+                for ap in &a {
+                    self.approval_first_seen.entry(ap.id.clone()).or_insert(now);
+                }
                 self.approvals = a;
                 true
             }
@@ -917,7 +982,7 @@ impl OpsRadarState {
             let moons: Vec<CosmicMoon> = own
                 .iter()
                 .take(6)
-                .map(|s| build_moon(s, &self.unseen))
+                .map(|s| build_moon(s, &self.unseen, &self.approvals, &self.approval_first_seen))
                 .collect();
 
             let unseen = own
@@ -971,12 +1036,23 @@ impl OpsRadarState {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let sector = project.clone().unwrap_or_else(|| "Other".to_string());
-            let label = project.unwrap_or_else(|| g.title.clone());
+            let title = g
+                .short_title
+                .as_deref()
+                .and_then(non_empty)
+                .unwrap_or_else(|| g.title.clone());
+            let full_title = non_empty(&g.title);
+            let label = project.unwrap_or_else(|| title.clone());
+            let waiting_since = approval_requests
+                .iter()
+                .filter_map(|a| self.approval_first_seen.get(&a.id).copied())
+                .min();
 
             bodies.push(CosmicBody {
                 id: format!("goal-{}", g.id),
                 label,
-                title: g.title.clone(),
+                title,
+                full_title,
                 ring,
                 sector,
                 angle: 0.0,
@@ -1006,6 +1082,7 @@ impl OpsRadarState {
                 last_event_at: g.last_event_at.clone(),
                 proposals,
                 approval_requests,
+                waiting_since,
             });
         }
 
@@ -1052,14 +1129,25 @@ impl OpsRadarState {
                 CosmicRing::Idle
             };
             let sector = project.clone().unwrap_or_else(|| "Other".to_string());
-            let label = project.unwrap_or_else(|| s.title.clone());
+            let title = s
+                .short_title
+                .as_deref()
+                .and_then(non_empty)
+                .unwrap_or_else(|| s.title.clone());
+            let full_title = non_empty(&s.title);
+            let label = project.unwrap_or_else(|| title.clone());
+            let waiting_since = approval_requests
+                .iter()
+                .filter_map(|a| self.approval_first_seen.get(&a.id).copied())
+                .min();
 
             let unseen_done = !running && s.status != "error" && self.unseen.contains_key(&s.id);
             let done_at = if unseen_done { self.unseen.get(&s.id).copied() } else { None };
             bodies.push(CosmicBody {
                 id: s.id.clone(),
                 label,
-                title: s.title.clone(),
+                title,
+                full_title,
                 ring,
                 sector,
                 angle: 0.0,
@@ -1069,7 +1157,7 @@ impl OpsRadarState {
                 unseen: u32::from(unseen_done),
                 locked: false,
                 queue_rank: None,
-                moons: vec![build_moon(s, &self.unseen)],
+                moons: vec![build_moon(s, &self.unseen, &self.approvals, &self.approval_first_seen)],
                 done_at,
                 wave: false,
                 kind: "session".to_string(),
@@ -1085,6 +1173,7 @@ impl OpsRadarState {
                 last_event_at: non_empty(&s.updated_at),
                 proposals,
                 approval_requests,
+                waiting_since,
             });
         }
 
@@ -1110,15 +1199,27 @@ fn non_empty(s: &str) -> Option<String> {
 }
 
 fn build_proposal(p: &OpsProposalRow) -> CosmicProposal {
-    let title = if p.title.trim().is_empty() {
+    let raw = if p.text.trim().is_empty() {
+        p.title.clone()
+    } else {
+        p.text.clone()
+    };
+    let fallback = if p.title.trim().is_empty() {
         p.text.clone()
     } else {
         p.title.clone()
     };
+    let title = p
+        .short_title
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or(fallback);
     CosmicProposal {
         id: p.id,
         title,
+        full_title: non_empty(&raw),
         kind: p.kind.clone(),
+        waiting_since: parse_iso_ms(&p.created_at),
     }
 }
 
@@ -1131,12 +1232,28 @@ fn build_approval(a: &PendingApproval) -> CosmicApproval {
     }
 }
 
-fn build_moon(s: &OpsSessionRow, unseen_map: &HashMap<String, u64>) -> CosmicMoon {
+fn build_moon(
+    s: &OpsSessionRow,
+    unseen_map: &HashMap<String, u64>,
+    approvals: &[PendingApproval],
+    approval_first_seen: &HashMap<String, u64>,
+) -> CosmicMoon {
     let running = s.status == "running";
     let error = s.status == "error";
+    let title = s
+        .short_title
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or_else(|| s.title.clone());
+    let waiting_since = approvals
+        .iter()
+        .filter(|a| a.session_id.as_deref() == Some(s.id.as_str()))
+        .filter_map(|a| approval_first_seen.get(&a.id).copied())
+        .min();
     CosmicMoon {
         id: s.id.clone(),
-        title: s.title.clone(),
+        title,
+        full_title: non_empty(&s.title),
         running,
         error,
         unseen: !running && !error && unseen_map.contains_key(&s.id),
@@ -1145,7 +1262,64 @@ fn build_moon(s: &OpsSessionRow, unseen_map: &HashMap<String, u64>) -> CosmicMoo
         status: s.status.clone(),
         last: s.last.as_deref().and_then(non_empty),
         updated_at: non_empty(&s.updated_at),
+        waiting_since,
     }
+}
+
+/// Parses an RFC-3339 / ISO-8601 timestamp (e.g. `2026-11-24T20:12:00Z` or `+00:00`) into epoch ms.
+fn parse_iso_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut frac_ms: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let consumed = digits.len();
+        if !digits.is_empty() {
+            let padded = format!("{digits:0<3}");
+            frac_ms = padded[..3].parse().ok()?;
+        }
+        rest = &after_dot[consumed..];
+    }
+
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 && rest.as_bytes()[3] == b':' {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let th: i64 = rest[1..3].parse().ok()?;
+        let tm: i64 = rest[4..6].parse().ok()?;
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's days_from_civil (epoch 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+    let ms = secs.saturating_mul(1000).saturating_add(frac_ms);
+    u64::try_from(ms).ok()
 }
 
 fn ring_hex(ring: CosmicRing) -> &'static str {
@@ -1391,6 +1565,7 @@ mod tests {
             OpsGoalRow {
                 id: 55,
                 title: "gpui".into(),
+                short_title: None,
                 status: "working".into(),
                 kind: "goal".into(),
                 project: Some("Engineering".into()),
@@ -1408,6 +1583,7 @@ mod tests {
             OpsGoalRow {
                 id: 5,
                 title: "Loose".into(),
+                short_title: None,
                 status: "open".into(),
                 kind: "group".into(),
                 project: None,
@@ -1427,6 +1603,7 @@ mod tests {
             OpsSessionRow {
                 id: "s1".into(),
                 title: "Run".into(),
+                short_title: None,
                 engine: "claude".into(),
                 status: "running".into(),
                 project: Some("Engineering".into()),
@@ -1438,6 +1615,7 @@ mod tests {
             OpsSessionRow {
                 id: "s-unsorted".into(),
                 title: "Idle".into(),
+                short_title: None,
                 engine: "claude".into(),
                 status: "idle".into(),
                 project: None,
@@ -1464,6 +1642,7 @@ mod tests {
         let running = OpsSessionRow {
             id: "s-1".into(),
             title: "Build".into(),
+            short_title: None,
             engine: "claude".into(),
             status: "running".into(),
             project: Some("Relie".into()),
@@ -1501,6 +1680,7 @@ mod tests {
         assert!(state.apply(OpsCommand::SetGoals(vec![OpsGoalRow {
             id: 64,
             title: "Inspector".into(),
+            short_title: None,
             status: "waiting".into(),
             kind: "goal".into(),
             project: Some("Engineering".into()),
@@ -1519,6 +1699,7 @@ mod tests {
             OpsSessionRow {
                 id: "sess-goal".into(),
                 title: "Wire bridge".into(),
+                short_title: None,
                 engine: "gemini".into(),
                 status: "running".into(),
                 project: Some("Engineering".into()),
@@ -1530,6 +1711,7 @@ mod tests {
             OpsSessionRow {
                 id: "sess-solo".into(),
                 title: "Quick fix".into(),
+                short_title: None,
                 engine: "codex".into(),
                 status: "idle".into(),
                 project: Some("Engineering".into()),
@@ -1553,6 +1735,7 @@ mod tests {
                 text: "Verify build".into(),
                 kind: "verify".into(),
                 title: "Verify build".into(),
+                short_title: None,
                 project: Some("Engineering".into()),
                 engine: Some("gemini".into()),
                 goal_id: Some(64),
@@ -1567,6 +1750,7 @@ mod tests {
                 text: "Other goal step".into(),
                 kind: "next".into(),
                 title: "Other goal step".into(),
+                short_title: None,
                 project: Some("Engineering".into()),
                 engine: None,
                 goal_id: Some(99),
@@ -1624,5 +1808,129 @@ mod tests {
         assert_eq!(solo.moons[0].status, "idle");
         assert_eq!(solo.moons[0].last.as_deref(), Some("Finished check"));
         assert_eq!(solo.moons[0].updated_at.as_deref(), Some("2026-11-24T18:30:00Z"));
+    }
+
+    #[test]
+    fn maps_short_title_raw_full_title_proposal_created_at_and_approval_first_seen() {
+        let mut state = OpsRadarState::default();
+        let goals = parse_goals(&json!({ "goals": [{
+            "id": 70,
+            "title": "Very long raw goal prompt that should go into full_title",
+            "shortTitle": "Triage-first Ops UI",
+            "status": "working",
+            "kind": "goal",
+            "project": "Engineering"
+        }] }));
+        let sessions = parse_sessions(&json!({ "sessions": [{
+            "id": "s-short",
+            "title": "Long raw session prompt",
+            "shortTitle": "Wire API titles",
+            "engine": "claude",
+            "status": "running",
+            "project": "Engineering",
+            "goalId": 70,
+            "updatedAt": "2026-11-25T10:00:00Z"
+        }] }));
+        let proposals = parse_proposals(&json!({ "proposals": [{
+            "id": 9,
+            "session": "s-short",
+            "text": "Long raw proposal text for the user",
+            "shortTitle": "Short proposal",
+            "title": "Long raw session prompt",
+            "kind": "step",
+            "goal": 70,
+            "createdAt": "2026-11-25T10:00:00Z"
+        }] }));
+        assert!(state.apply(OpsCommand::SetGoals(goals)));
+        assert!(state.apply(OpsCommand::SetSessions(sessions)));
+        assert!(state.apply(OpsCommand::SetProposals(proposals)));
+        assert!(state.apply(OpsCommand::SetApprovals(vec![PendingApproval {
+            id: "ap-9".into(),
+            session_id: Some("s-short".into()),
+            tool: Some("Bash".into()),
+            summary: Some("Run tests".into()),
+            prompt: None,
+        }])));
+        let first_seen = *state.approval_first_seen.get("ap-9").expect("approval stamped");
+
+        let data = state.build_ops_data();
+        let body = &data.bodies[0];
+        assert_eq!(body.title, "Triage-first Ops UI");
+        assert_eq!(body.full_title.as_deref(), Some("Very long raw goal prompt that should go into full_title"));
+        assert_eq!(body.waiting_since, Some(first_seen));
+        assert_eq!(body.moons[0].title, "Wire API titles");
+        assert_eq!(body.moons[0].full_title.as_deref(), Some("Long raw session prompt"));
+        assert_eq!(body.moons[0].waiting_since, Some(first_seen));
+        assert_eq!(body.proposals[0].title, "Short proposal");
+        assert_eq!(body.proposals[0].full_title.as_deref(), Some("Long raw proposal text for the user"));
+        assert_eq!(body.proposals[0].waiting_since, parse_iso_ms("2026-11-25T10:00:00Z"));
+        assert!(body.proposals[0].waiting_since.is_some());
+        assert_eq!(parse_sse_event(&json!({ "type": "titles" })), Some(OpsSseEvent::TitlesChanged));
+    }
+
+    #[tokio::test]
+    async fn refresh_all_triggers_titles_refresh_once_and_rename_title_puts() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    break;
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let (method, path) = (parts.first().copied().unwrap_or(""), parts.get(1).copied().unwrap_or(""));
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                seen_srv.lock().unwrap().push((format!("{method} {path}"), String::from_utf8_lossy(&body).into_owned()));
+
+                let (status, resp_body) = match (method, path) {
+                    ("GET", "/api/goals") => ("200 OK", r#"{"goals":[]}"#),
+                    ("GET", "/api/sessions") => ("200 OK", r#"{"sessions":[]}"#),
+                    ("GET", "/api/projects") => ("200 OK", r#"{"projects":[],"archived":[],"activity":{}}"#),
+                    ("GET", "/api/approvals") => ("200 OK", r#"[]"#),
+                    ("GET", "/api/proposals") => ("200 OK", r#"{"proposals":[]}"#),
+                    ("POST", "/api/titles/refresh") => ("202 Accepted", r#"{"ok":true}"#),
+                    ("PUT", "/api/titles/goal/70") => ("200 OK", r#"{"ok":true}"#),
+                    _ => ("404 Not Found", "{}"),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = OpsClient::with_base(format!("http://{addr}"), "tok");
+        let (tx, _rx) = async_channel::unbounded();
+        refresh_all(&client, &tx).await;
+        client.rename_title("goal", "goal-70", "Short Name").await.unwrap();
+
+        let recorded = seen.lock().unwrap();
+        let refresh_count = recorded.iter().filter(|(req, _)| req == "POST /api/titles/refresh").count();
+        assert_eq!(refresh_count, 1);
+        assert!(recorded.iter().any(|(req, body)| req == "PUT /api/titles/goal/70" && body.contains("Short Name")));
     }
 }

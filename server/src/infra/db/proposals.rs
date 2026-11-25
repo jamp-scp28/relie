@@ -151,8 +151,10 @@ pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut st = c.prepare(
         "SELECT p.id, p.session_id, p.text, p.created_at, s.title, s.project, s.engine,
            CASE WHEN g.kind = 'goal' THEN p.goal_id END, CASE WHEN g.kind = 'goal' THEN g.title END, p.kind, s.depth,
-           CASE WHEN g.kind = 'group' THEN p.goal_id END, CASE WHEN g.kind = 'group' THEN g.title END
+           CASE WHEN g.kind = 'group' THEN p.goal_id END, CASE WHEN g.kind = 'group' THEN g.title END,
+           t.short
          FROM proposals p JOIN sessions s ON s.id = p.session_id LEFT JOIN goals g ON g.id = p.goal_id
+         LEFT JOIN titles t ON t.kind = 'proposal' AND t.ref_id = CAST(p.id AS TEXT)
          WHERE s.status != 'closed' OR (g.kind = 'goal' AND p.kind IN ('gate', 'done', 'review'))
          ORDER BY p.created_at DESC, p.id",
     )?;
@@ -163,6 +165,7 @@ pub fn list_proposals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             "engine": r.get::<_, Option<String>>(6)?, "goal": r.get::<_, Option<i64>>(7)?, "goalTitle": r.get::<_, Option<String>>(8)?,
             "kind": r.get::<_, String>(9)?, "depth": r.get::<_, i64>(10)?,
             "group": r.get::<_, Option<i64>>(11)?, "groupTitle": r.get::<_, Option<String>>(12)?,
+            "shortTitle": r.get::<_, Option<String>>(13)?,
         }))
     })?;
     rows.collect()

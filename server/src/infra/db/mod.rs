@@ -16,6 +16,7 @@ mod routines;
 mod sessions;
 mod shortcuts;
 mod tasks;
+mod titles;
 
 pub use batches::*;
 pub use cards::*;
@@ -33,6 +34,7 @@ pub use routines::*;
 pub use sessions::*;
 pub use shortcuts::*;
 pub use tasks::*;
+pub use titles::*;
 
 use rusqlite::Connection;
 use std::path::Path;
@@ -198,6 +200,7 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     }
     memories::ensure_memories_table(&c)?;
     recall::ensure_recall_schema(&c)?;
+    titles::ensure_titles_table(&c)?;
     Ok(c)
 }
 

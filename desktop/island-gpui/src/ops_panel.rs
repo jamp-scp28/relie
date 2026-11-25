@@ -1361,8 +1361,8 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
         .when_some(props.max_height, |d, mh| d.max_h(px(mh)))
         .rounded(px(12.0))
         .border_1()
-        .border_color(rgba_u32(accent, 0.34))
-        .bg(rgba_u32(0x020617, 0.92))
+        .border_color(rgba_u32(accent, 0.40))
+        .bg(rgba_u32(0x040B1A, 0.64))
         .shadow_lg()
         .flex()
         .flex_col()
@@ -1371,8 +1371,7 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         // Accent hairline across the top edge ties the card to the selected node's colour.
         .child(div().flex_none().h(px(2.0)).w_full().bg(rgba_u32(accent, 0.78)))
-        .child(div().flex_none().child(render_focus_top(props)))
-        .child(div().flex_none().child(render_focus_filter_bar(props)));
+        .child(div().flex_none().child(render_focus_top(props)));
 
     card = match current {
         Some(goal) => card.child(render_focus_goal(&goal, props)),
@@ -1440,6 +1439,26 @@ fn focus_icon_button(
         .into_any_element()
 }
 
+/// Computes `(eyebrow, main_title)` for the focus card header:
+/// the sector + goal count sit in the eyebrow, and the active goal conversation title
+/// takes the main title slot (falling back to the sector name when no goal is focused).
+pub fn focus_top_titles(props: &OpsFocusCardProps) -> (String, String) {
+    let sector = if props.sector.trim().is_empty() {
+        "ALL SECTORS".to_string()
+    } else {
+        props.sector.trim().to_uppercase()
+    };
+    let n = props.goals.len();
+    let eyebrow = format!("{sector} · {n} GOAL{}", if n == 1 { "" } else { "S" });
+    let main_title = props
+        .current()
+        .map(|g| g.title.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or(sector);
+    (eyebrow, main_title)
+}
+
 fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
     let (idx, total) = props.position();
     let can_step = total > 1 && !props.parked;
@@ -1448,20 +1467,15 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
     } else {
         format!("{} / {}", idx + 1, total)
     };
-    let sector = if props.sector.is_empty() {
-        "ALL SECTORS".to_string()
-    } else {
-        props.sector.to_uppercase()
-    };
-    let n = props.goals.len();
-    let eyebrow = format!("SECTOR · {n} GOAL{}", if n == 1 { "" } else { "S" });
+    let (eyebrow, main_title) = focus_top_titles(props);
+    let dot_col = props.current().map(|g| g.accent_color());
 
     div()
         .px(px(16.0))
         .pt(px(12.0))
         .pb(px(10.0))
         .flex()
-        .items_center()
+        .items_start()
         .justify_between()
         .gap(px(10.0))
         .child(
@@ -1470,7 +1484,7 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(4.0))
                 .child(
                     div()
                         .font_family("Cascadia Mono")
@@ -1480,15 +1494,35 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
                 )
                 .child(
                     div()
-                        .text_size(px(17.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF8FAFC))
-                        .truncate()
-                        .child(sector),
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .when_some(dot_col, |d, col| {
+                            d.child(
+                                div()
+                                    .mt(px(7.0))
+                                    .size(px(8.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgb(col)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(16.5))
+                                .line_height(px(22.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xF8FAFC))
+                                .line_clamp(2)
+                                .child(main_title),
+                        ),
                 ),
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
@@ -1526,84 +1560,6 @@ fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
                 )),
         )
         .into_any_element()
-}
-
-/// Segmented `All / [A] Running / [W] Waiting` filter row, each segment with its live count.
-fn render_focus_filter_bar(props: &OpsFocusCardProps) -> AnyElement {
-    let mut bar = div().px(px(16.0)).pb(px(12.0)).flex().items_center().gap(px(6.0));
-    for filter in OpsFocusFilter::ALL {
-        let active = props.filter == filter;
-        let col = filter.color();
-        let count = props.count(filter);
-        let cb = props.on_action.clone();
-        let parked = props.parked;
-        bar = bar.child(
-            div()
-                .id(SharedString::from(format!("ops-focus-filter-{}", filter.key())))
-                .flex_1()
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(rgba_u32(col, if active { 0.85 } else { 0.2 }))
-                .bg(rgba_u32(col, if active { 0.16 } else { 0.03 }))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .when(!parked, |d| {
-                    d.cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.border_color(rgba_u32(col, 0.8)).bg(rgba_u32(col, 0.1)))
-                })
-                .on_click(move |_: &ClickEvent, _w, _cx| {
-                    emit_focus(cb.as_ref(), parked, OpsFocusAction::SetFilter(filter));
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(filter != OpsFocusFilter::All, |d| {
-                            d.child(
-                                div()
-                                    .px(px(4.0))
-                                    .rounded(px(3.0))
-                                    .border_1()
-                                    .border_color(rgba_u32(col, if active { 0.9 } else { 0.45 }))
-                                    .font_family("Cascadia Mono")
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(col))
-                                    .child(filter.key()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .text_color(rgba_u32(0xE2E8F0, if active { 1.0 } else { 0.7 }))
-                                .child(filter.label()),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family("Cascadia Mono")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba_u32(
-                            col,
-                            if active {
-                                1.0
-                            } else if count > 0 {
-                                0.8
-                            } else {
-                                0.4
-                            },
-                        ))
-                        .child(count.to_string()),
-                ),
-        );
-    }
-    bar.into_any_element()
 }
 
 fn focus_button(
@@ -1834,7 +1790,7 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
         .gap(px(3.0))
         .p(px(5.0))
         .rounded(px(8.0))
-        .bg(rgba_u32(0x020617, 0.52))
+        .bg(rgba_u32(0x020617, 0.38))
         .border_1()
         .border_color(rgba_u32(0xFFFFFF, 0.06));
     let max_sessions = if chat_target.is_some() {
@@ -2214,175 +2170,159 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
             .filter(|s| !s.is_empty())
     };
 
-    let title_block: AnyElement = if let Some(buf) = rename_buf {
-        let cb_save = props.on_action.clone();
-        let cb_cancel = props.on_action.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgba_u32(RUN_BLUE, 0.75))
-                    .bg(rgba_u32(0x020617, 0.92))
-                    .text_size(px(14.0))
-                    .child(render_text_buffer(
-                        buf,
-                        "Goal title...",
-                        TextInputRenderStyle {
-                            focused: true,
-                            caret_visible: true,
-                            line_height: 20.0,
-                            text_color: 0xF8FAFC,
-                            placeholder_color: 0x64748B,
-                            caret_color: RUN_BLUE,
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(focus_button(
-                        "ops-focus-rename-save".into(),
-                        "Save",
-                        DONE_GREEN,
-                        true,
-                        parked,
-                        cb_save,
-                        OpsFocusAction::CommitRename,
-                    ))
-                    .child(focus_button(
-                        "ops-focus-rename-cancel".into(),
-                        "Cancel",
-                        0x94A3B8,
-                        false,
-                        parked,
-                        cb_cancel,
-                        OpsFocusAction::CancelRename,
-                    )),
-            )
-            .into_any_element()
-    } else {
+    let status_row = {
         let cb_rename = props.on_action.clone();
         let gid_rename = goal.id.clone();
-        let cb_prompt = props.on_action.clone();
-        let gid_prompt = goal.id.clone();
         div()
             .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .mt(px(7.0))
-                            .size(px(9.0))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(rgb(col)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(px(15.5))
-                            .line_height(px(21.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xF8FAFC))
-                            .line_clamp(2)
-                            .child(goal.title.clone()),
-                    )
-                    .when(!parked, |d| {
-                        d.child(
-                            div()
-                                .id("ops-focus-rename-btn")
-                                .flex_none()
-                                .h(px(24.0))
-                                .px(px(7.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(rgba_u32(0xFFFFFF, 0.08))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.0))
-                                .font_family("Cascadia Mono")
-                                .text_size(px(10.0))
-                                .text_color(rgba_u32(0x94A3B8, 0.85))
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(|s| {
-                                    s.border_color(rgba_u32(RUN_BLUE, 0.55))
-                                        .bg(rgba_u32(RUN_BLUE, 0.12))
-                                        .text_color(rgb(0xF8FAFC))
-                                })
-                                .on_click(move |_: &ClickEvent, _w, _cx| {
-                                    emit_focus(
-                                        cb_rename.as_ref(),
-                                        false,
-                                        OpsFocusAction::StartRename(gid_rename.clone()),
-                                    );
-                                })
-                                .child("✎ R"),
-                        )
-                    }),
-            )
-            .when(has_full_prompt, |d| {
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(div().min_w_0().flex_1().child(badges))
+            .when(!parked && rename_buf.is_none(), |d| {
                 d.child(
                     div()
-                        .pl(px(19.0))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("ops-focus-full-prompt-toggle")
-                                .font_family("Cascadia Mono")
-                                .text_size(px(10.0))
-                                .text_color(rgba_u32(0x7DD3FC, 0.82))
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(|s| s.text_color(rgb(0xFFFFFF)))
-                                .on_click(move |_: &ClickEvent, _w, _cx| {
-                                    emit_focus(
-                                        cb_prompt.as_ref(),
-                                        false,
-                                        OpsFocusAction::ToggleFullPrompt(gid_prompt.clone()),
-                                    );
-                                })
-                                .child(if show_full_prompt {
-                                    "▾ Hide full prompt · E"
-                                } else {
-                                    "▸ Full prompt · E"
-                                }),
-                        ),
-                )
-            })
-            .when(show_full_prompt, |d| {
-                let fp = goal.full_prompt.clone().unwrap_or_default();
-                d.child(
-                    div()
-                        .mt(px(3.0))
-                        .px(px(11.0))
-                        .py(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(rgba_u32(0x020617, 0.78))
+                        .id("ops-focus-rename-btn")
+                        .flex_none()
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
                         .border_1()
                         .border_color(rgba_u32(0xFFFFFF, 0.08))
-                        .text_size(px(12.0))
-                        .line_height(px(17.5))
-                        .text_color(rgba_u32(0xCBD5E1, 0.94))
-                        .line_clamp(6)
-                        .child(fp),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.0))
+                        .text_color(rgba_u32(0x94A3B8, 0.85))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| {
+                            s.border_color(rgba_u32(RUN_BLUE, 0.55))
+                                .bg(rgba_u32(RUN_BLUE, 0.12))
+                                .text_color(rgb(0xF8FAFC))
+                        })
+                        .on_click(move |_: &ClickEvent, _w, _cx| {
+                            emit_focus(
+                                cb_rename.as_ref(),
+                                false,
+                                OpsFocusAction::StartRename(gid_rename.clone()),
+                            );
+                        })
+                        .child("✎ R"),
                 )
             })
-            .into_any_element()
+    };
+
+    let title_block: Option<AnyElement> = if let Some(buf) = rename_buf {
+        let cb_save = props.on_action.clone();
+        let cb_cancel = props.on_action.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgba_u32(RUN_BLUE, 0.75))
+                        .bg(rgba_u32(0x020617, 0.85))
+                        .text_size(px(14.0))
+                        .child(render_text_buffer(
+                            buf,
+                            "Goal title...",
+                            TextInputRenderStyle {
+                                focused: true,
+                                caret_visible: true,
+                                line_height: 20.0,
+                                text_color: 0xF8FAFC,
+                                placeholder_color: 0x64748B,
+                                caret_color: RUN_BLUE,
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(focus_button(
+                            "ops-focus-rename-save".into(),
+                            "Save",
+                            DONE_GREEN,
+                            true,
+                            parked,
+                            cb_save,
+                            OpsFocusAction::CommitRename,
+                        ))
+                        .child(focus_button(
+                            "ops-focus-rename-cancel".into(),
+                            "Cancel",
+                            0x94A3B8,
+                            false,
+                            parked,
+                            cb_cancel,
+                            OpsFocusAction::CancelRename,
+                        )),
+                )
+                .into_any_element(),
+        )
+    } else if has_full_prompt {
+        let cb_prompt = props.on_action.clone();
+        let gid_prompt = goal.id.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div().flex().items_center().child(
+                        div()
+                            .id("ops-focus-full-prompt-toggle")
+                            .font_family("Cascadia Mono")
+                            .text_size(px(10.0))
+                            .text_color(rgba_u32(0x7DD3FC, 0.82))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.text_color(rgb(0xFFFFFF)))
+                            .on_click(move |_: &ClickEvent, _w, _cx| {
+                                emit_focus(
+                                    cb_prompt.as_ref(),
+                                    false,
+                                    OpsFocusAction::ToggleFullPrompt(gid_prompt.clone()),
+                                );
+                            })
+                            .child(if show_full_prompt {
+                                "▾ Hide full prompt · E"
+                            } else {
+                                "▸ Full prompt · E"
+                            }),
+                    ),
+                )
+                .when(show_full_prompt, |d| {
+                    let fp = goal.full_prompt.clone().unwrap_or_default();
+                    d.child(
+                        div()
+                            .mt(px(2.0))
+                            .px(px(11.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(rgba_u32(0x020617, 0.62))
+                            .border_1()
+                            .border_color(rgba_u32(0xFFFFFF, 0.08))
+                            .text_size(px(12.0))
+                            .line_height(px(17.5))
+                            .text_color(rgba_u32(0xCBD5E1, 0.94))
+                            .line_clamp(6)
+                            .child(fp),
+                    )
+                })
+                .into_any_element(),
+        )
+    } else {
+        None
     };
 
     let situation_well = context_snippet.map(|text| {
@@ -2392,7 +2332,7 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
             .rounded(px(7.0))
             .border_l_2()
             .border_color(rgba_u32(col, 0.55))
-            .bg(rgba_u32(0x020617, 0.48))
+            .bg(rgba_u32(0x020617, 0.38))
             .text_size(px(12.5))
             .line_height(px(18.5))
             .text_color(rgb(0xCBD5E1))
@@ -2409,8 +2349,8 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
         .flex_col()
         .gap(px(10.0))
         .pb(px(4.0))
-        .child(badges)
-        .child(title_block)
+        .child(status_row)
+        .when_some(title_block, |d, tb| d.child(tb))
         .when_some(situation_well, |d, well| d.child(well))
         .when_some(decision_card, |d, card| d.child(card))
         .when(!goal.sessions.is_empty(), |d| {
@@ -2438,9 +2378,9 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
         .flex_1()
         .min_h_0()
         .rounded(px(10.0))
-        .bg(rgba_u32(0x0B1528, 0.76))
+        .bg(rgba_u32(0x0B1528, 0.42))
         .border_1()
-        .border_color(rgba_u32(col, 0.24))
+        .border_color(rgba_u32(col, 0.22))
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -2455,7 +2395,7 @@ fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
         .py(px(9.0))
         .border_t_1()
         .border_color(rgba_u32(0xFFFFFF, 0.06))
-        .bg(rgba_u32(0x000000, 0.18))
+        .bg(rgba_u32(0x020617, 0.24))
         .flex()
         .items_center()
         .justify_between()
@@ -3939,6 +3879,24 @@ mod tests {
         assert!(log.lock().unwrap().is_empty());
         emit_focus(Some(&handler), false, OpsFocusAction::Step(1));
         assert_eq!(*log.lock().unwrap(), vec![OpsFocusAction::Step(1)]);
+    }
+
+    #[test]
+    fn focus_top_titles_uses_goal_title_with_sector_fallback() {
+        let props = OpsFocusCardProps::new("Engineering", focus_goals());
+        let (eyebrow, title) = focus_top_titles(&props);
+        assert_eq!(eyebrow, "ENGINEERING · 5 GOALS");
+        assert_eq!(title, props.current().unwrap().title);
+
+        let empty = OpsFocusCardProps::new("Engineering", vec![]);
+        let (eyebrow_empty, title_empty) = focus_top_titles(&empty);
+        assert_eq!(eyebrow_empty, "ENGINEERING · 0 GOALS");
+        assert_eq!(title_empty, "ENGINEERING");
+
+        let all_empty = OpsFocusCardProps::new("", vec![]);
+        let (eyebrow_all, title_all) = focus_top_titles(&all_empty);
+        assert_eq!(eyebrow_all, "ALL SECTORS · 0 GOALS");
+        assert_eq!(title_all, "ALL SECTORS");
     }
 
     #[test]

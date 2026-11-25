@@ -123,8 +123,12 @@ pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String
 /// this turn, unlike AskUserQuestion, which is for blocking questions *during* it.
 pub const NEXT_STEPS_RULE: &str = "
 
-When you end this turn (a project is never finished), close your reply with a <next-steps> block:
-- Only 1-2 high-impact moves, strictly relevant to what you just worked on (up to 4 only for genuinely distinct high-value tasks or critical findings). No generic side-quests, trivial chores, duplicates or speculative fluff.
+When you end this turn, you may close your reply with an optional <next-steps> block (0-2 steps):
+- Only 0-2 high-impact moves, strictly relevant to what you just worked on (up to 4 only for genuinely distinct high-value tasks or critical findings). No generic side-quests, trivial chores, duplicates or speculative fluff.
+- If nothing high-value is left (or for a pure question with no project work), omit the <next-steps> block or return:
+<next-steps>
+- [Done] nothing high-value left
+</next-steps>
 - Always include critical/high/medium bugs, regressions, unhandled exceptions or architectural hazards you uncovered, so they aren't lost.
 - Prefix each with a category: [Immediate] blocker, critical/high finding or prerequisite; [Next] main continuation or medium finding; [Verify] test or validation check; [Optional] skippable polish or cleanup.
 - At most one commit/push step, and none when one is already pending on the board.
@@ -134,7 +138,7 @@ When you end this turn (a project is never finished), close your reply with a <n
 - [Next] Implement session restore handler in engine
 - [Optional] Add log telemetry for failed restores
 </next-steps>
-Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Leave it out only for a pure question with no project work. Questions you need answered to finish go to AskUserQuestion while working, not here.";
+Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Questions you need answered to finish go to AskUserQuestion while working, not here.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
 /// (reply without the block, the steps). The last block counts; at most 10 steps of 2000 chars (a step is a self-contained prompt for the agent that runs it, so it is kept whole).
@@ -772,6 +776,20 @@ mod tests {
         let long = format!("[Wave 1] {}", "Wire the parser into sessions.rs and verify. ".repeat(30));
         let (_, steps) = split_next_steps(&format!("<next-steps>\n- {long}\n</next-steps>"));
         assert_eq!(steps, [long.trim()], "a long batch-plan step reaches the worker whole");
+    }
+
+    #[test]
+    fn next_steps_rule_allows_zero_steps_for_goalless_sessions() {
+        assert!(NEXT_STEPS_RULE.contains("optional <next-steps> block (0-2 steps)"));
+        assert!(NEXT_STEPS_RULE.contains("0-2 high-impact moves"));
+        assert!(NEXT_STEPS_RULE.contains("omit the <next-steps> block"));
+        assert!(NEXT_STEPS_RULE.contains("- [Done] nothing high-value left"));
+        assert!(!NEXT_STEPS_RULE.contains("a project is never finished"));
+
+        let (clean, steps) = split_next_steps("All set.\n\n<next-steps>\n- [Done] nothing high-value left\n</next-steps>");
+        assert_eq!(clean, "All set.");
+        assert_eq!(steps, ["- [Done] nothing high-value left"[2..].trim()]);
+        assert_eq!(done_step(&steps).as_deref(), Some("nothing high-value left"));
     }
 
     #[test]

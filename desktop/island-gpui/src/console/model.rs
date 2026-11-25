@@ -1391,6 +1391,54 @@ impl Default for ClaudeTestState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalVoiceModel {
+    Parakeet,
+    Kokoro,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalModelProgress {
+    pub stage: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub percent: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalModelVariantStatus {
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalModelVariants {
+    pub fp32: Option<LocalModelVariantStatus>,
+    pub fp16: Option<LocalModelVariantStatus>,
+    pub int8: Option<LocalModelVariantStatus>,
+}
+
+/// Hardware / install status for a local voice model (`/api/voice/{kokoro,parakeet}/status`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalModelStatus {
+    pub installed: bool,
+    pub loaded: bool,
+    pub execution_provider: Option<String>,
+    pub active_variant: Option<String>,
+    pub loaded_variant: Option<String>,
+    pub recommended_variant: Option<String>,
+    pub variants: Option<LocalModelVariants>,
+    pub downloading: bool,
+    pub progress: Option<LocalModelProgress>,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_mb: Option<u64>,
+    pub error: Option<String>,
+}
+
 /// Full state for Settings and Setup Wizard (`console/settings.rs`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SettingsState {
@@ -1401,6 +1449,8 @@ pub struct SettingsState {
     pub next_workspace: Option<String>,
     pub checks: Vec<ProgramCheckRow>,
     pub voice_keys: Vec<VoiceKeyStatus>,
+    pub parakeet_status: Option<LocalModelStatus>,
+    pub kokoro_status: Option<LocalModelStatus>,
     pub claude_models: Vec<ModelChoice>,
     pub agy_models: Vec<ModelChoice>,
     pub claude_test: ClaudeTestState,
@@ -1523,6 +1573,10 @@ pub enum ConsoleCommand {
     },
     SetProgramChecks(Vec<ProgramCheckRow>),
     SetVoiceKeys(Vec<VoiceKeyStatus>),
+    SetLocalModelStatus {
+        model: LocalVoiceModel,
+        status: LocalModelStatus,
+    },
     SetModels {
         engine: ConsoleEngine,
         models: Vec<ModelChoice>,
@@ -1769,6 +1823,11 @@ pub enum ConsoleEvent {
     RefreshProgramChecks,
     TestClaude,
     CompleteSetup,
+    RefreshLocalVoiceModels,
+    InstallLocalVoiceModel {
+        model: LocalVoiceModel,
+        variant: Option<String>,
+    },
 
     // Dictation & image paste
     PasteImage {
@@ -2405,6 +2464,13 @@ impl ConsoleModel {
             }
             C::SetVoiceKeys(keys) => {
                 self.settings.voice_keys = keys;
+                ConsoleEffect::None
+            }
+            C::SetLocalModelStatus { model, status } => {
+                match model {
+                    LocalVoiceModel::Parakeet => self.settings.parakeet_status = Some(status),
+                    LocalVoiceModel::Kokoro => self.settings.kokoro_status = Some(status),
+                }
                 ConsoleEffect::None
             }
             C::SetModels { engine, models } => {

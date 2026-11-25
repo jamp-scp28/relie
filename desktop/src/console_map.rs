@@ -25,7 +25,8 @@ use std::collections::HashMap;
 use island_gpui::console::model::{
     ApprovalQuestion, AvailableLink, AvailableService, BatchDraft, BatchRow, BatchTaskRow,
     ConsoleDictation, ConsoleEngine, CoreInfoState, GoalEventRow, GoalKind, GoalProposal,
-    GoalStatus, GoalSummary, JobRow, LearnSubjectRow, LibraryDocRow, LinkRow, McpServerRow,
+    GoalStatus, GoalSummary, JobRow, LearnSubjectRow, LibraryDocRow, LinkRow, LocalModelStatus,
+    LocalVoiceModel, McpServerRow,
     MemoryRow, ModelChoice, ParkedIdea, PasteTarget, PermissionMode, PluginRow, ProgramCheckRow,
     ProjectContextRow, ProjectItemRow, ProjectMetaRow, ProposalKind, RoutineRow, SessionApproval,
     SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
@@ -708,6 +709,17 @@ pub fn bridge_event_to_console(cmd: ConsoleBridgeCommand) -> Vec<ConsoleCommand>
         }],
         B::SetSettingsChecks(v) => vec![ConsoleCommand::SetProgramChecks(parse_program_checks(&v))],
         B::SetVoiceKeys(v) => vec![ConsoleCommand::SetVoiceKeys(parse_voice_keys(&v))],
+        B::SetLocalModelStatus { model, status } => {
+            let model = match model.as_str() {
+                "parakeet" => LocalVoiceModel::Parakeet,
+                "kokoro" => LocalVoiceModel::Kokoro,
+                _ => return Vec::new(),
+            };
+            match lenient::<LocalModelStatus>(&status) {
+                Some(status) => vec![ConsoleCommand::SetLocalModelStatus { model, status }],
+                None => Vec::new(),
+            }
+        }
         B::SseEvent(ev) => sse_to_console(ev),
         B::SessionCreated { session_id, .. } => vec![ConsoleCommand::Open(ConsoleTarget::Session(session_id))],
         B::BatchCreated { batch } => {
@@ -975,6 +987,14 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
         E::TestClaude => B::TestClaudeCheck,
         // `PATCH /api/settings {}` just saves settings.json, which is how setup finishes.
         E::CompleteSetup => B::UpdateSettings { patch: json!({}) },
+        E::RefreshLocalVoiceModels => B::LoadLocalVoiceModels,
+        E::InstallLocalVoiceModel { model, variant } => B::InstallLocalVoiceModel {
+            model: match model {
+                LocalVoiceModel::Parakeet => "parakeet".into(),
+                LocalVoiceModel::Kokoro => "kokoro".into(),
+            },
+            variant,
+        },
 
         // Dictation & image paste
         E::PasteImage { target, mime, bytes } => {
@@ -1351,6 +1371,42 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        match one(ConsoleBridgeCommand::SetLocalModelStatus {
+            model: "kokoro".into(),
+            status: json!({
+                "installed": true,
+                "loaded": false,
+                "activeVariant": "fp16",
+                "recommendedVariant": "fp16",
+                "variants": { "fp16": { "installed": true }, "int8": { "installed": false } },
+                "gpuName": "NVIDIA RTX 4050",
+                "gpuVramMb": 6144
+            }),
+        }) {
+            ConsoleCommand::SetLocalModelStatus { model, status } => {
+                assert_eq!(model, LocalVoiceModel::Kokoro);
+                assert_eq!(status.recommended_variant.as_deref(), Some("fp16"));
+                assert_eq!(status.gpu_vram_mb, Some(6144));
+                assert!(status.variants.as_ref().and_then(|v| v.fp16.as_ref()).is_some_and(|v| v.installed));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::RefreshLocalVoiceModels),
+            Some(ConsoleBridgeEvent::LoadLocalVoiceModels)
+        );
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::InstallLocalVoiceModel {
+                model: LocalVoiceModel::Parakeet,
+                variant: Some("fp16".into()),
+            }),
+            Some(ConsoleBridgeEvent::InstallLocalVoiceModel {
+                model: "parakeet".into(),
+                variant: Some("fp16".into()),
+            })
+        );
     }
 
     #[test]

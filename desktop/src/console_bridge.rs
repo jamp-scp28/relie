@@ -285,6 +285,8 @@ pub enum ConsoleBridgeEvent {
     LoadVoiceKeys,
     SaveVoiceKey { provider: String, api_key: String },
     DeleteVoiceKey { provider: String },
+    LoadLocalVoiceModels,
+    InstallLocalVoiceModel { model: String, variant: Option<String> },
     LoadModels,
     RefreshModels,
 
@@ -332,6 +334,7 @@ pub enum ConsoleBridgeCommand {
     SetTelegramStatus(Value),
     SetDriveStatus(Value),
     SetVoiceKeys(Value),
+    SetLocalModelStatus { model: String, status: Value },
     SetStudyState(Value),
 
     // Live SSE & action feedback
@@ -2127,6 +2130,21 @@ async fn handle_sse_value(
                 let _ = out.try_send(ConsoleBridgeCommand::SetSettings(st));
             }
             refresh_hub_if_selected(HubId::Settings, client, out, focus).await;
+            if focus.lock().unwrap().hub == Some(HubId::Settings) {
+                let (parakeet, kokoro) = tokio::join!(client.parakeet_status(), client.kokoro_status());
+                if let Ok(status) = parakeet {
+                    let _ = out.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                        model: "parakeet".into(),
+                        status,
+                    });
+                }
+                if let Ok(status) = kokoro {
+                    let _ = out.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                        model: "kokoro".into(),
+                        status,
+                    });
+                }
+            }
         }
         ConsoleSseEvent::ModelsChanged => {
             if let Ok(m) = client.models().await {
@@ -2369,6 +2387,21 @@ fn handle_event(
                     Err(e) => send_err(&tx, e),
                 }
                 let _ = tx.try_send(ConsoleBridgeCommand::SetHubCounts(counts));
+                if hub == HubId::Settings {
+                    let (parakeet, kokoro) = tokio::join!(c.parakeet_status(), c.kokoro_status());
+                    if let Ok(status) = parakeet {
+                        let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                            model: "parakeet".into(),
+                            status,
+                        });
+                    }
+                    if let Ok(status) = kokoro {
+                        let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                            model: "kokoro".into(),
+                            status,
+                        });
+                    }
+                }
             });
         }
         ConsoleBridgeEvent::RefreshHubCounts => {
@@ -3352,6 +3385,78 @@ fn handle_event(
                 match c.delete_voice_key(&provider).await {
                     Ok(v) => { let _ = tx.try_send(ConsoleBridgeCommand::SetVoiceKeys(v)); }
                     Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::LoadLocalVoiceModels => {
+            tauri::async_runtime::spawn(async move {
+                let (parakeet, kokoro) = tokio::join!(c.parakeet_status(), c.kokoro_status());
+                if let Ok(status) = parakeet {
+                    let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                        model: "parakeet".into(),
+                        status,
+                    });
+                }
+                if let Ok(status) = kokoro {
+                    let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                        model: "kokoro".into(),
+                        status,
+                    });
+                }
+            });
+        }
+        ConsoleBridgeEvent::InstallLocalVoiceModel { model, variant } => {
+            tauri::async_runtime::spawn(async move {
+                let is_parakeet = model == "parakeet";
+                let poll_client = c.clone();
+                let poll_tx = tx.clone();
+                let poll_model = model.clone();
+                let poller = tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(400));
+                    loop {
+                        interval.tick().await;
+                        let res = if is_parakeet {
+                            poll_client.parakeet_status().await
+                        } else {
+                            poll_client.kokoro_status().await
+                        };
+                        if let Ok(status) = res {
+                            let _ = poll_tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                                model: poll_model.clone(),
+                                status,
+                            });
+                        }
+                    }
+                });
+
+                let install_res = if is_parakeet {
+                    c.parakeet_install(variant.as_deref()).await
+                } else {
+                    c.kokoro_install(variant.as_deref()).await
+                };
+                poller.abort();
+
+                match install_res {
+                    Ok(status) => {
+                        let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                            model,
+                            status,
+                        });
+                    }
+                    Err(e) => {
+                        send_err(&tx, e);
+                        let fresh = if is_parakeet {
+                            c.parakeet_status().await
+                        } else {
+                            c.kokoro_status().await
+                        };
+                        if let Ok(status) = fresh {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetLocalModelStatus {
+                                model,
+                                status,
+                            });
+                        }
+                    }
                 }
             });
         }

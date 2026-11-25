@@ -22,7 +22,8 @@
 
 use crate::console::model::{
     ClaudeTestState, ConsoleEngine, ConsoleEvent, ConsoleModel, ConsoleSink, ConsoleTab,
-    ConsoleTarget, ModelChoice, PermissionMode, SettingsState, SettingsTab, SettingsValues,
+    ConsoleTarget, LocalModelStatus, LocalVoiceModel, ModelChoice, PermissionMode, SettingsState,
+    SettingsTab, SettingsValues,
 };
 use crate::text_input::{
     render_text_buffer, ActiveCursor, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
@@ -1379,6 +1380,287 @@ fn round_rate(r: f32) -> f32 {
     (r * 10.0).round() / 10.0
 }
 
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+struct LocalModelSizeHints {
+    fp32: &'static str,
+    fp16: &'static str,
+    int8: &'static str,
+}
+
+impl LocalModelSizeHints {
+    fn for_variant(&self, v: &str) -> &'static str {
+        match v {
+            "fp32" => self.fp32,
+            "fp16" => self.fp16,
+            _ => self.int8,
+        }
+    }
+}
+
+fn local_model_card(
+    model: LocalVoiceModel,
+    title: &'static str,
+    selected: Option<&str>,
+    status: Option<&LocalModelStatus>,
+    hints: LocalModelSizeHints,
+    sink: &ConsoleSink,
+    on_select: impl Fn(&mut SettingsValues, &str) + Clone + 'static,
+) -> gpui::Div {
+    let model_id = match model {
+        LocalVoiceModel::Parakeet => "parakeet",
+        LocalVoiceModel::Kokoro => "kokoro",
+    };
+    let selected = match selected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v @ ("auto" | "int8" | "fp16" | "fp32")) => v,
+        _ => "auto",
+    };
+    let recommended = status
+        .and_then(|s| s.recommended_variant.as_deref())
+        .filter(|s| matches!(*s, "int8" | "fp16" | "fp32"))
+        .unwrap_or("int8");
+    let effective = if selected == "auto" {
+        status
+            .and_then(|s| s.active_variant.as_deref())
+            .filter(|s| matches!(*s, "int8" | "fp16" | "fp32"))
+            .unwrap_or(recommended)
+    } else {
+        selected
+    };
+    let variant_installed = status
+        .map(|st| match st.variants.as_ref() {
+            Some(vs) => match effective {
+                "fp32" => vs.fp32.as_ref().is_some_and(|v| v.installed),
+                "fp16" => vs.fp16.as_ref().is_some_and(|v| v.installed),
+                _ => vs.int8.as_ref().is_some_and(|v| v.installed),
+            },
+            None => st.installed,
+        })
+        .unwrap_or(false);
+    let variant_loaded = status
+        .map(|st| {
+            st.loaded
+                && st
+                    .loaded_variant
+                    .as_deref()
+                    .map_or(true, |lv| lv == effective)
+        })
+        .unwrap_or(false);
+    let is_downloading = status.is_some_and(|s| s.downloading);
+
+    let hw_line = match status {
+        Some(st) => {
+            let hw = match st.gpu_name.as_deref() {
+                Some(gpu) => format!("GPU: {gpu} ({} MB)", st.gpu_vram_mb.unwrap_or(0)),
+                None => "No dedicated GPU (CPU · INT8 recommended)".to_string(),
+            };
+            let state = if variant_installed {
+                if variant_loaded {
+                    format!(
+                        " · Ready ({} · {})",
+                        effective.to_uppercase(),
+                        st.execution_provider.as_deref().unwrap_or("CPU")
+                    )
+                } else {
+                    format!(" · {} downloaded (loads on first use)", effective.to_uppercase())
+                }
+            } else {
+                format!(
+                    " · {} not downloaded ({})",
+                    effective.to_uppercase(),
+                    hints.for_variant(effective)
+                )
+            };
+            format!("{hw}{state}")
+        }
+        None => "Checking hardware…".to_string(),
+    };
+
+    let auto_label = format!("Auto ({})", recommended.to_uppercase());
+    let variant_choices: [(&str, String); 4] = [
+        ("auto", auto_label),
+        ("int8", "INT8".to_string()),
+        ("fp16", "FP16".to_string()),
+        ("fp32", "FP32".to_string()),
+    ];
+    let mut variant_pills = pill_row();
+    for (id, label) in variant_choices {
+        let on_select = on_select.clone();
+        variant_pills = variant_pills.child(pill(
+            SharedString::from(format!("local-model-{model_id}-var-{id}")),
+            label,
+            selected == id,
+            edit_click(move |d| on_select(d, id)),
+        ));
+    }
+
+    let mut card = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(alpha(0xFFFFFF, 0.03))
+        .border_1()
+        .border_color(alpha(BORDER_SUBTLE, 0.14))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(hint(hw_line)),
+                )
+                .when(!variant_installed || is_downloading, |d| {
+                    let label = if is_downloading {
+                        "Downloading…".to_string()
+                    } else {
+                        format!("Download {}", effective.to_uppercase())
+                    };
+                    d.child(button(
+                        SharedString::from(format!("local-model-{model_id}-download")),
+                        label,
+                        Some(ACCENT_SKY),
+                        is_downloading,
+                        emit_click(
+                            sink,
+                            ConsoleEvent::InstallLocalVoiceModel {
+                                model,
+                                variant: Some(effective.to_string()),
+                            },
+                        ),
+                    ))
+                }),
+        )
+        .child(variant_pills);
+
+    if is_downloading {
+        let prog = status.and_then(|s| s.progress.as_ref());
+        let stage = prog
+            .map(|p| p.stage.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Starting download…");
+        let pct = prog.map(|p| p.percent.min(100)).unwrap_or(0);
+        let bytes_label = match prog {
+            Some(p) if p.bytes_total.is_some_and(|t| t > 0) => format!(
+                "{} / {} · {pct}%",
+                format_mb(p.bytes_done),
+                format_mb(p.bytes_total.unwrap_or(0))
+            ),
+            _ => format!("{pct}%"),
+        };
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(stage.to_string())
+                        .child(div().font_family("Consolas").child(bytes_label)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(BG_PANEL))
+                        .border_1()
+                        .border_color(alpha(BORDER_SUBTLE, 0.16))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative((pct.max(2) as f32) / 100.0))
+                                .bg(rgb(ACCENT_SKY)),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(err) = status.and_then(|s| s.error.as_deref()).filter(|e| !e.is_empty()) {
+        card = card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(ACCENT_RED))
+                .child(err.to_string()),
+        );
+    }
+
+    card
+}
+
+fn local_models_section(
+    draft: &SettingsValues,
+    settings: &SettingsState,
+    sink: &ConsoleSink,
+) -> gpui::Div {
+    section(
+        "Local voice models",
+        "On-demand offline models. Auto uses the recommended precision for your hardware.",
+    )
+    .child(local_model_card(
+        LocalVoiceModel::Parakeet,
+        "Parakeet TDT 0.6B v3 (Local speech-to-text)",
+        draft.stt_variant.as_deref(),
+        settings.parakeet_status.as_ref(),
+        LocalModelSizeHints {
+            fp32: "~2.5 GB · ~2.7 GB VRAM",
+            fp16: "~1.25 GB · ~1.4 GB VRAM",
+            int8: "~640 MB · CPU / low-RAM",
+        },
+        sink,
+        |d, v| d.stt_variant = Some(v.to_string()),
+    ))
+    .child(local_model_card(
+        LocalVoiceModel::Kokoro,
+        "Kokoro-82M (Local text-to-speech)",
+        draft.tts_variant.as_deref(),
+        settings.kokoro_status.as_ref(),
+        LocalModelSizeHints {
+            fp32: "~340 MB · GPU/CPU",
+            fp16: "~170 MB · GPU/CPU",
+            int8: "~115 MB · CPU / low-RAM",
+        },
+        sink,
+        |d, v| d.tts_variant = Some(v.to_string()),
+    ))
+    .child(
+        div().flex().child(button(
+            "local-models-refresh",
+            "Refresh hardware & model status",
+            None,
+            false,
+            emit_click(sink, ConsoleEvent::RefreshLocalVoiceModels),
+        )),
+    )
+}
+
 fn talking_section(draft: &SettingsValues) -> gpui::Div {
     let engine = draft
         .talking_engine
@@ -1604,6 +1886,7 @@ fn tab_body(
             .child(claude_test_section(settings, sink)),
         SettingsTab::Voice => col
             .child(voice_section(&d, ui))
+            .child(local_models_section(&d, settings, sink))
             .child(talking_section(&d))
             .child(voice_keys_section(settings, ui, sink)),
         SettingsTab::Learn => col.child(

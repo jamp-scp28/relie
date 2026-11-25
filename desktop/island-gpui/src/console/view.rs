@@ -148,6 +148,29 @@ fn mode_of(target: &ConsoleTarget) -> ConsoleMode {
     }
 }
 
+/// Computes the next sidebar goal scope on a target change.
+///
+/// Opening a goal scopes the sidebar to that goal. Opening a session never auto-scopes when the
+/// sidebar is unfiltered; if the sidebar is already scoped to a goal, navigating to a session
+/// belonging to that same goal preserves the scope and navigating to any other session clears it.
+fn next_scoped_goal(
+    current_scope: Option<i64>,
+    target: &ConsoleTarget,
+    session_goal_id: Option<i64>,
+    session_in_scoped_goal: bool,
+) -> Option<i64> {
+    match target {
+        ConsoleTarget::Goal(gid) => Some(*gid),
+        ConsoleTarget::Session(_) => match current_scope {
+            Some(scoped) if session_goal_id == Some(scoped) || session_in_scoped_goal => {
+                Some(scoped)
+            }
+            _ => None,
+        },
+        ConsoleTarget::Hub(_) | ConsoleTarget::Setup => None,
+    }
+}
+
 // ───────────────────────────── options ─────────────────────────────
 
 /// Window configuration for spawning the Brain Console.
@@ -207,9 +230,13 @@ pub struct ConsoleView {
     last_hub: ConsoleTarget,
     /// Last session/goal shown, so switching back from the hubs reopens it.
     last_work: Option<ConsoleTarget>,
-    /// When inspecting a goal (or a session belonging to that goal), scopes the sidebar to only
-    /// that goal and its linked sessions without mixing Workspace or unrelated items.
+    /// When the user opens a goal, scopes the sidebar to that goal and its linked sessions.
+    /// Clicking a session from the unfiltered list never auto-scopes; browsing a goal's linked
+    /// sessions preserves the scope until the user clicks "All Sessions & Goals" or navigates away.
     scoped_goal_id: Option<i64>,
+    /// Incremented on every explicit `ConsoleEffect::Show` so the hosting Ops window re-raises
+    /// and focuses itself even when the Console layer was already open behind another app.
+    show_seq: u64,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -293,16 +320,14 @@ impl ConsoleView {
             last_hub: ConsoleTarget::default(),
             last_work: None,
             scoped_goal_id,
+            show_seq: 0,
             _subs: subs,
             _tasks: vec![command_loop, event_loop],
         }
     }
 
     fn sync_scope_for_target(&mut self) {
-        match &self.model.target {
-            ConsoleTarget::Goal(gid) => {
-                self.scoped_goal_id = Some(*gid);
-            }
+        let (session_goal_id, session_in_scoped_goal) = match &self.model.target {
             ConsoleTarget::Session(sid) => {
                 let goal_id = self
                     .model
@@ -316,24 +341,23 @@ impl ConsoleView {
                             .filter(|d| d.session_id == *sid)
                             .and_then(|d| d.goal_id())
                     });
-                if let Some(gid) = goal_id {
-                    self.scoped_goal_id = Some(gid);
-                } else if let Some(scoped) = self.scoped_goal_id {
-                    let in_goal = self
-                        .model
+                let in_goal = self.scoped_goal_id.is_some_and(|scoped| {
+                    self.model
                         .goal
                         .as_ref()
                         .filter(|g| g.goal_id == scoped)
-                        .is_some_and(|g| g.sessions.iter().any(|s| s.id == *sid));
-                    if !in_goal {
-                        self.scoped_goal_id = None;
-                    }
-                }
+                        .is_some_and(|g| g.sessions.iter().any(|s| s.id == *sid))
+                });
+                (goal_id, in_goal)
             }
-            ConsoleTarget::Hub(_) | ConsoleTarget::Setup => {
-                self.scoped_goal_id = None;
-            }
-        }
+            _ => (None, false),
+        };
+        self.scoped_goal_id = next_scoped_goal(
+            self.scoped_goal_id,
+            &self.model.target,
+            session_goal_id,
+            session_in_scoped_goal,
+        );
     }
 
     fn is_goal_chat_open(&self) -> bool {
@@ -390,9 +414,16 @@ impl ConsoleView {
         self.model.visible
     }
 
+    /// Monotonic counter bumped on every explicit `Show`/`Open` command so the host window
+    /// re-activates even when the Console was already open.
+    pub fn show_seq(&self) -> u64 {
+        self.show_seq
+    }
+
     // ── host commands ──
 
     fn handle_command(&mut self, cmd: ConsoleCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_visible = self.model.visible;
         let prev_target = self.model.target.clone();
         let prev_session_id = self.model.session.as_ref().map(|d| d.session_id.clone());
         let prev_loading = self.model.session.as_ref().is_some_and(|d| d.loading);
@@ -429,10 +460,18 @@ impl ConsoleView {
             _ => None,
         };
         let effect = self.model.apply(cmd);
-        if prev_target != self.model.target {
+        let target_changed = prev_target != self.model.target;
+        if target_changed {
             selectable::clear(window, cx);
         }
-        self.sync_scope_for_target();
+        if !prev_visible && self.model.visible {
+            self.scoped_goal_id = match &self.model.target {
+                ConsoleTarget::Goal(gid) => Some(*gid),
+                _ => None,
+            };
+        } else if target_changed {
+            self.sync_scope_for_target();
+        }
         if self.is_session_open() {
             if let Some(detail) = self.model.session.as_ref() {
                 let entered_session = prev_target != self.model.target
@@ -465,6 +504,7 @@ impl ConsoleView {
                 }
             }
             ConsoleEffect::Show => {
+                self.show_seq = self.show_seq.wrapping_add(1);
                 self.focus_active_target(window);
                 window.refresh();
                 self.host.emit(ConsoleEvent::VisibilityChanged(true));
@@ -578,6 +618,12 @@ impl ConsoleView {
     /// Navigates locally and tells the host so it can load data for the new target.
     fn go_to(&mut self, target: ConsoleTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.target == target {
+            if let ConsoleTarget::Goal(gid) = target {
+                if self.scoped_goal_id != Some(gid) {
+                    self.scoped_goal_id = Some(gid);
+                    cx.notify();
+                }
+            }
             return;
         }
         match &target {
@@ -1047,6 +1093,7 @@ impl ConsoleView {
             }
             ShellKey::JumpToGoal => {
                 if let Some(goal_id) = self.model.jump_session_to_goal() {
+                    self.sync_scope_for_target();
                     self.focus_active_target(window);
                     self.host
                         .emit(ConsoleEvent::TargetChanged(ConsoleTarget::Goal(goal_id)));
@@ -1842,5 +1889,35 @@ mod tests {
             assert!(!group_label(tab.group()).is_empty());
             assert!(!tab_glyph(tab).is_empty());
         }
+    }
+
+    #[test]
+    fn clicking_session_never_auto_scopes_to_goal() {
+        let target = ConsoleTarget::Session("sess-1".into());
+        // Unscoped sidebar stays unscoped even if the clicked session belongs to goal #62.
+        assert_eq!(next_scoped_goal(None, &target, Some(62), false), None);
+        assert_eq!(next_scoped_goal(None, &target, None, false), None);
+    }
+
+    #[test]
+    fn clicking_goal_scopes_and_preserves_scope_only_for_its_sessions() {
+        let goal_62 = ConsoleTarget::Goal(62);
+        let sess_in_62 = ConsoleTarget::Session("sess-1".into());
+        let sess_in_99 = ConsoleTarget::Session("sess-2".into());
+        let sess_loose = ConsoleTarget::Session("sess-3".into());
+
+        // Clicking a goal scopes to it.
+        assert_eq!(next_scoped_goal(None, &goal_62, None, false), Some(62));
+        // Clicking a session belonging to the scoped goal keeps the scope.
+        assert_eq!(next_scoped_goal(Some(62), &sess_in_62, Some(62), false), Some(62));
+        assert_eq!(next_scoped_goal(Some(62), &sess_in_62, None, true), Some(62));
+        // Clicking a session from another goal or no goal clears the scope.
+        assert_eq!(next_scoped_goal(Some(62), &sess_in_99, Some(99), false), None);
+        assert_eq!(next_scoped_goal(Some(62), &sess_loose, None, false), None);
+        // Switching to a hub clears the scope.
+        assert_eq!(
+            next_scoped_goal(Some(62), &ConsoleTarget::Hub(ConsoleTab::Projects), None, false),
+            None
+        );
     }
 }

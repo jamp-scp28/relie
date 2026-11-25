@@ -1985,8 +1985,19 @@ async fn refresh_core(client: &ConsoleClient, out: &Sender<ConsoleBridgeCommand>
     }
 
     if let Some(sid) = sel_session {
-        if let Ok(detail) = client.get_session(&sid).await {
+        let (detail, queue, perms) = tokio::join!(
+            client.get_session(&sid),
+            client.get_session_queue(&sid),
+            client.get_session_permissions(&sid),
+        );
+        if let Ok(detail) = detail {
             let _ = out.try_send(ConsoleBridgeCommand::SetSessionDetail(detail));
+        }
+        if let Ok(queue) = queue {
+            let _ = out.try_send(ConsoleBridgeCommand::SetSessionQueue { session_id: sid.clone(), queue });
+        }
+        if let Ok(perms) = perms {
+            let _ = out.try_send(ConsoleBridgeCommand::SetSessionPermissions(perms));
         }
     }
     if let Some(gid) = sel_goal {
@@ -2051,6 +2062,12 @@ async fn handle_sse_value(
         ConsoleSseEvent::SessionsChanged => {
             if let Ok(s) = client.list_sessions(false, None).await {
                 let _ = out.try_send(ConsoleBridgeCommand::SetSessions(s));
+            }
+            let sel = focus.lock().unwrap().session_id.clone();
+            if let Some(sid) = sel {
+                if let Ok(detail) = client.get_session(&sid).await {
+                    let _ = out.try_send(ConsoleBridgeCommand::SetSessionDetail(detail));
+                }
             }
             refresh_hub_if_selected(HubId::History, client, out, focus).await;
         }
@@ -2378,10 +2395,26 @@ fn handle_event(
             });
         }
         ConsoleBridgeEvent::LoadSession { session_id } => {
+            {
+                let mut g = focus.lock().unwrap();
+                g.session_id = Some(session_id.clone());
+                g.hub = None;
+            }
             tauri::async_runtime::spawn(async move {
-                match c.get_session(&session_id).await {
+                let (detail, queue, perms) = tokio::join!(
+                    c.get_session(&session_id),
+                    c.get_session_queue(&session_id),
+                    c.get_session_permissions(&session_id),
+                );
+                match detail {
                     Ok(d) => { let _ = tx.try_send(ConsoleBridgeCommand::SetSessionDetail(d)); }
                     Err(e) => send_err(&tx, e),
+                }
+                if let Ok(queue) = queue {
+                    let _ = tx.try_send(ConsoleBridgeCommand::SetSessionQueue { session_id: session_id.clone(), queue });
+                }
+                if let Ok(p) = perms {
+                    let _ = tx.try_send(ConsoleBridgeCommand::SetSessionPermissions(p));
                 }
             });
         }

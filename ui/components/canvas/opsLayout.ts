@@ -261,7 +261,7 @@ export function splitSideHubGoals(
 
 /** World-space radius outside the focused sector's session ring where the side title hubs anchor. */
 export function focusHubRadius(sessionCount: number): number {
-  if (sessionCount === 0) return SCOPE_R.idle + 0.30;
+  if (sessionCount === 0) return SCOPE_R.idle + 0.18;
   return SCOPE_R.idle + (sessionCount > 14 ? 0.84 : 0.58);
 }
 
@@ -277,7 +277,7 @@ export function placeSideHubBox(
 ): { x: number; y: number } {
   const padLeft = 68; // Clear the left-3.5 vertical toolbar
   const padRight = 16;
-  const gap = 16;
+  const gap = 10;
   const rawX = side === 'left' ? ringEdgeX - gap - boxW : ringEdgeX + gap;
   const maxX = Math.max(padLeft, viewW - boxW - padRight);
   const x = Math.max(padLeft, Math.min(maxX, rawX));

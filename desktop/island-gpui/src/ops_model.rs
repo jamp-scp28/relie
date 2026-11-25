@@ -477,7 +477,7 @@ pub fn split_side_hub_goals(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -
 /// World-space radius outside the focused sector's session ring where the side title hubs anchor.
 pub fn focus_hub_radius(session_count: usize) -> f64 {
     if session_count == 0 {
-        SCOPE_R_IDLE + 0.30
+        SCOPE_R_IDLE + 0.18
     } else {
         SCOPE_R_IDLE + if session_count > 14 { 0.84 } else { 0.58 }
     }
@@ -499,9 +499,9 @@ pub fn place_side_hub_box(
     view_w: f64,
     view_h: f64,
 ) -> (f64, f64) {
-    let pad_left: f64 = 68.0;
+    let pad_left: f64 = 18.0;
     let pad_right: f64 = 16.0;
-    let gap: f64 = 16.0;
+    let gap: f64 = 10.0;
     let raw_x = match side {
         Side::Left => ring_edge_x - gap - box_w,
         Side::Right => ring_edge_x + gap,
@@ -1359,11 +1359,11 @@ mod tests {
         let pos = place_bodies(&z);
         let hub = split_side_hub_goals(&z, &pos);
         assert_eq!(hub.left.len() + hub.right.len(), 3);
-        assert!((focus_hub_radius(0) - (SCOPE_R_IDLE + 0.30)).abs() < 1e-9);
+        assert!((focus_hub_radius(0) - (SCOPE_R_IDLE + 0.18)).abs() < 1e-9);
         assert!((focus_hub_radius(15) - (SCOPE_R_IDLE + 0.84)).abs() < 1e-9);
 
         let (x, y) = place_side_hub_box(Side::Left, 10.0, 10.0, 200.0, 100.0, 1280.0, 800.0);
-        assert_eq!(x, 68.0);
+        assert_eq!(x, 18.0);
         assert_eq!(y, 64.0 + 50.0);
     }
 

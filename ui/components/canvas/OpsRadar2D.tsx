@@ -183,20 +183,13 @@ function Beam({ color }: { color: string }) {
 }
 
 // Scope geometry, shared by every sector (local coordinates, built once). The three status rings keep their radii
-// (goals sit on them), and the space around them gets structure: a bearing bezel outside, faint range rings between,
-// a dashed working ring, cardinal notches on the "now" ring and a crosshair with an open center.
-const BEZEL = 0.075;
+// (goals sit on them), with faint range rings between, a dashed working ring, cardinal notches on the "now" ring,
+// and a crosshair with an open center.
 const SCOPE_PATHS = (() => {
   const R = SCOPE_R.idle;
   const f = (n: number) => n.toFixed(4);
   const seg = (a: number, r0: number, r1: number) =>
     `M ${f(Math.cos(a) * r0)} ${f(Math.sin(a) * r0)} L ${f(Math.cos(a) * r1)} ${f(Math.sin(a) * r1)}`;
-  const ticks: string[] = [];
-  for (let deg = 0; deg < 360; deg += 5) {
-    const a = (deg * Math.PI) / 180;
-    const r0 = deg % 30 === 0 ? R : deg % 10 === 0 ? R + BEZEL * 0.45 : R + BEZEL * 0.7;
-    ticks.push(seg(a, r0, R + BEZEL));
-  }
   const dashes: string[] = [];
   const n = 72;
   for (let i = 0; i < n; i++) {
@@ -207,19 +200,17 @@ const SCOPE_PATHS = (() => {
   const notches: string[] = [];
   for (let q = 0; q < 4; q++) {
     const a = (q * Math.PI) / 2;
-    cross.push(seg(a, 0.07, SCOPE_R.now - 0.07), seg(a, SCOPE_R.now + 0.05, R + BEZEL));
+    cross.push(seg(a, 0.07, SCOPE_R.now - 0.07), seg(a, SCOPE_R.now + 0.05, R));
     notches.push(seg(a, SCOPE_R.now - 0.055, SCOPE_R.now + 0.035));
     const d = a + Math.PI / 4;
     notches.push(seg(d, SCOPE_R.run - 0.045, SCOPE_R.run + 0.045), seg(d, R - 0.06, R));
   }
   const ring = (r: number) => `M ${f(r)} 0 A ${f(r)} ${f(r)} 0 1 1 ${f(-r)} 0 A ${f(r)} ${f(r)} 0 1 1 ${f(r)} 0`;
   return {
-    ticks: ticks.join(' '),
     dashes: dashes.join(' '),
     cross: cross.join(' '),
     notches: notches.join(' '),
     main: `${ring(R)} ${ring(SCOPE_R.now)}`,
-    bezel: ring(R + BEZEL),
     range: `${ring((SCOPE_R.now + SCOPE_R.run) / 2)} ${ring((SCOPE_R.run + R) / 2)} ${ring(0.16)}`,
   };
 })();
@@ -270,8 +261,6 @@ const ZoneFloor = memo(function ZoneFloor({
         <path d={SCOPE_PATHS.main} strokeOpacity={o(0.34, 0.62)} />
         <path d={SCOPE_PATHS.dashes} strokeOpacity={o(0.3, 0.55)} />
         <path d={SCOPE_PATHS.notches} strokeOpacity={o(0.3, 0.6)} />
-        <path d={SCOPE_PATHS.bezel} strokeOpacity={o(0.12, 0.3)} />
-        <path d={SCOPE_PATHS.ticks} strokeOpacity={o(0.2, 0.45)} />
       </g>
       {!dim && !quiet && <Sweep color={tint} speed={zone.working > 0 ? 1.4 : 0.5} />}
       {focused && (
@@ -1341,12 +1330,12 @@ export default function OpsRadar2D({
                   fill="none"
                   stroke={stroke}
                   strokeWidth={hot ? 1.5 : 1}
-                  strokeOpacity={hot ? 0.9 : 0.42}
+                  strokeOpacity={hot ? 0.9 : 0}
                   strokeDasharray="3 4"
                   strokeLinecap="round"
                   style={{ visibility: 'hidden' }}
                 />
-                <circle r={hot ? 3 : 2} fill={stroke} fillOpacity={hot ? 0.95 : 0.65} style={{ visibility: 'hidden' }} />
+                <circle r={hot ? 3 : 2} fill={stroke} fillOpacity={hot ? 0.95 : 0} style={{ visibility: 'hidden' }} />
               </g>
             );
           })}

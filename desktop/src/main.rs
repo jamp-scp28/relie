@@ -538,16 +538,18 @@ fn send_open_console(
     cache: Option<&Mutex<GoalDetailCache>>,
 ) {
     let detail = cache.and_then(|c| c.lock().unwrap().focus(&target));
+    // Enqueue Open (and any cached detail) before asking the bridge to fetch so async
+    // SetSessionDetail / SetSessionPermissions responses cannot race ahead of Open.
+    let _ = cmd_tx.try_send(island_gpui::ConsoleCommand::Open(target.clone()));
+    if let Some(detail) = detail {
+        let _ = cmd_tx.try_send(detail);
+    }
     if let Some(bridge_tx) = bridge_tx {
         if let Some(ev) =
-            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target.clone()))
+            console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(target))
         {
             let _ = bridge_tx.try_send(ev);
         }
-    }
-    let _ = cmd_tx.try_send(island_gpui::ConsoleCommand::Open(target));
-    if let Some(detail) = detail {
-        let _ = cmd_tx.try_send(detail);
     }
 }
 
@@ -1071,9 +1073,49 @@ impl GoalDetailCache {
     }
 }
 
+/// Translates one bridge command into Console commands, keeps `GoalDetailCache` synced,
+/// and notifies `bridge_ev_tx` whenever a bridge-initiated `Open`/`Navigate` switches targets
+/// (e.g. `SessionCreated`, `FocusSession`, `BatchCreated`) so `console_bridge` updates its
+/// active focus and loads the target's transcript, permissions, queue, and SSE updates.
+async fn dispatch_bridge_command(
+    cmd: console_bridge::ConsoleBridgeCommand,
+    cache: &Mutex<GoalDetailCache>,
+    to_console: &async_channel::Sender<island_gpui::ConsoleCommand>,
+    bridge_ev_tx: &async_channel::Sender<console_bridge::ConsoleBridgeEvent>,
+) -> bool {
+    let detail = cache.lock().unwrap().absorb(&cmd);
+    let mut out = console_map::bridge_event_to_console(cmd);
+    out.extend(detail);
+    for c in out {
+        let nav_target = match &c {
+            island_gpui::ConsoleCommand::Open(t) | island_gpui::ConsoleCommand::Navigate(t) => Some(t.clone()),
+            _ => None,
+        };
+        let cached_detail = nav_target
+            .as_ref()
+            .and_then(|t| cache.lock().unwrap().focus(t));
+        if to_console.send(c).await.is_err() {
+            return false;
+        }
+        if let Some(detail) = cached_detail {
+            if to_console.send(detail).await.is_err() {
+                return false;
+            }
+        }
+        if let Some(t) = nav_target {
+            if let Some(ev) =
+                console_map::console_command_to_bridge(island_gpui::ConsoleEvent::TargetChanged(t))
+            {
+                let _ = bridge_ev_tx.try_send(ev);
+            }
+        }
+    }
+    true
+}
+
 /// Wires the native Console (hosted as a modal in the Ops radar window) to `console_bridge` through `console_map`.
 fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -> bool {
-    use island_gpui::{ConsoleCommand, ConsoleEvent};
+    use island_gpui::ConsoleEvent;
     use std::sync::Arc;
 
     let hwnd = match handle.events.recv_blocking() {
@@ -1108,18 +1150,11 @@ fn start_console(port: u16, token: String, handle: island_gpui::ConsoleHandle) -
     // bridge -> Console
     let bridge_cache = cache.clone();
     let to_console = host_cmd_tx.clone();
+    let bridge_ev_for_nav = bridge_ev_tx.clone();
     tauri::async_runtime::spawn(async move {
         while let Ok(cmd) = bridge_cmd_rx.recv().await {
-            let detail = bridge_cache.lock().unwrap().absorb(&cmd);
-            let mut out = console_map::bridge_event_to_console(cmd);
-            out.extend(detail);
-            for c in out {
-                if let ConsoleCommand::Open(t) | ConsoleCommand::Navigate(t) = &c {
-                    bridge_cache.lock().unwrap().focused = t.goal_id();
-                }
-                if to_console.send(c).await.is_err() {
-                    return;
-                }
+            if !dispatch_bridge_command(cmd, &bridge_cache, &to_console, &bridge_ev_for_nav).await {
+                return;
             }
         }
     });
@@ -1317,10 +1352,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{console_target_for_goal, console_target_from_ops_selection, send_open_console, GoalDetailCache};
+    use super::{
+        console_target_for_goal, console_target_from_ops_selection, dispatch_bridge_command,
+        send_open_console, GoalDetailCache,
+    };
     use crate::console_bridge::{
         parse_batches, parse_goal_events, parse_goals, parse_proposals, parse_sessions, ConsoleBridgeCommand,
-        ConsoleBridgeEvent,
+        ConsoleBridgeEvent, ConsoleSseEvent,
     };
     use island_gpui::console::{ConsoleModel, ConsoleTab};
     use island_gpui::{ConsoleCommand, ConsoleTarget};
@@ -1427,6 +1465,43 @@ mod tests {
                 .expect("focused cache should emit SetGoalDetail for incoming events");
             model.apply(follow_up);
             assert_eq!(model.goal.as_ref().unwrap().events.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_session_open_notifies_bridge_to_select_and_load_session() {
+        let cache = Mutex::new(GoalDetailCache::default());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (bridge_tx, bridge_rx) = async_channel::unbounded();
+
+        for bridge_cmd in [
+            ConsoleBridgeCommand::SessionCreated {
+                session_id: "sess-new-1".into(),
+                project: Some("Engineering".into()),
+            },
+            ConsoleBridgeCommand::SseEvent(ConsoleSseEvent::FocusSession {
+                session_id: "sess-focus-2".into(),
+            }),
+        ] {
+            let expected_id = match &bridge_cmd {
+                ConsoleBridgeCommand::SessionCreated { session_id, .. } => session_id.clone(),
+                ConsoleBridgeCommand::SseEvent(ConsoleSseEvent::FocusSession { session_id }) => {
+                    session_id.clone()
+                }
+                _ => unreachable!(),
+            };
+            assert!(dispatch_bridge_command(bridge_cmd, &cache, &cmd_tx, &bridge_tx).await);
+
+            let open_cmd = cmd_rx.try_recv().expect("expected ConsoleCommand::Open");
+            assert_eq!(open_cmd, ConsoleCommand::Open(ConsoleTarget::Session(expected_id.clone())));
+
+            let select_ev = bridge_rx
+                .try_recv()
+                .expect("bridge must receive SelectSession so focus and transcript stay in sync");
+            assert!(
+                matches!(select_ev, ConsoleBridgeEvent::SelectSession(Some(ref id)) if id == &expected_id),
+                "unexpected bridge event: {select_ev:?}"
+            );
         }
     }
 }

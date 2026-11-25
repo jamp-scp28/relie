@@ -20,16 +20,17 @@ mod telegram_setup;
 use crate::app::{AppState, Error};
 use crate::infra::sse_ring::{parse_last_event_id, Replay};
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::convert::Infallible;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
@@ -144,6 +145,8 @@ fn api() -> Router<AppState> {
         .route("/parked/{id}", delete(agents::dismiss_parked))
         .route("/approvals", get(approvals::list))
         .route("/approvals/{id}", post(approvals::answer))
+        .route("/titles/refresh", post(refresh_titles))
+        .route("/titles/{kind}/{id}", put(put_title))
         // A2UI surfaces (agent-driven cards/forms)
         .route("/surfaces", get(surfaces::list).post(surfaces::push))
         .route("/surfaces/actions/take", post(surfaces::take_actions))
@@ -255,4 +258,173 @@ fn api() -> Router<AppState> {
         .route("/settings/voice-keys", get(settings::voice_keys).post(settings::voice_key_save))
         .route("/settings/voice-keys/{provider}", delete(settings::voice_key_delete))
         .route("/telegram/status", get(telegram_setup::status))
+}
+
+/// POST /api/titles/refresh: triggers a background short-title refresh for goals, sessions, and proposals.
+async fn refresh_titles(State(s): State<AppState>) -> impl IntoResponse {
+    tokio::spawn(async move {
+        let _ = crate::app::titles::refresh_ops_titles(&s).await;
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct PutTitleReq {
+    #[serde(default, alias = "short")]
+    title: String,
+}
+
+/// PUT /api/titles/{kind}/{id}: sets a manual short title (`manual = 1`), or clears it when empty.
+async fn put_title(
+    State(s): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(req): Json<PutTitleReq>,
+) -> Answer {
+    crate::app::titles::set_manual_or_clear(&s, &kind, &id, &req.title).map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::db;
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    };
+    use tokio::sync::broadcast;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn test_state() -> (std::path::PathBuf, AppState) {
+        let dir = std::env::temp_dir().join(format!(
+            "relie-http-titles-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir).unwrap();
+        let (events, _) = broadcast::channel(64);
+        let state = AppState {
+            ws: dir.clone(),
+            db: Arc::new(Mutex::new(conn)),
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            queues: Arc::new(Mutex::new(HashMap::new())),
+            events,
+            sse: crate::infra::sse_ring::SseBus::new(64),
+            mcp: Arc::new(RwLock::new(Vec::new())),
+            port: 0,
+            token: Arc::from("test-token"),
+            settings: Arc::new(RwLock::new(crate::domain::settings::Settings::default())),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+            activity: Arc::new(Mutex::new(HashMap::new())),
+        };
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn put_title_sets_manual_clears_when_empty_and_surfaces_short_title() {
+        let (dir, state) = test_state();
+        let now = "2026-11-25T10:00:00Z";
+        let (gid, pid) = {
+            let c = state.db.lock().unwrap();
+            let gid = db::add_goal(&c, Some("Engineering"), "Make the Ops view a triage-first UI", "", "", now).unwrap();
+            db::create_session(&c, "sess-1", "Long raw session prompt title", "claude", Some("Engineering"), now).unwrap();
+            c.execute(
+                "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES (?1, ?2, 'step', ?3, ?4)",
+                rusqlite::params!["sess-1", gid, "Implement short titles in API", now],
+            )
+            .unwrap();
+            let props = db::list_proposals(&c).unwrap();
+            let pid = props[0]["id"].as_i64().unwrap();
+            (gid, pid)
+        };
+
+        let mut rx = state.events.subscribe();
+
+        // PUT manual title on goal
+        let Json(res) = put_title(
+            State(state.clone()),
+            Path(("goal".into(), gid.to_string())),
+            Json(PutTitleReq { title: "Triage-first Ops UI".into() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["title"]["manual"], true);
+        assert_eq!(res["title"]["short"], "Triage-first Ops UI");
+
+        // PUT manual title on session and proposal
+        put_title(
+            State(state.clone()),
+            Path(("session".into(), "sess-1".into())),
+            Json(PutTitleReq { title: "API title wiring".into() }),
+        )
+        .await
+        .unwrap();
+        put_title(
+            State(state.clone()),
+            Path(("proposal".into(), pid.to_string())),
+            Json(PutTitleReq { title: "Wire short titles".into() }),
+        )
+        .await
+        .unwrap();
+
+        // SSE "titles" event emitted
+        let ev1: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev1["type"], "titles");
+        assert_eq!(ev1["short"], "Triage-first Ops UI");
+        assert_eq!(ev1["manual"], true);
+
+        // Goals, sessions, and proposals JSON all include shortTitle
+        let goals = crate::app::goals::list(&state).unwrap();
+        assert_eq!(goals["goals"][0]["shortTitle"], "Triage-first Ops UI");
+        let sessions = crate::app::sessions::list(&state, false, None).unwrap();
+        assert_eq!(sessions["sessions"][0]["shortTitle"], "API title wiring");
+        let proposals = crate::app::sessions::proposals(&state).unwrap();
+        assert_eq!(proposals["proposals"][0]["shortTitle"], "Wire short titles");
+
+        // Empty title clears the manual row
+        let Json(cleared) = put_title(
+            State(state.clone()),
+            Path(("goal".into(), gid.to_string())),
+            Json(PutTitleReq { title: "   ".into() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared["cleared"], true);
+        let goals_after = crate::app::goals::list(&state).unwrap();
+        assert_eq!(goals_after["goals"][0]["shortTitle"], Value::Null);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_titles_returns_202_and_populates_in_background() {
+        let (dir, state) = test_state();
+        let now = "2026-11-25T10:00:00Z";
+        {
+            let c = state.db.lock().unwrap();
+            db::add_goal(&c, Some("Engineering"), "[Next] Build release binary", "", "", now).unwrap();
+        }
+        let mut rx = state.events.subscribe();
+
+        let resp = refresh_titles(State(state.clone())).await.into_response();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        // Wait briefly for background tokio::spawn to finish (falls back to heuristic when no API key)
+        let ev_str = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("expected titles SSE event")
+            .unwrap();
+        let ev: Value = serde_json::from_str(&ev_str).unwrap();
+        assert_eq!(ev["type"], "titles");
+
+        let goals = crate::app::goals::list(&state).unwrap();
+        assert_eq!(goals["goals"][0]["shortTitle"], "Build release binary");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

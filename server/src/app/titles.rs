@@ -290,6 +290,90 @@ where
         .collect())
 }
 
+/// Collects current open/recent goals, open sessions, and open proposals and refreshes their short titles,
+/// emitting `{"type":"titles"}` on SSE when done.
+pub async fn refresh_ops_titles(s: &AppState) -> Result<Vec<TitleRow>> {
+    let items = {
+        let c = s.db.lock().unwrap();
+        let mut out = Vec::new();
+        for g in db::list_goals(&c).map_err(super::e500)? {
+            if let (Some(id), Some(title)) = (g["id"].as_i64(), g["title"].as_str()) {
+                out.push(TitleInput {
+                    kind: "goal".into(),
+                    ref_id: id.to_string(),
+                    text: title.to_string(),
+                });
+            }
+        }
+        for sess in db::list_sessions(&c, true, None, 200).map_err(super::e500)? {
+            if let (Some(id), Some(title)) = (sess["id"].as_str(), sess["title"].as_str()) {
+                out.push(TitleInput {
+                    kind: "session".into(),
+                    ref_id: id.to_string(),
+                    text: title.to_string(),
+                });
+            }
+        }
+        for p in db::list_proposals(&c).map_err(super::e500)? {
+            if let (Some(id), Some(text)) = (p["id"].as_i64(), p["text"].as_str()) {
+                out.push(TitleInput {
+                    kind: "proposal".into(),
+                    ref_id: id.to_string(),
+                    text: text.to_string(),
+                });
+            }
+        }
+        out
+    };
+    let rows = refresh(s, &items).await?;
+    super::emit(s, serde_json::json!({ "type": "titles" }));
+    Ok(rows)
+}
+
+fn lookup_raw_source(c: &Connection, kind: &str, ref_id: &str) -> String {
+    match kind {
+        "goal" => ref_id
+            .parse::<i64>()
+            .ok()
+            .and_then(|gid| c.query_row("SELECT title FROM goals WHERE id = ?1", [gid], |r| r.get::<_, String>(0)).ok())
+            .unwrap_or_default(),
+        "session" => c
+            .query_row("SELECT title FROM sessions WHERE id = ?1", [ref_id], |r| r.get::<_, String>(0))
+            .ok()
+            .unwrap_or_default(),
+        "proposal" => ref_id
+            .parse::<i64>()
+            .ok()
+            .and_then(|pid| c.query_row("SELECT text FROM proposals WHERE id = ?1", [pid], |r| r.get::<_, String>(0)).ok())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Sets a manual short title (`manual = 1`), or clears the row when `title` is empty/whitespace.
+pub fn set_manual_or_clear(s: &AppState, kind: &str, ref_id: &str, title: &str) -> Result<serde_json::Value> {
+    let kind = kind.trim();
+    let ref_id = ref_id.trim();
+    if kind.is_empty() || ref_id.is_empty() {
+        return Err(super::Error::Bad("kind and id are required".into()));
+    }
+    let trimmed = title.trim();
+    let c = s.db.lock().unwrap();
+    if trimmed.is_empty() {
+        let cleared = db::delete_title(&c, kind, ref_id).map_err(super::e500)?;
+        drop(c);
+        super::emit(s, serde_json::json!({ "type": "titles", "kind": kind, "id": ref_id, "short": null }));
+        return Ok(serde_json::json!({ "ok": true, "cleared": cleared }));
+    }
+    let raw = lookup_raw_source(&c, kind, ref_id);
+    let now = chrono::Utc::now().to_rfc3339();
+    let row = db::set_manual_title(&c, kind, ref_id, trimmed, &src_hash(&raw), &normalize_words(&raw), &now)
+        .map_err(super::e500)?;
+    drop(c);
+    super::emit(s, serde_json::json!({ "type": "titles", "kind": kind, "id": ref_id, "short": row.short, "manual": true }));
+    Ok(serde_json::json!({ "ok": true, "title": row }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

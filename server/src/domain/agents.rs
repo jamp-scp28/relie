@@ -913,6 +913,7 @@ pub fn skill_refs(msg: &str) -> Vec<String> {
 }
 
 /// Edit distance, for "did you mean".
+#[cfg(test)]
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -929,6 +930,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The closest name, if it's plausibly a typo (at most a third of the letters off) or starts the same way.
+#[cfg(test)]
 pub fn closest<'a>(name: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let name = name.to_ascii_lowercase();
     names

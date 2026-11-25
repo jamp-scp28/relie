@@ -476,7 +476,7 @@ impl OpsView {
         }
     }
 
-    fn paint_scene(&self, window: &mut Window, bounds: Bounds<Pixels>) {
+    fn paint_scene(&self, window: &mut Window, bounds: Bounds<Pixels>, cx: &gpui::App) {
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let view = self.ground_view();
         if view.w <= 1.0 || view.h <= 1.0 || view.vw <= 0.0 || view.vh <= 0.0 {
@@ -496,10 +496,12 @@ impl OpsView {
             self.model.any_running(),
         );
 
-        // 2. 20s expanding center pulse wave.
-        let r = wave_radius(elapsed, self.ground.radius);
-        let strength = if self.model.any_running() { 1.0 } else { 0.45 };
-        paint_wave(window, bounds, &view, r, self.ground.radius, strength);
+        // 2. 20s expanding center pulse wave (disabled while the drawer/console is open).
+        if !self.console_open(cx) {
+            let r = wave_radius(elapsed, self.ground.radius);
+            let strength = if self.model.any_running() { 1.0 } else { 0.45 };
+            paint_wave(window, bounds, &view, r, self.ground.radius, strength);
+        }
 
         // 3. Sector scopes (bezel ticks, dashed working ring, range rings, crosshair, rotating sweep).
         let focus_sector = self.model.focus_sector();
@@ -1453,7 +1455,7 @@ impl Render for OpsView {
             {
                 let view_entity = cx.entity().clone();
                 move |bounds, _, window, cx| {
-                    view_entity.read(cx).paint_scene(window, bounds);
+                    view_entity.read(cx).paint_scene(window, bounds, cx);
                 }
             },
         )

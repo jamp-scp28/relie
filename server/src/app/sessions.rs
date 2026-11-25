@@ -519,7 +519,7 @@ pub fn tag(s: &AppState, kind: &str, rf: &str, project: &str) -> Result<Value> {
 
 /// Hires a new agent for `prompt` (engine: claude by default, or agy).
 pub async fn create(s: &AppState, prompt: String, engine: Option<String>, explicit_proj: Option<String>) -> Result<Value> {
-    plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, before a session exists
+    plugins::skill_note(&s.ws, &prompt)?; // validate readable /skills before a session exists (unknown /tokens are skipped)
     // `goal: ...` (+ `done when:` / `out of scope:` lines) in the prompt starts a goal this session works toward.
     let lineage = Lineage { new_goal: crate::domain::agents::goal_spec(&prompt), ..Default::default() };
     create_with(s, prompt, engine, None, explicit_proj, &[], &[], lineage).await
@@ -969,7 +969,7 @@ pub async fn send(s: &AppState, id: &str, prompt: String, redirect: Option<bool>
     if prompt.trim().is_empty() {
         return Err(Error::Bad("Prompt is required".into()));
     }
-    plugins::skill_note(&s.ws, &prompt)?; // a mistyped /skill fails here, also before it's queued
+    plugins::skill_note(&s.ws, &prompt)?; // validate readable /skills before queueing (unknown /tokens are skipped)
     // `goal: ...` in a follow-up scopes this session from now on, like it does in a first prompt: its open steps and
     // the ones it proposes next belong to the goal. Re-stating the session's current goal only refreshes its text.
     if let Some((title, done, non)) = crate::domain::agents::goal_spec(&prompt) {

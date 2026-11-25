@@ -276,37 +276,34 @@ pub fn skills(s: &AppState) -> Value {
 }
 
 /// The skills a message asks for with /name, as text to add to the agent's turn (this message only).
-/// An unknown name is refused before any agent runs, with the closest real one.
+/// Unknown /name tokens (e.g. pasted text, paths, or flags with a leading slash) are skipped.
 pub fn skill_note(ws: &Path, msg: &str) -> Result<String> {
-    use crate::domain::agents::{closest, skill_body, skill_refs};
+    use crate::domain::agents::{skill_body, skill_refs};
     let refs = skill_refs(msg);
     if refs.is_empty() {
         return Ok(String::new());
     }
     let all = invocable_skills(ws);
-    let mut note = String::from(
-        "\n\nSkills the user invoked for this message with /name: follow each one for this request, even ones marked \
-         user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.",
-    );
+    let mut sections = String::new();
     for r in refs {
         // "plugin:skill" (Claude Code's form) → the skill's own name
         let name = r.rsplit(':').next().unwrap_or(&r);
         let Some((sk, _)) = all.iter().find(|(sk, _)| sk.name.eq_ignore_ascii_case(name)) else {
-            let hint = closest(name, all.iter().map(|(sk, _)| sk.name.as_str()))
-                .map(|c| format!(" Did you mean /{c}?"))
-                .unwrap_or_default();
-            return Err(Error::Bad(format!("No skill /{r}.{hint} (Write it without the leading / if it isn't a skill.)")));
+            continue;
         };
         let md = std::fs::read_to_string(&sk.file).map_err(|e| Error::Bad(format!("Can't read skill /{name}: {e}")))?;
         let dir = sk.file.parent().map(|d| d.display().to_string()).unwrap_or_default();
         // ponytail: $ARGUMENTS = the whole message; `!command` preprocessing and allowed-tools aren't applied
         let body = skill_body(&md).replace("$ARGUMENTS", msg.trim());
-        note += &format!("
-
-### Skill /{} (folder: {dir})
-{}", sk.name, body.trim());
+        sections += &format!("\n\n### Skill /{} (folder: {dir})\n{}", sk.name, body.trim());
     }
-    Ok(note)
+    if sections.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "\n\nSkills the user invoked for this message with /name: follow each one for this request, even ones marked \
+         user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.{sections}"
+    ))
 }
 
 /// GET /plugins: all plugins (enabled and disabled) with their skills, tools, and metadata.
@@ -480,5 +477,29 @@ mod tests {
         assert!(!general_brief.contains("campus-sync"));
         assert!(!general_brief.contains("apa-format"));
         assert!(!general_brief.contains("stock-screener"));
+    }
+
+    #[test]
+    fn skill_note_skips_unknown_slash_tokens() {
+        let ws = std::env::temp_dir().join(format!("relie-skill-note-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let skill_dir = ws.join("learned-skills/my-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Test skill\n---\nFollow these steps for: $ARGUMENTS",
+        )
+        .unwrap();
+
+        // Unknown /tokens in pasted text should be skipped without failing.
+        let only_unknown = skill_note(&ws, "pasted /usr /not-a-skill and /v1").unwrap();
+        assert_eq!(only_unknown, "");
+
+        // Known skills still get included while unknown /tokens are skipped.
+        let mixed = skill_note(&ws, "check /unknown-thing then run /my-skill please").unwrap();
+        assert!(mixed.contains("### Skill /my-skill"), "{mixed}");
+        assert!(!mixed.contains("### Skill /unknown-thing"), "{mixed}");
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

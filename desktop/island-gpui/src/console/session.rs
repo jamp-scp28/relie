@@ -3703,6 +3703,16 @@ fn render_done_review_section(
         }))
 }
 
+/// Returns true when "Run All in Parallel" should be offered for the current step proposals:
+/// either 2+ steps exist, or at least one step carries an explicit `[Wave N]` / `[WN]` tag.
+pub fn should_offer_batch_run(steps: &[&GoalProposal]) -> bool {
+    steps.len() >= 2
+        || (!steps.is_empty()
+            && steps
+                .iter()
+                .any(|p| parse_wave_tag(&p.text).0.is_some() || parse_wave_tag(&p.title).0.is_some()))
+}
+
 fn render_proposals_section(
     model: &ConsoleModel,
     detail: &GoalDetailState,
@@ -3711,7 +3721,7 @@ fn render_proposals_section(
     sink: &ConsoleSink,
 ) -> gpui::Div {
     let batch_draft_opt = detail.batch_draft.clone().or_else(|| {
-        if steps.len() >= 2 {
+        if should_offer_batch_run(steps) {
             Some(build_batch_draft_from_proposals(
                 detail.goal_id,
                 summary,
@@ -5772,5 +5782,27 @@ mod tests {
         assert_eq!(draft.tasks[1].title, "Task B");
         assert_eq!(draft.tasks[1].prompt, "Task B");
         assert_eq!(draft.tasks[2].wave, 1);
+    }
+
+    #[test]
+    fn should_offer_batch_run_for_single_wave_step_or_multiple_steps() {
+        let wave_step = GoalProposal {
+            id: 1,
+            session: "sess-1".into(),
+            title: String::new(),
+            text: "[Wave 2] Wire ops_panel into ops_view.rs".into(),
+            ..Default::default()
+        };
+        let plain_step = GoalProposal {
+            id: 2,
+            session: "sess-1".into(),
+            title: String::new(),
+            text: "Plain single step".into(),
+            ..Default::default()
+        };
+        assert!(!should_offer_batch_run(&[]));
+        assert!(!should_offer_batch_run(&[&plain_step]));
+        assert!(should_offer_batch_run(&[&wave_step]));
+        assert!(should_offer_batch_run(&[&plain_step, &plain_step]));
     }
 }

@@ -254,6 +254,13 @@ export default function GoalPanel({
     [goalProposals]
   );
 
+  const canRunParallel = useMemo(
+    () =>
+      parallelSteps.length > 1 ||
+      parallelSteps.some((p) => parseStepCategory(p.text).wave != null),
+    [parallelSteps]
+  );
+
   const goalBatches = useMemo(
     () =>
       batches.filter(
@@ -271,7 +278,7 @@ export default function GoalPanel({
   );
 
   const openParallelModal = useCallback(() => {
-    if (parallelSteps.length < 2) return;
+    if (!canRunParallel) return;
     setBatchModal({
       title: goal?.title || `Goal #${goalId} Parallel Batch`,
       sourceSessionId: parallelSteps[0]?.session || goalSessionsList[0]?.id,
@@ -610,7 +617,7 @@ export default function GoalPanel({
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" /> New chat for goal
                 </button>
-                {parallelSteps.length > 1 && (
+                {canRunParallel && (
                   <button
                     type="button"
                     onClick={openParallelModal}
@@ -846,7 +853,7 @@ export default function GoalPanel({
             <div className="flex items-center justify-between gap-2 flex-wrap text-[10.5px] font-mono uppercase tracking-wider text-white/65">
               <span>Choose Decision / Next Step ({goalProposals.length})</span>
               <div className="flex items-center gap-2.5">
-                {parallelSteps.length > 1 && (
+                {canRunParallel && (
                   <button
                     type="button"
                     onClick={openParallelModal}

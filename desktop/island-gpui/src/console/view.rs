@@ -1849,7 +1849,7 @@ impl ConsoleView {
                     .model
                     .sessions
                     .get(id)
-                    .map(|s| s.title.trim().to_string())
+                    .map(|s| crate::console::model::one_line_title(&s.title))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| id.clone());
                 (">_", title)
@@ -1859,7 +1859,7 @@ impl ConsoleView {
                     .model
                     .goals
                     .get(gid)
-                    .map(|g| g.title.trim().to_string())
+                    .map(|g| crate::console::model::one_line_title(&g.title))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| format!("Goal #{gid}"));
                 ("◎", format!("New chat · {title}"))

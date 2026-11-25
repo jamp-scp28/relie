@@ -15,6 +15,20 @@ use std::collections::HashMap;
 /// Maximum streamed log lines kept per session (matches `StandaloneDrawerShell.tsx` / ring bound).
 pub const MAX_SESSION_LOGS: usize = 200;
 
+/// Flattens a title for one-line headers: the first non-blank line, whitespace collapsed.
+///
+/// Session titles are often a goal line plus the agent's first reply ("goal: X⏎Yes — ..."),
+/// which made single-row headers wrap into two lines and overflow.
+pub fn one_line_title(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // ───────────────────────────── sink ─────────────────────────────
 
 /// Cloneable event sink handed to Console subviews so panels can emit [`ConsoleEvent`]s
@@ -1930,8 +1944,8 @@ impl ConsoleModel {
                 .filter(|s| s.session_id == *id)
                 .and_then(|s| s.session.as_ref())
                 .or_else(|| self.sessions.get(id))
-                .map(|s| s.title.clone())
-                .filter(|t| !t.trim().is_empty())
+                .map(|s| one_line_title(&s.title))
+                .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Agent Session".to_string()),
             ConsoleTarget::Goal(id) => self
                 .goal
@@ -1939,7 +1953,7 @@ impl ConsoleModel {
                 .filter(|g| g.goal_id == *id)
                 .and_then(|g| g.goal.as_ref())
                 .or_else(|| self.goals.get(id))
-                .map(|g| format!("Goal #{}: {}", g.id, g.title))
+                .map(|g| format!("Goal #{}: {}", g.id, one_line_title(&g.title)))
                 .unwrap_or_else(|| format!("Goal #{id}")),
             ConsoleTarget::Setup => "Setup Wizard".to_string(),
         }
@@ -2466,6 +2480,17 @@ impl ConsoleModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_title_keeps_first_line_only() {
+        assert_eq!(
+            one_line_title("goal: fixes in relie\nYes — both have FP16"),
+            "goal: fixes in relie"
+        );
+        assert_eq!(one_line_title("\n  \n  spaced   out\ttitle \n"), "spaced out title");
+        assert_eq!(one_line_title("a\r\nb"), "a");
+        assert_eq!(one_line_title("   "), "");
+    }
 
     #[test]
     fn console_tab_ordering_shortcuts_and_parsing() {

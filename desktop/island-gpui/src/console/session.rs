@@ -14,6 +14,7 @@ use crate::console::model::{
     GoalDetailState, GoalKind, GoalProposal, GoalStatus, GoalSummary, GoalUiAction,
     ParkedIdea, PermissionMode, ProposalKind, SessionApproval, SessionDetailState,
     SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
+    one_line_title,
 };
 use crate::selectable::{selectable_styled, selectable_text, SelectableText};
 use crate::text_input::{
@@ -1006,6 +1007,52 @@ pub fn parse_wave_tag(raw: &str) -> (Option<u32>, &str) {
     (None, trimmed)
 }
 
+/// Splits a step's text into a one-line headline and the remaining detail.
+///
+/// Drops `[Wave N]` and `[Immediate]`/`[Next]`/`[Verify]`-style tags and list bullets, then takes
+/// the first line, cut at its first sentence when long. A proposal's `title` is its *session's*
+/// title (`server/src/infra/db/proposals.rs::list_proposals`), so it can't tell steps apart.
+pub fn step_summary(raw: &str) -> (String, String) {
+    const MAX: usize = 140;
+    let s = strip_step_tags(raw).1;
+    let (first, rest) = s.split_once('\n').unwrap_or((s, ""));
+    let first = first.trim();
+    let (head, tail) = if first.chars().count() > MAX {
+        match first.find(". ").filter(|&i| first[..i].chars().count() < MAX) {
+            Some(i) => (&first[..=i], &first[i + 2..]),
+            None => (first, ""),
+        }
+    } else {
+        (first, "")
+    };
+    let detail = format!("{tail} {rest}").split_whitespace().collect::<Vec<_>>().join(" ");
+    (truncate_chars(head, MAX), detail)
+}
+
+/// Strips leading bullets and `[Wave N]` / `[Immediate]`-style tags in any order, returning the wave.
+pub fn strip_step_tags(raw: &str) -> (Option<u32>, &str) {
+    let mut wave = None;
+    let mut s = raw.trim();
+    for _ in 0..4 {
+        let t = s.trim_start_matches(['-', '*', '•']).trim_start();
+        let (w, t) = parse_wave_tag(t);
+        wave = wave.or(w);
+        let t = match t.strip_prefix('[').and_then(|r| r.find(']').map(|i| (&r[..i], &r[i + 1..]))) {
+            Some((tag, rest))
+                if !tag.is_empty() && tag.len() <= 16 && tag.chars().all(|c| c.is_alphanumeric() || c == ' ') =>
+            {
+                rest.trim_start()
+            }
+            _ => t,
+        };
+        if t.len() == s.len() {
+            break;
+        }
+        s = t;
+    }
+    (wave, s.trim())
+}
+
 /// Builds a [`BatchDraft`] from a goal's step proposals for one-click "Run All in Parallel".
 pub fn build_batch_draft_from_proposals(
     goal_id: i64,
@@ -1027,15 +1074,12 @@ pub fn build_batch_draft_from_proposals(
             } else {
                 p.title.as_str()
             };
-            let (wave_from_text, clean_prompt) = parse_wave_tag(raw_prompt);
-            let (wave_from_title, clean_title) = parse_wave_tag(p.title.as_str());
-            let wave = wave_from_text.or(wave_from_title).unwrap_or(1);
+            let (wave_from_text, clean_prompt) = strip_step_tags(raw_prompt);
+            let wave = wave_from_text.or(parse_wave_tag(p.title.as_str()).0).unwrap_or(1);
             let prompt = clean_prompt.to_string();
-            let title = if !p.title.trim().is_empty() {
-                clean_title.to_string()
-            } else {
-                truncate_chars(&prompt, 90)
-            };
+            // `p.title` is the source session's title, identical for every step of one chat.
+            let headline = step_summary(&prompt).0;
+            let title = if headline.is_empty() { one_line_title(&p.title) } else { headline };
             DraftBatchTask {
                 proposal_id: p.id,
                 title,
@@ -1325,7 +1369,7 @@ fn render_goal_panel_with_focus(
                     ))
                 })
                 .when(!model.compact && !detail.batches.is_empty(), |d| {
-                    d.child(render_batches_section(&detail.batches, sink))
+                    d.child(render_batches_section(&detail.batches, &detail.sessions, sink))
                 })
                 .when(!model.compact && !detail.parked.is_empty(), |d| {
                     d.child(render_parked_section(&detail.parked, sink))
@@ -1385,147 +1429,50 @@ fn render_session_header(
 ) -> gpui::Div {
     let status = summary.map(|s| s.status.as_str()).unwrap_or("idle");
     let tone = session_status_tone(status);
-    let title = summary
-        .map(|s| s.title.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or("Agent Session");
     let engine = summary.map(|s| s.engine.as_str()).unwrap_or("claude");
     let model_name = summary.and_then(|s| s.model.as_deref());
     let project = summary.and_then(|s| s.project.as_deref());
     let goal_id = summary.and_then(|s| s.goal_id);
     let is_claude = engine.eq_ignore_ascii_case("claude");
     let can_compact = is_claude && !running && !closed && !detail.turns.is_empty();
+    // The Console bar above already shows the title, Back (within Work) and Refresh, so this row
+    // only carries status chips and lifecycle actions. Back stays here only for hops from a hub,
+    // which the Console bar doesn't offer.
+    let hub_back = hub_return_target(model);
 
     let sid = detail.session_id.clone();
 
     div()
         .flex_none()
         .px(px(16.0))
-        .py(px(10.0))
+        .py(px(8.0))
         .bg(alpha(BG_SURFACE, 0.92))
         .border_b_1()
         .border_color(alpha(0xFFFFFF, 0.10))
         .flex()
-        .flex_col()
-        .gap(px(8.0))
+        .items_center()
+        .gap(px(10.0))
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .when_some(model.return_target.clone(), |d, prev| {
-                            let s = sink.clone();
-                            d.child(action_button(
-                                ("sess-back", 0),
-                                "← Back",
-                                None,
-                                false,
-                                false,
-                                move || {
-                                    s.emit(ConsoleEvent::TargetChanged(prev.clone()));
-                                },
-                            ))
-                        })
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(rgb(tone.color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .overflow_hidden()
-                                .child(truncate_chars(title, 84)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child({
-                            let s = sink.clone();
-                            let id = sid.clone();
-                            action_button(("sess-refresh", 0), "↻", None, false, false, move || {
-                                s.emit(ConsoleEvent::RefreshRequested(ConsoleTarget::Session(
-                                    id.clone(),
-                                )));
-                            })
-                        })
-                        .when(can_compact, |d| {
-                            let s = sink.clone();
-                            let id = sid.clone();
-                            d.child(action_button(
-                                ("sess-compact", 0),
-                                "Compact",
-                                Some(ACCENT_SKY),
-                                false,
-                                false,
-                                move || {
-                                    s.emit(ConsoleEvent::SendMessage {
-                                        session_id: id.clone(),
-                                        prompt: "/compact".to_string(),
-                                        redirect: false,
-                                        queue: false,
-                                    });
-                                },
-                            ))
-                        })
-                        .when(running, |d| {
-                            let s = sink.clone();
-                            let id = sid.clone();
-                            d.child(action_button(
-                                ("sess-stop", 0),
-                                "■ Stop",
-                                Some(ACCENT_AMBER),
-                                false,
-                                false,
-                                move || {
-                                    s.emit(ConsoleEvent::StopSession {
-                                        session_id: id.clone(),
-                                    });
-                                },
-                            ))
-                        })
-                        .when(!closed, |d| {
-                            let s = sink.clone();
-                            let id = sid.clone();
-                            d.child(action_button(
-                                ("sess-close", 0),
-                                "✕ Close",
-                                Some(ACCENT_ROSE),
-                                false,
-                                false,
-                                move || {
-                                    s.emit(ConsoleEvent::CloseSession {
-                                        session_id: id.clone(),
-                                    });
-                                },
-                            ))
-                        }),
-                ),
-        )
-        .child(
-            div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
+                .when_some(hub_back, |d, prev| {
+                    let s = sink.clone();
+                    d.child(action_button(
+                        ("sess-back", 0),
+                        "← Back",
+                        None,
+                        false,
+                        false,
+                        move || {
+                            s.emit(ConsoleEvent::TargetChanged(prev.clone()));
+                        },
+                    ))
+                })
                 .child(badge(tone.label, tone.color, tone.color, tone.color))
                 .child(badge(
                     match model_name {
@@ -1559,13 +1506,79 @@ fn render_session_header(
                 })
                 .child(
                     div()
-                        .ml_auto()
                         .font_family(mono_font())
                         .text_size(px(10.0))
                         .text_color(rgb(TEXT_FAINT))
                         .child(detail.session_id.clone()),
                 ),
         )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(can_compact, |d| {
+                    let s = sink.clone();
+                    let id = sid.clone();
+                    d.child(action_button(
+                        ("sess-compact", 0),
+                        "Compact",
+                        Some(ACCENT_SKY),
+                        false,
+                        false,
+                        move || {
+                            s.emit(ConsoleEvent::SendMessage {
+                                session_id: id.clone(),
+                                prompt: "/compact".to_string(),
+                                redirect: false,
+                                queue: false,
+                            });
+                        },
+                    ))
+                })
+                .when(running, |d| {
+                    let s = sink.clone();
+                    let id = sid.clone();
+                    d.child(action_button(
+                        ("sess-stop", 0),
+                        "■ Stop",
+                        Some(ACCENT_AMBER),
+                        false,
+                        false,
+                        move || {
+                            s.emit(ConsoleEvent::StopSession {
+                                session_id: id.clone(),
+                            });
+                        },
+                    ))
+                })
+                .when(!closed, |d| {
+                    let s = sink.clone();
+                    let id = sid.clone();
+                    d.child(action_button(
+                        ("sess-close", 0),
+                        "✕ Close",
+                        Some(ACCENT_ROSE),
+                        false,
+                        false,
+                        move || {
+                            s.emit(ConsoleEvent::CloseSession {
+                                session_id: id.clone(),
+                            });
+                        },
+                    ))
+                }),
+        )
+}
+
+/// Back target the session/goal panels draw themselves: only a hop back to a hub. Back within
+/// sessions & goals lives in the Console bar, so drawing it here too would duplicate it.
+fn hub_return_target(model: &ConsoleModel) -> Option<ConsoleTarget> {
+    model
+        .return_target
+        .clone()
+        .filter(|t| matches!(t, ConsoleTarget::Hub(_) | ConsoleTarget::Setup))
 }
 
 fn render_permissions_bar(
@@ -3271,7 +3284,7 @@ fn render_goal_header(
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
-                                .when_some(model.return_target.clone(), |d, prev| {
+                                .when_some(hub_return_target(model), |d, prev| {
                                     let s = sink.clone();
                                     d.child(action_button(
                                         ("goal-back", 0),
@@ -4402,6 +4415,9 @@ fn render_batch_review(
         let s_skip = sink.clone();
         let s_wdec = sink.clone();
         let s_winc = sink.clone();
+        // What the worker will actually do, under its one-line headline.
+        let (headline, rest) = step_summary(&t.prompt);
+        let detail = if headline.trim() == t.title.trim() { rest } else { one_line_title(&t.prompt) };
         card = card.child(
             div()
                 .p(px(8.0))
@@ -4450,9 +4466,18 @@ fn render_batch_review(
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if skip { rgb(TEXT_FAINT) } else { rgb(TEXT_PRIMARY) })
-                                .child(truncate_chars(&t.title, 120)),
+                                .child(truncate_chars(&t.title, 140)),
                         ),
                 )
+                .when(!skip && !detail.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(truncate_chars(&detail, 260)),
+                    )
+                })
                 .when(!skip, |d| {
                     d.child(render_agent_model_picker(
                         model,
@@ -4488,15 +4513,13 @@ fn render_step_proposal_card(
     let s_sess = sink.clone();
     let sess_id = p.session.clone();
 
-    let (wave_from_text, clean_text) = parse_wave_tag(&p.text);
-    let (wave_from_title, clean_title) = parse_wave_tag(&p.title);
-    let wave_tag = wave_from_text.or(wave_from_title);
-    let heading = if !p.title.trim().is_empty() {
-        clean_title.to_string()
-    } else {
-        truncate_chars(clean_text, 110)
-    };
-    let show_detail = !clean_text.is_empty() && clean_text != heading.trim();
+    let (wave_from_text, _) = strip_step_tags(&p.text);
+    let wave_tag = wave_from_text.or(parse_wave_tag(&p.title).0);
+    // `p.title` is the session's title (same for every step of a chat); the step is in `text`.
+    let (headline, detail_text) = step_summary(&p.text);
+    let heading = if headline.is_empty() { one_line_title(&p.title) } else { headline };
+    let clean_text = detail_text.as_str();
+    let show_detail = !clean_text.is_empty();
 
     div()
         .id(("proposal-card", pid as usize))
@@ -4581,7 +4604,7 @@ fn render_step_proposal_card(
                     .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(rgb(TEXT_MUTED))
-                    .child(truncate_chars(&p.text, 280)),
+                    .child(truncate_chars(clean_text, 280)),
             )
         })
         .child(
@@ -4644,7 +4667,11 @@ fn render_step_proposal_card(
         )
 }
 
-fn render_batches_section(batches: &[BatchRow], sink: &ConsoleSink) -> gpui::Div {
+fn render_batches_section(
+    batches: &[BatchRow],
+    sessions: &[SessionSummary],
+    sink: &ConsoleSink,
+) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -4653,10 +4680,14 @@ fn render_batches_section(batches: &[BatchRow], sink: &ConsoleSink) -> gpui::Div
             format!("PARALLEL BATCH PROGRESS ({})", batches.len()),
             None,
         ))
-        .children(batches.iter().map(|b| render_batch_card(b, sink)))
+        .children(batches.iter().map(|b| render_batch_card(b, sessions, sink)))
 }
 
-fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpui::Div> {
+fn render_batch_card(
+    batch: &BatchRow,
+    sessions: &[SessionSummary],
+    sink: &ConsoleSink,
+) -> gpui::Stateful<gpui::Div> {
     let stats = summarize_batch(batch);
     let accent = if batch.status.eq_ignore_ascii_case("completed")
         || batch.status.eq_ignore_ascii_case("merged")
@@ -4690,87 +4721,42 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
         .flex()
         .flex_col()
         .gap(px(9.0))
-        // Batch header + Merge / Cancel controls
+        // Batch header: one row (title · status · actions) and one meta line. The old
+        // wrapping row let the title shrink to zero width, so it stacked word by word
+        // into a tall invisible column under the Cancel button.
         .child(
             div()
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(3.0))
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w(px(0.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .max_w_full()
-                                        .overflow_hidden()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(format!(
-                                            "⊞ #{} {}",
-                                            batch.id,
-                                            truncate_chars(&batch.title, 120)
-                                        )),
-                                )
-                                .child(badge(
-                                    batch.status.to_uppercase(),
-                                    accent,
-                                    accent,
-                                    accent,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .max_w_full()
-                                .overflow_hidden()
-                                .font_family(mono_font())
-                                .text_size(px(10.0))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(format!(
-                                    "{}{} → {} · {}/{} merged ({}%)",
-                                    if batch.repo_root.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("{} · ", short_repo_name(&batch.repo_root))
-                                    },
-                                    if batch.integration_branch.is_empty() {
-                                        "worktree"
-                                    } else {
-                                        batch.integration_branch.as_str()
-                                    },
-                                    base_branch,
-                                    stats.completed,
-                                    stats.total,
-                                    stats.percent
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(format!("⊞ #{} {}", batch.id, one_line_title(&batch.title))),
+                        )
+                        .child(div().flex_none().child(badge(
+                            batch.status.to_uppercase(),
+                            accent,
+                            accent,
+                            accent,
+                        )))
                         .when(stats.can_merge, |d| {
                             let s = sink.clone();
-                            d.child(action_button(
+                            d.child(div().flex_none().child(action_button(
                                 ("batch-merge", bid as usize),
                                 format!("⑂ Merge to {base_branch}"),
                                 Some(ACCENT_EMERALD),
@@ -4779,11 +4765,11 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
                                 move || {
                                     s.emit(ConsoleEvent::MergeBatch { batch_id: bid });
                                 },
-                            ))
+                            )))
                         })
                         .when(stats.can_cancel, |d| {
                             let s = sink.clone();
-                            d.child(action_button(
+                            d.child(div().flex_none().child(action_button(
                                 ("batch-cancel", bid as usize),
                                 "✕ Cancel",
                                 Some(ACCENT_ROSE),
@@ -4792,8 +4778,34 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
                                 move || {
                                     s.emit(ConsoleEvent::CancelBatch { batch_id: bid });
                                 },
-                            ))
+                            )))
                         }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font_family(mono_font())
+                        .text_size(px(10.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(format!(
+                            "{}{} → {} · {}/{} merged ({}%)",
+                            if batch.repo_root.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} · ", short_repo_name(&batch.repo_root))
+                            },
+                            if batch.integration_branch.is_empty() {
+                                "worktree"
+                            } else {
+                                batch.integration_branch.as_str()
+                            },
+                            base_branch,
+                            stats.completed,
+                            stats.total,
+                            stats.percent
+                        )),
                 ),
         )
         // Progress bar + Wave breakdown pills
@@ -4852,12 +4864,16 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
                     batch
                         .tasks
                         .iter()
-                        .map(|task| render_batch_task_row(task, sink)),
+                        .map(|task| render_batch_task_row(task, sessions, sink)),
                 ),
         )
 }
 
-fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
+fn render_batch_task_row(
+    task: &BatchTaskRow,
+    sessions: &[SessionSummary],
+    sink: &ConsoleSink,
+) -> gpui::Div {
     let st = task.status.trim().to_ascii_lowercase();
     let (icon, color, status_label) = match st.as_str() {
         "merged" => ("✓", ACCENT_EMERALD, "merged · cleaned"),
@@ -4869,6 +4885,11 @@ fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
     };
 
     let session_opt = task.session_id.clone().filter(|s| !s.is_empty());
+    // Older batches stored the source session's title on every task; the prompt says what it does.
+    let headline = Some(step_summary(&task.prompt).0)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| one_line_title(&task.title));
+    let result = batch_task_result(task, sessions);
 
     div()
         .w_full()
@@ -4926,7 +4947,7 @@ fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
                                     rgb(TEXT_BODY)
                                 })
                                 .overflow_hidden()
-                                .child(truncate_chars(&task.title, 78)),
+                                .child(truncate_chars(&headline, 110)),
                         ),
                 )
                 .child(
@@ -4978,6 +4999,24 @@ fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
                     .child(truncate_chars(err, 180)),
             )
         })
+        .when_some(result, |d, last| {
+            d.child(
+                div()
+                    .pl(px(22.0))
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(format!("→ {}", truncate_chars(&last, 200))),
+            )
+        })
+}
+
+/// The worker's last reply, flattened to one line: what the task came back with.
+fn batch_task_result(task: &BatchTaskRow, sessions: &[SessionSummary]) -> Option<String> {
+    let sid = task.session_id.as_deref().filter(|s| !s.is_empty())?;
+    let last = sessions.iter().find(|s| s.id == sid)?.last.as_deref()?;
+    let flat = last.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!flat.is_empty()).then_some(flat)
 }
 
 fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div {
@@ -5817,6 +5856,36 @@ mod tests {
         assert_eq!(draft.tasks[1].title, "Task B");
         assert_eq!(draft.tasks[1].prompt, "Task B");
         assert_eq!(draft.tasks[2].wave, 1);
+    }
+
+    #[test]
+    fn batch_draft_titles_come_from_each_step_not_the_session() {
+        let session_title = "goal: fixes in relie
+Yes — both have FP16 builds";
+        let mk = |id, text: &str| GoalProposal {
+            id,
+            session: "sess-1".into(),
+            title: session_title.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        let p1 = mk(1, "[Wave 1] [Immediate] Add FP16 Parakeet model. Swap the ONNX file in models.rs.");
+        let p2 = mk(2, "- [Wave 2] Benchmark Kokoro FP16 vs FP32");
+        let draft = build_batch_draft_from_proposals(67, None, &[&p1, &p2]);
+        assert_eq!(draft.tasks[0].title, "Add FP16 Parakeet model. Swap the ONNX file in models.rs.");
+        assert_eq!(draft.tasks[1].title, "Benchmark Kokoro FP16 vs FP32");
+        assert_eq!(draft.tasks[1].wave, 2);
+    }
+
+    #[test]
+    fn step_summary_splits_long_first_line_at_sentence() {
+        let long = format!("Fix the header. {}", "x ".repeat(100));
+        let (head, detail) = step_summary(&format!("[Next] {long}
+second line"));
+        assert_eq!(head, "Fix the header.");
+        assert!(detail.starts_with("x x"));
+        assert!(detail.ends_with("second line"));
+        assert_eq!(step_summary("").0, "");
     }
 
     #[test]

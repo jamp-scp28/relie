@@ -853,6 +853,8 @@ impl OpsRadarState {
                 parked: count_u32(g.parked),
                 approvals,
                 last_event_at: g.last_event_at.clone(),
+                proposals: Vec::new(),
+                approval_requests: Vec::new(),
             });
         }
 
@@ -922,6 +924,8 @@ impl OpsRadarState {
                 parked: 0,
                 approvals,
                 last_event_at: non_empty(&s.updated_at),
+                proposals: Vec::new(),
+                approval_requests: Vec::new(),
             });
         }
 

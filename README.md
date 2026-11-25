@@ -94,7 +94,7 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 - **Per-launch 192-bit token** on every API call.
 - **Secrets encrypted with Windows DPAPI**, tied to your Windows account. They are written once and never sent back to the UI.
 - **Path containment.** File operations reject `..` and resolve symlinks and junctions so nothing escapes the library or linked folders.
-- **Sandboxed agents by default.** Workspace read/write plus enabled plugin tools only. Full access is an explicit per-session or global toggle.
+- **Granular permissions (`claude` vs `agy`).** `claude` (`claude-agent-acp`) supports sandboxed permission modes (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`). `agy` (`agy acp`) has no `--allowedTools` list or auto-classifier mode, so it runs unrestricted (`--dangerously-skip-permissions`) unless explicitly set to `default` (manual approval).
 
 ---
 
@@ -103,8 +103,8 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 ### Requirements
 - Windows 10 or 11 (x64)
 - At least one agent CLI on your `PATH`, signed in:
-  - **Claude Code:** `npm install -g @anthropic-ai/claude-code`, then run `claude` once to log in
-  - **Antigravity:** `agy`
+  - **Claude Code:** `npm install -g @anthropic-ai/claude-code`, then run `claude` once to log in (supports granular permission/sandbox modes via `claude-agent-acp`)
+  - **Antigravity:** `agy` (no `--allowedTools` or auto-classifier mode; runs with `--dangerously-skip-permissions` unless set to `default` manual approval)
 - Optional, detected in **Settings → System Checks**: `pandoc`, `typst`, `python` + `pymupdf`, `ffmpeg`
 
 ### Install

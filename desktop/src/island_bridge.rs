@@ -19,7 +19,7 @@ use std::time::Duration;
 
 const TOKEN_HEADER: &str = "x-relie-token";
 
-/// Push-to-talk hotkey edge from `main.rs`, handled natively without WebView2 `main`.
+/// Push-to-talk hotkey edge from `main.rs`, handled natively by the GPUI island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PttEdge {
     Down,
@@ -61,7 +61,7 @@ pub fn start_bridge(
         run_sse_loop(port, sse_token, sse_client, sse_tx, sse_audio).await;
     });
 
-    // 2. Native push-to-talk edges (independent of WebView2 `main`).
+    // 2. Native push-to-talk edges.
     let ptt_rec = dictation.clone();
     let ptt_tts = tts.clone();
     let ptt_cmd = cmd_tx.clone();

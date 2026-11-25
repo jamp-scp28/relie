@@ -1,25 +1,19 @@
 //! Native island model: the state, actions and HTTP client behind the floating `island` pill,
 //! with no dependency on any UI toolkit.
 //!
-//! Today the island is a WebView2 page (`ui/app/island/page.tsx`). This module copies that
-//! page's behaviour into plain Rust so a native window (GPUI, raw Win32...) can render it
-//! without re-deriving the rules:
-//! - [`IslandState`] holds what the page keeps in React state (voice phase, DND, approvals,
-//!   guide, Point & Ask).
+//! - [`IslandState`] holds the island's UI state (voice phase, DND, approvals, guide, Point & Ask).
 //! - [`IslandAction`] lists everything that can change it: hotkey edges from `main.rs`, server
 //!   events from `/api/events`, and the user's clicks.
 //! - [`IslandState::apply`] is the reducer. It returns [`IslandEffect`]s (HTTP calls, resize)
 //!   for the host to run, so the state logic is pure and unit-testable.
 //! - [`IslandClient`] runs those effects against the local Relie API (`x-relie-token` auth).
-//!
-//! Nothing here is wired into the shell yet; the WebView island stays the live one.
 #![allow(dead_code)]
 
 pub use island_gpui::{ActiveGuide, PendingApproval, VoicePhase};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Collapsed pill size in logical pixels (same as the web island).
+/// Collapsed pill size in logical pixels.
 pub const COLLAPSED_SIZE: (u32, u32) = (84, 80);
 /// Width of the expanded island and the height range its content may take.
 pub const EXPANDED_WIDTH: u32 = 280;
@@ -76,7 +70,7 @@ impl ScreenContext {
         serde_json::from_value(v.clone()).ok()
     }
 
-    /// The bracketed prefix the web island puts before a Point & Ask question.
+    /// The bracketed prefix placed before a Point & Ask question.
     pub fn prompt_prefix(&self) -> String {
         if self.redacted {
             return "[Screen context redacted by privacy denylist]".into();
@@ -193,7 +187,7 @@ impl IslandState {
         self.top_approval().is_some() || self.show_guide() || self.point_ask.is_some()
     }
 
-    /// Same priority order as the web island's `faceMode`.
+    /// Priority order for choosing the robot face expression.
     pub fn face_mode(&self) -> FaceMode {
         if self.phase == VoicePhase::Listening {
             FaceMode::Listening

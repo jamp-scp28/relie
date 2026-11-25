@@ -61,6 +61,182 @@ pub fn status_of(b: &CosmicBody) -> Status {
     }
 }
 
+/// Duration (ms) after which a waiting/inactive item is considered stalled (10 minutes).
+pub const STALL_THRESHOLD_MS: u64 = 10 * 60 * 1_000;
+
+/// Urgency-ordered triage classification for goals and sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Triage {
+    NeedsAnswer,
+    NeedsApprove,
+    Failed,
+    Stalled,
+    Running,
+    Done,
+    NotStarted,
+}
+
+impl Triage {
+    /// True when this state requires user attention.
+    pub fn needs_you(self) -> bool {
+        matches!(
+            self,
+            Triage::NeedsAnswer | Triage::NeedsApprove | Triage::Failed | Triage::Stalled
+        )
+    }
+}
+
+fn is_ask_user_question(tool: &str) -> bool {
+    tool.eq_ignore_ascii_case("AskUserQuestion") || tool.eq_ignore_ascii_case("question")
+}
+
+fn is_done_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "done" | "closed" | "completed" | "finished"
+    )
+}
+
+fn is_error_status(status: &str) -> bool {
+    matches!(status.to_ascii_lowercase().as_str(), "error" | "failed")
+}
+
+fn is_waiting_status(status: &str) -> bool {
+    matches!(status.to_ascii_lowercase().as_str(), "waiting" | "blocked")
+}
+
+fn is_stalled_at(waiting_since: Option<u64>, now: u64) -> bool {
+    waiting_since.is_some_and(|ws| now.saturating_sub(ws) >= STALL_THRESHOLD_MS)
+}
+
+/// Classifies a session (`CosmicMoon`) into a [`Triage`] state given pending approvals and `now` (epoch ms).
+pub fn triage_session(moon: &CosmicMoon, approvals: &[CosmicApproval], now: u64) -> Triage {
+    let mut has_approval = false;
+    for a in approvals {
+        if a.session == moon.id {
+            if is_ask_user_question(&a.tool) {
+                return Triage::NeedsAnswer;
+            }
+            has_approval = true;
+        }
+    }
+    if has_approval {
+        return Triage::NeedsApprove;
+    }
+    if moon.error || is_error_status(&moon.status) {
+        return Triage::Failed;
+    }
+    if !is_done_status(&moon.status)
+        && (moon.status.eq_ignore_ascii_case("stalled") || is_stalled_at(moon.waiting_since, now))
+    {
+        return Triage::Stalled;
+    }
+    if is_waiting_status(&moon.status) {
+        return Triage::NeedsAnswer;
+    }
+    if moon.running || matches!(moon.status.to_ascii_lowercase().as_str(), "running" | "working") {
+        return Triage::Running;
+    }
+    if moon.unseen || is_done_status(&moon.status) {
+        return Triage::Done;
+    }
+    Triage::NotStarted
+}
+
+/// Classifies a goal/body (`CosmicBody`) into a [`Triage`] state at `now` (epoch ms).
+pub fn triage_goal(body: &CosmicBody, now: u64) -> Triage {
+    if body.approval_requests.iter().any(|a| is_ask_user_question(&a.tool)) {
+        return Triage::NeedsAnswer;
+    }
+    let moon_triages: Vec<Triage> = body
+        .moons
+        .iter()
+        .map(|m| triage_session(m, &body.approval_requests, now))
+        .collect();
+    if moon_triages.contains(&Triage::NeedsAnswer) {
+        return Triage::NeedsAnswer;
+    }
+    if body.approvals > 0
+        || !body.approval_requests.is_empty()
+        || body.gates > 0
+        || body.open_proposals > 0
+        || !body.proposals.is_empty()
+        || moon_triages.contains(&Triage::NeedsApprove)
+    {
+        return Triage::NeedsApprove;
+    }
+    if is_error_status(&body.status) || moon_triages.contains(&Triage::Failed) {
+        return Triage::Failed;
+    }
+    if !is_done_status(&body.status)
+        && (body.status.eq_ignore_ascii_case("stalled")
+            || is_stalled_at(body.waiting_since, now)
+            || moon_triages.contains(&Triage::Stalled))
+    {
+        return Triage::Stalled;
+    }
+    if body.ring == CosmicRing::Now || is_waiting_status(&body.status) {
+        return Triage::NeedsAnswer;
+    }
+    if is_running_body(body) || moon_triages.contains(&Triage::Running) {
+        return Triage::Running;
+    }
+    if body.unseen > 0
+        || body.done_at.is_some()
+        || is_done_status(&body.status)
+        || moon_triages.contains(&Triage::Done)
+    {
+        return Triage::Done;
+    }
+    Triage::NotStarted
+}
+
+/// One entry in [`triage_queue`], pairing a body with its computed [`Triage`] and wait start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriageItem<'a> {
+    pub body: &'a CosmicBody,
+    pub triage: Triage,
+    pub waiting_since: Option<u64>,
+}
+
+fn body_waiting_since(body: &CosmicBody) -> Option<u64> {
+    body.waiting_since
+        .into_iter()
+        .chain(body.moons.iter().filter_map(|m| m.waiting_since))
+        .chain(body.proposals.iter().filter_map(|p| p.waiting_since))
+        .min()
+}
+
+/// Orders bodies by urgency (`Triage` variant order), then oldest `waiting_since` first, then `id`.
+///
+/// When `scope` is `Some(sector)`, only bodies in that sector (case-insensitive) are included.
+pub fn triage_queue<'a>(bodies: &'a [CosmicBody], scope: Option<&str>, now: u64) -> Vec<TriageItem<'a>> {
+    let mut items: Vec<TriageItem<'a>> = bodies
+        .iter()
+        .filter(|b| scope.is_none_or(|s| b.sector.eq_ignore_ascii_case(s)))
+        .map(|b| TriageItem {
+            body: b,
+            triage: triage_goal(b, now),
+            waiting_since: body_waiting_since(b),
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.triage
+            .cmp(&b.triage)
+            .then_with(|| a.waiting_since.unwrap_or(u64::MAX).cmp(&b.waiting_since.unwrap_or(u64::MAX)))
+            .then_with(|| a.body.id.cmp(&b.body.id))
+    });
+    items
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// `"now"`, `"4m"`, `"2h"`, `"3d"`: compact age for plates and tags.
 pub fn ago(ms: u64, now: u64) -> String {
     let m = (now.saturating_sub(ms) as f64 / 60_000.0).round() as u64;
@@ -207,9 +383,15 @@ pub struct CosmicProposal {
     pub id: i64,
     #[serde(default)]
     pub title: String,
+    /// Full untruncated title (falls back to `title` when `None`).
+    #[serde(default)]
+    pub full_title: Option<String>,
     /// Proposal kind/tag (e.g. `"immediate"`, `"next"`, `"verify"`).
     #[serde(default)]
     pub kind: String,
+    /// Epoch milliseconds when this proposal started waiting on the user.
+    #[serde(default)]
+    pub waiting_since: Option<u64>,
 }
 
 /// A pending tool approval / agent question from one of the goal's sessions.
@@ -231,6 +413,9 @@ pub struct CosmicApproval {
 pub struct CosmicMoon {
     pub id: String,
     pub title: String,
+    /// Full untruncated title (falls back to `title` when `None`).
+    #[serde(default)]
+    pub full_title: Option<String>,
     pub running: bool,
     pub error: bool,
     pub unseen: bool,
@@ -249,6 +434,9 @@ pub struct CosmicMoon {
     /// Last update timestamp (ISO-8601 or ms string).
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Epoch milliseconds when this session started waiting on the user.
+    #[serde(default)]
+    pub waiting_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -259,6 +447,9 @@ pub struct CosmicBody {
     pub label: String,
     /// Full title, shown on hover.
     pub title: String,
+    /// Full untruncated title (falls back to `title` when `None`).
+    #[serde(default)]
+    pub full_title: Option<String>,
     pub ring: CosmicRing,
     /// Project sector the goal sits in (same name as in `sectors`).
     pub sector: String,
@@ -322,6 +513,9 @@ pub struct CosmicBody {
     /// Pending approvals from this goal's sessions (actionable list behind `approvals`).
     #[serde(default)]
     pub approval_requests: Vec<CosmicApproval>,
+    /// Epoch milliseconds when this goal/session started waiting on the user.
+    #[serde(default)]
+    pub waiting_since: Option<u64>,
 }
 
 // ───────────────────────────── zones & layout ─────────────────────────────
@@ -796,6 +990,9 @@ pub enum OpsCommand {
     SelectBody(Option<String>),
     NextBody,
     PrevBody,
+    /// Jump to the next/previous item that needs user attention (across sectors if needed).
+    NextNeedsYou,
+    PrevNeedsYou,
     /// Set the focused sector's smart filter.
     SetFilter(SectorFilter),
     /// `A` / `W`: toggle a filter on (or back to `All` when it is already active).
@@ -836,6 +1033,12 @@ pub enum OpsEvent {
     CloseGoal(String),
     /// Close a session by id.
     CloseSession(String),
+    /// Rename a goal or session title.
+    RenameTitle {
+        kind: String,
+        id: String,
+        title: String,
+    },
     HoverChanged {
         body_id: Option<String>,
         moon_id: Option<String>,
@@ -1125,6 +1328,18 @@ impl OpsModel {
                 self.step_selected_body(false);
                 Vec::new()
             }
+            OpsCommand::NextNeedsYou => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.step_needs_you(true, current_epoch_ms())
+            }
+            OpsCommand::PrevNeedsYou => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.step_needs_you(false, current_epoch_ms())
+            }
             OpsCommand::SetFilter(filter) => {
                 if self.parked {
                     return Vec::new();
@@ -1314,6 +1529,12 @@ impl OpsModel {
             .into_iter()
             .filter(|b| f.matches(b))
             .collect()
+    }
+
+    /// Triage queue for `scope` (`None` = all sectors, `Some(sector)` = that sector),
+    /// ordered by urgency then oldest `waiting_since` first.
+    pub fn triage_queue(&self, scope: Option<&str>, now: u64) -> Vec<TriageItem<'_>> {
+        triage_queue(&self.bodies, scope, now)
     }
 
     /// Counts of the focused sector's bodies per filter (zeros when nothing is focused).
@@ -1882,6 +2103,39 @@ impl OpsModel {
         let next_id = ids[next_idx].clone();
         self.selected_body_id = Some(next_id.clone());
         self.glide_ring_to_body(&next_id);
+    }
+
+    fn step_needs_you(&mut self, forward: bool, now: u64) -> Vec<OpsEvent> {
+        let targets: Vec<(String, String)> = triage_queue(&self.bodies, None, now)
+            .into_iter()
+            .filter(|item| item.triage.needs_you())
+            .map(|item| (item.body.id.clone(), item.body.sector.clone()))
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let len = targets.len();
+        let next_idx = match self
+            .selected_body_id
+            .as_deref()
+            .and_then(|sel| targets.iter().position(|(id, _)| id == sel))
+        {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        let (next_id, next_sector) = targets[next_idx].clone();
+        let same_sector = self
+            .focus_sector
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&next_sector));
+        let mut events = Vec::new();
+        if !same_sector {
+            events.extend(self.set_focus_and_emit(Some(next_sector)));
+        }
+        self.select_body(Some(next_id));
+        events
     }
 
     fn glide_ring_to_body(&mut self, body_id: &str) {
@@ -2561,6 +2815,7 @@ mod tests {
             id: 7,
             title: "Ship it".into(),
             kind: "next".into(),
+            ..Default::default()
         }];
         let mut i1 = body("i1", "Relie", CosmicRing::Idle);
         i1.moons = vec![moon("s1", true, false, false, false)];
@@ -2838,5 +3093,381 @@ mod tests {
             any_running: false,
         });
         assert_eq!(dock_names(&m), vec!["B"]);
+    }
+
+    #[test]
+    fn triage_session_table_driven_including_stall_edge() {
+        let now: u64 = 10_000_000;
+        let approval = |session: &str, tool: &str| CosmicApproval {
+            id: "ap-1".into(),
+            session: session.into(),
+            tool: tool.into(),
+            summary: "test".into(),
+        };
+
+        struct Case {
+            name: &'static str,
+            moon: CosmicMoon,
+            approvals: Vec<CosmicApproval>,
+            expected: Triage,
+        }
+
+        let cases = vec![
+            Case {
+                name: "ask_user_question_is_needs_answer",
+                moon: CosmicMoon {
+                    id: "s1".into(),
+                    running: true,
+                    error: true,
+                    waiting_since: Some(now - STALL_THRESHOLD_MS - 1_000),
+                    ..Default::default()
+                },
+                approvals: vec![approval("s1", "AskUserQuestion")],
+                expected: Triage::NeedsAnswer,
+            },
+            Case {
+                name: "other_tool_approval_is_needs_approve",
+                moon: CosmicMoon {
+                    id: "s2".into(),
+                    running: true,
+                    ..Default::default()
+                },
+                approvals: vec![approval("s2", "Bash")],
+                expected: Triage::NeedsApprove,
+            },
+            Case {
+                name: "approval_for_other_session_ignored",
+                moon: CosmicMoon {
+                    id: "s3".into(),
+                    running: true,
+                    ..Default::default()
+                },
+                approvals: vec![approval("other", "Bash")],
+                expected: Triage::Running,
+            },
+            Case {
+                name: "error_flag_is_failed",
+                moon: CosmicMoon {
+                    id: "s4".into(),
+                    error: true,
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Failed,
+            },
+            Case {
+                name: "error_status_is_failed",
+                moon: CosmicMoon {
+                    id: "s5".into(),
+                    status: "failed".into(),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Failed,
+            },
+            Case {
+                name: "just_under_stall_threshold_waiting_is_needs_answer",
+                moon: CosmicMoon {
+                    id: "s6".into(),
+                    status: "waiting".into(),
+                    waiting_since: Some(now - (STALL_THRESHOLD_MS - 1)),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::NeedsAnswer,
+            },
+            Case {
+                name: "at_exact_stall_threshold_waiting_is_stalled",
+                moon: CosmicMoon {
+                    id: "s7".into(),
+                    status: "waiting".into(),
+                    waiting_since: Some(now - STALL_THRESHOLD_MS),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Stalled,
+            },
+            Case {
+                name: "just_under_stall_threshold_running_is_running",
+                moon: CosmicMoon {
+                    id: "s8".into(),
+                    running: true,
+                    waiting_since: Some(now - (STALL_THRESHOLD_MS - 1)),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Running,
+            },
+            Case {
+                name: "at_exact_stall_threshold_running_is_stalled",
+                moon: CosmicMoon {
+                    id: "s9".into(),
+                    running: true,
+                    waiting_since: Some(now - STALL_THRESHOLD_MS),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Stalled,
+            },
+            Case {
+                name: "done_session_with_old_waiting_since_is_done_not_stalled",
+                moon: CosmicMoon {
+                    id: "s10".into(),
+                    status: "done".into(),
+                    waiting_since: Some(now - STALL_THRESHOLD_MS - 60_000),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Done,
+            },
+            Case {
+                name: "unseen_session_is_done",
+                moon: CosmicMoon {
+                    id: "s11".into(),
+                    unseen: true,
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::Done,
+            },
+            Case {
+                name: "idle_unseen_false_is_not_started",
+                moon: CosmicMoon {
+                    id: "s12".into(),
+                    status: "idle".into(),
+                    ..Default::default()
+                },
+                approvals: vec![],
+                expected: Triage::NotStarted,
+            },
+        ];
+
+        for c in cases {
+            assert_eq!(
+                triage_session(&c.moon, &c.approvals, now),
+                c.expected,
+                "case {}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn triage_goal_table_driven_including_stall_edge() {
+        let now: u64 = 20_000_000;
+        let cases: Vec<(&str, CosmicBody, Triage)> = vec![
+            (
+                "ask_user_question_on_goal",
+                CosmicBody {
+                    id: "g1".into(),
+                    approval_requests: vec![CosmicApproval {
+                        id: "a1".into(),
+                        session: "s1".into(),
+                        tool: "AskUserQuestion".into(),
+                        summary: "Pick one".into(),
+                    }],
+                    ..Default::default()
+                },
+                Triage::NeedsAnswer,
+            ),
+            (
+                "gates_need_approve",
+                CosmicBody {
+                    id: "g2".into(),
+                    gates: 1,
+                    ..Default::default()
+                },
+                Triage::NeedsApprove,
+            ),
+            (
+                "open_proposals_need_approve",
+                CosmicBody {
+                    id: "g3".into(),
+                    open_proposals: 1,
+                    ..Default::default()
+                },
+                Triage::NeedsApprove,
+            ),
+            (
+                "moon_error_is_failed",
+                CosmicBody {
+                    id: "g4".into(),
+                    moons: vec![moon("m1", false, true, false, false)],
+                    ..Default::default()
+                },
+                Triage::Failed,
+            ),
+            (
+                "just_under_stall_threshold_now_ring_is_needs_answer",
+                CosmicBody {
+                    id: "g5".into(),
+                    ring: CosmicRing::Now,
+                    waiting_since: Some(now - (STALL_THRESHOLD_MS - 1)),
+                    ..Default::default()
+                },
+                Triage::NeedsAnswer,
+            ),
+            (
+                "at_exact_stall_threshold_now_ring_is_stalled",
+                CosmicBody {
+                    id: "g6".into(),
+                    ring: CosmicRing::Now,
+                    waiting_since: Some(now - STALL_THRESHOLD_MS),
+                    ..Default::default()
+                },
+                Triage::Stalled,
+            ),
+            (
+                "running_moon_makes_goal_running",
+                CosmicBody {
+                    id: "g7".into(),
+                    moons: vec![moon("m1", true, false, false, false)],
+                    ..Default::default()
+                },
+                Triage::Running,
+            ),
+            (
+                "done_at_makes_goal_done",
+                CosmicBody {
+                    id: "g8".into(),
+                    done_at: Some(now - 5_000),
+                    ..Default::default()
+                },
+                Triage::Done,
+            ),
+            (
+                "empty_idle_goal_is_not_started",
+                CosmicBody {
+                    id: "g9".into(),
+                    ring: CosmicRing::Idle,
+                    ..Default::default()
+                },
+                Triage::NotStarted,
+            ),
+        ];
+
+        for (name, b, expected) in cases {
+            assert_eq!(triage_goal(&b, now), expected, "case {name}");
+        }
+    }
+
+    #[test]
+    fn triage_queue_orders_by_urgency_then_oldest_wait_first() {
+        let now: u64 = 50_000_000;
+        let mut ans_new = body("ans-new", "Relie", CosmicRing::Now);
+        ans_new.waiting_since = Some(now - 60_000);
+
+        let mut ans_old = body("ans-old", "Relie", CosmicRing::Now);
+        ans_old.waiting_since = Some(now - 120_000);
+
+        let mut ans_none = body("ans-none", "Relie", CosmicRing::Now);
+        ans_none.waiting_since = None;
+
+        let mut app_old = body("app-old", "Lumigna", CosmicRing::Idle);
+        app_old.gates = 1;
+        app_old.waiting_since = Some(now - 300_000);
+
+        let mut app_new = body("app-new", "Relie", CosmicRing::Idle);
+        app_new.open_proposals = 1;
+        app_new.waiting_since = Some(now - 30_000);
+
+        let mut stalled = body("stalled", "Relie", CosmicRing::Idle);
+        stalled.waiting_since = Some(now - STALL_THRESHOLD_MS);
+
+        let mut run = body("run", "Relie", CosmicRing::Run);
+        run.running = true;
+
+        let idle = body("idle", "Relie", CosmicRing::Idle);
+
+        let bodies = vec![idle, run, ans_none, app_new, ans_new, stalled, app_old, ans_old];
+
+        let global_ids: Vec<&str> = triage_queue(&bodies, None, now)
+            .into_iter()
+            .map(|i| i.body.id.as_str())
+            .collect();
+        assert_eq!(
+            global_ids,
+            vec!["ans-old", "ans-new", "ans-none", "app-old", "app-new", "stalled", "run", "idle"]
+        );
+
+        let relie_ids: Vec<&str> = triage_queue(&bodies, Some("relie"), now)
+            .into_iter()
+            .map(|i| i.body.id.as_str())
+            .collect();
+        assert_eq!(
+            relie_ids,
+            vec!["ans-old", "ans-new", "ans-none", "app-new", "stalled", "run", "idle"]
+        );
+    }
+
+    #[test]
+    fn serde_defaults_full_title_and_waiting_since() {
+        let b: CosmicBody =
+            serde_json::from_str(r#"{"id":"g","title":"G","ring":"idle","sector":"S","running":false}"#).unwrap();
+        assert_eq!(b.full_title, None);
+        assert_eq!(b.waiting_since, None);
+
+        let m: CosmicMoon =
+            serde_json::from_str(r#"{"id":"m","title":"M","running":false,"error":false,"unseen":false}"#).unwrap();
+        assert_eq!(m.full_title, None);
+        assert_eq!(m.waiting_since, None);
+
+        let p: CosmicProposal = serde_json::from_str(r#"{"id":1}"#).unwrap();
+        assert_eq!(p.full_title, None);
+        assert_eq!(p.waiting_since, None);
+    }
+
+    #[test]
+    fn next_and_prev_needs_you_step_across_sectors() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(10_000_000);
+        let mut m = OpsModel::default();
+        let mut g1 = body("g1", "Alpha", CosmicRing::Now);
+        g1.waiting_since = Some(now.saturating_sub(60_000));
+        let mut g2 = body("g2", "Beta", CosmicRing::Idle);
+        g2.gates = 1;
+        g2.waiting_since = Some(now.saturating_sub(120_000));
+        let g3 = body("g3", "Gamma", CosmicRing::Idle);
+
+        m.apply(OpsCommand::SetData {
+            bodies: vec![g3, g2, g1],
+            sectors: vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1200.0,
+            height: 800.0,
+        });
+
+        // From overview, NextNeedsYou focuses Alpha and selects g1 (NeedsAnswer).
+        let ev1 = m.apply(OpsCommand::NextNeedsYou);
+        assert_eq!(ev1, vec![OpsEvent::FocusSector(Some("Alpha".into()))]);
+        assert_eq!(m.selected_body_id(), Some("g1"));
+
+        // NextNeedsYou steps to Beta/g2 (NeedsApprove).
+        let ev2 = m.apply(OpsCommand::NextNeedsYou);
+        assert_eq!(ev2, vec![OpsEvent::FocusSector(Some("Beta".into()))]);
+        assert_eq!(m.selected_body_id(), Some("g2"));
+
+        // NextNeedsYou wraps back to Alpha/g1, skipping Gamma/g3 (NotStarted).
+        let ev3 = m.apply(OpsCommand::NextNeedsYou);
+        assert_eq!(ev3, vec![OpsEvent::FocusSector(Some("Alpha".into()))]);
+        assert_eq!(m.selected_body_id(), Some("g1"));
+
+        // PrevNeedsYou wraps back to Beta/g2.
+        let ev4 = m.apply(OpsCommand::PrevNeedsYou);
+        assert_eq!(ev4, vec![OpsEvent::FocusSector(Some("Beta".into()))]);
+        assert_eq!(m.selected_body_id(), Some("g2"));
+
+        // RenameTitle event variant check.
+        let rename = OpsEvent::RenameTitle {
+            kind: "goal".into(),
+            id: "g1".into(),
+            title: "Renamed".into(),
+        };
+        assert!(matches!(rename, OpsEvent::RenameTitle { .. }));
     }
 }

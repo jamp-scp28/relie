@@ -9,12 +9,12 @@ use crate::infra::{
     voice as infra_voice,
 };
 use ring::digest::{digest, SHA256};
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::Path,
-    sync::Mutex,
 };
 
 pub const MAX_BATCH: usize = 40;
@@ -239,7 +239,7 @@ where
 
     let keys: Vec<(&str, &str)> = items.iter().map(|i| (i.kind.as_str(), i.ref_id.as_str())).collect();
     let existing: HashMap<(String, String), TitleRow> = {
-        let c = db.lock().unwrap();
+        let c = db.lock();
         db::get_titles_for(&c, &keys).map_err(super::e500)?
     };
 
@@ -261,7 +261,7 @@ where
             let refs: Vec<&TitleInput> = chunk.iter().map(|(item, _, _)| *item).collect();
             let generated = caller(&refs).await;
 
-            let c = db.lock().unwrap();
+            let c = db.lock();
             for (idx, (item, hash, words)) in chunk.iter().enumerate() {
                 let (short, source) = match &generated {
                     Some((prov, titles)) => {
@@ -281,7 +281,7 @@ where
     }
 
     let final_map: HashMap<(String, String), TitleRow> = {
-        let c = db.lock().unwrap();
+        let c = db.lock();
         db::get_titles_for(&c, &keys).map_err(super::e500)?
     };
     Ok(items
@@ -294,7 +294,7 @@ where
 /// emitting `{"type":"titles"}` on SSE when done.
 pub async fn refresh_ops_titles(s: &AppState) -> Result<Vec<TitleRow>> {
     let items = {
-        let c = s.db.lock().unwrap();
+        let c = s.db.lock();
         let mut out = Vec::new();
         for g in db::list_goals(&c).map_err(super::e500)? {
             if let (Some(id), Some(title)) = (g["id"].as_i64(), g["title"].as_str()) {
@@ -358,7 +358,7 @@ pub fn set_manual_or_clear(s: &AppState, kind: &str, ref_id: &str, title: &str) 
         return Err(super::Error::Bad("kind and id are required".into()));
     }
     let trimmed = title.trim();
-    let c = s.db.lock().unwrap();
+    let c = s.db.lock();
     if trimmed.is_empty() {
         let cleared = db::delete_title(&c, kind, ref_id).map_err(super::e500)?;
         drop(c);
@@ -419,7 +419,7 @@ mod tests {
 
         // Seed a manual row and a non-manual row with minor edit.
         {
-            let c = db_mtx.lock().unwrap();
+            let c = db_mtx.lock();
             db::set_manual_title(&c, "goal", "1", "Pinned Manual Title", &src_hash("old text"), &normalize_words("old text"), "t0").unwrap();
             db::upsert_auto_title(
                 &c,

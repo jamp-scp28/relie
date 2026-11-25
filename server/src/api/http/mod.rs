@@ -279,8 +279,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
     };
+    use parking_lot::Mutex;
     use tokio::sync::broadcast;
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -316,7 +317,7 @@ mod tests {
         let (dir, state) = test_state();
         let now = "2026-11-25T10:00:00Z";
         let (gid, pid) = {
-            let c = state.db.lock().unwrap();
+            let c = state.db.lock();
             let gid = db::add_goal(&c, Some("Engineering"), "Make the Ops view a triage-first UI", "", "", now).unwrap();
             db::create_session(&c, "sess-1", "Long raw session prompt title", "claude", Some("Engineering"), now).unwrap();
             c.execute(
@@ -394,7 +395,7 @@ mod tests {
         let (dir, state) = test_state();
         let now = "2026-11-25T10:00:00Z";
         {
-            let c = state.db.lock().unwrap();
+            let c = state.db.lock();
             db::add_goal(&c, Some("Engineering"), "[Next] Build release binary", "", "", now).unwrap();
         }
         let mut rx = state.events.subscribe();

@@ -900,6 +900,7 @@ mod tests {
                 error: false,
                 unseen: unseen > 0,
                 wave: false,
+                ..Default::default()
             }],
             done_at: if unseen > 0 { Some(100_000) } else { None },
             wave: false,

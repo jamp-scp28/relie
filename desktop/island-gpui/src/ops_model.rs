@@ -1713,14 +1713,18 @@ impl OpsModel {
     }
 
     /// Top-left screen position of the focus card: docked just right of the focused sector's
-    /// outermost session ring and vertically centred on the scope, clamped inside the viewport
-    /// (leaving `bottom_reserve` px free for the zoom controls). `None` when no sector is focused.
+    /// settled outermost session ring and vertically centred on the scope, clamped inside the
+    /// viewport (leaving `bottom_reserve` px free for the zoom controls). Using the settled
+    /// `focus_cam` prevents the card from sliding or resizing while the ring glides into place.
+    /// `None` when no sector is focused.
     pub fn focus_card_origin(&self, card_w: f64, card_h: f64, bottom_reserve: f64) -> Option<(f64, f64)> {
         let fz = self.focused_zone()?;
+        let cam = self.focus_cam(fz);
         let (w, h) = self.viewport;
         let margin = 16.0;
-        let (cx, cy) = self.world_to_screen(fz.cx, fz.cz);
-        let (edge_x, _) = self.world_to_screen(fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
+        let (cx, cy) = self.world_to_screen_cam(cam, fz.cx, fz.cz);
+        let (edge_x, _) =
+            self.world_to_screen_cam(cam, fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
         let left = (edge_x + 28.0).max(cx).min(w - card_w - margin).max(margin);
         let top = (cy - card_h / 2.0)
             .min(h - card_h - bottom_reserve)
@@ -1728,14 +1732,19 @@ impl OpsModel {
         Some((left, top))
     }
 
-    pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
+    /// Projects world coordinates `(wx, wy)` to screen pixels using an explicit camera `cam`.
+    pub fn world_to_screen_cam(&self, cam: Cam, wx: f64, wy: f64) -> (f64, f64) {
         let (w, h) = self.viewport;
-        let vw = self.cam.span;
-        let vh = (self.cam.span * h) / w.max(1.0);
-        let x0 = self.cam.x - vw / 2.0;
-        let y0 = self.cam.y - vh / 2.0;
+        let vw = cam.span;
+        let vh = (cam.span * h) / w.max(1.0);
+        let x0 = cam.x - vw / 2.0;
+        let y0 = cam.y - vh / 2.0;
         let k = w / vw;
         ((wx - x0) * k, (wy - y0) * k)
+    }
+
+    pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.world_to_screen_cam(self.cam, wx, wy)
     }
 
     pub fn screen_to_world(&self, sx: f64, sy: f64) -> (f64, f64) {

@@ -1427,6 +1427,7 @@ impl OpsView {
         }));
         let layout = focus_column_layout(&self.model, chat_panel.is_some())?;
         props.width = Some(layout.width);
+        props.max_height = Some(layout.max_height);
         let column = div()
             .absolute()
             .top(px(layout.top))
@@ -1439,7 +1440,7 @@ impl OpsView {
         Some(match (chat_panel, layout.height) {
             // Card on top, quick chat filling the rest of the column down to the zoom controls.
             (Some(chat), Some(h)) => column.h(px(h)).child(chat).into_any_element(),
-            _ => column.into_any_element(),
+            _ => column.max_h(px(layout.max_height)).into_any_element(),
         })
     }
 
@@ -1509,7 +1510,7 @@ impl OpsView {
 }
 
 /// Space kept free above the right-hand details column for the top sector HUD pill.
-const FOCUS_CARD_TOP_RESERVE_PX: f32 = 52.0;
+const FOCUS_CARD_TOP_RESERVE_PX: f32 = 56.0;
 /// Space kept free under the docked focus card for the bottom zoom controls.
 const FOCUS_CARD_BOTTOM_RESERVE_PX: f32 = 60.0;
 
@@ -1520,46 +1521,59 @@ struct FocusColumnLayout {
     left: f32,
     top: f32,
     width: f32,
-    /// Fixed column height while the quick chat is docked; `None` = the card's own height.
+    /// Fixed column height while the quick chat is docked; `None` = the card sizes to its content
+    /// up to `max_height`.
     height: Option<f32>,
+    /// Maximum height allowed for the focus card so it never overflows the viewport vertically.
+    max_height: f32,
 }
 
 fn focus_column_layout(model: &OpsModel, chat_open: bool) -> Option<FocusColumnLayout> {
     let fz = model.focused_zone()?;
+    let cam = model.focus_cam(fz);
     let (vw, vh) = model.viewport();
+    // Anchor against the settled focus camera so the card never stretches or jitters while the
+    // radar ring glides into place on sector entry.
     let (edge_x, _) =
-        model.world_to_screen(fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
+        model.world_to_screen_cam(cam, fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
     let max_in_viewport = (vw as f32 - 2.0 * PANEL_MARGIN_PX).max(OPS_FOCUS_CARD_MIN_WIDTH);
     let avail_w = (vw as f32 - PANEL_MARGIN_PX) - (edge_x as f32 + 28.0);
     let width = avail_w
         .clamp(OPS_FOCUS_CARD_MIN_WIDTH, OPS_FOCUS_CARD_MAX_WIDTH)
         .min(max_in_viewport);
+    let avail_h = (vh as f32 - FOCUS_CARD_TOP_RESERVE_PX - FOCUS_CARD_BOTTOM_RESERVE_PX).max(260.0);
     if !chat_open {
+        let est_h = OPS_FOCUS_CARD_EST_HEIGHT.min(avail_h);
         let (left, top) = model.focus_card_origin(
             width as f64,
-            OPS_FOCUS_CARD_EST_HEIGHT as f64,
+            est_h as f64,
             FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
         )?;
-        let top = (top as f32).max(FOCUS_CARD_TOP_RESERVE_PX);
+        let top = (top as f32)
+            .max(FOCUS_CARD_TOP_RESERVE_PX)
+            .min((vh as f32 - FOCUS_CARD_BOTTOM_RESERVE_PX - est_h).max(FOCUS_CARD_TOP_RESERVE_PX));
+        let max_height = (vh as f32 - FOCUS_CARD_BOTTOM_RESERVE_PX - top).max(260.0);
         return Some(FocusColumnLayout {
             left: left as f32,
             top,
             width,
             height: None,
+            max_height,
         });
     }
-    let height = (vh as f32 - FOCUS_CARD_TOP_RESERVE_PX - FOCUS_CARD_BOTTOM_RESERVE_PX)
-        .max(OPS_FOCUS_CARD_EST_HEIGHT * 0.55 + OPS_QUICK_CHAT_MIN_HEIGHT);
+    let height = avail_h.max(OPS_FOCUS_CARD_EST_HEIGHT * 0.45 + OPS_QUICK_CHAT_MIN_HEIGHT);
     let (left, _) = model.focus_card_origin(
         width as f64,
         height as f64,
         FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
     )?;
+    let card_max_h = (height - OPS_QUICK_CHAT_MIN_HEIGHT - 8.0).max(220.0);
     Some(FocusColumnLayout {
         left: left as f32,
         top: FOCUS_CARD_TOP_RESERVE_PX,
         width,
         height: Some(height),
+        max_height: card_max_h,
     })
 }
 
@@ -1756,6 +1770,7 @@ fn build_ops_focus_props_at(model: &OpsModel, now_ms: u64) -> Option<OpsFocusCar
         now_ms,
         parked: model.parked(),
         width: None,
+        max_height: None,
         chat_target: None,
         full_prompt_id: None,
         rename: None,
@@ -2749,5 +2764,34 @@ mod tests {
         assert!(goal_running_size_boost(1) > goal_running_size_boost(0));
         assert!(goal_running_size_boost(2) > goal_running_size_boost(1));
         assert_eq!(goal_running_size_boost(4), goal_running_size_boost(10));
+    }
+
+    #[test]
+    fn focus_column_layout_is_stable_during_glide_and_fits_compact_viewport() {
+        let mut model = quick_chat_model();
+        model.apply(OpsCommand::Resize {
+            width: 1280.0,
+            height: 720.0,
+        });
+        apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
+        // Capture layout immediately on entry (mid-glide) and after settling.
+        let initial = focus_column_layout(&model, false).unwrap();
+        for _ in 0..400 {
+            if !model.tick_glide(0.016) {
+                break;
+            }
+            let mid = focus_column_layout(&model, false).unwrap();
+            assert_eq!(mid, initial, "focus card must not jitter or resize while gliding");
+        }
+        let settled = focus_column_layout(&model, false).unwrap();
+        assert_eq!(settled, initial);
+        assert!(settled.top >= FOCUS_CARD_TOP_RESERVE_PX - 0.5);
+        assert!(
+            settled.top + settled.max_height <= 720.0 - FOCUS_CARD_BOTTOM_RESERVE_PX + 0.5,
+            "card max_height overflows bottom reserve: {} + {} > {}",
+            settled.top,
+            settled.max_height,
+            720.0 - FOCUS_CARD_BOTTOM_RESERVE_PX
+        );
     }
 }

@@ -18,7 +18,7 @@ use crate::console::model::{
 };
 use crate::selectable::{selectable_styled, selectable_text, SelectableText};
 use crate::text_input::{
-    render_text_buffer, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+    scrollable_text_box, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
 };
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
@@ -3051,7 +3051,8 @@ fn render_session_composer(
                 .flex()
                 .items_end()
                 .gap(px(8.0))
-                .child(
+                .child(scrollable_text_box(
+                    "session-composer-box",
                     div()
                         .id("session-composer-box")
                         .flex_1()
@@ -3093,24 +3094,22 @@ fn render_session_composer(
                                     window.refresh();
                                 },
                             )
-                        })
-                        .child(render_text_buffer(
-                            &detail.composer,
-                            placeholder,
-                            TextInputRenderStyle {
-                                focused,
-                                caret_visible: true,
-                                line_height: 18.0,
-                                text_color: TEXT_PRIMARY,
-                                placeholder_color: if dictation == ConsoleDictation::Recording {
-                                    ACCENT_SKY
-                                } else {
-                                    TEXT_FAINT
-                                },
-                                caret_color: ACCENT_SKY,
-                            },
-                        )),
-                )
+                        }),
+                    &detail.composer,
+                    placeholder,
+                    TextInputRenderStyle {
+                        focused,
+                        caret_visible: true,
+                        line_height: 18.0,
+                        text_color: TEXT_PRIMARY,
+                        placeholder_color: if dictation == ConsoleDictation::Recording {
+                            ACCENT_SKY
+                        } else {
+                            TEXT_FAINT
+                        },
+                        caret_color: ACCENT_SKY,
+                    },
+                ))
                 .child(
                     div()
                         .flex_none()
@@ -4171,7 +4170,8 @@ fn render_goal_chat_form(
                     )
                 }),
         )
-        .child(
+        .child(scrollable_text_box(
+            "goal-chat-box",
             div()
                 .id("goal-chat-box")
                 .min_h(px(54.0))
@@ -4213,24 +4213,22 @@ fn render_goal_chat_form(
                             window.refresh();
                         },
                     )
-                })
-                .child(render_text_buffer(
-                    &draft.text,
-                    placeholder,
-                    TextInputRenderStyle {
-                        focused,
-                        caret_visible: true,
-                        line_height: 18.0,
-                        text_color: TEXT_PRIMARY,
-                        placeholder_color: if dictation == ConsoleDictation::Recording {
-                            ACCENT_SKY
-                        } else {
-                            TEXT_FAINT
-                        },
-                        caret_color: ACCENT_SKY,
-                    },
-                )),
-        )
+                }),
+            &draft.text,
+            placeholder,
+            TextInputRenderStyle {
+                focused,
+                caret_visible: true,
+                line_height: 18.0,
+                text_color: TEXT_PRIMARY,
+                placeholder_color: if dictation == ConsoleDictation::Recording {
+                    ACCENT_SKY
+                } else {
+                    TEXT_FAINT
+                },
+                caret_color: ACCENT_SKY,
+            },
+        ))
         .child(render_agent_model_picker(
             model,
             0,

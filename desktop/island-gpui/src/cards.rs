@@ -7,7 +7,7 @@
 
 use crate::selectable::selectable_text;
 use crate::text_input::{
-    render_text_buffer, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+    scrollable_text_box, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
 };
 use crate::{IslandEvent, IslandView, VoicePhase};
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, FontWeight, Hsla, SharedString};
@@ -335,21 +335,14 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
     } else {
         ("Ask or press Ctrl+D to talk…", 0x64748B)
     };
-    let input_content = if phase == VoicePhase::Listening || (phase == VoicePhase::Thinking && !p.busy) {
-        div().text_color(rgb(placeholder_color)).child(placeholder)
-    } else {
-        render_text_buffer(
-            &p.as_buffer(),
-            placeholder,
-            TextInputRenderStyle {
-                focused: !p.busy,
-                caret_visible: caret_on,
-                line_height: 16.0,
-                text_color: 0xF8FAFC,
-                placeholder_color,
-                caret_color: 0x22D3EE,
-            },
-        )
+    let voice_placeholder = phase == VoicePhase::Listening || (phase == VoicePhase::Thinking && !p.busy);
+    let input_style = TextInputRenderStyle {
+        focused: !p.busy,
+        caret_visible: caret_on,
+        line_height: 16.0,
+        text_color: 0xF8FAFC,
+        placeholder_color,
+        caret_color: 0x22D3EE,
     };
     card(0x60A5FA)
         .child(
@@ -378,11 +371,14 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
                 .flex()
                 .gap(px(6.0))
                 .items_center()
-                .child(
-                    div()
+                .child({
+                    // Capped like the Console inputs so a long paste scrolls inside the box
+                    // instead of stretching the card past the island.
+                    let input_box = div()
                         .id("point-ask-input")
                         .flex_1()
                         .min_w(px(0.0))
+                        .max_h(px(112.0))
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(8.0))
@@ -390,14 +386,25 @@ pub fn point_ask_card(p: &PointAsk, phase: VoicePhase, caret_on: bool, cx: &mut 
                         .border_1()
                         .border_color(alpha(0x22D3EE, if p.question.is_empty() { 0.15 } else { 0.5 }))
                         .text_size(px(12.0))
-                        .overflow_hidden()
                         .cursor_text()
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, window, cx| {
                             view.focus_input(window);
                             cx.notify();
-                        }))
-                        .child(input_content),
-                )
+                        }));
+                    if voice_placeholder {
+                        input_box
+                            .overflow_hidden()
+                            .child(div().text_color(rgb(placeholder_color)).child(placeholder))
+                    } else {
+                        scrollable_text_box(
+                            "point-ask-input",
+                            input_box.overflow_y_scroll(),
+                            &p.as_buffer(),
+                            placeholder,
+                            input_style,
+                        )
+                    }
+                })
                 .child(button("point-ask-send", if p.busy { "…" } else { "Ask" }, Some(0x22D3EE), cx, |v| {
                     v.submit_point_ask()
                 })),

@@ -1,7 +1,7 @@
-//! The Relie robot face (first ported from the retired web UI's `RobotFace.tsx`, now the only copy): the robot
-//! SVG (helmet, visor, ear pods, shoulder bust, red brain chest emblem), 7 modes, palette, per-mode targets and
-//! per-field easing. Each frame [`robot_svg`] writes an SVG document and [`FaceRaster`] rasterizes it with resvg
-//! (the renderer gpui itself uses) into a full-color image.
+//! The Relie mecha-drone avatar for the floating island: apex crown with 3 beacon dots, articulated
+//! wings, central chassis, and an expressive glowing eye assembly, with 7 modes, palette, per-mode targets
+//! and per-field easing. Each frame [`robot_svg`] writes an SVG document and [`FaceRaster`] rasterizes it
+//! with resvg (the renderer gpui itself uses) into a full-color image.
 //!
 //! Animation is demand-driven: `FaceAnim::step` reports whether another frame is needed, and the view only
 //! calls `window.request_animation_frame()` while that is true. A settled idle face only redraws its gentle
@@ -290,32 +290,29 @@ impl FaceAnim {
     }
 }
 
-/// Static `<defs>` of RobotFace.tsx (gradients and filters). `{GLOW}` is replaced with the mode's glow color.
-const SVG_DEFS: &str = r##"<defs><radialGradient id="halo"><stop offset="45%" stop-color="{GLOW}" stop-opacity="0.4"/><stop offset="100%" stop-color="{GLOW}" stop-opacity="0"/></radialGradient><linearGradient id="shell" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#E2E8F0"/><stop offset="45%" stop-color="#A8B8CE"/><stop offset="85%" stop-color="#6E82A0"/><stop offset="100%" stop-color="#4B5D78"/></linearGradient><linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.75"/><stop offset="100%" stop-color="#94A3B8" stop-opacity="0.2"/></linearGradient><radialGradient id="visor" cx="50%" cy="35%" r="65%"><stop offset="0%" stop-color="#1B2B48"/><stop offset="68%" stop-color="#0E172A"/><stop offset="100%" stop-color="#070D19"/></radialGradient><linearGradient id="glass" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.22"/><stop offset="100%" stop-color="#7DD3FC" stop-opacity="0"/></linearGradient><linearGradient id="logo" gradientUnits="userSpaceOnUse" x1="10" y1="10" x2="90" y2="90"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="100%" stop-color="#C8102E"/></linearGradient><filter id="glow" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="2.2" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="shadow" x="-15%" y="-15%" width="130%" height="130%"><feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#020617" flood-opacity="0.55"/></filter></defs>"##;
+/// Static `<defs>` for the mecha-drone character. `{GLOW}`, `{EYE}`, and `{CORE}` are replaced with the mode's palette.
+const SVG_DEFS: &str = r##"<defs><radialGradient id="halo"><stop offset="45%" stop-color="{GLOW}" stop-opacity="0.4"/><stop offset="100%" stop-color="{GLOW}" stop-opacity="0"/></radialGradient><linearGradient id="metalLight" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#8b949e"/><stop offset="50%" stop-color="#586069"/><stop offset="100%" stop-color="#373e47"/></linearGradient><linearGradient id="metalMid" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#6e7681"/><stop offset="100%" stop-color="#30363d"/></linearGradient><linearGradient id="metalDark" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#444c56"/><stop offset="100%" stop-color="#22272e"/></linearGradient><linearGradient id="chassisCore" x1="50%" y1="0%" x2="50%" y2="100%"><stop offset="0%" stop-color="#484f58"/><stop offset="60%" stop-color="#2d333b"/><stop offset="100%" stop-color="#1c2128"/></linearGradient><radialGradient id="eyeSocket" cx="50%" cy="50%" r="50%"><stop offset="65%" stop-color="#0d1117"/><stop offset="92%" stop-color="#161b22"/><stop offset="100%" stop-color="#090c10"/></radialGradient><radialGradient id="irisGlow" cx="45%" cy="42%" r="55%"><stop offset="0%" stop-color="{EYE}"/><stop offset="45%" stop-color="{GLOW}"/><stop offset="85%" stop-color="{CORE}"/><stop offset="100%" stop-color="#082f49"/></radialGradient><radialGradient id="pupilGrad" cx="40%" cy="35%" r="60%"><stop offset="0%" stop-color="#1e3a5f"/><stop offset="100%" stop-color="#08121e"/></radialGradient><clipPath id="eyeClip"><circle cx="256" cy="256" r="60"/></clipPath><filter id="cyanGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="6" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>"##;
 
-/// Neck, armored shoulders, collar bevel and the Relie red brain chest emblem (static).
-const SVG_BODY: &str = r##"<rect x="102" y="154" width="52" height="20" rx="8" fill="#475569" stroke="#334155" stroke-width="2.5"/><path d="M 52 222 C 52 192, 74 172, 102 170 L 154 170 C 182 172, 204 192, 204 222 C 204 228, 198 232, 190 232 L 66 232 C 58 232, 52 228, 52 222 Z" fill="url(#shell)" stroke="#334155" stroke-width="3"/><path d="M 78 178 Q 128 188 178 178" fill="none" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round" opacity="0.65"/><g transform="translate(128, 205)"><polygon points="0,-20 18,-10 18,10 0,20 -18,10 -18,-10" fill="#0E172A" stroke="#334155" stroke-width="2.4"/><g transform="scale(0.34) translate(-50, -49)" stroke="url(#logo)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M50 15 C42 9 29 12 28 23 C17 24 12 37 18 45 C10 54 15 70 27 71 C29 83 43 88 50 81 C57 88 71 83 73 71 C85 70 90 54 82 45 C88 37 83 24 72 23 C71 12 58 9 50 15 Z"/><path d="M50 15 V62"/><path d="M18 45 C26 45 31 41 32 35"/><path d="M27 71 C29 64 35 60 41 61"/><path d="M28 23 C29 28 33 31 38 31"/><path d="M50 29 H61 A9.5 9.5 0 0 1 61 48 H50"/><path d="M58 48 L73 71"/></g></g>"##;
+/// Left and right articulated wing blades (static per mode color).
+const SVG_WINGS: &str = r##"<g id="wing-left"><path d="M 152 172 Q 157 166 161 174 L 174 252 Q 175 260 169 266 L 106 322 Q 97 328 91 320 Q 87 314 91 306 L 146 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 157 184 L 166 248 L 114 296 L 104 291 L 148 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5"/><line x1="154" y1="175" x2="96" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5"/><path d="M 164 274 L 194 328 L 228 342 Q 234 345 234 353 L 234 365 Q 234 371 227 371 L 96 371 Q 86 371 84 361 Q 82 352 90 345 L 156 277 Q 160 272 164 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 163 292 L 188 335 L 226 351 L 226 365 L 94 365 Q 89 365 92 358 Z" fill="url(#metalDark)" opacity="0.85"/><polyline points="103,355 158,300 165,305" stroke="{ACCENT}" stroke-width="1.8" stroke-linecap="round" fill="none" filter="url(#cyanGlow)"/></g><g id="wing-right"><path d="M 360 172 Q 355 166 351 174 L 338 252 Q 337 260 343 266 L 406 322 Q 415 328 421 320 Q 425 314 421 306 L 366 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 355 184 L 346 248 L 398 296 L 408 291 L 364 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5"/><line x1="358" y1="175" x2="416" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5"/><path d="M 348 274 L 318 328 L 284 342 Q 278 345 278 353 L 278 365 Q 278 371 285 371 L 416 371 Q 426 371 428 361 Q 430 352 422 345 L 356 277 Q 352 272 348 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 349 292 L 324 335 L 286 351 L 286 365 L 418 365 Q 423 365 420 358 Z" fill="url(#metalDark)" opacity="0.85"/><polyline points="409,355 354,300 347,305" stroke="{ACCENT}" stroke-width="1.8" stroke-linecap="round" fill="none" filter="url(#cyanGlow)"/></g>"##;
 
-/// Helmet shell, rim, visor bezel, visor glass and reflection (static).
-const SVG_HELMET: &str = r##"<rect x="36" y="32" width="184" height="134" rx="52" fill="url(#shell)" stroke="#334155" stroke-width="3.2"/><rect x="40" y="35" width="176" height="128" rx="49" fill="none" stroke="url(#rim)" stroke-width="2.2"/><rect x="50" y="46" width="156" height="106" rx="40" fill="#24344F" stroke="#53688F" stroke-width="2.2"/><rect x="55" y="51" width="146" height="96" rx="35" fill="url(#visor)"/><path d="M 76 56 L 180 56 C 190 56, 194 64, 191 72 C 166 80, 90 80, 65 72 C 62 64, 66 56, 76 56 Z" fill="url(#glass)"/>"##;
+/// Central hexagonal chassis and apex crown shell (beacon dots and eye assembly are in the dynamic layer).
+const SVG_CHASSIS: &str = r##"<g id="apex-head"><path d="M 250 38 Q 256 30 262 38 L 304 106 Q 308 113 301 116 L 256 96 L 211 116 Q 204 113 208 106 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 256 33 Q 259 33 262 38 L 304 106 Q 308 113 301 116 L 256 96 Z" fill="url(#metalMid)"/><path d="M 211 116 L 256 96 L 301 116 Q 298 120 292 120 L 220 120 Q 214 120 211 116 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.0" stroke-linejoin="round"/><line x1="256" y1="35" x2="256" y2="96" stroke="#9ea7b3" stroke-width="1.2" opacity="0.5"/></g><g id="central-body"><path d="M 214 138 L 298 138 Q 308 138 313 147 L 368 252 Q 373 262 367 272 L 318 356 Q 312 365 301 365 L 211 365 Q 200 365 194 356 L 145 272 Q 139 262 144 252 L 199 147 Q 204 138 214 138 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round"/><path d="M 220 152 L 292 152 Q 299 152 303 159 L 352 253 Q 356 261 351 269 L 308 343 Q 304 350 295 350 L 217 350 Q 208 350 204 343 L 161 269 Q 156 261 160 253 L 209 159 Q 213 152 220 152 Z" fill="url(#chassisCore)" stroke="#1b2028" stroke-width="2"/><line x1="256" y1="153" x2="256" y2="349" stroke="#161b22" stroke-width="2.5"/><line x1="257.5" y1="153" x2="257.5" y2="349" stroke="#6e7681" stroke-width="0.8" opacity="0.35"/><path d="M 236 138 L 276 138 L 272 146 L 240 146 Z" fill="url(#metalLight)" stroke="#161b22" stroke-width="1.8"/><g stroke="{ACCENT}" stroke-width="1.6" stroke-linecap="round" fill="none" opacity="0.85" filter="url(#cyanGlow)"><polyline points="234,143 209,143 182,193 173,193"/><line x1="186" y1="186" x2="180" y2="186"/><polyline points="278,143 303,143 330,193 339,193"/><line x1="326" y1="186" x2="332" y2="186"/><line x1="234" y1="358" x2="278" y2="358"/></g></g><circle cx="256" cy="256" r="76" fill="#1c2128" stroke="#11151b" stroke-width="3"/><circle cx="256" cy="256" r="72" fill="url(#eyeSocket)" stroke="#444c56" stroke-width="1.5"/>"##;
 
-/// The robot split into independently cached layers, back to front: halo, shoulder bust, head shell
-/// (ears and helmet), visor features (brows, eyes, mouth, thinking dots). [`render_face`] stacks them as
-/// separate images and applies the float as each layer's vertical offset, so the bob costs a GPU offset instead
-/// of a re-raster, and a looping animation only re-rasterizes the layer that changed (mostly the small
-/// features layer, which then repeats and is served from [`FaceRaster`]'s cache). Before the split, every
-/// speaking or thinking frame re-rasterized the whole robot with its blur filters (~2.4 ms of CPU each).
+/// The character split into independently cached layers, back to front: halo, wings, central chassis + crown,
+/// and dynamic features (beacon dots, eye halo, iris/pupil/gaze, happy/speaking overlays). [`render_face`]
+/// stacks them as separate images and applies the float as each layer's vertical offset.
 pub struct FaceLayers {
-    /// `<defs>` (gradients and filters) in the mode's glow color; every layer document includes them.
+    /// `<defs>` (gradients and filters) in the mode's palette; every layer document includes them.
     defs: String,
     /// Layer markup in viewBox units, without the float.
     parts: [String; 4],
-    /// Vertical offset of each layer in viewBox units (the float: a third of it for the bust).
+    /// Vertical offset of each layer in viewBox units (the float: half of it for the wings).
     pub offsets: [f32; 4],
 }
 
 impl FaceLayers {
-    /// Layer `i` as a standalone SVG document (viewBox 0 0 256 256).
+    /// Layer `i` as a standalone SVG document (viewBox 32 -23 448 448).
     pub fn doc(&self, i: usize) -> String {
         let mut s = String::with_capacity(self.defs.len() + self.parts[i].len() + 120);
         s.push_str(SVG_OPEN);
@@ -337,109 +334,111 @@ impl FaceLayers {
     }
 }
 
-const SVG_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">"#;
+const VIEWBOX_SIZE: f32 = 448.0;
+const SVG_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="32 -23 448 448" width="448" height="448" fill="none">"#;
 
-/// The face in the pose `anim` is in, as [`FaceLayers`]: the static markup plus the per-frame attributes.
+/// The character in the pose `anim` is in, as [`FaceLayers`]: the static markup plus the per-frame attributes.
 pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     let p = anim.cur.snapped();
-    let (glow, eye, _core) = mode.palette();
+    let (glow, eye, core) = mode.palette();
     let (float_y, breathe) = anim.float();
-    let tilt = if anim.reduced_motion { 0.0 } else { p.gaze_x * 3.5 };
+    let float_y = float_y * (VIEWBOX_SIZE / 256.0);
+    let tilt = if anim.reduced_motion { 0.0 } else { p.gaze_x * 3.0 };
     let happy = mode == FaceMode::Happy;
     let glow_c = format!("#{glow:06X}");
     let eye_c = format!("#{eye:06X}");
-    let defs = SVG_DEFS.replace("{GLOW}", &glow_c);
+    let core_c = format!("#{core:06X}");
+    let accent_c = if mode == FaceMode::Idle { "#5eead4" } else { &glow_c };
+    let defs = SVG_DEFS
+        .replace("{GLOW}", &glow_c)
+        .replace("{EYE}", &eye_c)
+        .replace("{CORE}", &core_c);
 
-    // Ambient halo
+    // Layer 0: Ambient halo behind the character
     let halo = format!(
-        r#"<circle cx="128" cy="126" r="{:.2}" fill="url(#halo)" opacity="{:.3}"/>"#,
-        112.0 + p.glow * 8.0,
+        r#"<circle cx="256" cy="212" r="{:.2}" fill="url(#halo)" opacity="{:.3}"/>"#,
+        192.0 + p.glow * 14.0,
         0.12 + p.glow * 0.28
     );
-    // Shoulder bust
-    let bust = format!(r#"<g filter="url(#shadow)">{SVG_BODY}</g>"#);
 
-    // Head shell: gaze tilt and breathing around (128, 100), ear pods with glowing bars, helmet
-    let mut shell = String::with_capacity(2000);
-    let _ = write!(
-        shell,
-        r#"<g transform="translate(128 100) rotate({tilt:.2}) scale({breathe:.4}) translate(-128 -100)" filter="url(#shadow)">"#
-    );
-    let ear_op = 0.55 + p.glow * 0.45;
-    for x in [20, 216] {
-        let bar = x + 8;
-        let _ = write!(
-            shell,
-            r##"<rect x="{x}" y="76" width="20" height="50" rx="9" fill="url(#shell)" stroke="#334155" stroke-width="2.5"/><line x1="{bar}" y1="88" x2="{bar}" y2="114" stroke="#0F172A" stroke-width="5.5" stroke-linecap="round"/><line x1="{bar}" y1="89" x2="{bar}" y2="113" stroke="{glow_c}" stroke-width="3" stroke-linecap="round" filter="url(#glow)" opacity="{ear_op:.3}"/>"##
-        );
-    }
-    shell.push_str(SVG_HELMET);
-    shell.push_str("</g>");
-
-    // Visor features (the per-frame block of the TSX loop). Tilted with the head but not scaled by the ±1%
-    // breath (under 0.15 device px at the visor) and without the head's drop shadow (invisible on the dark
-    // visor), so a speaking mouth repeats exact frames whatever the breathing phase.
-    let mut f = String::with_capacity(2000);
-    let _ = write!(f, r#"<g transform="translate(128 100) rotate({tilt:.2}) translate(-128 -100)">"#);
-    let eye_h = (28.0 * p.eye_open).max(2.5);
-    let brow_op = if happy { 0.0 } else { (p.brow.abs() * 1.5).min(0.9) };
-    let mut eyes = String::new();
-    for (i, cx) in [96.0f32, 160.0].into_iter().enumerate() {
-        let lift = p.brow * 7.0;
-        let inner = if p.brow < 0.0 { -p.brow * 7.0 } else { 0.0 };
-        let (x1, x2) = if i == 0 { (cx - 13.0, cx + 11.0) } else { (cx - 11.0, cx + 13.0) };
-        let (y1, y2) = if i == 0 { (78.0 - lift, 78.0 - lift - inner) } else { (78.0 - lift - inner, 78.0 - lift) };
-        let _ = write!(
-            f,
-            r#"<line x1="{x1:.2}" y1="{y1:.2}" x2="{x2:.2}" y2="{y2:.2}" stroke="{eye_c}" stroke-width="4" stroke-linecap="round" opacity="{brow_op:.3}"/>"#
-        );
-        let pupil_x = cx + p.gaze_x * 7.0;
-        let pupil_y = 100.0 + p.gaze_y * (eye_h / 3.0).min(7.0);
-        let r = (eye_h / 2.0 - 1.0).min(6.2 * p.pupil).max(0.0);
-        let _ = write!(
-            eyes,
-            r##"<rect x="{}" y="{:.2}" width="26" height="{eye_h:.2}" rx="{:.2}" fill="{eye_c}" filter="url(#glow)"/><circle cx="{pupil_x:.2}" cy="{pupil_y:.2}" r="{r:.2}" fill="#060B16"/>"##,
-            cx - 13.0,
-            100.0 - eye_h / 2.0,
-            (eye_h / 2.0).min(11.0)
-        );
-    }
-    let _ = write!(f, r#"<g opacity="{}">{eyes}</g>"#, if happy { 0 } else { 1 });
-    // Happy chevron eyes
-    let _ = write!(
-        f,
-        r#"<g opacity="{}" fill="none" stroke="{eye_c}" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"><polyline points="84,92 104,101 84,110"/><polyline points="172,92 152,101 172,110"/></g>"#,
-        if happy { 1 } else { 0 }
+    // Layer 1: Articulated wings (slight tilt & breathing)
+    let wings = format!(
+        r#"<g transform="translate(256 230) rotate({tilt:.2}) scale({breathe:.4}) translate(-256 -230)">{}</g>"#,
+        SVG_WINGS.replace("{ACCENT}", accent_c)
     );
 
-    // Mouth: visor arc that opens when speaking
-    let w = 18.0;
-    let top = 132.0 - p.smile * 4.0;
-    let corner = 132.0 - p.smile * 7.0;
-    let open = p.mouth * 16.0;
-    let _ = write!(
-        f,
-        r#"<path d="M {:.2} {corner:.2} Q 128 {:.2} {:.2} {corner:.2} Q 128 {:.2} {:.2} {corner:.2} Z" fill="{eye_c}" opacity="0.92"/>"#,
-        128.0 - w,
-        top + p.smile * 8.0,
-        128.0 + w,
-        top + p.smile * 8.0 + open + 2.8,
-        128.0 - w
+    // Layer 2: Central body + apex crown + outer eye socket
+    let chassis = format!(
+        r#"<g transform="translate(256 230) rotate({tilt:.2}) scale({breathe:.4}) translate(-256 -230)">{}</g>"#,
+        SVG_CHASSIS.replace("{ACCENT}", accent_c)
     );
 
-    // Thinking dots
-    if mode == FaceMode::Thinking {
-        f.push_str("<g>");
-        for (i, cx) in [114, 128, 142].into_iter().enumerate() {
-            let op = 0.25 + 0.75 * (anim.t * 3.0 - i as f32 * 0.9).sin().max(0.0);
-            let op = (op / DOT_STEP).round() * DOT_STEP;
-            let _ = write!(f, r#"<circle cx="{cx}" cy="138" r="3" fill="{eye_c}" opacity="{op:.3}"/>"#);
-        }
-        f.push_str("</g>");
+    // Layer 3: Dynamic beacon dots + eye halo + gaze/pupil/blink
+    let mut f = String::with_capacity(2400);
+    let _ = write!(f, r#"<g transform="translate(256 230) rotate({tilt:.2}) translate(-256 -230)">"#);
+
+    // 3 crown beacon dots (sequential pulse in Thinking mode)
+    f.push_str(r#"<g id="beacon-dots" filter="url(#cyanGlow)">"#);
+    let dots = [(240, 83, 6.0, 0), (256, 64, 5.5, 1), (272, 83, 6.0, 2)];
+    for (cx, cy, r, idx) in dots {
+        let op = if mode == FaceMode::Thinking {
+            let v = 0.25 + 0.75 * (anim.t * 3.0 - idx as f32 * 0.9).sin().max(0.0);
+            (v / DOT_STEP).round() * DOT_STEP
+        } else {
+            ((0.65 + p.glow * 0.35) / DOT_STEP).round() * DOT_STEP
+        };
+        let fill = if idx == 1 { &eye_c } else { &glow_c };
+        let _ = write!(f, r#"<circle cx="{cx}" cy="{cy}" r="{r}" fill="{fill}" opacity="{op:.3}"/>"#);
     }
     f.push_str("</g>");
 
-    FaceLayers { defs, parts: [halo, bust, shell, f], offsets: [0.0, float_y * 0.35, float_y, float_y] }
+    // Eye halo ring (pulses with speaking mouth/glow)
+    let halo_w = 3.2 + p.glow * 1.4 + if mode == FaceMode::Speaking { p.mouth * 2.2 } else { 0.0 };
+    let halo_op = (0.75 + p.glow * 0.25).min(1.0);
+    let _ = write!(
+        f,
+        r##"<circle id="eye-halo" cx="256" cy="256" r="61" stroke="{glow_c}" stroke-width="{halo_w:.2}" fill="none" opacity="{halo_op:.3}" filter="url(#softGlow)"/><circle cx="256" cy="256" r="61" stroke="{eye_c}" stroke-width="1.2" fill="none" opacity="0.85"/>"##
+    );
+
+    // Clipped eye interior
+    f.push_str(r#"<g clip-path="url(#eyeClip)">"#);
+    if happy {
+        let _ = write!(
+            f,
+            r#"<path d="M 218 264 Q 256 226 294 264" stroke="{eye_c}" stroke-width="8" stroke-linecap="round" fill="none" filter="url(#softGlow)"/>"#
+        );
+    } else {
+        let gx = p.gaze_x * 16.0;
+        let gy = p.gaze_y * 14.0;
+        let open_y = p.eye_open.clamp(0.06, 1.15);
+        let pupil_r = (23.0 * p.pupil).clamp(11.0, 32.0);
+        let _ = write!(
+            f,
+            r##"<g id="eye-gaze" transform="translate(256 256) scale(1 {open_y:.4}) translate(-256 -256) translate({gx:.2} {gy:.2})"><circle cx="256" cy="256" r="49" fill="url(#irisGlow)"/><circle cx="256" cy="256" r="39" stroke="{eye_c}" stroke-width="1" fill="none" opacity="0.35"/><circle id="eye-pupil" cx="256" cy="256" r="{pupil_r:.2}" fill="url(#pupilGrad)"/><circle cx="271" cy="241" r="9.5" fill="#ffffff" opacity="0.92"/><circle cx="236" cy="233" r="4" fill="#e0f2fe" opacity="0.75"/><circle cx="229" cy="241" r="2" fill="#e0f2fe" opacity="0.55"/><circle cx="279" cy="274" r="3.2" fill="#bae6fd" opacity="0.65"/><circle cx="273" cy="280" r="1.8" fill="#bae6fd" opacity="0.5"/></g>"##
+        );
+        if mode == FaceMode::Speaking {
+            let voice_r = 47.0 + p.mouth * 9.0;
+            let voice_op = 0.25 + p.mouth * 0.55;
+            let _ = write!(
+                f,
+                r#"<circle cx="256" cy="256" r="{voice_r:.2}" stroke="{eye_c}" stroke-width="2.2" fill="none" opacity="{voice_op:.3}"/>"#
+            );
+        }
+        if p.brow < -0.1 {
+            // Subtle worried upper eyelid shutter
+            let drop = (-p.brow) * 26.0;
+            let _ = write!(
+                f,
+                r##"<path d="M 192 192 L 320 192 L 320 {:.2} L 256 {:.2} L 192 {:.2} Z" fill="#0d1117" opacity="0.88"/>"##,
+                210.0 + drop,
+                222.0 + drop * 0.7,
+                210.0 + drop
+            );
+        }
+    }
+    f.push_str("</g></g>");
+
+    FaceLayers { defs, parts: [halo, wings, chassis, f], offsets: [0.0, float_y * 0.55, float_y, float_y] }
 }
 
 /// The whole robot as one SVG document (the layers of [`face_layers`] stacked with their offsets), for tests
@@ -540,7 +539,7 @@ pub fn render_face(
     window: &mut Window,
 ) -> impl IntoElement {
     let device_px = (size * window.scale_factor()).round() as u32;
-    let unit = size / 256.0;
+    let unit = size / VIEWBOX_SIZE;
     let layers = face_layers(anim, mode);
     raster.last_key = Some(layers.key());
     let mut el = div().relative().size(px(size)).flex_none();
@@ -636,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mode_rasterizes_with_the_red_brain_emblem() {
+    fn every_mode_rasterizes_with_eye_and_chassis() {
         let t0 = Instant::now();
         for mode in FaceMode::ALL {
             let mut anim = FaceAnim::new(t0);
@@ -649,15 +648,11 @@ mod tests {
                 let i = ((y * w + x) * 4) as usize;
                 (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
             };
-            // Chest emblem (viewBox ~128,205): some strongly red pixel from the #FF5A5F→#C8102E logo stroke.
-            let red = (55..75).flat_map(|x| (95..110).map(move |y| (x, y))).any(|(x, y)| {
-                let (r, g, b, a) = px(x, y);
-                a > 200 && r > 150 && g < 110 && b < 120
-            });
-            assert!(red, "{mode:?}: red brain emblem missing");
-            // Visor center (viewBox 128,118, between eyes and mouth) is dark navy glass.
-            let (r, g, b, a) = px(64, 59);
-            assert!(a > 200 && r < 60 && g < 70 && b < 110, "{mode:?}: visor not dark navy: {:?}", (r, g, b, a));
+            // Eye region (viewBox ~256,256 -> ~64,80 at 128px): opaque rendered pixels.
+            let eye_opaque = (56..72).flat_map(|x| (72..88).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
+            assert!(eye_opaque, "{mode:?}: eye assembly missing");
+            // Outer corner should be transparent (no full-canvas fill).
+            assert!(px(2, 2).3 < 80, "{mode:?}: corner not transparent: {:?}", px(2, 2));
         }
         assert!(rasterize(&robot_svg(&FaceAnim::new(t0), FaceMode::Idle), 64).is_some());
         if let Ok(dir) = std::env::var("FACE_DUMP") {

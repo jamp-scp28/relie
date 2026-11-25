@@ -662,6 +662,21 @@ pub fn render_text_buffer(
     placeholder: &str,
     style: TextInputRenderStyle,
 ) -> gpui::Div {
+    let lines = text_buffer_lines(buf, placeholder, style);
+    if buf.is_empty() {
+        return lines.into_iter().next().unwrap_or_else(div);
+    }
+    div().flex().flex_col().text_color(rgb(style.text_color)).children(lines)
+}
+
+/// One `Div` per logical line of `buf` (or a single placeholder line when empty), with the
+/// caret and selection painted in. [`render_text_buffer`] stacks them; [`scrollable_text_box`]
+/// makes them direct children of the scroll box so it can scroll the caret's line into view.
+pub fn text_buffer_lines(
+    buf: &TextBuffer,
+    placeholder: &str,
+    style: TextInputRenderStyle,
+) -> Vec<gpui::Div> {
     let caret: Option<Hsla> = if style.focused {
         let mut c: Hsla = rgb(style.caret_color).into();
         if !style.caret_visible {
@@ -692,14 +707,15 @@ pub fn render_text_buffer(
                 ..Default::default()
             },
         ));
-        return div()
+        return vec![div()
+            .flex_none()
             .min_h(px(style.line_height))
-            .child(StyledText::new(s).with_highlights(runs));
+            .child(StyledText::new(s).with_highlights(runs))];
     }
 
     let sel = if style.focused { buf.selection() } else { None };
     let cursor = if style.focused { buf.cursor.min(buf.len()) } else { usize::MAX };
-    let mut col = div().flex().flex_col().text_color(rgb(style.text_color));
+    let mut lines = Vec::new();
     let mut line_start = 0usize;
     for line in buf.text.split('\n') {
         let line_len = line.chars().count();
@@ -709,19 +725,150 @@ pub fn render_text_buffer(
             usize::MAX
         };
         let (s, runs) = styled_line(line, line_start, line_cursor, sel, caret, sel_bg);
-        col = col.child(
+        lines.push(
             div()
+                .flex_none()
                 .min_h(px(style.line_height))
                 .child(StyledText::new(s).with_highlights(runs)),
         );
         line_start += line_len + 1;
     }
-    col
+    lines
+}
+
+/// Index of the logical line (split on `\n`) holding `cursor` (a char index) in `text`.
+pub fn caret_line_index(text: &str, cursor: usize) -> usize {
+    text.chars().take(cursor).filter(|&c| c == '\n').count()
+}
+
+/// Per-input scroll state for [`scrollable_text_box`]: the handle plus the last
+/// (text length, cursor, line count) seen, so the caret is followed only when it moves.
+struct InputScroll {
+    handle: gpui::ScrollHandle,
+    last: Option<(usize, usize, usize)>,
+}
+
+thread_local! {
+    // GPUI renders on one thread; keyed by the input's stable name.
+    static INPUT_SCROLLS: std::cell::RefCell<std::collections::HashMap<&'static str, InputScroll>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Returns the scroll handle for input `key` and whether the caret moved (or the text changed)
+/// since the last render, updating the stored signature.
+fn input_scroll(key: &'static str, sig: (usize, usize, usize)) -> (gpui::ScrollHandle, bool) {
+    INPUT_SCROLLS.with(|m| {
+        let mut m = m.borrow_mut();
+        let st = m.entry(key).or_insert_with(|| InputScroll {
+            handle: gpui::ScrollHandle::new(),
+            last: None,
+        });
+        let moved = st.last != Some(sig);
+        st.last = Some(sig);
+        (st.handle.clone(), moved)
+    })
+}
+
+/// Clamps a vertical scroll offset (0 at top, negative going down) to `[-max, 0]`.
+pub fn clamp_scroll_y(y: f32, max: f32) -> f32 {
+    y.clamp(-max.max(0.0), 0.0)
+}
+
+/// Fills a capped-height text box (`container` must already have `.id(..)`, a `max_h` and
+/// `.overflow_y_scroll()`) with `buf`'s lines and makes it scroll like a real text area:
+/// - the wheel/trackpad scrolls only the box while its text overflows (GPUI 0.2 otherwise also
+///   scrolls every scrolling ancestor, so the page jumps under the pointer);
+/// - when the caret moves or the text changes (typing, paste, arrows, Ctrl+Home/End), the
+///   caret's line is scrolled into view.
+///
+/// `key` must be unique per input and stable across renders.
+pub fn scrollable_text_box(
+    key: &'static str,
+    container: gpui::Stateful<gpui::Div>,
+    buf: &TextBuffer,
+    placeholder: &str,
+    style: TextInputRenderStyle,
+) -> gpui::Stateful<gpui::Div> {
+    let len = buf.len();
+    let cursor = buf.cursor.min(len);
+    let lines = text_buffer_lines(buf, placeholder, style);
+    let (handle, moved) = input_scroll(key, (len, cursor, lines.len()));
+    if moved && style.focused && !buf.is_empty() {
+        handle.scroll_to_item(caret_line_index(&buf.text, cursor));
+    }
+    let wheel = handle.clone();
+    container
+        .flex()
+        .flex_col()
+        .text_color(rgb(style.text_color))
+        .track_scroll(&handle)
+        .on_scroll_wheel(move |_, window, cx| {
+            // GPUI's own scroll listener on this box already ran (it is registered after ours
+            // and bubble listeners run in reverse); keep the event from reaching ancestors.
+            let max = f32::from(wheel.max_offset().height);
+            if max > 0.5 {
+                let mut off = wheel.offset();
+                off.y = px(clamp_scroll_y(f32::from(off.y), max));
+                wheel.set_offset(off);
+                cx.stop_propagation();
+                window.refresh();
+            }
+        })
+        .children(lines)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caret_line_index_counts_newlines_before_cursor() {
+        let text = "one
+two
+three";
+        assert_eq!(caret_line_index(text, 0), 0);
+        assert_eq!(caret_line_index(text, 3), 0); // end of "one"
+        assert_eq!(caret_line_index(text, 4), 1); // start of "two"
+        assert_eq!(caret_line_index(text, 13), 2); // end of buffer
+        assert_eq!(caret_line_index(text, 999), 2);
+        assert_eq!(caret_line_index("", 0), 0);
+        // char indices, not bytes
+        assert_eq!(caret_line_index("ñ
+é", 2), 1);
+    }
+
+    #[test]
+    fn text_buffer_lines_one_child_per_logical_line() {
+        let style = TextInputRenderStyle { focused: true, ..Default::default() };
+        let pasted = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("
+");
+        assert_eq!(text_buffer_lines(&TextBuffer::new(&pasted), "ph", style).len(), 40);
+        assert_eq!(text_buffer_lines(&TextBuffer::new(""), "ph", style).len(), 1);
+        assert_eq!(text_buffer_lines(&TextBuffer::new("a
+"), "ph", style).len(), 2);
+    }
+
+    #[test]
+    fn input_scroll_follows_caret_only_when_it_moves() {
+        let key = "test-input-scroll";
+        let (_, first) = input_scroll(key, (10, 10, 1));
+        assert!(first, "first render follows the caret");
+        let (_, same) = input_scroll(key, (10, 10, 1));
+        assert!(!same, "wheel-only re-renders must not snap back to the caret");
+        let (_, pasted) = input_scroll(key, (500, 500, 30));
+        assert!(pasted, "a paste moves the caret and is followed");
+        let (_, arrow) = input_scroll(key, (500, 20, 30));
+        assert!(arrow, "arrow keys are followed");
+    }
+
+    #[test]
+    fn clamp_scroll_y_keeps_offset_inside_content() {
+        assert_eq!(clamp_scroll_y(-50.0, 200.0), -50.0);
+        assert_eq!(clamp_scroll_y(-500.0, 200.0), -200.0);
+        assert_eq!(clamp_scroll_y(30.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll_y(-10.0, 0.0), 0.0);
+        assert_eq!(clamp_scroll_y(-10.0, -5.0), 0.0);
+    }
 
     #[test]
     fn ctrl_a_selects_all_and_backspace_clears() {

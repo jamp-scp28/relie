@@ -1,2 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="relie-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2D36"/><stop offset="1" stop-color="#14151A"/></linearGradient></defs>
-<rect x="3" y="3" width="94" height="94" rx="22" fill="url(#relie-bg)" stroke="#3A3E4A" stroke-width="1.5"/><g transform="translate(11 11) scale(0.78)"><defs><linearGradient id="relie-g" gradientUnits="userSpaceOnUse" x1="10" y1="10" x2="90" y2="90"><stop offset="0" stop-color="#FF5A5F"/><stop offset="1" stop-color="#C8102E"/></linearGradient></defs><g stroke="url(#relie-g)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M50 15 C42 9 29 12 28 23 C17 24 12 37 18 45 C10 54 15 70 27 71 C29 83 43 88 50 81 C57 88 71 83 73 71 C85 70 90 54 82 45 C88 37 83 24 72 23 C71 12 58 9 50 15 Z"/><path d="M50 15 V62"/><path d="M50 29 H61 A9.5 9.5 0 0 1 61 48 H50"/><path d="M58 48 L73 71"/><path d="M18 45 C26 45 31 41 32 35"/><path d="M27 71 C29 64 35 60 41 61"/><path d="M28 23 C29 28 33 31 38 31"/></g></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="relie-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2D36" />
+      <stop offset="1" stop-color="#14151A" />
+    </linearGradient>
+    <linearGradient id="metalLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b949e" />
+      <stop offset="50%" stop-color="#586069" />
+      <stop offset="100%" stop-color="#373e47" />
+    </linearGradient>
+    <linearGradient id="metalMid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6e7681" />
+      <stop offset="100%" stop-color="#30363d" />
+    </linearGradient>
+    <linearGradient id="metalDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#444c56" />
+      <stop offset="100%" stop-color="#22272e" />
+    </linearGradient>
+    <linearGradient id="chassisCore" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#484f58" />
+      <stop offset="60%" stop-color="#2d333b" />
+      <stop offset="100%" stop-color="#1c2128" />
+    </linearGradient>
+    <radialGradient id="eyeSocket" cx="50%" cy="50%" r="50%">
+      <stop offset="65%" stop-color="#0d1117" />
+      <stop offset="92%" stop-color="#161b22" />
+      <stop offset="100%" stop-color="#090c10" />
+    </radialGradient>
+    <radialGradient id="irisGlow" cx="45%" cy="42%" r="55%">
+      <stop offset="0%" stop-color="#a5f3fc" />
+      <stop offset="45%" stop-color="#38bdf8" />
+      <stop offset="82%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </radialGradient>
+    <radialGradient id="pupilGrad" cx="40%" cy="35%" r="60%">
+      <stop offset="0%" stop-color="#1e3a5f" />
+      <stop offset="100%" stop-color="#08121e" />
+    </radialGradient>
+    <filter id="cyanGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="3" y="3" width="94" height="94" rx="22" fill="url(#relie-bg)" stroke="#e2e8f0" stroke-opacity="0.45" stroke-width="1.5" />
+  <g transform="translate(8 8) scale(0.2143) translate(-60 -5)">
+    <g id="apex-head">
+      <path d="M 250 38 Q 256 30 262 38 L 304 106 Q 308 113 301 116 L 256 96 L 211 116 Q 204 113 208 106 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 256 33 Q 259 33 262 38 L 304 106 Q 308 113 301 116 L 256 96 Z" fill="url(#metalMid)" />
+      <path d="M 211 116 L 256 96 L 301 116 Q 298 120 292 120 L 220 120 Q 214 120 211 116 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.0" stroke-linejoin="round" />
+      <line x1="256" y1="35" x2="256" y2="96" stroke="#9ea7b3" stroke-width="1.2" opacity="0.5" />
+      <g id="beacon-dots" filter="url(#cyanGlow)">
+        <circle cx="256" cy="64" r="5.5" fill="#7dd3fc" />
+        <circle cx="240" cy="83" r="6" fill="#67e8f9" />
+        <circle cx="272" cy="83" r="6" fill="#67e8f9" />
+      </g>
+    </g>
+    <g id="central-body">
+      <path d="M 214 138 L 298 138 Q 308 138 313 147 L 368 252 Q 373 262 367 272 L 318 356 Q 312 365 301 365 L 211 365 Q 200 365 194 356 L 145 272 Q 139 262 144 252 L 199 147 Q 204 138 214 138 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 220 152 L 292 152 Q 299 152 303 159 L 352 253 Q 356 261 351 269 L 308 343 Q 304 350 295 350 L 217 350 Q 208 350 204 343 L 161 269 Q 156 261 160 253 L 209 159 Q 213 152 220 152 Z" fill="url(#chassisCore)" stroke="#1b2028" stroke-width="2" />
+      <line x1="256" y1="153" x2="256" y2="349" stroke="#161b22" stroke-width="2.5" />
+      <line x1="257.5" y1="153" x2="257.5" y2="349" stroke="#6e7681" stroke-width="0.8" opacity="0.35" />
+      <path d="M 236 138 L 276 138 L 272 146 L 240 146 Z" fill="url(#metalLight)" stroke="#161b22" stroke-width="1.8" />
+      <g stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" opacity="0.85" filter="url(#cyanGlow)">
+        <polyline points="234,143 209,143 182,193 173,193" />
+        <line x1="186" y1="186" x2="180" y2="186" />
+        <polyline points="278,143 303,143 330,193 339,193" />
+        <line x1="326" y1="186" x2="332" y2="186" />
+        <line x1="234" y1="358" x2="278" y2="358" />
+      </g>
+    </g>
+    <g id="wing-left">
+      <path d="M 152 172 Q 157 166 161 174 L 174 252 Q 175 260 169 266 L 106 322 Q 97 328 91 320 Q 87 314 91 306 L 146 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 157 184 L 166 248 L 114 296 L 104 291 L 148 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5" />
+      <line x1="154" y1="175" x2="96" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5" />
+      <path d="M 164 274 L 194 328 L 228 342 Q 234 345 234 353 L 234 365 Q 234 371 227 371 L 96 371 Q 86 371 84 361 Q 82 352 90 345 L 156 277 Q 160 272 164 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 163 292 L 188 335 L 226 351 L 226 365 L 94 365 Q 89 365 92 358 Z" fill="url(#metalDark)" opacity="0.85" />
+      <polyline points="103,355 158,300 165,305" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" filter="url(#cyanGlow)" />
+    </g>
+    <g id="wing-right">
+      <path d="M 360 172 Q 355 166 351 174 L 338 252 Q 337 260 343 266 L 406 322 Q 415 328 421 320 Q 425 314 421 306 L 366 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 355 184 L 346 248 L 398 296 L 408 291 L 364 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5" />
+      <line x1="358" y1="175" x2="416" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5" />
+      <path d="M 348 274 L 318 328 L 284 342 Q 278 345 278 353 L 278 365 Q 278 371 285 371 L 416 371 Q 426 371 428 361 Q 430 352 422 345 L 356 277 Q 352 272 348 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M 349 292 L 324 335 L 286 351 L 286 365 L 418 365 Q 423 365 420 358 Z" fill="url(#metalDark)" opacity="0.85" />
+      <polyline points="409,355 354,300 347,305" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" filter="url(#cyanGlow)" />
+    </g>
+    <g id="eye-assembly">
+      <circle cx="256" cy="256" r="76" fill="#1c2128" stroke="#11151b" stroke-width="3" />
+      <circle cx="256" cy="256" r="72" fill="url(#eyeSocket)" stroke="#444c56" stroke-width="1.5" />
+      <circle cx="256" cy="256" r="61" stroke="#67e8f9" stroke-width="3.5" fill="none" filter="url(#softGlow)" />
+      <circle cx="256" cy="256" r="61" stroke="#e0f2fe" stroke-width="1.2" fill="none" opacity="0.85" />
+      <circle cx="256" cy="256" r="49" fill="url(#irisGlow)" />
+      <circle cx="256" cy="256" r="39" stroke="#bae6fd" stroke-width="1" fill="none" opacity="0.35" />
+      <circle cx="256" cy="256" r="23" fill="url(#pupilGrad)" />
+      <circle cx="271" cy="241" r="9.5" fill="#ffffff" opacity="0.92" />
+      <circle cx="236" cy="233" r="4" fill="#e0f2fe" opacity="0.75" />
+      <circle cx="229" cy="241" r="2" fill="#e0f2fe" opacity="0.55" />
+      <circle cx="279" cy="274" r="3.2" fill="#bae6fd" opacity="0.65" />
+      <circle cx="273" cy="280" r="1.8" fill="#bae6fd" opacity="0.5" />
+    </g>
+  </g>
+</svg>

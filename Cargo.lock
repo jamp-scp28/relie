@@ -5707,7 +5707,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "relie-desktop"
-version = "0.3.52"
+version = "0.3.53"
 dependencies = [
  "async-channel 2.5.0",
  "cpal",
@@ -5728,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "relie-server"
-version = "0.3.52"
+version = "0.3.53"
 dependencies = [
  "axum",
  "base64 0.22.1",

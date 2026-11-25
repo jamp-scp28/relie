@@ -437,7 +437,14 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
                 .map(|t| t.branch_name.clone())
                 .collect();
             let commit_res = tokio::task::spawn_blocking(move || {
-                let res = worktree::commit_all_if_dirty(Path::new(&wt), "relie: resolve batch conflicts/failures");
+                let wt_path = Path::new(&wt);
+                let (files, stat) = worktree::dirty_summary(wt_path);
+                let msg = crate::domain::commit_msg::for_commit(
+                    "resolve batch conflicts and failures",
+                    &files,
+                    stat.as_deref(),
+                );
+                let res = worktree::commit_all_if_dirty(wt_path, &msg);
                 for br in conflict_branches {
                     worktree::delete_branch(Path::new(&r), &br);
                 }
@@ -513,7 +520,9 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
     let merge_res = tokio::task::spawn_blocking(move || -> Result<(String, std::result::Result<&'static str, (String, &'static str)>)> {
         let repo = Path::new(&repo_root);
         let wt = Path::new(&wt_path);
-        let committed = match worktree::commit_all_if_dirty(wt, &format!("relie: {task_title}")) {
+        let (dirty_files, dirty_stat) = worktree::dirty_summary(wt);
+        let auto_commit_msg = crate::domain::commit_msg::for_commit(&task_title, &dirty_files, dirty_stat.as_deref());
+        let committed = match worktree::commit_all_if_dirty(wt, &auto_commit_msg) {
             Ok(c) => c,
             Err(e) => {
                 worktree::remove_worktree(repo, wt);
@@ -539,11 +548,15 @@ pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: 
             worktree::remove_worktree(repo, wt);
             return Ok((int_wt, Err((format!("Integration worktree failed: {e}"), "conflict"))));
         }
-        let m = worktree::merge_into_integration(
-            Path::new(&int_wt),
+        let (merge_files, merge_stat) = worktree::branch_diff_summary(Path::new(&int_wt), &int_branch, &worker_branch);
+        let merge_msg = crate::domain::commit_msg::for_task_merge(
+            task_id,
+            &task_title,
             &worker_branch,
-            &format!("Merge batch task #{task_id}: {task_title}"),
+            &merge_files,
+            merge_stat.as_deref(),
         );
+        let m = worktree::merge_into_integration(Path::new(&int_wt), &worker_branch, &merge_msg);
         // Always clean up the worker worktree once merged (or on conflict, keeping the branch)
         worktree::remove_worktree(repo, wt);
         if m.is_ok() {

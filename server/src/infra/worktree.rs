@@ -211,21 +211,63 @@ pub fn commits_ahead(repo: &Path, base_branch: &str, branch: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Collects changed/untracked file paths and `git diff --stat HEAD` for a dirty worktree.
+pub fn dirty_summary(worktree: &Path) -> (Vec<String>, Option<String>) {
+    let files = git(worktree, &["status", "--porcelain"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let path = line.get(3..)?.trim();
+                    let path = path.split(" -> ").last().unwrap_or(path).trim_matches('"');
+                    if path.is_empty() { None } else { Some(path.to_string()) }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stat = git_ok(worktree, &["diff", "--stat", "HEAD"])
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    (files, stat)
+}
+
+/// Collects changed file paths and `git diff --stat` between `base` and `head`.
+pub fn branch_diff_summary(repo: &Path, base: &str, head: &str) -> (Vec<String>, Option<String>) {
+    if base.is_empty() || head.is_empty() {
+        return (Vec::new(), None);
+    }
+    let range = format!("{base}..{head}");
+    let files = git_ok(repo, &["diff", "--name-only", &range])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let stat = git_ok(repo, &["diff", "--stat", &range])
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    (files, stat)
+}
+
 /// Merges `integration_branch` into `base_branch` in `repo` and deletes `integration_branch`.
 pub fn merge_integration_into_base(repo: &Path, integration_branch: &str, base_branch: &str) -> Result<String, String> {
     let cur = current_branch(repo).unwrap_or_default();
     if cur != base_branch {
         git_ok(repo, &["checkout", base_branch])?;
     }
+    let (files, diff_stat) = branch_diff_summary(repo, base_branch, integration_branch);
+    let msg = crate::domain::commit_msg::for_batch_merge(
+        integration_branch,
+        base_branch,
+        &files,
+        diff_stat.as_deref(),
+    );
     let out = git_ok(
         repo,
-        &[
-            "merge",
-            "--no-ff",
-            "-m",
-            &format!("Merge {integration_branch} into {base_branch}"),
-            integration_branch,
-        ],
+        &["merge", "--no-ff", "-m", &msg, integration_branch],
     )?;
     delete_branch(repo, integration_branch);
     Ok(out)
@@ -293,6 +335,40 @@ mod tests {
 
         assert!(ensure_outside_workspace(&ws.join("scratch/sess-1/wt"), &ws).is_err());
         assert!(ensure_outside_workspace(&ws.join(".relie-worktrees/wt"), &ws).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_integration_into_base_uses_conventional_commit_and_diff_stat() {
+        let tmp = std::env::temp_dir().join(format!("relie-wt-merge-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("server/src")).unwrap();
+
+        git_ok(&repo, &["init", "-b", "main"]).unwrap();
+        git_ok(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git_ok(&repo, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(repo.join("server/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git_ok(&repo, &["add", "-A"]).unwrap();
+        git_ok(&repo, &["commit", "-m", "init"]).unwrap();
+
+        ensure_branch(&repo, "relie/goal-69-b19", "main").unwrap();
+        git_ok(&repo, &["checkout", "relie/goal-69-b19"]).unwrap();
+        std::fs::write(repo.join("server/src/lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+        let (dirty_files, dirty_stat) = dirty_summary(&repo);
+        assert_eq!(dirty_files, vec!["server/src/lib.rs".to_string()]);
+        assert!(dirty_stat.as_deref().unwrap_or("").contains("server/src/lib.rs"));
+        git_ok(&repo, &["add", "-A"]).unwrap();
+        git_ok(&repo, &["commit", "-m", "feat(lib): add b"]).unwrap();
+        git_ok(&repo, &["checkout", "main"]).unwrap();
+
+        merge_integration_into_base(&repo, "relie/goal-69-b19", "main").unwrap();
+        let log = git_ok(&repo, &["log", "-1", "--pretty=%B"]).unwrap();
+        let first_line = log.lines().next().unwrap_or("");
+        assert!(first_line.starts_with("chore(server): "), "got: {first_line}");
+        assert!(first_line.chars().count() <= 72, "len={}", first_line.chars().count());
+        assert!(log.contains("server/src/lib.rs"), "log missing diff-stat: {log}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

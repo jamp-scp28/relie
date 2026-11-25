@@ -394,13 +394,7 @@ pub async fn diff_for_proposal(s: &AppState, id: i64) -> Result<serde_json::Valu
 
 /// The default message when the user commits a gate without writing one.
 fn default_message(title: &str, files: &[String]) -> String {
-    let title = title.trim();
-    let title = if title.chars().count() > 60 { format!("{}…", title.chars().take(60).collect::<String>()) } else { title.to_string() };
-    if title.is_empty() {
-        format!("Update {} file(s)", files.len())
-    } else {
-        format!("{title} ({} file(s))", files.len())
-    }
+    crate::domain::commit_msg::for_commit(title, files, None)
 }
 
 /// Stages exactly `files` (never `-A` on the whole tree) and commits only them; other staged paths stay staged.

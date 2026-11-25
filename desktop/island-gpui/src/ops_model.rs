@@ -934,9 +934,12 @@ pub fn place_side_hub_box(
 
 pub const GLIDE_RATE: f64 = 4.8;
 pub const DRAG_PX: f64 = 4.0;
-/// Fraction of `focus_span` to shift the focus camera right in world space so the focused ring
-/// sits left-of-center, leaving room for the right-side inspector panel.
-pub const FOCUS_CAM_SHIFT_X: f64 = 0.16;
+/// Multiplier applied to `focus_span` so the focused sector wheel shrinks by ~40% on screen and
+/// acts as a compact left-side selector while the right-side details panel gets the main focus.
+pub const FOCUS_SPAN_ZOOM_OUT: f64 = 1.65;
+/// Fraction of `focus_span` to shift the focus camera right in world space so the compact focused
+/// wheel sits on the left (~23% viewport X), leaving generous room for the right-side details panel.
+pub const FOCUS_CAM_SHIFT_X: f64 = 0.27;
 /// World-space clearance past `SCOPE_R_IDLE` that the focus card keeps from the sector centre
 /// (covers the `>_` session nodes on the outer ring).
 pub const FOCUS_CARD_RING_CLEARANCE: f64 = 0.62;
@@ -1695,7 +1698,7 @@ impl OpsModel {
     }
 
     pub fn focus_span(&self) -> f64 {
-        self.fit((SCOPE_R_IDLE + 0.8) * 2.0, (SCOPE_R_IDLE + 0.95) * 2.0)
+        self.fit((SCOPE_R_IDLE + 0.8) * 2.0, (SCOPE_R_IDLE + 0.95) * 2.0) * FOCUS_SPAN_ZOOM_OUT
     }
 
     /// Left-shifted focus camera: offsets `x` positively in world space so the focused ring
@@ -1794,7 +1797,9 @@ impl OpsModel {
         let (w, h) = self.viewport;
         let ov = self.overview_cam().span;
         let fs = self.focus_span();
-        let span = (self.cam.span * factor).clamp(fs * 0.45, ov * 1.6);
+        let exit_focus_span = (fs * 1.6).min((ov * 1.35).max(fs * 1.35));
+        let max_span = (ov * 1.6).max(exit_focus_span * 1.1);
+        let span = (self.cam.span * factor).clamp(fs * 0.45, max_span);
         let vh = (self.cam.span * h) / w.max(1.0);
         let wx = self.cam.x - self.cam.span / 2.0 + (sx / w.max(1.0)) * self.cam.span;
         let wy = self.cam.y - vh / 2.0 + (sy / h.max(1.0)) * vh;
@@ -1804,7 +1809,7 @@ impl OpsModel {
             y: wy - (wy - self.cam.y) * r,
             span,
         };
-        if self.focus_sector.is_some() && factor > 1.0 && self.arrived && span > fs * 1.9 {
+        if self.focus_sector.is_some() && factor > 1.0 && self.arrived && span > exit_focus_span {
             return self.set_focus_and_emit(None);
         }
         Vec::new()

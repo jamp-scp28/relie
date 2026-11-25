@@ -9,14 +9,14 @@
 use crate::ops_ground::{self, paint_ground, paint_wave, wave_radius, Ground, GroundView};
 use crate::ops_model::{
     status_color, status_of, triage_goal, zone_tint, CosmicBody, DockSector, OpsCommand, OpsEvent,
-    OpsModel, PlacedSession, SectorFilter, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE,
-    RUN_BLUE, SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
+    OpsModel, PlacedSession, SectorFilter, Status, Zone, DONE_GREEN, FOCUS_CARD_RING_CLEARANCE,
+    NEED_AMBER, OPEN_SLATE, RUN_BLUE, SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
 };
 use crate::ops_panel::{
     render_ops_focus_card, why_line_for_body, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps,
     OpsFocusFilter, OpsFocusGoal, OpsFocusProposal, OPS_FOCUS_CARD_ANCHOR_Y,
-    OPS_FOCUS_CARD_EST_HEIGHT, OPS_FOCUS_CARD_WIDTH, OPS_QUICK_CHAT_MIN_HEIGHT,
-    OPS_QUICK_CHAT_WIDTH,
+    OPS_FOCUS_CARD_EST_HEIGHT, OPS_FOCUS_CARD_MAX_WIDTH, OPS_FOCUS_CARD_MIN_WIDTH,
+    OPS_FOCUS_CARD_WIDTH, OPS_QUICK_CHAT_MIN_HEIGHT, OPS_QUICK_CHAT_WIDTH,
 };
 use crate::text_input::{TextBuffer, TextKeyAction, TextKeyConfig};
 use crate::console::ConsoleTarget;
@@ -1426,6 +1426,7 @@ impl OpsView {
             let _ = tx.try_send(action);
         }));
         let layout = focus_column_layout(&self.model, chat_panel.is_some())?;
+        props.width = Some(layout.width);
         let column = div()
             .absolute()
             .top(px(layout.top))
@@ -1507,11 +1508,13 @@ impl OpsView {
     }
 }
 
+/// Space kept free above the right-hand details column for the top sector HUD pill.
+const FOCUS_CARD_TOP_RESERVE_PX: f32 = 52.0;
 /// Space kept free under the docked focus card for the bottom zoom controls.
 const FOCUS_CARD_BOTTOM_RESERVE_PX: f32 = 60.0;
 
 /// Screen-space placement of the right-hand column: the focus card alone, or the card with the
-/// quick chat docked under it (then the column is wider and runs top-to-bottom).
+/// quick chat docked under it (then the column runs top-to-bottom).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FocusColumnLayout {
     left: f32,
@@ -1522,31 +1525,40 @@ struct FocusColumnLayout {
 }
 
 fn focus_column_layout(model: &OpsModel, chat_open: bool) -> Option<FocusColumnLayout> {
+    let fz = model.focused_zone()?;
+    let (vw, vh) = model.viewport();
+    let (edge_x, _) =
+        model.world_to_screen(fz.cx + SCOPE_R_IDLE + FOCUS_CARD_RING_CLEARANCE, fz.cz);
+    let max_in_viewport = (vw as f32 - 2.0 * PANEL_MARGIN_PX).max(OPS_FOCUS_CARD_MIN_WIDTH);
+    let avail_w = (vw as f32 - PANEL_MARGIN_PX) - (edge_x as f32 + 28.0);
+    let width = avail_w
+        .clamp(OPS_FOCUS_CARD_MIN_WIDTH, OPS_FOCUS_CARD_MAX_WIDTH)
+        .min(max_in_viewport);
     if !chat_open {
         let (left, top) = model.focus_card_origin(
-            OPS_FOCUS_CARD_WIDTH as f64,
+            width as f64,
             OPS_FOCUS_CARD_EST_HEIGHT as f64,
             FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
         )?;
+        let top = (top as f32).max(FOCUS_CARD_TOP_RESERVE_PX);
         return Some(FocusColumnLayout {
             left: left as f32,
-            top: top as f32,
-            width: OPS_FOCUS_CARD_WIDTH,
+            top,
+            width,
             height: None,
         });
     }
-    let (_, vh) = model.viewport();
-    let height = (vh as f32 - PANEL_MARGIN_PX - FOCUS_CARD_BOTTOM_RESERVE_PX)
-        .max(OPS_FOCUS_CARD_EST_HEIGHT * 0.6 + OPS_QUICK_CHAT_MIN_HEIGHT);
-    let (left, top) = model.focus_card_origin(
-        OPS_QUICK_CHAT_WIDTH as f64,
+    let height = (vh as f32 - FOCUS_CARD_TOP_RESERVE_PX - FOCUS_CARD_BOTTOM_RESERVE_PX)
+        .max(OPS_FOCUS_CARD_EST_HEIGHT * 0.55 + OPS_QUICK_CHAT_MIN_HEIGHT);
+    let (left, _) = model.focus_card_origin(
+        width as f64,
         height as f64,
         FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
     )?;
     Some(FocusColumnLayout {
         left: left as f32,
-        top: top as f32,
-        width: OPS_QUICK_CHAT_WIDTH,
+        top: FOCUS_CARD_TOP_RESERVE_PX,
+        width,
         height: Some(height),
     })
 }
@@ -1698,10 +1710,17 @@ fn focus_goal_from_body(body: &CosmicBody, now_ms: u64) -> OpsFocusGoal {
     goal.why = Some(why_line_for_body(body, triage, waiting_since, now_ms));
     goal.proposal = body.proposals.first().map(|p| OpsFocusProposal {
         id: p.id.to_string(),
-        summary: p.title.clone(),
+        summary: p
+            .full_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&p.title)
+            .to_string(),
+        kind: p.kind.clone(),
     });
     goal.approval = body.approval_requests.first().map(|a| OpsFocusApproval {
         id: a.id.clone(),
+        tool: a.tool.clone(),
         summary: if a.summary.is_empty() {
             a.tool.clone()
         } else {
@@ -1736,6 +1755,7 @@ fn build_ops_focus_props_at(model: &OpsModel, now_ms: u64) -> Option<OpsFocusCar
         index,
         now_ms,
         parked: model.parked(),
+        width: None,
         chat_target: None,
         full_prompt_id: None,
         rename: None,
@@ -2184,10 +2204,14 @@ impl OpsView {
                 .text_color(rgba_u32(0xCBD5E1, 0.45))
                 .child("` BACK"),
         );
+        let (vw, _) = self.model.viewport();
+        let right_reserve = focus_column_layout(&self.model, self.quick_chat_target(cx).is_some())
+            .map(|l| (vw as f32 - l.left + 12.0).max(PANEL_MARGIN_PX + 120.0))
+            .unwrap_or(OPS_FOCUS_CARD_WIDTH + PANEL_MARGIN_PX * 2.0);
         div()
             .absolute()
             .left(px(PANEL_MARGIN_PX + 140.0))
-            .right(px(OPS_FOCUS_CARD_WIDTH + PANEL_MARGIN_PX * 2.0))
+            .right(px(right_reserve))
             .bottom(px(PANEL_MARGIN_PX - 2.0))
             .flex()
             .justify_center()
@@ -2689,16 +2713,31 @@ mod tests {
         let mut model = quick_chat_model();
         assert!(focus_column_layout(&model, true).is_none());
         apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
+        // Settle camera glide so the wheel sits in its compact left-side position.
+        for _ in 0..400 {
+            if !model.tick_glide(0.016) {
+                break;
+            }
+        }
         let card = focus_column_layout(&model, false).unwrap();
-        assert_eq!(card.width, OPS_FOCUS_CARD_WIDTH);
+        assert!(
+            card.width >= OPS_FOCUS_CARD_MIN_WIDTH && card.width <= OPS_FOCUS_CARD_MAX_WIDTH,
+            "responsive panel width out of range: {}",
+            card.width
+        );
+        assert!(
+            card.width >= 600.0,
+            "right panel should get generous width on 1400px viewport, got {}",
+            card.width
+        );
         assert!(card.height.is_none());
 
         let chat = focus_column_layout(&model, true).unwrap();
-        assert_eq!(chat.width, OPS_QUICK_CHAT_WIDTH);
+        assert_eq!(chat.width, card.width);
         let h = chat.height.unwrap();
         assert!(h >= OPS_QUICK_CHAT_MIN_HEIGHT + 200.0);
-        // Inside the viewport, above the zoom controls.
-        assert!(chat.top >= PANEL_MARGIN_PX - 0.5);
+        // Inside the viewport, below the top sector HUD pill and above the zoom controls.
+        assert!(chat.top >= FOCUS_CARD_TOP_RESERVE_PX - 0.5);
         assert!(chat.top + h <= 860.0 - FOCUS_CARD_BOTTOM_RESERVE_PX + 0.5);
         assert!(chat.left + chat.width <= 1400.0);
         assert_eq!(focus_card_origin(&model, true), Some((chat.left, chat.top)));

@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
 const MODEL_FILE: &str = "kokoro-v1.0.onnx";
+const MODEL_FP16_FILE: &str = "kokoro-v1.0.fp16.onnx";
 const MODEL_INT8_FILE: &str = "kokoro-v1.0.int8.onnx";
 const VOICES_FILE: &str = "voices-v1.0.bin";
 pub(crate) const ORT_DLL_FILE: &str = "onnxruntime.dll";
 
 const MODEL_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx";
+const MODEL_FP16_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.fp16.onnx";
 const MODEL_INT8_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx";
 const VOICES_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin";
 const ORT_DML_NUGET_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1";
@@ -25,6 +27,7 @@ const ORT_DML_NUGET_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.
 #[serde(rename_all = "lowercase")]
 pub enum ModelVariant {
     Fp32,
+    Fp16,
     Int8,
 }
 
@@ -32,6 +35,7 @@ impl ModelVariant {
     pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
         match s.map(str::trim).filter(|v| !v.is_empty()) {
             Some(v) if v.eq_ignore_ascii_case("int8") => Some(Self::Int8),
+            Some(v) if v.eq_ignore_ascii_case("fp16") => Some(Self::Fp16),
             Some(v) if v.eq_ignore_ascii_case("fp32") => Some(Self::Fp32),
             _ => None,
         }
@@ -40,6 +44,7 @@ impl ModelVariant {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
             Self::Int8 => "int8",
         }
     }
@@ -47,6 +52,7 @@ impl ModelVariant {
     fn kokoro_file(self) -> &'static str {
         match self {
             Self::Fp32 => MODEL_FILE,
+            Self::Fp16 => MODEL_FP16_FILE,
             Self::Int8 => MODEL_INT8_FILE,
         }
     }
@@ -54,6 +60,7 @@ impl ModelVariant {
     fn kokoro_url(self) -> &'static str {
         match self {
             Self::Fp32 => MODEL_URL,
+            Self::Fp16 => MODEL_FP16_URL,
             Self::Int8 => MODEL_INT8_URL,
         }
     }
@@ -180,12 +187,14 @@ pub fn is_variant_installed(ws: &Path, variant: ModelVariant) -> bool {
 }
 
 pub fn is_installed(ws: &Path) -> bool {
-    is_variant_installed(ws, ModelVariant::Fp32) || is_variant_installed(ws, ModelVariant::Int8)
+    is_variant_installed(ws, ModelVariant::Fp32)
+        || is_variant_installed(ws, ModelVariant::Fp16)
+        || is_variant_installed(ws, ModelVariant::Int8)
 }
 
 pub fn recommended_variant() -> ModelVariant {
     if find_dedicated_gpu().is_some() {
-        ModelVariant::Fp32
+        ModelVariant::Fp16
     } else {
         ModelVariant::Int8
     }
@@ -196,10 +205,12 @@ pub fn resolve_variant(ws: &Path, preferred: Option<&str>) -> ModelVariant {
         return v;
     }
     let fp32 = is_variant_installed(ws, ModelVariant::Fp32);
+    let fp16 = is_variant_installed(ws, ModelVariant::Fp16);
     let int8 = is_variant_installed(ws, ModelVariant::Int8);
-    match (fp32, int8) {
-        (true, false) => ModelVariant::Fp32,
-        (false, true) => ModelVariant::Int8,
+    match (fp32, fp16, int8) {
+        (true, false, false) => ModelVariant::Fp32,
+        (false, true, false) => ModelVariant::Fp16,
+        (false, false, true) => ModelVariant::Int8,
         _ => recommended_variant(),
     }
 }
@@ -207,6 +218,7 @@ pub fn resolve_variant(ws: &Path, preferred: Option<&str>) -> ModelVariant {
 pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
     let dir = model_dir(ws);
     let fp32_ok = is_variant_installed(ws, ModelVariant::Fp32);
+    let fp16_ok = is_variant_installed(ws, ModelVariant::Fp16);
     let int8_ok = is_variant_installed(ws, ModelVariant::Int8);
     let active_variant = resolve_variant(ws, preferred);
     let model_ok = dir.join(active_variant.kokoro_file()).is_file();
@@ -232,6 +244,7 @@ pub fn status(ws: &Path, preferred: Option<&str>) -> Value {
         "recommendedVariant": recommended_variant().as_str(),
         "variants": {
             "fp32": { "installed": fp32_ok },
+            "fp16": { "installed": fp16_ok },
             "int8": { "installed": int8_ok },
         },
         "downloading": DOWNLOADING.load(Ordering::Relaxed),
@@ -379,7 +392,7 @@ pub(crate) async fn download_ort_directml(
     Ok(())
 }
 
-/// Downloads Kokoro-82M ONNX model (`fp32` or `int8`), voices, and ONNX Runtime into `workspace/models/kokoro/`.
+/// Downloads Kokoro-82M ONNX model (`fp32`, `fp16`, or `int8`), voices, and ONNX Runtime into `workspace/models/kokoro/`.
 pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String> {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Err("Kokoro download already in progress".into());
@@ -397,12 +410,14 @@ pub async fn install(ws: &Path, preferred: Option<&str>) -> Result<Value, String
         download_to_file(&client, VOICES_URL, &dir.join(VOICES_FILE), "Downloading Kokoro voices…", 10, 10, set_progress).await?;
         let model_stage = match variant {
             ModelVariant::Int8 => "Downloading Kokoro-82M INT8 model (88 MB)…",
+            ModelVariant::Fp16 => "Downloading Kokoro-82M FP16 model (169 MB)…",
             ModelVariant::Fp32 => "Downloading Kokoro-82M FP32 model (311 MB)…",
         };
         download_to_file(&client, variant.kokoro_url(), &dir.join(variant.kokoro_file()), model_stage, 20, 75, set_progress).await?;
         set_progress(Some(DownloadProgress {
             stage: match variant {
                 ModelVariant::Int8 => "Loading Kokoro-82M INT8 onto CPU…".into(),
+                ModelVariant::Fp16 => "Loading Kokoro-82M FP16 onto GPU…".into(),
                 ModelVariant::Fp32 => "Loading Kokoro-82M onto GPU…".into(),
             },
             bytes_done: 0,
@@ -1195,9 +1210,48 @@ mod tests {
     #[test]
     fn model_variant_parsing() {
         assert_eq!(ModelVariant::from_str_opt(Some("int8")), Some(ModelVariant::Int8));
+        assert_eq!(ModelVariant::from_str_opt(Some("fp16")), Some(ModelVariant::Fp16));
+        assert_eq!(ModelVariant::from_str_opt(Some("FP16")), Some(ModelVariant::Fp16));
         assert_eq!(ModelVariant::from_str_opt(Some("FP32")), Some(ModelVariant::Fp32));
         assert_eq!(ModelVariant::from_str_opt(Some("auto")), None);
         assert_eq!(ModelVariant::from_str_opt(None), None);
+        assert_eq!(ModelVariant::Fp16.as_str(), "fp16");
+        assert_eq!(ModelVariant::Fp16.kokoro_file(), "kokoro-v1.0.fp16.onnx");
+        assert_eq!(
+            ModelVariant::Fp16.kokoro_url(),
+            "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.fp16.onnx"
+        );
+    }
+
+    #[test]
+    fn fp16_variant_install_and_status() {
+        let ws = std::env::temp_dir().join(format!("relie-kokoro-fp16-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let mdir = model_dir(&ws);
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join(VOICES_FILE), b"v").unwrap();
+        std::fs::write(mdir.join(ORT_DLL_FILE), b"o").unwrap();
+
+        assert!(!is_variant_installed(&ws, ModelVariant::Fp16));
+        assert!(!is_installed(&ws));
+
+        std::fs::write(mdir.join(MODEL_FP16_FILE), b"fp16").unwrap();
+        assert!(is_variant_installed(&ws, ModelVariant::Fp16));
+        assert!(is_installed(&ws));
+        assert_eq!(resolve_variant(&ws, None), ModelVariant::Fp16);
+        assert_eq!(resolve_variant(&ws, Some("fp16")), ModelVariant::Fp16);
+
+        let st = status(&ws, None);
+        assert_eq!(st["installed"], true);
+        assert_eq!(st["activeVariant"], "fp16");
+        assert_eq!(st["variants"]["fp16"]["installed"], true);
+        assert_eq!(st["variants"]["fp32"]["installed"], false);
+        assert_eq!(st["variants"]["int8"]["installed"], false);
+        if find_dedicated_gpu().is_some() {
+            assert_eq!(recommended_variant(), ModelVariant::Fp16);
+            assert_eq!(st["recommendedVariant"], "fp16");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
@@ -1323,5 +1377,60 @@ mod tests {
         if find_dedicated_gpu().is_some() {
             assert_eq!(st["executionProvider"], "DirectML", "Kokoro must run on the dedicated GPU");
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_fp16_synthesizes_wav_without_nan() {
+        let Ok(ws_dir) = std::env::var("RELIE_WORKSPACE").or_else(|_| std::env::var("RELIE_WS")) else {
+            eprintln!("Set RELIE_WORKSPACE or RELIE_WS; skipping");
+            return;
+        };
+        let ws = Path::new(&ws_dir);
+        if !is_variant_installed(ws, ModelVariant::Fp16) {
+            install(ws, Some("fp16"))
+                .await
+                .expect("Kokoro FP16 install should succeed");
+        }
+        let t0 = std::time::Instant::now();
+        let wav = synthesize_kokoro_tts(
+            ws,
+            "Hello, testing Kokoro FP16 text to speech.",
+            None,
+            1.0,
+            Some("en"),
+            Some("fp16"),
+        )
+        .await
+        .expect("Kokoro FP16 synthesis should succeed");
+        let elapsed = t0.elapsed();
+        assert!(wav.starts_with(b"RIFF"), "Expected RIFF WAV header");
+        assert!(wav.len() > 10_000, "Expected non-trivial WAV, got {} bytes", wav.len());
+        let pcm = &wav[44..];
+        let mut peak: i32 = 0;
+        let mut sum_sq: f64 = 0.0;
+        let count = pcm.len() / 2;
+        for chunk in pcm.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            peak = peak.max(s.abs());
+            sum_sq += (s as f64) * (s as f64);
+        }
+        let rms = (sum_sq / count.max(1) as f64).sqrt();
+        let st = status(ws, Some("fp16"));
+        eprintln!(
+            "Kokoro FP16 live test: {:?}, {} bytes, peak={}, rms={:.1}, ep={}, loadedVariant={}",
+            elapsed,
+            wav.len(),
+            peak,
+            rms,
+            st["executionProvider"],
+            st["loadedVariant"]
+        );
+        assert!(peak > 500, "Kokoro FP16 output appears silent/NaN-collapsed (peak={peak})");
+        assert!(rms > 50.0, "Kokoro FP16 output RMS too low (rms={rms:.1})");
+        if find_dedicated_gpu().is_some() {
+            assert_eq!(st["executionProvider"], "DirectML", "Kokoro FP16 must run on DirectML");
+        }
+        assert_eq!(st["loadedVariant"], "fp16");
     }
 }

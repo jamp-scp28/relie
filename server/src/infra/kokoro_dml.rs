@@ -223,9 +223,10 @@ fn parse_node(buf: &[u8]) -> Result<Node, String> {
             (3, 2) => n.name = utf8(p)?,
             (4, 2) => n.op_type = utf8(p)?,
             (7, 2) => n.domain = utf8(p)?,
-            (5, 2) => match parse_int_attr(p)? {
-                Some(a) => n.ints.push(a),
-                None => n.other_attrs += 1,
+            (5, 2) => match parse_attr(p)? {
+                Attr::Int(a) => n.ints.push(a),
+                Attr::Ignorable => {}
+                Attr::Other => n.other_attrs += 1,
             },
             _ => {}
         }
@@ -233,10 +234,17 @@ fn parse_node(buf: &[u8]) -> Result<Node, String> {
     Ok(n)
 }
 
-/// Parses an AttributeProto holding `i` (INT) or `ints` (INTS); `None` for any other kind.
-fn parse_int_attr(buf: &[u8]) -> Result<Option<(String, Vec<i64>)>, String> {
+enum Attr {
+    Int((String, Vec<i64>)),
+    Ignorable,
+    Other,
+}
+
+/// Parses an AttributeProto holding `i` (INT) or `ints` (INTS), or an ignorable default like `auto_pad = "NOTSET"`.
+fn parse_attr(buf: &[u8]) -> Result<Attr, String> {
     let mut name = String::new();
     let mut vals = Vec::new();
+    let mut str_val: Option<&[u8]> = None;
     let mut kind = 0u64;
     let mut pos = 0;
     while pos < buf.len() {
@@ -244,6 +252,7 @@ fn parse_int_attr(buf: &[u8]) -> Result<Option<(String, Vec<i64>)>, String> {
         match (f.num, f.wire) {
             (1, 2) => name = utf8(&buf[f.payload.clone()])?,
             (3, 0) => vals.push(f.varint as i64),
+            (4, 2) => str_val = Some(&buf[f.payload.clone()]),
             (8, 0) => vals.push(f.varint as i64),
             (8, 2) => {
                 let mut p = f.payload.start;
@@ -255,8 +264,14 @@ fn parse_int_attr(buf: &[u8]) -> Result<Option<(String, Vec<i64>)>, String> {
             _ => {}
         }
     }
-    // AttributeType INT = 2, INTS = 7
-    Ok(if kind == 2 || kind == 7 { Some((name, vals)) } else { None })
+    // AttributeType INT = 2, STRING = 3, INTS = 7
+    if kind == 2 || kind == 7 {
+        Ok(Attr::Int((name, vals)))
+    } else if kind == 3 && name == "auto_pad" && str_val == Some(b"NOTSET") {
+        Ok(Attr::Ignorable)
+    } else {
+        Ok(Attr::Other)
+    }
 }
 
 fn enc_ints_attr(name: &str, vals: &[i64]) -> Vec<u8> {
@@ -413,6 +428,29 @@ mod tests {
         assert_eq!(parse_node(&out[4]).unwrap().outputs, ["y"]);
 
         assert!(rewrite_node(&parse_node(&conv_node(1, 1)).unwrap()).is_none());
+
+        // FP16 ONNX models include `auto_pad = "NOTSET"` on ConvTranspose; it must still rewrite.
+        let mut auto_pad = Vec::new();
+        put_bytes(&mut auto_pad, 1, b"auto_pad");
+        put_bytes(&mut auto_pad, 4, b"NOTSET");
+        put_tag(&mut auto_pad, 20, 0);
+        put_varint(&mut auto_pad, 3);
+        let with_autopad = enc_node(
+            "ConvTranspose",
+            "/enc/pool/ConvTranspose",
+            &["x", "w", "b"],
+            &["y"],
+            &[
+                auto_pad,
+                enc_ints_attr("dilations", &[1]),
+                enc_int_attr("group", 512),
+                enc_ints_attr("kernel_shape", &[3]),
+                enc_ints_attr("output_padding", &[1]),
+                enc_ints_attr("pads", &[1, 1]),
+                enc_ints_attr("strides", &[2]),
+            ],
+        );
+        assert!(rewrite_node(&parse_node(&with_autopad).unwrap()).is_some());
     }
 
     #[test]

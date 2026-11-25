@@ -9,17 +9,18 @@ type LocalModelProgress = {
   percent: number;
 };
 
-export type LocalModelVariant = 'auto' | 'fp32' | 'int8';
+export type LocalModelVariant = 'auto' | 'fp32' | 'fp16' | 'int8';
 
 export type LocalModelStatus = {
   installed: boolean;
   loaded: boolean;
   executionProvider?: string | null;
-  activeVariant?: 'fp32' | 'int8';
-  loadedVariant?: 'fp32' | 'int8' | null;
-  recommendedVariant?: 'fp32' | 'int8';
+  activeVariant?: 'fp32' | 'fp16' | 'int8';
+  loadedVariant?: 'fp32' | 'fp16' | 'int8' | null;
+  recommendedVariant?: 'fp32' | 'fp16' | 'int8';
   variants?: {
     fp32?: { installed: boolean };
+    fp16?: { installed: boolean };
     int8?: { installed: boolean };
   };
   downloading: boolean;
@@ -45,7 +46,7 @@ export default function LocalModelCard({
   title: string;
   variant: LocalModelVariant;
   onVariantChange: (v: LocalModelVariant) => void;
-  sizeHints: { fp32: string; int8: string };
+  sizeHints: { fp32: string; fp16: string; int8: string };
 }) {
   const [st, setSt] = useState<LocalModelStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -72,8 +73,8 @@ export default function LocalModelCard({
     return () => window.clearInterval(id);
   }, [busy, st?.downloading, refresh]);
 
-  const effectiveVariant: 'fp32' | 'int8' =
-    variant === 'int8' || variant === 'fp32'
+  const effectiveVariant: 'fp32' | 'fp16' | 'int8' =
+    variant === 'int8' || variant === 'fp16' || variant === 'fp32'
       ? variant
       : (st?.activeVariant ?? st?.recommendedVariant ?? 'int8');
   const variantInstalled = st?.variants ? !!st.variants[effectiveVariant]?.installed : !!st?.installed;
@@ -129,6 +130,7 @@ export default function LocalModelCard({
               Auto ({(st?.recommendedVariant ?? 'int8').toUpperCase()})
             </option>
             <option value="int8">INT8 (CPU / low-resource)</option>
+            <option value="fp16">FP16 (Half VRAM / GPU)</option>
             <option value="fp32">FP32 (Full / GPU)</option>
           </select>
           {!variantInstalled && (

@@ -19,9 +19,9 @@ export type Settings = {
   voiceLang: string;
   sttProvider: SttProvider;
   sttModel: string;
-  sttVariant?: 'auto' | 'fp32' | 'int8';
+  sttVariant?: 'auto' | 'fp32' | 'fp16' | 'int8';
   ttsProvider: TtsProvider;
-  ttsVariant?: 'auto' | 'fp32' | 'int8';
+  ttsVariant?: 'auto' | 'fp32' | 'fp16' | 'int8';
   ttsProviders?: ServerTts[];
   ttsVoice: string;
   ttsRate: number;

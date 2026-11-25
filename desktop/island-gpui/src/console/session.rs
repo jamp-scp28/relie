@@ -5,8 +5,8 @@
 //! - [`render_session_panel`]: scrollable turns + live logs, approval/`AskUserQuestion` cards,
 //!   Send/Redirect/Queue/Stop/Close composer, queued follow-ups, and permissions bar.
 //! - [`render_goal_panel`]: Goal Inspector with status/scope header, lifecycle controls, commit gates,
-//!   proposals (approve / dismiss / promote), parallel batch progress & launch, linked sessions,
-//!   and parked ideas.
+//!   proposals (approve / dismiss / promote), parallel batch progress & launch, and parked ideas
+//!   (linked sessions live in the left sidebar).
 
 use crate::console::model::{
     ApprovalQuestion, BatchDraft, BatchRow, BatchTaskRow, ConsoleDictation, ConsoleEngine,
@@ -981,6 +981,31 @@ pub fn summarize_batch(batch: &BatchRow) -> BatchProgressSummary {
     }
 }
 
+/// Parses a leading `[Wave N]` or `[WN]` tag (case-insensitive) and returns `(Some(wave), rest)`.
+/// Matches `server/src/app/goals.rs::is_wave_step` and `ui/lib/priorities.ts::parseStepCategory`.
+pub fn parse_wave_tag(raw: &str) -> (Option<u32>, &str) {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some(close_idx) = after_open.find(']') {
+            let tag = after_open[..close_idx].trim();
+            let rest_raw = &after_open[close_idx + 1..];
+            let lower = tag.to_ascii_lowercase();
+            let num_str = lower
+                .strip_prefix("wave")
+                .map(str::trim)
+                .or_else(|| lower.strip_prefix('w').map(str::trim));
+            if let Some(digits) = num_str.filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
+                if let Ok(n) = digits.parse::<u32>() {
+                    let clean = rest_raw.trim_start().trim_start_matches([':', '-']).trim();
+                    let body = if clean.is_empty() { trimmed } else { clean };
+                    return (Some(n.max(1)), body);
+                }
+            }
+        }
+    }
+    (None, trimmed)
+}
+
 /// Builds a [`BatchDraft`] from a goal's step proposals for one-click "Run All in Parallel".
 pub fn build_batch_draft_from_proposals(
     goal_id: i64,
@@ -997,22 +1022,26 @@ pub fn build_batch_draft_from_proposals(
     let tasks = steps
         .iter()
         .map(|p| {
-            let prompt = if !p.text.trim().is_empty() {
-                p.text.clone()
+            let raw_prompt = if !p.text.trim().is_empty() {
+                p.text.as_str()
             } else {
-                p.title.clone()
+                p.title.as_str()
             };
+            let (wave_from_text, clean_prompt) = parse_wave_tag(raw_prompt);
+            let (wave_from_title, clean_title) = parse_wave_tag(p.title.as_str());
+            let wave = wave_from_text.or(wave_from_title).unwrap_or(1);
+            let prompt = clean_prompt.to_string();
             let title = if !p.title.trim().is_empty() {
-                p.title.clone()
+                clean_title.to_string()
             } else {
-                truncate_chars(&p.text, 90)
+                truncate_chars(&prompt, 90)
             };
             DraftBatchTask {
                 proposal_id: p.id,
                 title,
                 prompt,
                 extra_context: String::new(),
-                wave: 1,
+                wave,
                 engine: p.engine.unwrap_or(ConsoleEngine::Claude),
                 model: String::new(),
                 skip: false,
@@ -1202,8 +1231,8 @@ fn render_session_panel_with_focus(
 }
 
 /// Renders the native GPUI Goal Inspector: status/scope header, lifecycle controls, commit gates,
-/// proposals (approve / dismiss / promote), parallel batch progress, linked sessions, and parked
-/// ideas.
+/// proposals (approve / dismiss / promote), parallel batch progress, and parked ideas.
+/// Linked sessions are shown in the goal-scoped left sidebar instead of duplicated here.
 pub fn render_goal_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
     render_goal_panel_with_focus(model, sink, None)
 }
@@ -1228,7 +1257,6 @@ fn render_goal_panel_with_focus(
         );
     }
     let buckets = partition_proposals(&detail.proposals);
-    let linked_sessions = sort_linked_sessions(&detail.sessions);
 
     div()
         .id("goal-inspector-root")
@@ -1287,7 +1315,6 @@ fn render_goal_panel_with_focus(
                 .when(!detail.batches.is_empty(), |d| {
                     d.child(render_batches_section(&detail.batches, sink))
                 })
-                .child(render_linked_sessions_section(&linked_sessions, sink))
                 .when(!detail.parked.is_empty(), |d| {
                     d.child(render_parked_section(&detail.parked, sink))
                 }),
@@ -4439,12 +4466,15 @@ fn render_step_proposal_card(
     let s_sess = sink.clone();
     let sess_id = p.session.clone();
 
+    let (wave_from_text, clean_text) = parse_wave_tag(&p.text);
+    let (wave_from_title, clean_title) = parse_wave_tag(&p.title);
+    let wave_tag = wave_from_text.or(wave_from_title);
     let heading = if !p.title.trim().is_empty() {
-        p.title.clone()
+        clean_title.to_string()
     } else {
-        truncate_chars(&p.text, 110)
+        truncate_chars(clean_text, 110)
     };
-    let show_detail = !p.text.trim().is_empty() && p.text.trim() != heading.trim();
+    let show_detail = !clean_text.is_empty() && clean_text != heading.trim();
 
     div()
         .id(("proposal-card", pid as usize))
@@ -4476,6 +4506,14 @@ fn render_step_proposal_card(
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(badge("STEP", ACCENT_SKY, ACCENT_SKY, ACCENT_SKY))
+                                .when_some(wave_tag, |d, w| {
+                                    d.child(badge(
+                                        format!("WAVE {w}"),
+                                        ACCENT_AMBER,
+                                        ACCENT_AMBER,
+                                        ACCENT_AMBER,
+                                    ))
+                                })
                                 .child(badge(
                                     default_engine.as_str(),
                                     TEXT_MUTED,
@@ -4898,147 +4936,6 @@ fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
                     .child(truncate_chars(err, 180)),
             )
         })
-}
-
-fn render_linked_sessions_section(
-    sessions: &[&SessionSummary],
-    sink: &ConsoleSink,
-) -> gpui::Div {
-    div()
-        .p(px(12.0))
-        .rounded(px(14.0))
-        .bg(alpha(BG_SURFACE, 0.86))
-        .border_1()
-        .border_color(alpha(0xFFFFFF, 0.10))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(section_heading(
-            format!("LINKED SESSIONS ({})", sessions.len()),
-            Some("Click to open transcript".into()),
-        ))
-        .when(sessions.is_empty(), |d| {
-            d.child(
-                div()
-                    .py(px(8.0))
-                    .font_family(mono_font())
-                    .text_size(px(11.0))
-                    .text_color(rgb(TEXT_FAINT))
-                    .child("No sessions linked to this goal yet."),
-            )
-        })
-        .children(sessions.iter().enumerate().map(|(idx, sess)| {
-            let tone = session_status_tone(&sess.status);
-            let sid = sess.id.clone();
-            let s = sink.clone();
-            let ts = short_timestamp(if sess.updated_at.is_empty() {
-                &sess.created_at
-            } else {
-                &sess.updated_at
-            });
-            div()
-                .id(("goal-linked-sess", idx))
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(10.0))
-                .bg(alpha(BG_WELL, 0.68))
-                .border_1()
-                .border_color(if sess.is_running() {
-                    alpha(ACCENT_SKY, 0.35)
-                } else {
-                    alpha(0xFFFFFF, 0.08)
-                })
-                .cursor_pointer()
-                .hover(|st| {
-                    st.bg(alpha(BG_ELEVATED, 0.72))
-                        .border_color(alpha(ACCENT_SKY, 0.55))
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_: &ClickEvent, _w, _cx| {
-                    s.emit(ConsoleEvent::TargetChanged(ConsoleTarget::Session(
-                        sid.clone(),
-                    )));
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .size(px(7.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(rgb(tone.color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .overflow_hidden()
-                                        .child(truncate_chars(
-                                            if sess.title.trim().is_empty() {
-                                                &sess.id
-                                            } else {
-                                                &sess.title
-                                            },
-                                            72,
-                                        )),
-                                )
-                                .when_some(
-                                    sess.last.as_ref().filter(|l| !l.trim().is_empty()),
-                                    |d, last| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(TEXT_FAINT))
-                                                .overflow_hidden()
-                                                .child(truncate_chars(last, 92)),
-                                        )
-                                    },
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(badge(tone.label, tone.color, tone.color, tone.color))
-                        .child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(px(9.5))
-                                .text_color(rgb(TEXT_FAINT))
-                                .child(sess.engine.clone()),
-                        )
-                        .when(!ts.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .font_family(mono_font())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child(ts),
-                            )
-                        }),
-                )
-        }))
 }
 
 fn render_parked_section(parked: &[ParkedIdea], sink: &ConsoleSink) -> gpui::Div {
@@ -5831,5 +5728,49 @@ mod tests {
             apply_goal_chat_key(1, &mut draft, "escape", None, false, false, false),
             GoalChatKey::Cancel
         );
+    }
+
+    #[test]
+    fn parse_wave_tag_extracts_wave_and_cleans_text() {
+        assert_eq!(parse_wave_tag("[Wave 1] Build parser"), (Some(1), "Build parser"));
+        assert_eq!(parse_wave_tag("  [W2]: Wire UI"), (Some(2), "Wire UI"));
+        assert_eq!(parse_wave_tag("[wave 3] - Verify"), (Some(3), "Verify"));
+        assert_eq!(parse_wave_tag("[Wave 0] Zero clamps to 1"), (Some(1), "Zero clamps to 1"));
+        assert_eq!(parse_wave_tag("[Next] Regular step"), (None, "[Next] Regular step"));
+        assert_eq!(parse_wave_tag("Plain step"), (None, "Plain step"));
+    }
+
+    #[test]
+    fn build_batch_draft_preserves_waves_from_proposals() {
+        let p1 = GoalProposal {
+            id: 1,
+            session: "sess-1".into(),
+            title: "[Wave 1] Task A".into(),
+            text: "[Wave 1] Task A".into(),
+            ..Default::default()
+        };
+        let p2 = GoalProposal {
+            id: 2,
+            session: "sess-1".into(),
+            title: "[W2] Task B".into(),
+            text: "[W2] Task B".into(),
+            ..Default::default()
+        };
+        let p3 = GoalProposal {
+            id: 3,
+            session: "sess-1".into(),
+            title: "[Next] Task C".into(),
+            text: "[Next] Task C".into(),
+            ..Default::default()
+        };
+        let draft = build_batch_draft_from_proposals(64, None, &[&p1, &p2, &p3]);
+        assert_eq!(draft.tasks.len(), 3);
+        assert_eq!(draft.tasks[0].wave, 1);
+        assert_eq!(draft.tasks[0].title, "Task A");
+        assert_eq!(draft.tasks[0].prompt, "Task A");
+        assert_eq!(draft.tasks[1].wave, 2);
+        assert_eq!(draft.tasks[1].title, "Task B");
+        assert_eq!(draft.tasks[1].prompt, "Task B");
+        assert_eq!(draft.tasks[2].wave, 1);
     }
 }

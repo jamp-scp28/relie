@@ -97,6 +97,88 @@ pub enum InspectorMode {
     Detail,
 }
 
+/// Smart filter for the bodies of a focused sector (`A` running, `W` waiting on the user).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectorFilter {
+    #[default]
+    All,
+    /// Goals with a running agent (the body itself or any of its sessions).
+    Running,
+    /// Goals waiting on the user: `Now` ring, waiting/blocked status, gates, proposals or approvals.
+    Waiting,
+}
+
+impl SectorFilter {
+    pub fn matches(self, b: &CosmicBody) -> bool {
+        match self {
+            SectorFilter::All => true,
+            SectorFilter::Running => is_running_body(b),
+            SectorFilter::Waiting => is_waiting_body(b),
+        }
+    }
+}
+
+/// True when the goal or any of its sessions has an agent running.
+pub fn is_running_body(b: &CosmicBody) -> bool {
+    b.running || b.ring == CosmicRing::Run || b.moons.iter().any(|m| m.running)
+}
+
+/// True when the goal is waiting on something from the user.
+pub fn is_waiting_body(b: &CosmicBody) -> bool {
+    b.ring == CosmicRing::Now
+        || matches!(b.status.as_str(), "waiting" | "blocked")
+        || b.gates > 0
+        || b.open_proposals > 0
+        || b.approvals > 0
+        || !b.proposals.is_empty()
+        || !b.approval_requests.is_empty()
+}
+
+/// Per-filter body counts for the focused sector's filter buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SectorFilterCounts {
+    pub all: usize,
+    pub running: usize,
+    pub waiting: usize,
+}
+
+impl SectorFilterCounts {
+    pub fn get(&self, f: SectorFilter) -> usize {
+        match f {
+            SectorFilter::All => self.all,
+            SectorFilter::Running => self.running,
+            SectorFilter::Waiting => self.waiting,
+        }
+    }
+}
+
+/// An open proposal (suggested next step) on a goal, approvable from the inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CosmicProposal {
+    pub id: i64,
+    #[serde(default)]
+    pub title: String,
+    /// Proposal kind/tag (e.g. `"immediate"`, `"next"`, `"verify"`).
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// A pending tool approval / agent question from one of the goal's sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CosmicApproval {
+    pub id: String,
+    /// Session id that is asking.
+    #[serde(default)]
+    pub session: String,
+    /// Tool name (e.g. `"Bash"`, `"AskUserQuestion"`).
+    #[serde(default)]
+    pub tool: String,
+    /// One-line summary of what the agent wants to do.
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CosmicMoon {
     pub id: String,
@@ -186,6 +268,12 @@ pub struct CosmicBody {
     /// Timestamp of the last event on this goal/session.
     #[serde(default)]
     pub last_event_at: Option<String>,
+    /// Open proposals on this goal (actionable list behind `open_proposals`).
+    #[serde(default)]
+    pub proposals: Vec<CosmicProposal>,
+    /// Pending approvals from this goal's sessions (actionable list behind `approvals`).
+    #[serde(default)]
+    pub approval_requests: Vec<CosmicApproval>,
 }
 
 // ───────────────────────────── zones & layout ─────────────────────────────
@@ -633,6 +721,12 @@ pub enum OpsCommand {
     SelectBody(Option<String>),
     NextBody,
     PrevBody,
+    /// Set the focused sector's smart filter.
+    SetFilter(SectorFilter),
+    /// `A` / `W`: toggle a filter on (or back to `All` when it is already active).
+    ToggleFilter(SectorFilter),
+    /// `Enter`: open the selected body (session console, or goal console).
+    OpenSelected,
     TickGlide(f64),
     Show,
     Hide,
@@ -651,6 +745,14 @@ pub enum OpsEvent {
     OpenSession(String),
     OpenDrawer,
     ClickIntake,
+    /// Approve an open proposal on a goal.
+    ApproveProposal { body_id: String, proposal_id: i64 },
+    /// Answer a pending session approval (allow / deny).
+    AnswerApproval { approval_id: String, allow: bool },
+    /// Close (finish) a goal by body id.
+    CloseGoal(String),
+    /// Close a session by id.
+    CloseSession(String),
     HoverChanged {
         body_id: Option<String>,
         moon_id: Option<String>,
@@ -685,6 +787,7 @@ pub struct OpsModel {
     ground_r: f64,
 
     inspector_mode: InspectorMode,
+    sector_filter: SectorFilter,
     selected_body_id: Option<String>,
     ring_angle: f64,
     goal_ring_angle: f64,
@@ -722,6 +825,7 @@ impl Default for OpsModel {
             intake_y: 1.2,
             ground_r: 30.0,
             inspector_mode: InspectorMode::List,
+            sector_filter: SectorFilter::All,
             selected_body_id: None,
             ring_angle: 0.0,
             goal_ring_angle: 0.0,
@@ -760,12 +864,13 @@ impl OpsModel {
                 self.unsorted_count = unsorted_count;
                 self.any_running = any_running;
                 self.rebuild_layout();
-                if let Some(sel_id) = self.selected_body_id.as_deref() {
-                    let still_in_focus = self
-                        .focused_zone()
-                        .is_some_and(|fz| fz.bodies.iter().any(|b| b.id == sel_id));
-                    if !still_in_focus {
-                        self.selected_body_id = None;
+                let still_visible = self.selected_body_id.as_deref().is_some_and(|sel_id| {
+                    self.filtered_bodies_ordered().iter().any(|b| b.id == sel_id)
+                });
+                if !still_visible {
+                    let had_selection = self.selected_body_id.take().is_some();
+                    self.auto_select_filtered();
+                    if had_selection && self.selected_body_id.is_none() {
                         self.inspector_mode = InspectorMode::List;
                     }
                 }
@@ -782,6 +887,9 @@ impl OpsModel {
                     self.reset_inspector_state();
                 }
                 self.rebuild_focus_derived();
+                if changed {
+                    self.auto_select_filtered();
+                }
                 self.free = false;
                 self.retarget(!self.placed);
                 Vec::new()
@@ -926,6 +1034,35 @@ impl OpsModel {
                 self.step_selected_body(false);
                 Vec::new()
             }
+            OpsCommand::SetFilter(filter) => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.set_filter(filter);
+                Vec::new()
+            }
+            OpsCommand::ToggleFilter(filter) => {
+                if self.parked {
+                    return Vec::new();
+                }
+                let next = if self.sector_filter == filter {
+                    SectorFilter::All
+                } else {
+                    filter
+                };
+                self.set_filter(next);
+                Vec::new()
+            }
+            OpsCommand::OpenSelected => {
+                if self.parked {
+                    return Vec::new();
+                }
+                match self.selected_body() {
+                    Some(b) if b.kind == "session" => vec![OpsEvent::OpenSession(b.id.clone())],
+                    Some(b) => vec![OpsEvent::SelectGoal(b.id.clone())],
+                    None => Vec::new(),
+                }
+            }
             OpsCommand::TickGlide(dt) => {
                 self.tick_glide(dt);
                 Vec::new()
@@ -1018,6 +1155,31 @@ impl OpsModel {
         let mut out: Vec<&CosmicBody> = fz.bodies.iter().collect();
         out.sort_by(|a, b| rank(a.ring).cmp(&rank(b.ring)).then_with(|| a.id.cmp(&b.id)));
         out
+    }
+
+    pub fn sector_filter(&self) -> SectorFilter {
+        self.sector_filter
+    }
+
+    /// [`Self::focused_bodies_ordered`] narrowed to the active [`SectorFilter`].
+    pub fn filtered_bodies_ordered(&self) -> Vec<&CosmicBody> {
+        let f = self.sector_filter;
+        self.focused_bodies_ordered()
+            .into_iter()
+            .filter(|b| f.matches(b))
+            .collect()
+    }
+
+    /// Counts of the focused sector's bodies per filter (zeros when nothing is focused).
+    pub fn sector_filter_counts(&self) -> SectorFilterCounts {
+        let Some(fz) = self.focused_zone() else {
+            return SectorFilterCounts::default();
+        };
+        SectorFilterCounts {
+            all: fz.bodies.len(),
+            running: fz.bodies.iter().filter(|b| is_running_body(b)).count(),
+            waiting: fz.bodies.iter().filter(|b| is_waiting_body(b)).count(),
+        }
     }
 
     pub fn intake_y(&self) -> f64 {
@@ -1401,12 +1563,36 @@ impl OpsModel {
             self.reset_inspector_state();
         }
         self.rebuild_focus_derived();
+        if changed {
+            self.auto_select_filtered();
+        }
         self.free = false;
         self.retarget(!self.placed);
         vec![OpsEvent::FocusSector(sector)]
     }
 
+    fn set_filter(&mut self, filter: SectorFilter) {
+        self.sector_filter = filter;
+        let visible = self
+            .selected_body_id
+            .as_deref()
+            .is_some_and(|id| self.filtered_bodies_ordered().iter().any(|b| b.id == id));
+        if !visible {
+            self.selected_body_id = None;
+            self.auto_select_filtered();
+        }
+    }
+
+    /// Selects the first body of the filtered focus list and glides it to 3 o'clock.
+    fn auto_select_filtered(&mut self) {
+        if let Some(first_id) = self.filtered_bodies_ordered().first().map(|b| b.id.clone()) {
+            self.selected_body_id = Some(first_id.clone());
+            self.glide_ring_to_body(&first_id);
+        }
+    }
+
     fn reset_inspector_state(&mut self) {
+        self.sector_filter = SectorFilter::All;
         self.selected_body_id = None;
         self.inspector_mode = InspectorMode::List;
         self.ring_angle = 0.0;
@@ -1422,10 +1608,7 @@ impl OpsModel {
                     .is_some_and(|fz| fz.bodies.iter().any(|b| b.id == id))
             });
             if !valid {
-                if let Some(first_id) = self.focused_bodies_ordered().first().map(|b| b.id.clone()) {
-                    self.selected_body_id = Some(first_id.clone());
-                    self.glide_ring_to_body(&first_id);
-                }
+                self.auto_select_filtered();
             }
         }
     }
@@ -1446,7 +1629,7 @@ impl OpsModel {
 
     fn step_selected_body(&mut self, forward: bool) {
         let ids: Vec<String> = self
-            .focused_bodies_ordered()
+            .filtered_bodies_ordered()
             .into_iter()
             .map(|b| b.id.clone())
             .collect();
@@ -2055,5 +2238,179 @@ mod tests {
         m2.apply(OpsCommand::SelectBody(Some("d".into())));
         let delta_d = m2.goal_ring_angle() - m2.ring_angle();
         assert!(delta_d < 0.0 && delta_d >= -PI);
+    }
+
+    fn filter_fixture() -> OpsModel {
+        let mut m = OpsModel::default();
+        // r1: running goal; n1: Now ring (waiting); w1: idle but status waiting;
+        // p1: idle with a pending proposal; i1: idle goal with a running session.
+        let mut r1 = body("r1", "Relie", CosmicRing::Run);
+        r1.running = true;
+        let n1 = body("n1", "Relie", CosmicRing::Now);
+        let mut w1 = body("w1", "Relie", CosmicRing::Idle);
+        w1.status = "waiting".into();
+        let mut p1 = body("p1", "Relie", CosmicRing::Idle);
+        p1.proposals = vec![CosmicProposal {
+            id: 7,
+            title: "Ship it".into(),
+            kind: "next".into(),
+        }];
+        let mut i1 = body("i1", "Relie", CosmicRing::Idle);
+        i1.moons = vec![moon("s1", true, false, false, false)];
+        let other = body("x1", "Lumigna", CosmicRing::Idle);
+        m.apply(OpsCommand::SetData {
+            bodies: vec![r1, n1, w1, p1, i1, other],
+            sectors: vec!["Relie".into(), "Lumigna".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1200.0,
+            height: 800.0,
+        });
+        m
+    }
+
+    #[test]
+    fn serde_default_proposals_and_approvals_on_body() {
+        let b: CosmicBody =
+            serde_json::from_str(r#"{"id":"g","title":"G","ring":"idle","sector":"S","running":false}"#).unwrap();
+        assert!(b.proposals.is_empty());
+        assert!(b.approval_requests.is_empty());
+        let b2: CosmicBody = serde_json::from_str(
+            r#"{"id":"g","title":"G","ring":"idle","sector":"S","running":false,
+                "proposals":[{"id":3,"title":"Do X"}],
+                "approval_requests":[{"id":"a1","session":"s1","tool":"Bash"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(b2.proposals[0].id, 3);
+        assert_eq!(b2.proposals[0].kind, "");
+        assert_eq!(b2.approval_requests[0].tool, "Bash");
+        assert_eq!(b2.approval_requests[0].summary, "");
+        assert!(is_waiting_body(&b2));
+        assert_eq!(serde_json::to_string(&SectorFilter::Waiting).unwrap(), "\"waiting\"");
+    }
+
+    #[test]
+    fn sector_filter_counts_and_filtered_order() {
+        let mut m = filter_fixture();
+        assert_eq!(m.sector_filter_counts(), SectorFilterCounts::default());
+        assert!(m.filtered_bodies_ordered().is_empty());
+
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        let c = m.sector_filter_counts();
+        assert_eq!(
+            c,
+            SectorFilterCounts {
+                all: 5,
+                running: 2,
+                waiting: 3
+            }
+        );
+        assert_eq!(c.get(SectorFilter::Running), 2);
+
+        let ids = |m: &OpsModel| -> Vec<String> { m.filtered_bodies_ordered().iter().map(|b| b.id.clone()).collect() };
+        assert_eq!(ids(&m), vec!["n1", "r1", "i1", "p1", "w1"]);
+        m.apply(OpsCommand::SetFilter(SectorFilter::Running));
+        assert_eq!(ids(&m), vec!["r1", "i1"]);
+        m.apply(OpsCommand::SetFilter(SectorFilter::Waiting));
+        assert_eq!(ids(&m), vec!["n1", "p1", "w1"]);
+    }
+
+    #[test]
+    fn focus_and_filter_auto_select_and_glide_to_three_oclock() {
+        let mut m = filter_fixture();
+        assert_eq!(m.selected_body_id(), None);
+
+        // Focusing auto-selects the first ordered body.
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        assert_eq!(m.sector_filter(), SectorFilter::All);
+        assert_eq!(m.selected_body_id(), Some("n1"));
+
+        // Toggle to Running: selection moves to the first running body and glides to 3 o'clock.
+        m.apply(OpsCommand::ToggleFilter(SectorFilter::Running));
+        assert_eq!(m.sector_filter(), SectorFilter::Running);
+        assert_eq!(m.selected_body_id(), Some("r1"));
+        for _ in 0..400 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        assert!(!m.is_ring_gliding());
+        let fz = m.focused_zone().unwrap().clone();
+        let pos = m.body_positions()["r1"];
+        assert!(pos[0] > fz.cx + 0.2, "r1 should sit at 3 o'clock: {pos:?}");
+        assert!((pos[2] - fz.cz).abs() < 5e-3);
+
+        // Next/Prev cycle within the filtered set only.
+        m.apply(OpsCommand::NextBody);
+        assert_eq!(m.selected_body_id(), Some("i1"));
+        m.apply(OpsCommand::NextBody);
+        assert_eq!(m.selected_body_id(), Some("r1"));
+
+        // Toggling the active filter returns to All and keeps the (still visible) selection.
+        m.apply(OpsCommand::ToggleFilter(SectorFilter::Running));
+        assert_eq!(m.sector_filter(), SectorFilter::All);
+        assert_eq!(m.selected_body_id(), Some("r1"));
+
+        // Waiting hides r1, so the first waiting body is selected.
+        m.apply(OpsCommand::ToggleFilter(SectorFilter::Waiting));
+        assert_eq!(m.selected_body_id(), Some("n1"));
+
+        // Changing sector resets the filter and auto-selects in the new sector.
+        m.apply(OpsCommand::SetFocusSector(Some("Lumigna".into())));
+        assert_eq!(m.sector_filter(), SectorFilter::All);
+        assert_eq!(m.selected_body_id(), Some("x1"));
+
+        // A filter with no matches clears the selection.
+        m.apply(OpsCommand::SetFilter(SectorFilter::Running));
+        assert_eq!(m.selected_body_id(), None);
+        assert!(m.apply(OpsCommand::OpenSelected).is_empty());
+    }
+
+    #[test]
+    fn open_selected_emits_goal_or_session_and_respects_parked() {
+        let mut m = filter_fixture();
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        assert_eq!(m.apply(OpsCommand::OpenSelected), vec![OpsEvent::SelectGoal("n1".into())]);
+
+        let mut s = body("sess", "Relie", CosmicRing::Run);
+        s.kind = "session".into();
+        s.running = true;
+        let mut m2 = OpsModel::default();
+        m2.apply(OpsCommand::SetData {
+            bodies: vec![s],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        m2.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        assert_eq!(m2.apply(OpsCommand::OpenSelected), vec![OpsEvent::OpenSession("sess".into())]);
+
+        m.apply(OpsCommand::SetParked(true));
+        assert!(m.apply(OpsCommand::OpenSelected).is_empty());
+        m.apply(OpsCommand::ToggleFilter(SectorFilter::Running));
+        assert_eq!(m.sector_filter(), SectorFilter::All);
+    }
+
+    #[test]
+    fn set_data_reselects_when_selection_leaves_filter() {
+        let mut m = filter_fixture();
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        m.apply(OpsCommand::SetFilter(SectorFilter::Running));
+        assert_eq!(m.selected_body_id(), Some("r1"));
+        // r1 stops running and leaves the Running filter; i1 (running session) takes over.
+        let mut r1 = body("r1", "Relie", CosmicRing::Idle);
+        r1.running = false;
+        let mut i1 = body("i1", "Relie", CosmicRing::Idle);
+        i1.moons = vec![moon("s1", true, false, false, false)];
+        m.apply(OpsCommand::SetData {
+            bodies: vec![r1, i1],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        assert_eq!(m.sector_filter(), SectorFilter::Running);
+        assert_eq!(m.selected_body_id(), Some("i1"));
     }
 }

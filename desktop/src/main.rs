@@ -1010,6 +1010,10 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                 | OpsEvent::Failed(_)
                 | OpsEvent::Exited
                 | OpsEvent::FocusSector(_)
+                | OpsEvent::ApproveProposal { .. }
+                | OpsEvent::AnswerApproval { .. }
+                | OpsEvent::CloseGoal(_)
+                | OpsEvent::CloseSession(_)
                 | OpsEvent::HoverChanged { .. } => {}
             }
         }

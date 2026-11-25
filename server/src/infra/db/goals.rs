@@ -265,8 +265,10 @@ pub fn list_goals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
            (SELECT COUNT(*) FROM tasks t WHERE t.goal_id = g.id AND t.done_at IS NULL),
            (SELECT COUNT(*) FROM parked k WHERE k.goal_id = g.id),
            (SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id),
-           (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id AND p.kind = 'gate')
+           (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id AND p.kind = 'gate'),
+           t.short
          FROM goals g
+         LEFT JOIN titles t ON t.kind = 'goal' AND t.ref_id = CAST(g.id AS TEXT)
          WHERE g.status NOT IN ('done', 'dropped')
             OR (g.kind = 'goal' AND g.id IN (SELECT id FROM goals WHERE kind = 'goal' AND status IN ('done', 'dropped') ORDER BY closed_at DESC LIMIT 20))
          ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', g.id DESC",
@@ -280,7 +282,7 @@ pub fn list_goals(c: &Connection) -> rusqlite::Result<Vec<Value>> {
             "openProposals": r.get::<_, i64>(12)?, "liveSessions": r.get::<_, i64>(13)?,
             "kind": r.get::<_, String>(14)?, "autopilot": r.get::<_, i64>(15)? != 0, "reopenCount": r.get::<_, i64>(16)?,
             "tasks": r.get::<_, i64>(17)?, "parked": r.get::<_, i64>(18)?, "lastEventAt": r.get::<_, Option<String>>(19)?,
-            "gates": r.get::<_, i64>(20)?,
+            "gates": r.get::<_, i64>(20)?, "shortTitle": r.get::<_, Option<String>>(21)?,
         }))
     })?;
     rows.collect()

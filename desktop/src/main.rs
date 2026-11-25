@@ -1094,6 +1094,15 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                         break;
                     }
                 }
+                OpsEvent::RenameTitle { kind, id, title } => {
+                    if bridge_ev_tx
+                        .send(bridge::OpsEvent::RenameTitle { kind, id, title })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 OpsEvent::Ready { .. }
                 | OpsEvent::Failed(_)
                 | OpsEvent::Exited

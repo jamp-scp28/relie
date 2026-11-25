@@ -89,6 +89,14 @@ pub enum CosmicRing {
     Idle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectorMode {
+    #[default]
+    List,
+    Detail,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CosmicMoon {
     pub id: String,
@@ -99,6 +107,18 @@ pub struct CosmicMoon {
     /// True when this session belongs to a parallel wave/batch task.
     #[serde(default)]
     pub wave: bool,
+    /// Agent engine name (e.g. `"claude"`, `"gemini"`, `"codex"`).
+    #[serde(default)]
+    pub engine: String,
+    /// Raw session status string (`"running"`, `"idle"`, `"error"`, ...).
+    #[serde(default)]
+    pub status: String,
+    /// Latest session activity or summary line.
+    #[serde(default)]
+    pub last: Option<String>,
+    /// Last update timestamp (ISO-8601 or ms string).
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -133,6 +153,39 @@ pub struct CosmicBody {
     /// True when this goal/node represents a parallel wave/batch run.
     #[serde(default)]
     pub wave: bool,
+    /// Node kind (`"goal"` or `"session"`).
+    #[serde(default)]
+    pub kind: String,
+    /// Raw status string (`"working"`, `"waiting"`, `"blocked"`, `"reopened"`, ...).
+    #[serde(default)]
+    pub status: String,
+    /// Human-readable summary / latest activity for the inspector card.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Numeric goal id when this body represents a goal.
+    #[serde(default)]
+    pub goal_id: Option<i64>,
+    /// Whether autopilot is enabled on this goal.
+    #[serde(default)]
+    pub autopilot: bool,
+    /// Pending gate count.
+    #[serde(default)]
+    pub gates: u32,
+    /// Open proposal count.
+    #[serde(default)]
+    pub open_proposals: u32,
+    /// Task count.
+    #[serde(default)]
+    pub tasks: u32,
+    /// Parked item count.
+    #[serde(default)]
+    pub parked: u32,
+    /// Pending approval count.
+    #[serde(default)]
+    pub approvals: u32,
+    /// Timestamp of the last event on this goal/session.
+    #[serde(default)]
+    pub last_event_at: Option<String>,
 }
 
 // ───────────────────────────── zones & layout ─────────────────────────────
@@ -527,6 +580,9 @@ pub fn place_side_hub_box(
 
 pub const GLIDE_RATE: f64 = 4.8;
 pub const DRAG_PX: f64 = 4.0;
+/// Fraction of `focus_span` to shift the focus camera right in world space so the focused ring
+/// sits left-of-center, leaving room for the right-side inspector panel.
+pub const FOCUS_CAM_SHIFT_X: f64 = 0.16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cam {
@@ -567,6 +623,16 @@ pub enum OpsCommand {
     ZoomIn,
     ZoomOut,
     ResetView,
+    /// `F`: Focus hovered/first sector when in overview, or re-frame the focused sector.
+    Focus,
+    /// `D`: Toggle inspector between `List` and `Detail` mode.
+    ToggleDetail,
+    /// `V`: Return to overview (unfocus any active sector and reset view).
+    Overview,
+    SetInspectorMode(InspectorMode),
+    SelectBody(Option<String>),
+    NextBody,
+    PrevBody,
     TickGlide(f64),
     Show,
     Hide,
@@ -611,11 +677,18 @@ pub struct OpsModel {
     parked: bool,
 
     layout: ZoneLayout,
+    base_body_pos: HashMap<String, [f64; 3]>,
     body_pos: HashMap<String, [f64; 3]>,
     focused_sessions: Vec<PlacedSession>,
     side_hub: SideHubGoals,
     intake_y: f64,
     ground_r: f64,
+
+    inspector_mode: InspectorMode,
+    selected_body_id: Option<String>,
+    ring_angle: f64,
+    goal_ring_angle: f64,
+    ring_gliding: bool,
 
     viewport: (f64, f64),
     cam: Cam,
@@ -642,11 +715,17 @@ impl Default for OpsModel {
             any_running: false,
             parked: false,
             layout: ZoneLayout::default(),
+            base_body_pos: HashMap::new(),
             body_pos: HashMap::new(),
             focused_sessions: Vec::new(),
             side_hub: SideHubGoals::default(),
             intake_y: 1.2,
             ground_r: 30.0,
+            inspector_mode: InspectorMode::List,
+            selected_body_id: None,
+            ring_angle: 0.0,
+            goal_ring_angle: 0.0,
+            ring_gliding: false,
             viewport: (1.0, 1.0),
             cam: Cam::default(),
             goal_cam: Cam::default(),
@@ -681,13 +760,27 @@ impl OpsModel {
                 self.unsorted_count = unsorted_count;
                 self.any_running = any_running;
                 self.rebuild_layout();
+                if let Some(sel_id) = self.selected_body_id.as_deref() {
+                    let still_in_focus = self
+                        .focused_zone()
+                        .is_some_and(|fz| fz.bodies.iter().any(|b| b.id == sel_id));
+                    if !still_in_focus {
+                        self.selected_body_id = None;
+                        self.inspector_mode = InspectorMode::List;
+                    }
+                }
                 if self.placed && !self.free && (self.layout.w != old_w || self.layout.d != old_d) {
                     self.retarget(false);
                 }
                 Vec::new()
             }
             OpsCommand::SetFocusSector(sector) => {
+                let changed = self.focus_sector.as_deref().map(str::to_lowercase)
+                    != sector.as_deref().map(str::to_lowercase);
                 self.focus_sector = sector;
+                if changed {
+                    self.reset_inspector_state();
+                }
                 self.rebuild_focus_derived();
                 self.free = false;
                 self.retarget(!self.placed);
@@ -746,6 +839,93 @@ impl OpsModel {
                     Vec::new()
                 }
             }
+            OpsCommand::Focus => {
+                if self.parked {
+                    return Vec::new();
+                }
+                if self.focus_sector.is_none() {
+                    let target = self
+                        .hover_sector
+                        .clone()
+                        .or_else(|| {
+                            self.layout
+                                .zones
+                                .iter()
+                                .find(|z| !z.bodies.is_empty())
+                                .map(|z| z.name.clone())
+                        })
+                        .or_else(|| self.layout.zones.first().map(|z| z.name.clone()));
+                    if let Some(name) = target {
+                        return self.set_focus_and_emit(Some(name));
+                    }
+                    self.free = false;
+                    self.retarget(false);
+                    return Vec::new();
+                }
+                if let Some(hover) = self.hover_sector.clone() {
+                    if self
+                        .focus_sector
+                        .as_deref()
+                        .is_some_and(|f| !f.eq_ignore_ascii_case(&hover))
+                    {
+                        return self.set_focus_and_emit(Some(hover));
+                    }
+                }
+                self.free = false;
+                self.retarget(false);
+                Vec::new()
+            }
+            OpsCommand::ToggleDetail => {
+                if self.parked {
+                    return Vec::new();
+                }
+                let next = match self.inspector_mode {
+                    InspectorMode::List => InspectorMode::Detail,
+                    InspectorMode::Detail => InspectorMode::List,
+                };
+                self.set_inspector_mode(next);
+                Vec::new()
+            }
+            OpsCommand::Overview => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.free = false;
+                if self.focus_sector.is_some() {
+                    self.set_focus_and_emit(None)
+                } else {
+                    self.retarget(false);
+                    Vec::new()
+                }
+            }
+            OpsCommand::SetInspectorMode(mode) => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.set_inspector_mode(mode);
+                Vec::new()
+            }
+            OpsCommand::SelectBody(id) => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.select_body(id);
+                Vec::new()
+            }
+            OpsCommand::NextBody => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.step_selected_body(true);
+                Vec::new()
+            }
+            OpsCommand::PrevBody => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.step_selected_body(false);
+                Vec::new()
+            }
             OpsCommand::TickGlide(dt) => {
                 self.tick_glide(dt);
                 Vec::new()
@@ -795,7 +975,49 @@ impl OpsModel {
     }
 
     pub fn is_gliding(&self) -> bool {
-        self.gliding
+        self.gliding || self.ring_gliding
+    }
+
+    pub fn inspector_mode(&self) -> InspectorMode {
+        self.inspector_mode
+    }
+
+    pub fn selected_body_id(&self) -> Option<&str> {
+        self.selected_body_id.as_deref()
+    }
+
+    pub fn selected_body(&self) -> Option<&CosmicBody> {
+        let id = self.selected_body_id.as_deref()?;
+        self.focused_zone()
+            .and_then(|z| z.bodies.iter().find(|b| b.id == id))
+            .or_else(|| self.bodies.iter().find(|b| b.id == id))
+    }
+
+    pub fn ring_angle(&self) -> f64 {
+        self.ring_angle
+    }
+
+    pub fn goal_ring_angle(&self) -> f64 {
+        self.goal_ring_angle
+    }
+
+    pub fn is_ring_gliding(&self) -> bool {
+        self.ring_gliding
+    }
+
+    /// Bodies in the currently focused zone in deterministic ring order (`Now`, `Run`, `Idle`, then `id`).
+    pub fn focused_bodies_ordered(&self) -> Vec<&CosmicBody> {
+        let Some(fz) = self.focused_zone() else {
+            return Vec::new();
+        };
+        let rank = |r: CosmicRing| match r {
+            CosmicRing::Now => 0u8,
+            CosmicRing::Run => 1,
+            CosmicRing::Idle => 2,
+        };
+        let mut out: Vec<&CosmicBody> = fz.bodies.iter().collect();
+        out.sort_by(|a, b| rank(a.ring).cmp(&rank(b.ring)).then_with(|| a.id.cmp(&b.id)));
+        out
     }
 
     pub fn intake_y(&self) -> f64 {
@@ -878,6 +1100,17 @@ impl OpsModel {
         self.fit((SCOPE_R_IDLE + 0.8) * 2.0, (SCOPE_R_IDLE + 0.95) * 2.0)
     }
 
+    /// Left-shifted focus camera: offsets `x` positively in world space so the focused ring
+    /// sits left-of-center on screen, leaving room for the right-side inspector panel.
+    pub fn focus_cam(&self, fz: &Zone) -> Cam {
+        let span = self.focus_span();
+        Cam {
+            x: fz.cx + span * FOCUS_CAM_SHIFT_X,
+            y: fz.cz,
+            span,
+        }
+    }
+
     pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (w, h) = self.viewport;
         let vw = self.cam.span;
@@ -898,25 +1131,39 @@ impl OpsModel {
     }
 
     pub fn tick_glide(&mut self, dt_secs: f64) -> bool {
-        if !self.gliding {
+        if !self.gliding && !self.ring_gliding {
             return false;
         }
         let dt = dt_secs.clamp(0.0, 0.05);
         let f = 1.0 - (-GLIDE_RATE * dt).exp();
-        let g = self.goal_cam;
-        self.cam.x += (g.x - self.cam.x) * f;
-        self.cam.y += (g.y - self.cam.y) * f;
-        self.cam.span = (self.cam.span.ln() + (g.span.ln() - self.cam.span.ln()) * f).exp();
 
-        let done = (g.x - self.cam.x).abs() < g.span * 0.002
-            && (g.y - self.cam.y).abs() < g.span * 0.002
-            && (g.span / self.cam.span - 1.0).abs() < 0.003;
-        if done {
-            self.cam = g;
-            self.gliding = false;
-            self.arrived = true;
+        if self.gliding {
+            let g = self.goal_cam;
+            self.cam.x += (g.x - self.cam.x) * f;
+            self.cam.y += (g.y - self.cam.y) * f;
+            self.cam.span = (self.cam.span.ln() + (g.span.ln() - self.cam.span.ln()) * f).exp();
+
+            let done = (g.x - self.cam.x).abs() < g.span * 0.002
+                && (g.y - self.cam.y).abs() < g.span * 0.002
+                && (g.span / self.cam.span - 1.0).abs() < 0.003;
+            if done {
+                self.cam = g;
+                self.gliding = false;
+                self.arrived = true;
+            }
         }
-        self.gliding
+
+        if self.ring_gliding {
+            self.ring_angle += (self.goal_ring_angle - self.ring_angle) * f;
+            if (self.goal_ring_angle - self.ring_angle).abs() < 0.002 {
+                self.ring_angle = normalize_angle(self.goal_ring_angle);
+                self.goal_ring_angle = self.ring_angle;
+                self.ring_gliding = false;
+            }
+            self.rebuild_focus_derived();
+        }
+
+        self.is_gliding()
     }
 
     pub fn wheel(&mut self, delta_y: f64, sx: f64, sy: f64) -> Vec<OpsEvent> {
@@ -1066,6 +1313,7 @@ impl OpsModel {
                     .as_deref()
                     .is_some_and(|f| f.to_lowercase() == sector.to_lowercase());
                 if in_focus {
+                    self.select_body(Some(id.clone()));
                     vec![OpsEvent::SelectGoal(id)]
                 } else {
                     self.set_focus_and_emit(Some(sector))
@@ -1146,11 +1394,107 @@ impl OpsModel {
     }
 
     fn set_focus_and_emit(&mut self, sector: Option<String>) -> Vec<OpsEvent> {
+        let changed = self.focus_sector.as_deref().map(str::to_lowercase)
+            != sector.as_deref().map(str::to_lowercase);
         self.focus_sector = sector.clone();
+        if changed {
+            self.reset_inspector_state();
+        }
         self.rebuild_focus_derived();
         self.free = false;
         self.retarget(!self.placed);
         vec![OpsEvent::FocusSector(sector)]
+    }
+
+    fn reset_inspector_state(&mut self) {
+        self.selected_body_id = None;
+        self.inspector_mode = InspectorMode::List;
+        self.ring_angle = 0.0;
+        self.goal_ring_angle = 0.0;
+        self.ring_gliding = false;
+    }
+
+    fn set_inspector_mode(&mut self, mode: InspectorMode) {
+        self.inspector_mode = mode;
+        if mode == InspectorMode::Detail {
+            let valid = self.selected_body_id.as_deref().is_some_and(|id| {
+                self.focused_zone()
+                    .is_some_and(|fz| fz.bodies.iter().any(|b| b.id == id))
+            });
+            if !valid {
+                if let Some(first_id) = self.focused_bodies_ordered().first().map(|b| b.id.clone()) {
+                    self.selected_body_id = Some(first_id.clone());
+                    self.glide_ring_to_body(&first_id);
+                }
+            }
+        }
+    }
+
+    fn select_body(&mut self, id: Option<String>) {
+        let Some(id) = id else {
+            self.selected_body_id = None;
+            return;
+        };
+        let in_focus = self
+            .focused_zone()
+            .is_some_and(|fz| fz.bodies.iter().any(|b| b.id == id));
+        if in_focus {
+            self.selected_body_id = Some(id.clone());
+            self.glide_ring_to_body(&id);
+        }
+    }
+
+    fn step_selected_body(&mut self, forward: bool) {
+        let ids: Vec<String> = self
+            .focused_bodies_ordered()
+            .into_iter()
+            .map(|b| b.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let len = ids.len();
+        let next_idx = match self
+            .selected_body_id
+            .as_deref()
+            .and_then(|sel| ids.iter().position(|id| id == sel))
+        {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        let next_id = ids[next_idx].clone();
+        self.selected_body_id = Some(next_id.clone());
+        self.glide_ring_to_body(&next_id);
+    }
+
+    fn glide_ring_to_body(&mut self, body_id: &str) {
+        let Some(fz) = self.focused_zone() else {
+            return;
+        };
+        let Some(&[bx, _, bz]) = self.base_body_pos.get(body_id) else {
+            return;
+        };
+        let dx = bx - fz.cx;
+        let dz = bz - fz.cz;
+        if dx.hypot(dz) < 1e-6 {
+            self.goal_ring_angle = self.ring_angle;
+            self.ring_gliding = false;
+            return;
+        }
+        let base_theta = dz.atan2(dx);
+        let desired = -base_theta;
+        let delta = normalize_angle(desired - self.ring_angle);
+        if delta.abs() < 1e-6 {
+            self.ring_angle = normalize_angle(desired);
+            self.goal_ring_angle = self.ring_angle;
+            self.ring_gliding = false;
+            self.rebuild_focus_derived();
+        } else {
+            self.goal_ring_angle = self.ring_angle + delta;
+            self.ring_gliding = true;
+        }
     }
 
     fn rebuild_layout(&mut self) {
@@ -1159,6 +1503,7 @@ impl OpsModel {
         for z in &self.layout.zones {
             positions.extend(place_bodies(z));
         }
+        self.base_body_pos = positions.clone();
         self.body_pos = positions;
         self.intake_y = self.layout.d / 2.0 + 1.2;
         self.ground_r = 30.0_f64.max(self.layout.w.max(self.layout.d) * 1.6);
@@ -1166,7 +1511,25 @@ impl OpsModel {
     }
 
     fn rebuild_focus_derived(&mut self) {
+        self.body_pos = self.base_body_pos.clone();
         if let Some(fz) = self.focused_zone().cloned() {
+            if self.ring_angle.abs() > 1e-9 {
+                let (sin_a, cos_a) = self.ring_angle.sin_cos();
+                for b in &fz.bodies {
+                    if let Some(&[bx, by, bz]) = self.base_body_pos.get(&b.id) {
+                        let dx = bx - fz.cx;
+                        let dz = bz - fz.cz;
+                        self.body_pos.insert(
+                            b.id.clone(),
+                            [
+                                fz.cx + dx * cos_a - dz * sin_a,
+                                by,
+                                fz.cz + dx * sin_a + dz * cos_a,
+                            ],
+                        );
+                    }
+                }
+            }
             self.focused_sessions = place_sessions(&fz, &self.body_pos);
             self.side_hub = split_side_hub_goals(&fz, &self.body_pos);
         } else {
@@ -1181,11 +1544,7 @@ impl OpsModel {
 
     fn retarget(&mut self, snap: bool) {
         self.goal_cam = match self.focused_zone() {
-            Some(fz) => Cam {
-                x: fz.cx,
-                y: fz.cz,
-                span: self.focus_span(),
-            },
+            Some(fz) => self.focus_cam(fz),
             None => self.overview_cam(),
         };
         self.arrived = false;
@@ -1211,6 +1570,7 @@ mod tests {
             error,
             unseen,
             wave,
+            ..Default::default()
         }
     }
 
@@ -1398,14 +1758,16 @@ mod tests {
         assert_eq!(ev, vec![OpsEvent::FocusSector(Some("Relie".into()))]);
         assert!(m.is_gliding());
 
-        // Glide to completion
+        // Glide to completion (focus camera is left-shifted so zone sits left of center)
         for _ in 0..200 {
             if !m.tick_glide(0.016) {
                 break;
             }
         }
         assert!(!m.is_gliding());
-        assert!((m.cam().x - z0.cx).abs() < 1e-6);
+        assert!(m.cam().x > z0.cx);
+        let (focused_sx, _) = m.world_to_screen(z0.cx, z0.cz);
+        assert!(focused_sx < 500.0);
 
         // Focused body hit -> SelectGoal
         let &[bx, _, bz] = m.body_positions().get("g1").unwrap();
@@ -1483,5 +1845,215 @@ mod tests {
         m.pointer_move(ssx, ssy);
         assert_eq!(m.hover_moon_id(), Some("s1"));
         assert!(m.is_hover_clickable());
+    }
+
+    #[test]
+    fn serde_default_metadata_fields_on_body_and_moon() {
+        let minimal_body = r#"{
+            "id": "goal-1",
+            "title": "Ship ops",
+            "ring": "now",
+            "sector": "Relie",
+            "running": true,
+            "moons": [{
+                "id": "sess-1",
+                "title": "Run tests",
+                "running": true,
+                "error": false,
+                "unseen": false
+            }]
+        }"#;
+        let b: CosmicBody = serde_json::from_str(minimal_body).unwrap();
+        assert_eq!(b.id, "goal-1");
+        assert_eq!(b.kind, "");
+        assert_eq!(b.status, "");
+        assert_eq!(b.summary, None);
+        assert_eq!(b.goal_id, None);
+        assert!(!b.autopilot);
+        assert_eq!(b.gates, 0);
+        assert_eq!(b.open_proposals, 0);
+        assert_eq!(b.tasks, 0);
+        assert_eq!(b.parked, 0);
+        assert_eq!(b.approvals, 0);
+        assert_eq!(b.last_event_at, None);
+        assert_eq!(b.moons[0].engine, "");
+        assert_eq!(b.moons[0].status, "");
+        assert_eq!(b.moons[0].last, None);
+        assert_eq!(b.moons[0].updated_at, None);
+
+        let full_body = r#"{
+            "id": "goal-2",
+            "title": "Full",
+            "ring": "run",
+            "sector": "Relie",
+            "running": false,
+            "kind": "goal",
+            "status": "waiting",
+            "summary": "Awaiting review",
+            "goal_id": 64,
+            "autopilot": true,
+            "gates": 1,
+            "open_proposals": 2,
+            "tasks": 3,
+            "parked": 1,
+            "approvals": 1,
+            "last_event_at": "2026-11-24T20:00:00Z",
+            "moons": [{
+                "id": "sess-2",
+                "title": "Worker",
+                "running": false,
+                "error": false,
+                "unseen": true,
+                "engine": "claude",
+                "status": "idle",
+                "last": "Done",
+                "updated_at": "2026-11-24T20:00:00Z"
+            }]
+        }"#;
+        let b2: CosmicBody = serde_json::from_str(full_body).unwrap();
+        assert_eq!(b2.kind, "goal");
+        assert_eq!(b2.status, "waiting");
+        assert_eq!(b2.summary.as_deref(), Some("Awaiting review"));
+        assert_eq!(b2.goal_id, Some(64));
+        assert!(b2.autopilot);
+        assert_eq!(b2.gates, 1);
+        assert_eq!(b2.open_proposals, 2);
+        assert_eq!(b2.tasks, 3);
+        assert_eq!(b2.parked, 1);
+        assert_eq!(b2.approvals, 1);
+        assert_eq!(b2.moons[0].engine, "claude");
+        assert_eq!(b2.moons[0].last.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn fdv_next_prev_commands_and_left_shifted_focus_camera() {
+        let mut m = OpsModel::default();
+        let g1 = body("g1", "Relie", CosmicRing::Run);
+        let g2 = body("g2", "Relie", CosmicRing::Idle);
+        let g3 = body("g3", "Relie", CosmicRing::Idle);
+        m.apply(OpsCommand::SetData {
+            bodies: vec![g1, g2, g3],
+            sectors: vec!["Relie".into(), "Lumigna".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1200.0,
+            height: 800.0,
+        });
+
+        assert_eq!(m.inspector_mode(), InspectorMode::List);
+        assert_eq!(m.selected_body_id(), None);
+
+        // `F` in overview focuses first non-empty sector and emits FocusSector
+        let ev = m.apply(OpsCommand::Focus);
+        assert_eq!(ev, vec![OpsEvent::FocusSector(Some("Relie".into()))]);
+        assert_eq!(m.focus_sector(), Some("Relie"));
+
+        for _ in 0..200 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        let fz = m.focused_zone().unwrap().clone();
+        assert!(m.cam().x > fz.cx);
+        let (sx, _) = m.world_to_screen(fz.cx, fz.cz);
+        assert!(sx < 600.0);
+
+        // `D` toggles to Detail and auto-selects first ordered body ("g1")
+        m.apply(OpsCommand::ToggleDetail);
+        assert_eq!(m.inspector_mode(), InspectorMode::Detail);
+        assert_eq!(m.selected_body_id(), Some("g1"));
+
+        // `NextBody` / `PrevBody` cycle with wraparound
+        m.apply(OpsCommand::NextBody);
+        assert_eq!(m.selected_body_id(), Some("g2"));
+        m.apply(OpsCommand::NextBody);
+        assert_eq!(m.selected_body_id(), Some("g3"));
+        m.apply(OpsCommand::NextBody);
+        assert_eq!(m.selected_body_id(), Some("g1"));
+        m.apply(OpsCommand::PrevBody);
+        assert_eq!(m.selected_body_id(), Some("g3"));
+
+        // `D` toggles back to List
+        m.apply(OpsCommand::ToggleDetail);
+        assert_eq!(m.inspector_mode(), InspectorMode::List);
+
+        // `V` returns to Overview and resets inspector state
+        let ev_out = m.apply(OpsCommand::Overview);
+        assert_eq!(ev_out, vec![OpsEvent::FocusSector(None)]);
+        assert_eq!(m.focus_sector(), None);
+        assert_eq!(m.selected_body_id(), None);
+        assert_eq!(m.inspector_mode(), InspectorMode::List);
+    }
+
+    #[test]
+    fn ring_angle_glides_shortest_path_cw_and_ccw_to_three_oclock() {
+        let mut m = OpsModel::default();
+        // Two Idle bodies sit opposite each other at -75 deg and +105 deg
+        let a = body("a", "Relie", CosmicRing::Idle);
+        let b = body("b", "Relie", CosmicRing::Idle);
+        m.apply(OpsCommand::SetData {
+            bodies: vec![a, b],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m.apply(OpsCommand::Resize {
+            width: 1000.0,
+            height: 800.0,
+        });
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        let fz = m.focused_zone().unwrap().clone();
+
+        // Select "a" (at -75 deg -> needs +75 deg CW to reach 3 o'clock / 0 deg)
+        m.apply(OpsCommand::SelectBody(Some("a".into())));
+        assert!(m.is_ring_gliding());
+        let delta_a = m.goal_ring_angle() - m.ring_angle();
+        assert!(delta_a > 0.0 && delta_a <= PI);
+        for _ in 0..250 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        assert!(!m.is_ring_gliding());
+        let pos_a = m.body_positions()["a"];
+        assert!(pos_a[0] > fz.cx + 0.5);
+        assert!((pos_a[2] - fz.cz).abs() < 5e-3);
+
+        // Now select "b" (180 deg away; shortest path is <= PI)
+        m.apply(OpsCommand::SelectBody(Some("b".into())));
+        assert!(m.is_ring_gliding());
+        let delta_b = m.goal_ring_angle() - m.ring_angle();
+        assert!(delta_b.abs() <= PI + 1e-6);
+        for _ in 0..250 {
+            if !m.tick_glide(0.016) {
+                break;
+            }
+        }
+        assert!(!m.is_ring_gliding());
+        let pos_b = m.body_positions()["b"];
+        assert!(pos_b[0] > fz.cx + 0.5);
+        assert!((pos_b[2] - fz.cz).abs() < 5e-3);
+
+        // Verify CCW path when ring_angle starts at 0 and target is at +60 deg (base_theta = +60 deg -> -60 deg CCW)
+        let mut m2 = OpsModel::default();
+        let c = body("c", "Relie", CosmicRing::Run); // single Run body sits at -60 deg
+        let d = body("d", "Relie", CosmicRing::Run); // second Run body sits at +120 deg
+        m2.apply(OpsCommand::SetData {
+            bodies: vec![c, d],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m2.apply(OpsCommand::Resize {
+            width: 1000.0,
+            height: 800.0,
+        });
+        m2.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        // "d" is at +120 deg -> desired = -120 deg -> CCW (negative delta)
+        m2.apply(OpsCommand::SelectBody(Some("d".into())));
+        let delta_d = m2.goal_ring_angle() - m2.ring_angle();
+        assert!(delta_d < 0.0 && delta_d >= -PI);
     }
 }

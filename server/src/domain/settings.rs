@@ -29,11 +29,11 @@ pub struct Settings {
     /// Model ID for STT ("" = provider default: whisper-large-v3-turbo for Groq, gemini-3.8-flash for Gemini,
     /// gpt-4o-mini-transcribe for OpenAI, gemini-3.8-flash-low for AGY).
     pub stt_model: String,
-    /// Local STT (Parakeet) precision variant: "auto", "fp32", or "int8" (CPU / low-resource).
+    /// Local STT (Parakeet) precision variant: "auto", "fp32", "fp16", or "int8" (CPU / low-resource).
     pub stt_variant: String,
     /// Text-to-speech primary output (or "off"): "kokoro", "gemini", "gcloud", "openai", "windows", or "off".
     pub tts_provider: String,
-    /// Local TTS (Kokoro) precision variant: "auto", "fp32", or "int8" (CPU / low-resource).
+    /// Local TTS (Kokoro) precision variant: "auto", "fp32", "fp16", or "int8" (CPU / low-resource).
     pub tts_variant: String,
     /// Ordered fallback array of server TTS providers (e.g. ["kokoro", "gemini", "windows"]).
     pub tts_providers: Vec<String>,
@@ -191,14 +191,14 @@ impl Settings {
         if !valid_model(&self.stt_model) {
             return Err("Invalid STT model name".into());
         }
-        if !matches!(self.stt_variant.as_str(), "" | "auto" | "fp32" | "int8") {
-            return Err("STT variant must be auto, fp32 or int8".into());
+        if !matches!(self.stt_variant.as_str(), "" | "auto" | "fp32" | "fp16" | "int8") {
+            return Err("STT variant must be auto, fp32, fp16 or int8".into());
         }
         if !matches!(self.tts_provider.as_str(), "browser" | "windows" | "gemini" | "gcloud" | "openai" | "kokoro" | "off") {
             return Err("TTS provider must be kokoro, gemini, gcloud, openai, windows, or off".into());
         }
-        if !matches!(self.tts_variant.as_str(), "" | "auto" | "fp32" | "int8") {
-            return Err("TTS variant must be auto, fp32 or int8".into());
+        if !matches!(self.tts_variant.as_str(), "" | "auto" | "fp32" | "fp16" | "int8") {
+            return Err("TTS variant must be auto, fp32, fp16 or int8".into());
         }
         if self.tts_providers.len() > 8
             || self.tts_providers.iter().any(|p| !matches!(p.as_str(), "kokoro" | "gemini" | "gcloud" | "openai" | "windows"))
@@ -341,6 +341,9 @@ mod tests {
         let variants = d.merged(&json!({ "sttVariant": "int8", "ttsVariant": "fp32" })).unwrap();
         assert_eq!(variants.stt_variant, "int8");
         assert_eq!(variants.tts_variant, "fp32");
+        let variants_fp16 = d.merged(&json!({ "sttVariant": "fp16", "ttsVariant": "fp16" })).unwrap();
+        assert_eq!(variants_fp16.stt_variant, "fp16");
+        assert_eq!(variants_fp16.tts_variant, "fp16");
         assert!(d.merged(&json!({ "sttVariant": "q4" })).is_err());
         assert!(d.merged(&json!({ "ttsVariant": "q4" })).is_err());
         assert!(!old.talking_dnd);

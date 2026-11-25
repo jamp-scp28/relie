@@ -4667,6 +4667,9 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
 
     div()
         .id(("batch-card", bid as usize))
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .p(px(12.0))
         .rounded(px(14.0))
         .bg(alpha(BG_SURFACE, 0.90))
@@ -4678,6 +4681,8 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
         // Batch header + Merge / Cancel controls
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .items_start()
                 .justify_between()
@@ -4691,16 +4696,25 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
                         .gap(px(3.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .min_w(px(0.0))
+                                        .max_w_full()
+                                        .overflow_hidden()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(TEXT_PRIMARY))
-                                        .child(format!("⊞ #{} {}", batch.id, batch.title)),
+                                        .child(format!(
+                                            "⊞ #{} {}",
+                                            batch.id,
+                                            truncate_chars(&batch.title, 120)
+                                        )),
                                 )
                                 .child(badge(
                                     batch.status.to_uppercase(),
@@ -4711,6 +4725,9 @@ fn render_batch_card(batch: &BatchRow, sink: &ConsoleSink) -> gpui::Stateful<gpu
                         )
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .max_w_full()
+                                .overflow_hidden()
                                 .font_family(mono_font())
                                 .text_size(px(10.0))
                                 .text_color(rgb(TEXT_MUTED))
@@ -4842,6 +4859,9 @@ fn render_batch_task_row(task: &BatchTaskRow, sink: &ConsoleSink) -> gpui::Div {
     let session_opt = task.session_id.clone().filter(|s| !s.is_empty());
 
     div()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .p(px(7.0))
         .rounded(px(8.0))
         .bg(alpha(BG_WELL, 0.65))

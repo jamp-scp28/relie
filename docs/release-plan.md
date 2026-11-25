@@ -129,6 +129,10 @@ tokens, because the pack's PowerShell tools have to read them.
 
 ## Step 4: the Tauri release
 
+> 2026-11: the Next.js UI (`ui/`) was retired in favor of the native GPUI windows in `desktop/island-gpui/`.
+> The server no longer serves a web UI (`RELIE_UI`, `ui/out` and the WebView2 windows are gone); the notes below
+> are kept as history.
+
 Repo shape:
 ```
 server/      library crate (relie_server::run) + a tiny bin for dev; unchanged layers inside
@@ -205,5 +209,5 @@ through DNS rebinding. It can start agents and move files, so:
   logged in.
 - **Google Drive and Telegram are optional packs**, set up by the user (own Google OAuth client, own Telegram bot).
   Nothing in the core depends on them.
-- **License: MIT** (`LICENSE`).
+- **License:** none for now; private repository, all rights reserved (MIT dropped 2026-11-25).
 - Still open: telemetry/crash reports (if ever, opt-in only).

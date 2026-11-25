@@ -80,24 +80,13 @@ async fn events(State(s): State<AppState>, headers: HeaderMap) -> impl IntoRespo
     ([(header::CACHE_CONTROL, "no-cache, no-transform")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-/// Where the built UI is (`next build` → ui/out): RELIE_UI, else the one in this source tree.
-fn ui_dir() -> std::path::PathBuf {
-    std::env::var("RELIE_UI").map(Into::into).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/out"))
-}
-
-/// The API under /api; pages a browser opens directly at the root; everything else is the UI's files.
+/// The API under /api, plus the pages a browser opens directly at the root (OAuth callback, Telegram setup).
+/// The UI is native (GPUI, in the desktop shell): the server serves no web UI.
 pub fn router(state: AppState) -> Router {
-    router_with_ui(state, ui_dir())
-}
-
-fn router_with_ui(state: AppState, ui: std::path::PathBuf) -> Router {
     Router::new()
         .nest("/api", api())
         .route("/drive/callback", get(integrations::drive_callback))
         .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
-        .route_service("/island", tower_http::services::ServeFile::new(ui.join("island.html")))
-        .route_service("/overlay", tower_http::services::ServeFile::new(ui.join("overlay.html")))
-        .fallback_service(tower_http::services::ServeDir::new(ui))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
         .with_state(state)
 }

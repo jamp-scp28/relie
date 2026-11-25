@@ -6,8 +6,6 @@
 //! - **Actions out** (`OmnibarEvent`, Omnibar -> bridge): `POST /api/sessions` (new agent),
 //!   `POST /api/sessions/{id}/messages` (follow-up), `POST /api/tasks` (`/remind`), `PATCH /api/settings`
 //!   (engine / model pickers) and `Ctrl+D` dictation through [`DictationRecorder`].
-//! - **Open / prefill**: [`open_channel`] returns a cloneable [`OmnibarOpener`] (global hotkey, tray,
-//!   island) whose requests the bridge forwards as [`OmnibarCommand::Open`] after refreshing stale data.
 //!
 //! These enums are the bridge-side protocol. The GPUI `omnibar_model` keeps its own state types; the
 //! loop wiring maps between them, so this file stays free of GPUI and builds/tests on its own.
@@ -159,45 +157,6 @@ pub struct SessionRow {
     pub goal_id: Option<i64>,
     pub last: Option<String>,
     pub updated_at: String,
-}
-
-// ---------------------------------------------------------------------------------------------
-// Open / prefill channel
-// ---------------------------------------------------------------------------------------------
-
-/// A request to show the Omnibar, from the hotkey, the tray or another surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenRequest {
-    Open { prefill: Option<String> },
-    Prefill(String),
-}
-
-/// Cloneable handle any thread can use to open or prefill the Omnibar. Never blocks.
-#[derive(Clone)]
-pub struct OmnibarOpener {
-    tx: Sender<OpenRequest>,
-}
-
-impl OmnibarOpener {
-    pub fn open(&self) -> bool {
-        self.tx.try_send(OpenRequest::Open { prefill: None }).is_ok()
-    }
-
-    pub fn open_with(&self, text: impl Into<String>) -> bool {
-        let text = text.into();
-        let prefill = (!text.trim().is_empty()).then_some(text);
-        self.tx.try_send(OpenRequest::Open { prefill }).is_ok()
-    }
-
-    pub fn prefill(&self, text: impl Into<String>) -> bool {
-        self.tx.try_send(OpenRequest::Prefill(text.into())).is_ok()
-    }
-}
-
-/// The opener and the receiver [`start_bridge`] consumes. Bounded so a stuck UI can't grow it.
-pub fn open_channel() -> (OmnibarOpener, Receiver<OpenRequest>) {
-    let (tx, rx) = async_channel::bounded(32);
-    (OmnibarOpener { tx }, rx)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -788,19 +747,10 @@ fn handle_event(
     }
 }
 
-/// Maps an open/prefill request to the Omnibar command it becomes.
-pub fn open_command(req: OpenRequest) -> OmnibarCommand {
-    match req {
-        OpenRequest::Open { prefill } => OmnibarCommand::Open { prefill },
-        OpenRequest::Prefill(text) => OmnibarCommand::Prefill(text),
-    }
-}
-
 /// Spawns the bridge tasks on Tauri's async runtime.
 ///
 /// - `cmd_tx`: commands into the GPUI Omnibar.
 /// - `events`: events out of the GPUI Omnibar; the bridge ends when this channel closes.
-/// - `opens`: the receiver from [`open_channel`].
 ///
 /// Nothing is fetched until the Omnibar first opens, so an unused Omnibar costs no requests.
 pub fn start_bridge(
@@ -808,21 +758,10 @@ pub fn start_bridge(
     token: String,
     cmd_tx: Sender<OmnibarCommand>,
     events: Receiver<OmnibarEvent>,
-    opens: Receiver<OpenRequest>,
 ) {
     let client = OmnibarClient::new(port, token.clone());
 
-    // 1. Open / prefill requests -> Omnibar (the Omnibar answers `Opened`, which refreshes).
-    let open_tx = cmd_tx.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Ok(req) = opens.recv().await {
-            if open_tx.send(open_command(req)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // 2. Omnibar events -> HTTP API / dictation.
+    // Omnibar events -> HTTP API / dictation.
     let dictation = OmnibarDictation { port, token, out: cmd_tx.clone(), inner: Mutex::new(None) };
     let fresh = Arc::new(Mutex::new(Freshness::default()));
     let sync = Arc::new(SettingsSync::default());
@@ -971,24 +910,6 @@ mod tests {
         );
         assert!(map_dictation(IslandCommand::SetPointAskQuestion("   ".into())).is_empty());
         assert!(map_dictation(IslandCommand::SetSpeaking(true)).is_empty());
-    }
-
-    #[test]
-    fn opener_channel() {
-        let (opener, rx) = open_channel();
-        assert!(opener.open());
-        assert!(opener.open_with("p:Engineering "));
-        assert!(opener.open_with("   "));
-        assert!(opener.clone().prefill("@relie"));
-        assert_eq!(open_command(rx.try_recv().unwrap()), OmnibarCommand::Open { prefill: None });
-        assert_eq!(
-            open_command(rx.try_recv().unwrap()),
-            OmnibarCommand::Open { prefill: Some("p:Engineering ".into()) }
-        );
-        assert_eq!(open_command(rx.try_recv().unwrap()), OmnibarCommand::Open { prefill: None });
-        assert_eq!(open_command(rx.try_recv().unwrap()), OmnibarCommand::Prefill("@relie".into()));
-        drop(rx);
-        assert!(!opener.open());
     }
 
     #[test]

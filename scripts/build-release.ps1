@@ -10,16 +10,16 @@
     Also supports granular flags to run individual steps or custom combinations.
 
 .PARAMETER CommitAndBuild
-    Path 1 Shortcut: Stages changes, commits, builds the UI and desktop NSIS installer.
+    Path 1 Shortcut: Stages changes, commits, builds the desktop NSIS installer.
 
 .PARAMETER Release
-    Path 2 Shortcut: Bumps version, commits, builds UI and desktop, tags and publishes release via gh.
+    Path 2 Shortcut: Bumps version, commits, builds desktop, tags and publishes release via gh.
 
 .PARAMETER Commit
     Stages files and creates a git commit. Alias: -c.
 
 .PARAMETER Build
-    Builds the UI (npm run build) and Desktop installer (tauri build). Alias: -b.
+    Builds the desktop NSIS installer (tauri build). Alias: -b.
 
 .PARAMETER Bump
     Updates the application version across server/Cargo.toml, desktop/Cargo.toml, and desktop/tauri.conf.json.
@@ -55,7 +55,7 @@
     .\scripts\build-release.ps1 -Release -Bump patch -Message "cockpit radar UX improvements"
 
 .EXAMPLE
-    # Just build the application (UI + desktop installer)
+    # Just build the application (desktop installer)
     .\scripts\build-release.ps1 -Build
 
 .EXAMPLE
@@ -198,7 +198,7 @@ Path 2: Version Update, Commit, Build, and GitHub Publish
   .\scripts\build-release.ps1 -Release -Bump patch -Message "release description"
 
 Granular Flags:
-  -Build          Build UI and Desktop NSIS installer
+  -Build          Build Desktop NSIS installer
   -Commit         Commit changes (-Message, -Files, -All)
   -Bump <type>    Bump version ('patch', 'minor', 'major', or '0.3.x')
   -Publish        Push git tag and publish GitHub release via gh CLI
@@ -214,7 +214,6 @@ Run `Get-Help .\scripts\build-release.ps1 -Detailed` for complete documentation.
 $tauriConfigPath = Join-Path $RepoRoot "desktop\tauri.conf.json"
 $serverCargoPath = Join-Path $RepoRoot "server\Cargo.toml"
 $desktopCargoPath = Join-Path $RepoRoot "desktop\Cargo.toml"
-$uiPackagePath   = Join-Path $RepoRoot "ui\package.json"
 
 # Read current version from desktop/tauri.conf.json
 $currentVersion = ""
@@ -289,13 +288,6 @@ if ($doBump) {
         Set-Content -Path $desktopCargoPath -Value $updatedDesktop -NoNewline
         Write-Success "Updated $desktopCargoPath"
 
-        # Update ui/package.json
-        if (Test-Path $uiPackagePath) {
-            $uiJson = Get-Content $uiPackagePath -Raw
-            $updatedUi = $uiJson -replace '(?<="version":\s*")[^"]+', $newVersion
-            Set-Content -Path $uiPackagePath -Value $updatedUi -NoNewline
-            Write-Success "Updated $uiPackagePath"
-        }
 
         # Update Cargo.lock to reflect new crate versions
         Write-Info "Updating Cargo.lock..."
@@ -343,7 +335,7 @@ if ($doCommit) {
         else {
             # If version was bumped, stage the version files automatically
             if ($doBump) {
-                git add desktop/tauri.conf.json server/Cargo.toml desktop/Cargo.toml Cargo.lock ui/package.json
+                git add desktop/tauri.conf.json server/Cargo.toml desktop/Cargo.toml Cargo.lock
             }
             # Check if anything is staged
             git diff --cached --quiet
@@ -379,28 +371,9 @@ if ($doCommit) {
 # STEP 3: BUILD
 # ==============================================================================
 if ($doBuild) {
-    Write-Step "Step 3: Build (UI, Tests & Desktop Installer)"
+    Write-Step "Step 3: Build (Tests & Desktop Installer)"
 
-    # 3.1: Build Next.js UI
-    Write-Info "Building UI in ui/..."
-    if ($DryRun) {
-        Write-Warn "[DryRun] Would run: npm run build in ui/"
-    }
-    else {
-        Push-Location (Join-Path $RepoRoot "ui")
-        try {
-            npm run build
-            if ($LASTEXITCODE -ne 0) {
-                throw "UI build failed with exit code $LASTEXITCODE"
-            }
-            Write-Success "UI build complete (static export to ui/out)"
-        }
-        finally {
-            Pop-Location
-        }
-    }
-
-    # 3.2: Run Server Tests (unless skipped)
+    # 3.1: Run Server Tests (unless skipped)
     if (-not $SkipTests) {
         Write-Info "Running server tests..."
         if ($DryRun) {
@@ -424,7 +397,7 @@ if ($doBuild) {
         Write-Warn "Skipping server tests (-SkipTests specified)"
     }
 
-    # 3.3: Build Desktop NSIS Installer via Tauri CLI
+    # 3.2: Build Desktop NSIS Installer via Tauri CLI
     $tauriArgs = @('-y', '@tauri-apps/cli@2', 'build')
     Write-Info "Building desktop application and NSIS installer..."
     if ($DryRun) {

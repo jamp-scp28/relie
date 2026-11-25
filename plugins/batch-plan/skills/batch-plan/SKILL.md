@@ -10,8 +10,8 @@ Use this skill when the user invokes `/batch-plan` or asks to break down a large
    - Identify shared integration points (e.g., `mod.rs`, router registration, shared types, UI panels) that multiple features touch.
 
 2. **Partition by file ownership & waves:**
-   - **Wave 1 (`[Wave 1]`):** Tasks that touch **disjoint sets of files** and can run concurrently in isolated git worktrees without merge conflicts (e.g. Task A owns `server/src/infra/foo.rs`, Task B owns `ui/components/Bar.tsx`, Task C owns `server/src/app/baz.rs`).
-   - **Wave 2 (`[Wave 2]`):** Integration, wiring, or follow-up tasks that depend on Wave 1's types/APIs or touch shared files (e.g., wiring into `mod.rs` / `CockpitRadarView.tsx`, or end-to-end verification). Wave 2 starts automatically after Wave 1 merges into the `relie/goal-*` integration branch.
+   - **Wave 1 (`[Wave 1]`):** Tasks that touch **disjoint sets of files** and can run concurrently in isolated git worktrees without merge conflicts (e.g. Task A owns `server/src/infra/foo.rs`, Task B owns `desktop/island-gpui/src/console/bar.rs`, Task C owns `server/src/app/baz.rs`).
+   - **Wave 2 (`[Wave 2]`):** Integration, wiring, or follow-up tasks that depend on Wave 1's types/APIs or touch shared files (e.g., wiring into `mod.rs` / `console/view.rs`, or end-to-end verification). Wave 2 starts automatically after Wave 1 merges into the `relie/goal-*` integration branch.
    - Keep wave count small (usually 1–2 waves, 2–8 tasks total).
 
 3. **Make every task self-contained:**
@@ -36,7 +36,7 @@ Use this skill when the user invokes `/batch-plan` or asks to break down a large
 ```markdown
 <next-steps>
 - [Wave 1] Add `rate_limit` config struct and parser in `server/src/domain/limits.rs`; verify with `cargo test limits`
-- [Wave 1] Create `RateLimitBanner` component in `ui/components/drawer/RateLimitBanner.tsx` taking `{ remaining: number, resetAt: string }`; verify with `npx tsc --noEmit`
-- [Wave 2] Wire `domain::limits` into `server/src/app/sessions.rs` and render `RateLimitBanner` in `ui/components/drawer/panels/SessionPanel.tsx`; verify with `cargo test` and `npx tsc --noEmit`
+- [Wave 1] Add a `rate_limit_banner` GPUI element in `desktop/island-gpui/src/console/rate_limit.rs` taking `remaining: u32, reset_at: String`; verify with `cargo test -q -p island-gpui rate_limit`
+- [Wave 2] Wire `domain::limits` into `server/src/app/sessions.rs` and render `rate_limit_banner` in `desktop/island-gpui/src/console/session.rs`; verify with `cargo test -q -p relie-server -p island-gpui`
 </next-steps>
 ```

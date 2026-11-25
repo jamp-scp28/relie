@@ -1,8 +1,7 @@
-//! Native port of `ui/components/bars/RobotFace.tsx`: the same Relie robot SVG (helmet, visor, ear pods,
-//! shoulder bust, red brain chest emblem), the same 7 modes, palette, per-mode targets and per-field easing.
-//! Each frame [`robot_svg`] writes the same SVG document the TSX writes into the DOM, and [`FaceRaster`]
-//! rasterizes it with resvg (the renderer gpui itself uses) into a full-color image. A test checks the
-//! static geometry against RobotFace.tsx so the two robots can't drift apart.
+//! The Relie robot face (first ported from the retired web UI's `RobotFace.tsx`, now the only copy): the robot
+//! SVG (helmet, visor, ear pods, shoulder bust, red brain chest emblem), 7 modes, palette, per-mode targets and
+//! per-field easing. Each frame [`robot_svg`] writes an SVG document and [`FaceRaster`] rasterizes it with resvg
+//! (the renderer gpui itself uses) into a full-color image.
 //!
 //! Animation is demand-driven: `FaceAnim::step` reports whether another frame is needed, and the view only
 //! calls `window.request_animation_frame()` while that is true. A settled idle face only redraws its gentle
@@ -340,9 +339,7 @@ impl FaceLayers {
 
 const SVG_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">"#;
 
-/// The face in the pose `anim` is in, as [`FaceLayers`]: the markup RobotFace.tsx renders plus the attributes
-/// its frame loop writes. Keep the two in sync; the `svg_geometry_matches_robotface_tsx` test fails if the
-/// static geometry here drifts from the TSX.
+/// The face in the pose `anim` is in, as [`FaceLayers`]: the static markup plus the per-frame attributes.
 pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     let p = anim.cur.snapped();
     let (glow, eye, _core) = mode.palette();
@@ -570,7 +567,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_matches_robotface_tsx() {
+    fn palette_has_distinct_modes() {
         assert_eq!(FaceMode::Idle.palette(), (0x38BDF8, 0xBAE6FD, 0x0EA5E9));
         assert_eq!(FaceMode::Worried.palette(), (0xFB923C, 0xFED7AA, 0xEA580C));
         // All 7 modes have distinct glow colors.
@@ -636,46 +633,6 @@ mod tests {
         }
         assert!(!needs_frame, "settled idle face must not keep the GPU busy");
         assert!(anim.cur.distance(&Targets::REST) < 0.01);
-    }
-
-    /// Every static shape, path and color of the native robot must appear verbatim in RobotFace.tsx,
-    /// so the island draws the very robot the web UI draws.
-    #[test]
-    fn svg_geometry_matches_robotface_tsx() {
-        let tsx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/components/bars/RobotFace.tsx");
-        let tsx = std::fs::read_to_string(tsx_path).expect("RobotFace.tsx next to the crate");
-        let svg = robot_svg(&FaceAnim::new(Instant::now()), FaceMode::Happy);
-        let attr = |name: &str| -> Vec<String> {
-            let key = format!(" {name}=\"");
-            svg.split(&key).skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned).collect()
-        };
-        let mut checked = 0;
-        for d in attr("d") {
-            if d.starts_with("M 110.00 ") {
-                continue; // the animated mouth, computed per frame
-            }
-            assert!(tsx.contains(&format!("d=\"{d}\"")), "path not in RobotFace.tsx: {d}");
-            checked += 1;
-        }
-        for pts in attr("points") {
-            assert!(tsx.contains(&format!("points=\"{pts}\"")), "points not in RobotFace.tsx: {pts}");
-            checked += 1;
-        }
-        let (glow, eye, _) = FaceMode::Happy.palette();
-        let mode_colors = [format!("#{glow:06X}"), format!("#{eye:06X}")];
-        for c in attr("stop-color").into_iter().chain(attr("fill")).chain(attr("stroke")) {
-            if c.starts_with('#') && !mode_colors.contains(&c) {
-                assert!(tsx.contains(&format!("\"{c}\"")), "color not in RobotFace.tsx: {c}");
-            }
-        }
-        for rect in [
-            r#"x="36" y="32" width="184" height="134" rx="52""#,
-            r#"x="55" y="51" width="146" height="96" rx="35""#,
-            r#"x="102" y="154" width="52" height="20" rx="8""#,
-        ] {
-            assert!(svg.contains(rect) && tsx.contains(rect), "helmet/neck rect differs: {rect}");
-        }
-        assert!(checked >= 12, "expected the bust, emblem, helmet and chevron paths, checked {checked}");
     }
 
     #[test]

@@ -33,9 +33,9 @@ You can also run any combination of individual flags:
 
 | Flag | Alias | Description |
 |---|---|---|
-| `-Build` | `-b` | Builds UI (`ui/npm run build`) and NSIS installer (`desktop/tauri build`). |
+| `-Build` | `-b` | Builds the NSIS installer (`desktop/tauri build`). |
 | `-Commit` | `-c` | Creates git commit. Use with `-Message "..."`. |
-| `-Bump <val>` | `-v`, `-Version` | Bumps version (`patch`, `minor`, `major`, or `x.y.z`). Updates `desktop/tauri.conf.json`, `server/Cargo.toml`, `desktop/Cargo.toml`, `Cargo.lock`, and `ui/package.json`. |
+| `-Bump <val>` | `-v`, `-Version` | Bumps version (`patch`, `minor`, `major`, or `x.y.z`). Updates `desktop/tauri.conf.json`, `server/Cargo.toml`, `desktop/Cargo.toml`, and `Cargo.lock`. |
 | `-Publish` | `-p` | Tags git commit, pushes tag, and publishes GitHub Release with installer via `gh`. |
 | `-Message <msg>` | `-m` | Commit message. |
 | `-Files <list>` | | Specific files to stage instead of default tracked modifications. |

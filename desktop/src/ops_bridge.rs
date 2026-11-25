@@ -15,7 +15,9 @@
 //! own (`cargo test -p relie-desktop --lib`).
 
 use async_channel::{Receiver, Sender};
-use island_gpui::ops_model::{CosmicBody, CosmicMoon, CosmicRing};
+use island_gpui::ops_model::{
+    CosmicApproval, CosmicBody, CosmicMoon, CosmicProposal, CosmicRing,
+};
 use island_gpui::PendingApproval;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -930,11 +932,19 @@ impl OpsRadarState {
 
             let own_ids: HashSet<&str> = own.iter().map(|s| s.id.as_str()).collect();
             let has_approval = own.iter().any(|s| approval_sessions.contains(s.id.as_str()));
-            let approvals = self
+            let approval_requests: Vec<CosmicApproval> = self
                 .approvals
                 .iter()
                 .filter(|a| a.session_id.as_deref().is_some_and(|id| own_ids.contains(id)))
-                .count() as u32;
+                .map(build_approval)
+                .collect();
+            let approvals = approval_requests.len() as u32;
+            let proposals: Vec<CosmicProposal> = self
+                .proposals
+                .iter()
+                .filter(|p| p.goal_id == Some(g.id))
+                .map(build_proposal)
+                .collect();
             let summary = own
                 .iter()
                 .find_map(|s| s.last.as_deref().and_then(non_empty));
@@ -994,8 +1004,8 @@ impl OpsRadarState {
                 parked: count_u32(g.parked),
                 approvals,
                 last_event_at: g.last_event_at.clone(),
-                proposals: Vec::new(),
-                approval_requests: Vec::new(),
+                proposals,
+                approval_requests,
             });
         }
 
@@ -1008,11 +1018,19 @@ impl OpsRadarState {
             }
 
             let has_approval = approval_sessions.contains(s.id.as_str());
-            let approvals = self
+            let approval_requests: Vec<CosmicApproval> = self
                 .approvals
                 .iter()
                 .filter(|a| a.session_id.as_deref() == Some(s.id.as_str()))
-                .count() as u32;
+                .map(build_approval)
+                .collect();
+            let approvals = approval_requests.len() as u32;
+            let proposals: Vec<CosmicProposal> = self
+                .proposals
+                .iter()
+                .filter(|p| p.goal_id.is_none() && p.session == s.id)
+                .map(build_proposal)
+                .collect();
             let running = s.status == "running";
             let project = s
                 .project
@@ -1065,8 +1083,8 @@ impl OpsRadarState {
                 parked: 0,
                 approvals,
                 last_event_at: non_empty(&s.updated_at),
-                proposals: Vec::new(),
-                approval_requests: Vec::new(),
+                proposals,
+                approval_requests,
             });
         }
 
@@ -1089,6 +1107,28 @@ fn count_u32(v: i64) -> u32 {
 fn non_empty(s: &str) -> Option<String> {
     let trimmed = s.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn build_proposal(p: &OpsProposalRow) -> CosmicProposal {
+    let title = if p.title.trim().is_empty() {
+        p.text.clone()
+    } else {
+        p.title.clone()
+    };
+    CosmicProposal {
+        id: p.id,
+        title,
+        kind: p.kind.clone(),
+    }
+}
+
+fn build_approval(a: &PendingApproval) -> CosmicApproval {
+    CosmicApproval {
+        id: a.id.clone(),
+        session: a.session_id.clone().unwrap_or_default(),
+        tool: a.tool.clone().unwrap_or_default(),
+        summary: a.label().to_string(),
+    }
 }
 
 fn build_moon(s: &OpsSessionRow, unseen_map: &HashMap<String, u64>) -> CosmicMoon {
@@ -1503,9 +1543,39 @@ mod tests {
             id: "ap-1".into(),
             session_id: Some("sess-goal".into()),
             tool: Some("Bash".into()),
-            summary: None,
+            summary: Some("Run cargo test".into()),
             prompt: None,
         }])));
+        assert!(state.apply(OpsCommand::SetProposals(vec![
+            OpsProposalRow {
+                id: 11,
+                session: "sess-goal".into(),
+                text: "Verify build".into(),
+                kind: "verify".into(),
+                title: "Verify build".into(),
+                project: Some("Engineering".into()),
+                engine: Some("gemini".into()),
+                goal_id: Some(64),
+                goal_title: Some("Inspector".into()),
+                group_id: None,
+                group_title: None,
+                created_at: "2026-11-24T20:12:00Z".into(),
+            },
+            OpsProposalRow {
+                id: 12,
+                session: "sess-other".into(),
+                text: "Other goal step".into(),
+                kind: "next".into(),
+                title: "Other goal step".into(),
+                project: Some("Engineering".into()),
+                engine: None,
+                goal_id: Some(99),
+                goal_title: None,
+                group_id: None,
+                group_title: None,
+                created_at: "2026-11-24T20:12:00Z".into(),
+            },
+        ])));
 
         let data = state.build_ops_data();
         assert_eq!(data.bodies.len(), 2);
@@ -1522,6 +1592,15 @@ mod tests {
         assert_eq!(goal.tasks, 4);
         assert_eq!(goal.parked, 3);
         assert_eq!(goal.approvals, 1);
+        assert_eq!(goal.proposals.len(), 1);
+        assert_eq!(goal.proposals[0].id, 11);
+        assert_eq!(goal.proposals[0].title, "Verify build");
+        assert_eq!(goal.proposals[0].kind, "verify");
+        assert_eq!(goal.approval_requests.len(), 1);
+        assert_eq!(goal.approval_requests[0].id, "ap-1");
+        assert_eq!(goal.approval_requests[0].session, "sess-goal");
+        assert_eq!(goal.approval_requests[0].tool, "Bash");
+        assert_eq!(goal.approval_requests[0].summary, "Run cargo test");
         assert_eq!(goal.last_event_at.as_deref(), Some("2026-11-24T20:10:00Z"));
         assert_eq!(goal.moons[0].engine, "gemini");
         assert_eq!(goal.moons[0].status, "running");

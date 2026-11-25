@@ -32,6 +32,7 @@ pub mod surfaces;
 pub mod talking;
 pub mod talking_memory;
 pub mod tasks;
+pub mod titles;
 pub mod voice;
 
 use serde_json::Value;

@@ -479,6 +479,16 @@ fn console_target_for_goal(id: &str) -> ConsoleTarget {
     id.trim().parse::<i64>().map(ConsoleTarget::Goal).unwrap_or_default()
 }
 
+/// Parses an Ops body id (`"goal-64"` or `"64"`) into a numeric goal id.
+fn ops_goal_id(body_id: &str) -> Option<i64> {
+    body_id
+        .strip_prefix("goal-")
+        .unwrap_or(body_id)
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
 fn attach_origin_guards<'a>(
     builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
     port: u16,
@@ -1006,14 +1016,55 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                 OpsEvent::OpenDrawer => {
                     open_console(&app, ConsoleTarget::default());
                 }
+                OpsEvent::ApproveProposal { body_id: _, proposal_id } => {
+                    if bridge_ev_tx
+                        .send(bridge::OpsEvent::ApproveProposal { id: proposal_id })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                OpsEvent::AnswerApproval { approval_id, allow } => {
+                    if bridge_ev_tx
+                        .send(bridge::OpsEvent::AnswerApproval {
+                            id: approval_id,
+                            allow,
+                            answers: None,
+                            message: None,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                OpsEvent::CloseGoal(body_id) => {
+                    if let Some(id) = ops_goal_id(&body_id) {
+                        if bridge_ev_tx
+                            .send(bridge::OpsEvent::CloseGoal { id })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        log_island(&format!("ops close goal ignored non-goal id={body_id}"));
+                    }
+                }
+                OpsEvent::CloseSession(session_id) => {
+                    if bridge_ev_tx
+                        .send(bridge::OpsEvent::CloseSession { session_id })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 OpsEvent::Ready { .. }
                 | OpsEvent::Failed(_)
                 | OpsEvent::Exited
                 | OpsEvent::FocusSector(_)
-                | OpsEvent::ApproveProposal { .. }
-                | OpsEvent::AnswerApproval { .. }
-                | OpsEvent::CloseGoal(_)
-                | OpsEvent::CloseSession(_)
                 | OpsEvent::HoverChanged { .. } => {}
             }
         }

@@ -8,7 +8,8 @@
 //! - a typed session composer (Enter sends or redirects, Shift/Ctrl+Enter newline, Ctrl+V paste);
 //! - a header with back navigation, the current title, refresh and hide controls;
 //! - keyboard shortcuts (`Esc` back/hide, `Ctrl+1..9`/`Ctrl+0` jump to a hub, `Ctrl+Tab` cycle hubs,
-//!   `Ctrl+G` jump from a session to its goal, `Ctrl+R` refresh);
+//!   `Ctrl+G` jump from a session to its goal, `Ctrl+R` refresh, `H` (or `Ctrl+H` while typing)
+//!   home: close every open view at once and land back on the ring);
 //! - a bottom-right toast stack fed by [`ConsoleCommand::SetToast`] that auto-dismisses.
 //!
 //! The routed body comes from [`session::render`], [`hubs_work::render_work_hub`],
@@ -112,6 +113,8 @@ enum ShellKey {
     StepTab(isize),
     JumpToGoal,
     Refresh,
+    /// Close the whole Console (drawer or sessions, whatever back stack) and return to the ring.
+    Home,
 }
 
 fn resolve_shell_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<ShellKey> {
@@ -119,9 +122,14 @@ fn resolve_shell_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Sh
         return None;
     }
     if !ctrl {
-        return (key == "escape").then_some(ShellKey::Back);
+        return match key {
+            "escape" => Some(ShellKey::Back),
+            "h" if !shift => Some(ShellKey::Home),
+            _ => None,
+        };
     }
     match key {
+        "h" if !shift => Some(ShellKey::Home),
         "tab" => Some(ShellKey::StepTab(if shift { -1 } else { 1 })),
         "g" if !shift => Some(ShellKey::JumpToGoal),
         "r" if !shift => Some(ShellKey::Refresh),
@@ -224,6 +232,8 @@ pub struct ConsoleView {
     wants_goal_chat_focus: bool,
     pending_scroll_to_bottom: bool,
     dictation_down: Option<Instant>,
+    /// Quick chat opened on a goal: open its new-chat draft once the goal detail arrives.
+    compact_goal_chat_pending: bool,
     toasts: Vec<ToastEntry>,
     next_toast_id: u64,
     /// Last hub shown, so switching back from Sessions & Goals lands where the user was.
@@ -315,6 +325,7 @@ impl ConsoleView {
             wants_goal_chat_focus: false,
             pending_scroll_to_bottom: initial_is_session,
             dictation_down: None,
+            compact_goal_chat_pending: false,
             toasts: Vec::new(),
             next_toast_id: 1,
             last_hub: ConsoleTarget::default(),
@@ -414,6 +425,60 @@ impl ConsoleView {
         self.model.visible
     }
 
+    /// Whether the Console is the compact quick chat docked beside the Ops focus card.
+    pub fn is_compact(&self) -> bool {
+        self.model.visible && self.model.compact
+    }
+
+    /// Whether keyboard focus is inside the Console (its root, composer or goal chat).
+    pub fn has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.composer_focus.is_focused(window)
+            || self.goal_chat_focus.is_focused(window)
+    }
+
+    /// Hands the keyboard to the quick chat's composer (or goal chat draft).
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_active_target(window);
+        cx.notify();
+    }
+
+    /// Grows the quick chat into the full modal Console on the same target.
+    pub fn expand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.compact {
+            return;
+        }
+        self.model.compact = false;
+        self.compact_goal_chat_pending = false;
+        self.focus_active_target(window);
+        cx.notify();
+    }
+
+    /// Opens the goal's new-chat draft for a quick chat on a goal, once its detail is loaded.
+    fn open_pending_compact_goal_chat(&mut self, window: &mut Window) {
+        if !self.compact_goal_chat_pending {
+            return;
+        }
+        let ConsoleTarget::Goal(gid) = self.model.target else {
+            self.compact_goal_chat_pending = false;
+            return;
+        };
+        if !self.model.compact || !self.model.visible {
+            self.compact_goal_chat_pending = false;
+            return;
+        }
+        let Some(detail) = self.model.goal.as_ref().filter(|d| d.goal_id == gid && !d.loading) else {
+            return;
+        };
+        self.compact_goal_chat_pending = false;
+        if detail.new_chat.is_none() {
+            let engine = session::default_goal_engine(&self.model, detail);
+            self.model.apply_goal_ui(GoalUiAction::OpenChatDraft { engine });
+        }
+        self.wants_goal_chat_focus = true;
+        window.focus(&self.goal_chat_focus);
+    }
+
     /// Monotonic counter bumped on every explicit `Show`/`Open` command so the host window
     /// re-activates even when the Console was already open.
     pub fn show_seq(&self) -> u64 {
@@ -459,7 +524,11 @@ impl ConsoleView {
             }
             _ => None,
         };
+        if let ConsoleCommand::OpenCompact(target) = &cmd {
+            self.compact_goal_chat_pending = matches!(target, ConsoleTarget::Goal(_));
+        }
         let effect = self.model.apply(cmd);
+        self.open_pending_compact_goal_chat(window);
         let target_changed = prev_target != self.model.target;
         if target_changed {
             selectable::clear(window, cx);
@@ -724,6 +793,12 @@ impl ConsoleView {
         goals.first().map(|g| ConsoleTarget::Goal(g.id))
     }
 
+    /// `H`: drop the whole back stack and close the Console, straight back to the ring.
+    fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.model.return_target = None;
+        self.hide(cx);
+    }
+
     /// Closes the Console layer (Esc on a hub, the close button, a click on the backdrop).
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.model.visible {
@@ -731,6 +806,8 @@ impl ConsoleView {
         }
         self.cancel_live_dictation();
         self.model.visible = false;
+        self.model.compact = false;
+        self.compact_goal_chat_pending = false;
         self.host.emit(ConsoleEvent::VisibilityChanged(false));
         cx.notify();
     }
@@ -808,6 +885,20 @@ impl ConsoleView {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        // Quick chat: Esc closes it (no back-stack), Ctrl+E grows it into the full Console.
+        if self.model.compact && !m.alt && !m.shift {
+            if key == "escape" && !m.control {
+                self.hide(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "e" && m.control {
+                self.expand(window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if m.control && !m.alt && !m.shift && key == "c" {
@@ -1085,6 +1176,7 @@ impl ConsoleView {
         cx.stop_propagation();
         match action {
             ShellKey::Back => self.go_back(window, cx),
+            ShellKey::Home => self.go_home(cx),
             ShellKey::SelectTab(tab) => self.go_to(ConsoleTarget::Hub(tab), window, cx),
             ShellKey::StepTab(delta) => {
                 let current = self.model.target.tab().unwrap_or_default();
@@ -1748,6 +1840,103 @@ fn header_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::
         .child(label)
 }
 
+impl ConsoleView {
+    /// Title of the quick chat's target: the session or goal title, else a generic label.
+    fn compact_title(&self) -> (&'static str, String) {
+        match &self.model.target {
+            ConsoleTarget::Session(id) => {
+                let title = self
+                    .model
+                    .sessions
+                    .get(id)
+                    .map(|s| s.title.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| id.clone());
+                (">_", title)
+            }
+            ConsoleTarget::Goal(gid) => {
+                let title = self
+                    .model
+                    .goals
+                    .get(gid)
+                    .map(|g| g.title.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| format!("Goal #{gid}"));
+                ("◎", format!("New chat · {title}"))
+            }
+            _ => ("·", "Quick chat".to_string()),
+        }
+    }
+
+    /// Slim title bar for the quick chat: kind glyph, one-line title, Expand and Close.
+    fn render_compact_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (glyph, title) = self.compact_title();
+        let icon_btn = |id: &'static str, label: &'static str, tip_hover: u32| {
+            div()
+                .id(id)
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_MUTED))
+                .cursor_pointer()
+                .hover(move |s| s.bg(alpha(tip_hover, 0.12)).text_color(rgb(TEXT_BODY)))
+                .child(label)
+        };
+        div()
+            .flex_none()
+            .h(px(38.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .bg(rgb(BG_HEADER))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family("Cascadia Mono")
+                    .text_size(px(11.0))
+                    .text_color(rgb(ACCENT_SKY))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT_BODY))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(title),
+            )
+            .child(
+                icon_btn("console-compact-expand", "⤢ Expand", ACCENT_SKY).on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.expand(window, cx);
+                        cx.stop_propagation();
+                    },
+                )),
+            )
+            .child(
+                icon_btn("console-compact-close", "✕", ACCENT_RED).on_click(cx.listener(
+                    |view, _, _window, cx| {
+                        view.hide(cx);
+                        cx.stop_propagation();
+                    },
+                )),
+            )
+    }
+}
+
 impl Render for ConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         selectable::begin_frame(window, cx);
@@ -1771,13 +1960,21 @@ impl Render for ConsoleView {
             } else if std::mem::take(&mut self.wants_composer_focus) && session_open {
                 self.composer_focus.focus(window);
             } else if std::mem::take(&mut self.wants_focus)
-                || (!child_focused && !self.focus.contains_focused(window, cx))
+                // The full Console keeps the keyboard; the quick chat shares it with the radar.
+                || (!self.model.compact
+                    && !child_focused
+                    && !self.focus.contains_focused(window, cx))
             {
                 self.focus.focus(window);
             }
         }
-        let sidebar = self.render_sidebar(cx);
-        let header = self.render_header(cx);
+        let compact = self.model.compact;
+        let sidebar = (!compact).then(|| self.render_sidebar(cx).into_any_element());
+        let header = if compact {
+            self.render_compact_header(cx).into_any_element()
+        } else {
+            self.render_header(cx).into_any_element()
+        };
         let toasts = self.render_toasts(cx);
         let body = self.render_body(window);
         match mode_of(&self.model.target) {
@@ -1831,7 +2028,7 @@ impl Render for ConsoleView {
             .font_family("Segoe UI")
             .flex()
             .flex_row()
-            .child(sidebar)
+            .children(sidebar)
             .child(
                 div()
                     .flex_1()
@@ -1854,6 +2051,10 @@ mod tests {
     fn escape_goes_back_without_modifiers() {
         assert_eq!(resolve_shell_key("escape", false, false, false), Some(ShellKey::Back));
         assert_eq!(resolve_shell_key("escape", false, true, false), None);
+        assert_eq!(resolve_shell_key("h", false, false, false), Some(ShellKey::Home));
+        assert_eq!(resolve_shell_key("h", true, false, false), Some(ShellKey::Home));
+        assert_eq!(resolve_shell_key("h", false, true, false), None);
+        assert_eq!(resolve_shell_key("h", false, false, true), None);
     }
 
     #[test]

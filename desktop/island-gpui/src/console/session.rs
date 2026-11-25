@@ -1208,10 +1208,13 @@ fn render_session_panel_with_focus(
         .flex_col()
         .overflow_hidden()
         .text_color(rgb(TEXT_BODY))
-        .child(render_session_header(
-            model, detail, summary, running, closed, sink,
-        ))
-        .child(render_permissions_bar(detail, summary, running, sink))
+        // Quick chat (compact) keeps only the transcript and composer; the host draws a slim title.
+        .when(!model.compact, |d| {
+            d.child(render_session_header(
+                model, detail, summary, running, closed, sink,
+            ))
+            .child(render_permissions_bar(detail, summary, running, sink))
+        })
         .child(render_session_stream(
             detail,
             live_running,
@@ -1265,14 +1268,14 @@ fn render_goal_panel_with_focus(
         .flex_col()
         .overflow_hidden()
         .text_color(rgb(TEXT_BODY))
-        .child(render_goal_header(model, detail, summary, sink))
+        .when(!model.compact, |d| d.child(render_goal_header(model, detail, summary, sink)))
         .child(
             div()
                 .id("goal-inspector-scroll")
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
-                .p(px(16.0))
+                .p(px(if model.compact { 10.0 } else { 16.0 }))
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
@@ -1295,27 +1298,36 @@ fn render_goal_panel_with_focus(
                         sink,
                     ))
                 })
-                .when(!buckets.gates.is_empty(), |d| {
+                // Quick chat: just the new-chat form; the inspector sections live in the full view.
+                .when(model.compact && detail.new_chat.is_none() && !detail.loading, |d| {
+                    d.child(render_inline_notice(
+                        "No chat open. Press Ctrl+D to dictate a new one, or expand for the full goal view.",
+                        ACCENT_SKY,
+                    ))
+                })
+                .when(!model.compact && !buckets.gates.is_empty(), |d| {
                     d.child(render_gates_section(&buckets.gates, sink))
                 })
-                .when(!buckets.done_and_review.is_empty(), |d| {
+                .when(!model.compact && !buckets.done_and_review.is_empty(), |d| {
                     d.child(render_done_review_section(
                         detail.goal_id,
                         &buckets.done_and_review,
                         sink,
                     ))
                 })
-                .child(render_proposals_section(
-                    model,
-                    detail,
-                    summary,
-                    &buckets.steps,
-                    sink,
-                ))
-                .when(!detail.batches.is_empty(), |d| {
+                .when(!model.compact, |d| {
+                    d.child(render_proposals_section(
+                        model,
+                        detail,
+                        summary,
+                        &buckets.steps,
+                        sink,
+                    ))
+                })
+                .when(!model.compact && !detail.batches.is_empty(), |d| {
                     d.child(render_batches_section(&detail.batches, sink))
                 })
-                .when(!detail.parked.is_empty(), |d| {
+                .when(!model.compact && !detail.parked.is_empty(), |d| {
                     d.child(render_parked_section(&detail.parked, sink))
                 }),
         )
@@ -5122,6 +5134,9 @@ mod tests {
         assert_eq!(k(&mut buf, "h", Some("h"), false, false, false), ComposerKey::Edited);
         assert_eq!(k(&mut buf, "i", Some("I"), false, false, true), ComposerKey::Edited);
         assert_eq!(k(&mut buf, "space", Some(" "), false, false, false), ComposerKey::Edited);
+        assert_eq!(buf.as_str(), "hI ");
+        // Ctrl+H is the Console's "home" chord: the composer must let it fall through.
+        assert_eq!(k(&mut buf, "h", Some("h"), true, false, false), ComposerKey::Ignored);
         assert_eq!(buf.as_str(), "hI ");
         assert_eq!(k(&mut buf, "enter", None, false, false, true), ComposerKey::Edited);
         assert_eq!(buf.as_str(), "hI \n");

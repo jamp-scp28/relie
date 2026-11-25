@@ -153,6 +153,54 @@ impl SectorFilterCounts {
     }
 }
 
+/// Number of quick-jump slots in the focused-sector dock (keys `1`..`4`).
+pub const DOCK_SLOTS: usize = 4;
+
+/// One badge of the quick-jump dock shown at the bottom while a sector is focused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockSector {
+    /// 1-based slot; pressing this digit jumps to the sector.
+    pub slot: usize,
+    pub name: String,
+    pub tint: u32,
+    /// True for the sector that is focused right now.
+    pub current: bool,
+    pub running: usize,
+    pub waiting: usize,
+}
+
+/// Sectors with goals, most active first: running work, then waiting on the user, then the
+/// latest event timestamp, then layout order.
+pub fn rank_active_sectors(zones: &[Zone]) -> Vec<String> {
+    let mut ranked: Vec<(usize, bool, bool, String, &str)> = zones
+        .iter()
+        .enumerate()
+        .filter(|(_, z)| !z.bodies.is_empty())
+        .map(|(i, z)| {
+            let latest = z
+                .bodies
+                .iter()
+                .filter_map(|b| b.last_event_at.clone())
+                .max()
+                .unwrap_or_default();
+            (
+                i,
+                z.bodies.iter().any(is_running_body),
+                z.bodies.iter().any(is_waiting_body),
+                latest,
+                z.name.as_str(),
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.into_iter().map(|r| r.4.to_string()).collect()
+}
+
 /// An open proposal (suggested next step) on a goal, approvable from the inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CosmicProposal {
@@ -754,6 +802,12 @@ pub enum OpsCommand {
     ToggleFilter(SectorFilter),
     /// `Enter`: open the selected body (session console, or goal console).
     OpenSelected,
+    /// `N`: quick chat with the selected goal's most relevant session (or the goal itself).
+    QuickChat,
+    /// `1`..`4`: jump to the sector in that dock slot (1-based).
+    JumpDock(usize),
+    /// `` ` ``: jump back to the previously focused sector.
+    JumpBack,
     TickGlide(f64),
     Show,
     Hide,
@@ -770,6 +824,8 @@ pub enum OpsEvent {
     FocusSector(Option<String>),
     SelectGoal(String),
     OpenSession(String),
+    /// Open the compact quick chat beside the focus card on a session id or goal body id.
+    QuickChat(String),
     OpenDrawer,
     ClickIntake,
     /// Approve an open proposal on a goal.
@@ -833,6 +889,11 @@ pub struct OpsModel {
     hover_moon_id: Option<String>,
     hover_sector: Option<String>,
     hover_intake: bool,
+
+    /// Quick-jump dock: up to [`DOCK_SLOTS`] sector names in stable slot order.
+    dock: Vec<String>,
+    /// Focused sectors, most recent first (for `JumpBack` and dock slot replacement).
+    focus_history: Vec<String>,
 }
 
 impl Default for OpsModel {
@@ -869,6 +930,8 @@ impl Default for OpsModel {
             hover_moon_id: None,
             hover_sector: None,
             hover_intake: false,
+            dock: Vec::new(),
+            focus_history: Vec::new(),
         };
         m.rebuild_layout();
         m
@@ -910,6 +973,7 @@ impl OpsModel {
                 let changed = self.focus_sector.as_deref().map(str::to_lowercase)
                     != sector.as_deref().map(str::to_lowercase);
                 self.focus_sector = sector;
+                self.note_focus();
                 if changed {
                     self.reset_inspector_state();
                 }
@@ -1090,6 +1154,44 @@ impl OpsModel {
                     None => Vec::new(),
                 }
             }
+            OpsCommand::QuickChat => {
+                if self.parked {
+                    return Vec::new();
+                }
+                self.quick_chat_target()
+                    .map(|id| vec![OpsEvent::QuickChat(id)])
+                    .unwrap_or_default()
+            }
+            OpsCommand::JumpDock(slot) => {
+                if self.parked || slot == 0 {
+                    return Vec::new();
+                }
+                let Some(name) = self.dock.get(slot - 1).cloned() else {
+                    return Vec::new();
+                };
+                if self.focus_sector.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&name)) {
+                    self.free = false;
+                    self.retarget(false);
+                    return Vec::new();
+                }
+                self.set_focus_and_emit(Some(name))
+            }
+            OpsCommand::JumpBack => {
+                if self.parked {
+                    return Vec::new();
+                }
+                let skip = usize::from(self.focus_sector.is_some());
+                let target = self
+                    .focus_history
+                    .iter()
+                    .skip(skip)
+                    .find(|h| self.zone_exists(h))
+                    .cloned();
+                match target {
+                    Some(name) => self.set_focus_and_emit(Some(name)),
+                    None => Vec::new(),
+                }
+            }
             OpsCommand::TickGlide(dt) => {
                 self.tick_glide(dt);
                 Vec::new()
@@ -1150,6 +1252,23 @@ impl OpsModel {
         self.selected_body_id.as_deref()
     }
 
+    /// Quick chat target for the selection: a session node itself; for a goal, the session the
+    /// user most likely wants to answer (finished-unread, then running, then first listed), else
+    /// the goal body id (opens a new chat on it).
+    pub fn quick_chat_target(&self) -> Option<String> {
+        let body = self.selected_body()?;
+        if body.kind == "session" {
+            return Some(body.id.clone());
+        }
+        let moon = body
+            .moons
+            .iter()
+            .find(|m| m.unseen && !m.running)
+            .or_else(|| body.moons.iter().find(|m| m.running))
+            .or_else(|| body.moons.first());
+        Some(moon.map_or_else(|| body.id.clone(), |m| m.id.clone()))
+    }
+
     pub fn selected_body(&self) -> Option<&CosmicBody> {
         let id = self.selected_body_id.as_deref()?;
         self.focused_zone()
@@ -1206,6 +1325,75 @@ impl OpsModel {
             all: fz.bodies.len(),
             running: fz.bodies.iter().filter(|b| is_running_body(b)).count(),
             waiting: fz.bodies.iter().filter(|b| is_waiting_body(b)).count(),
+        }
+    }
+
+    /// Quick-jump dock badges in slot order (`1`..`4`).
+    pub fn sector_dock(&self) -> Vec<DockSector> {
+        let focus = self.focus_sector.as_deref();
+        self.dock
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                let z = self.layout.zones.iter().find(|z| z.name.eq_ignore_ascii_case(name))?;
+                Some(DockSector {
+                    slot: i + 1,
+                    name: z.name.clone(),
+                    tint: zone_tint(z),
+                    current: focus.is_some_and(|f| f.eq_ignore_ascii_case(&z.name)),
+                    running: z.bodies.iter().filter(|b| is_running_body(b)).count(),
+                    waiting: z.bodies.iter().filter(|b| is_waiting_body(b)).count(),
+                })
+            })
+            .collect()
+    }
+
+    fn zone_exists(&self, name: &str) -> bool {
+        self.layout.zones.iter().any(|z| z.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Records the focused sector in the history and gives it a dock slot when it has none:
+    /// a free slot, else the slot of the least recently focused sector (other slots stay put).
+    fn note_focus(&mut self) {
+        let Some(focus) = self.focus_sector.clone() else {
+            return;
+        };
+        self.focus_history.retain(|h| !h.eq_ignore_ascii_case(&focus));
+        self.focus_history.insert(0, focus.clone());
+        self.focus_history.truncate(16);
+        if self.dock.iter().any(|d| d.eq_ignore_ascii_case(&focus)) {
+            return;
+        }
+        if self.dock.len() < DOCK_SLOTS {
+            self.dock.push(focus);
+            return;
+        }
+        let age = |name: &str| {
+            self.focus_history
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case(name))
+                .unwrap_or(usize::MAX)
+        };
+        let victim = (0..self.dock.len())
+            .max_by(|&a, &b| age(&self.dock[a]).cmp(&age(&self.dock[b])).then(a.cmp(&b)))
+            .unwrap_or(DOCK_SLOTS - 1);
+        self.dock[victim] = focus;
+    }
+
+    /// Drops dock slots whose sector is gone and fills free slots with the most active sectors.
+    fn refresh_dock(&mut self) {
+        let zones = &self.layout.zones;
+        self.dock.retain(|d| zones.iter().any(|z| z.name.eq_ignore_ascii_case(d)));
+        if self.dock.len() >= DOCK_SLOTS {
+            return;
+        }
+        for name in rank_active_sectors(zones) {
+            if self.dock.len() >= DOCK_SLOTS {
+                break;
+            }
+            if !self.dock.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+                self.dock.push(name);
+            }
         }
     }
 
@@ -1602,6 +1790,7 @@ impl OpsModel {
         let changed = self.focus_sector.as_deref().map(str::to_lowercase)
             != sector.as_deref().map(str::to_lowercase);
         self.focus_sector = sector.clone();
+        self.note_focus();
         if changed {
             self.reset_inspector_state();
         }
@@ -1733,6 +1922,7 @@ impl OpsModel {
         self.body_pos = positions;
         self.intake_y = self.layout.d / 2.0 + 1.2;
         self.ground_r = 30.0_f64.max(self.layout.w.max(self.layout.d) * 1.6);
+        self.refresh_dock();
         self.rebuild_focus_derived();
     }
 
@@ -2529,5 +2719,124 @@ mod tests {
         });
         assert_eq!(m.sector_filter(), SectorFilter::Running);
         assert_eq!(m.selected_body_id(), Some("i1"));
+    }
+
+    fn dock_names(m: &OpsModel) -> Vec<String> {
+        m.sector_dock().into_iter().map(|d| d.name).collect()
+    }
+
+    fn dock_model(sectors: &[&str]) -> OpsModel {
+        let mut m = OpsModel::default();
+        let bodies = sectors
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut b = body(&format!("g{i}"), s, CosmicRing::Idle);
+                b.last_event_at = Some(format!("2026-11-2{i}T10:00:00Z"));
+                b
+            })
+            .collect();
+        m.apply(OpsCommand::SetData {
+            bodies,
+            sectors: sectors.iter().map(|s| s.to_string()).collect(),
+            unsorted_count: 0,
+            any_running: false,
+        });
+        m
+    }
+
+    #[test]
+    fn dock_fills_with_most_active_sectors_first() {
+        let mut m = OpsModel::default();
+        let mut run = body("r", "Run", CosmicRing::Run);
+        run.running = true;
+        let wait = body("w", "Wait", CosmicRing::Now);
+        let mut old = body("o", "Old", CosmicRing::Idle);
+        old.last_event_at = Some("2026-01-01T00:00:00Z".into());
+        let mut new = body("n", "New", CosmicRing::Idle);
+        new.last_event_at = Some("2026-11-01T00:00:00Z".into());
+        let quiet = body("q", "Quiet", CosmicRing::Idle);
+        m.apply(OpsCommand::SetData {
+            bodies: vec![quiet, old, new, wait, run],
+            sectors: vec!["Quiet".into(), "Old".into(), "New".into(), "Wait".into(), "Run".into(), "Empty".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        assert_eq!(dock_names(&m), vec!["Run", "Wait", "New", "Old"]);
+        let dock = m.sector_dock();
+        assert_eq!(dock[0].slot, 1);
+        assert_eq!(dock[0].running, 1);
+        assert_eq!(dock[1].waiting, 1);
+        assert!(dock.iter().all(|d| !d.current));
+    }
+
+    #[test]
+    fn jump_dock_focuses_slot_and_marks_current() {
+        let mut m = dock_model(&["A", "B", "C"]);
+        let slots = dock_names(&m);
+        let evs = m.apply(OpsCommand::JumpDock(2));
+        assert_eq!(evs, vec![OpsEvent::FocusSector(Some(slots[1].clone()))]);
+        assert_eq!(m.focus_sector(), Some(slots[1].as_str()));
+        assert!(m.sector_dock()[1].current);
+        // Same slot again just re-frames; out-of-range slots do nothing.
+        assert!(m.apply(OpsCommand::JumpDock(2)).is_empty());
+        assert!(m.apply(OpsCommand::JumpDock(4)).is_empty());
+        assert!(m.apply(OpsCommand::JumpDock(0)).is_empty());
+        // Slots stay put when jumping between sectors already in the dock.
+        m.apply(OpsCommand::JumpDock(1));
+        assert_eq!(dock_names(&m), slots);
+    }
+
+    #[test]
+    fn jump_back_toggles_between_last_two_sectors() {
+        let mut m = dock_model(&["A", "B", "C"]);
+        assert!(m.apply(OpsCommand::JumpBack).is_empty());
+        m.apply(OpsCommand::SetFocusSector(Some("A".into())));
+        m.apply(OpsCommand::SetFocusSector(Some("C".into())));
+        m.apply(OpsCommand::JumpBack);
+        assert_eq!(m.focus_sector(), Some("A"));
+        m.apply(OpsCommand::JumpBack);
+        assert_eq!(m.focus_sector(), Some("C"));
+        // From the overview, back returns to the last focused sector.
+        m.apply(OpsCommand::Overview);
+        assert_eq!(m.focus_sector(), None);
+        m.apply(OpsCommand::JumpBack);
+        assert_eq!(m.focus_sector(), Some("C"));
+    }
+
+    #[test]
+    fn focusing_outside_dock_replaces_least_recent_slot() {
+        let mut m = dock_model(&["A", "B", "C", "D", "E", "F"]);
+        assert_eq!(m.sector_dock().len(), DOCK_SLOTS);
+        let before = dock_names(&m);
+        assert!(!before.iter().any(|n| n == "A" || n == "B"));
+        m.apply(OpsCommand::SetFocusSector(Some(before[0].clone())));
+        m.apply(OpsCommand::SetFocusSector(Some(before[1].clone())));
+        // A is not docked: it takes the last never-visited slot, visited ones keep their slots.
+        m.apply(OpsCommand::SetFocusSector(Some("A".into())));
+        let after = dock_names(&m);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2], before[2]);
+        assert_eq!(after[3], "A");
+        assert!(m.sector_dock()[3].current);
+        // B then evicts the least recently focused visited slot once all are visited.
+        m.apply(OpsCommand::SetFocusSector(Some(before[2].clone())));
+        m.apply(OpsCommand::SetFocusSector(Some("B".into())));
+        let after = dock_names(&m);
+        assert_eq!(after[0], "B");
+        assert_eq!(&after[1..], &[before[1].clone(), before[2].clone(), "A".to_string()]);
+    }
+
+    #[test]
+    fn dock_drops_sectors_that_disappear() {
+        let mut m = dock_model(&["A", "B"]);
+        m.apply(OpsCommand::SetData {
+            bodies: vec![body("x", "B", CosmicRing::Idle)],
+            sectors: vec!["B".into()],
+            unsorted_count: 0,
+            any_running: false,
+        });
+        assert_eq!(dock_names(&m), vec!["B"]);
     }
 }

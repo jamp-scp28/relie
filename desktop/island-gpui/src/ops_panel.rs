@@ -32,6 +32,10 @@ pub const OPS_FOCUS_CARD_WIDTH: f32 = 404.0;
 pub const OPS_FOCUS_CARD_EST_HEIGHT: f32 = 400.0;
 /// Y offset (from the card top) of the goal title row, where the tactical connector lands.
 pub const OPS_FOCUS_CARD_ANCHOR_Y: f32 = 128.0;
+/// Width of the card + docked quick chat column while a quick chat is open.
+pub const OPS_QUICK_CHAT_WIDTH: f32 = 440.0;
+/// Smallest useful height for the docked quick chat (transcript + composer).
+pub const OPS_QUICK_CHAT_MIN_HEIGHT: f32 = 260.0;
 
 #[inline]
 fn rgba_u32(hex: u32, a: f32) -> Rgba {
@@ -1043,6 +1047,22 @@ impl OpsFocusGoal {
         }
     }
 
+    /// Who the quick chat (`N`) talks to: the session most likely waiting on the user
+    /// (finished-unread, then running, then first listed), else the goal itself.
+    pub fn quick_chat_target(&self) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.unseen && !s.running)
+            .or_else(|| self.sessions.iter().find(|s| s.running))
+            .or_else(|| self.sessions.first())
+            .map_or_else(|| self.id.clone(), |s| s.id.clone())
+    }
+
+    /// Whether `target` (a quick chat target) is this goal or one of its sessions.
+    pub fn owns_chat_target(&self, target: &str) -> bool {
+        self.id == target || self.sessions.iter().any(|s| s.id == target)
+    }
+
     /// One-line sessions summary, e.g. `3 >_ · 1 running · 1 error`.
     pub fn sessions_summary(&self) -> String {
         if self.sessions.is_empty() {
@@ -1076,6 +1096,8 @@ pub enum OpsFocusAction {
     DenyApproval { goal_id: String, approval_id: String },
     OpenGoal(String),
     OpenSession(String),
+    /// Open (or retarget) the compact quick chat on a session id or goal body id.
+    QuickChat(String),
     FocusSector(String),
     OpenDrawer,
     ToggleView,
@@ -1095,6 +1117,9 @@ pub struct OpsFocusCardProps {
     pub index: usize,
     pub now_ms: u64,
     pub parked: bool,
+    /// Session id / goal body id of the docked quick chat, when one is open. The card then widens
+    /// to the chat column, drops its footer and routes session-row clicks to the chat.
+    pub chat_target: Option<String>,
     pub on_action: Option<OpsFocusActionHandler>,
 }
 
@@ -1107,6 +1132,7 @@ impl fmt::Debug for OpsFocusCardProps {
             .field("index", &self.index)
             .field("now_ms", &self.now_ms)
             .field("parked", &self.parked)
+            .field("chat_target", &self.chat_target)
             .field("has_on_action", &self.on_action.is_some())
             .finish()
     }
@@ -1181,9 +1207,9 @@ pub struct OpsFocusHint {
     pub active: bool,
 }
 
-/// Returns the `F` / `D` / `V` / `A` / `W` hints of the focus card footer.
-/// `A` and `W` toggle their filter (pressing the active one returns to `ALL`).
-pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 5] {
+/// Returns the `F` / `D` / `V` / `N` hints of the focus card footer (`A` / `W` live in the
+/// filter bar right under the header).
+pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 4] {
     let focus_target = props
         .current()
         .map(|g| g.sector.clone())
@@ -1209,16 +1235,15 @@ pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 5] {
             active: false,
         },
         OpsFocusHint {
-            key: "A",
-            label: "Running",
-            action: OpsFocusAction::SetFilter(OpsFocusFilter::Active.toggled(props.filter)),
-            active: props.filter == OpsFocusFilter::Active,
-        },
-        OpsFocusHint {
-            key: "W",
-            label: "Waiting",
-            action: OpsFocusAction::SetFilter(OpsFocusFilter::Waiting.toggled(props.filter)),
-            active: props.filter == OpsFocusFilter::Waiting,
+            key: "N",
+            label: "Chat",
+            action: OpsFocusAction::QuickChat(
+                props
+                    .current()
+                    .map(OpsFocusGoal::quick_chat_target)
+                    .unwrap_or_default(),
+            ),
+            active: props.chat_target.is_some(),
         },
     ]
 }
@@ -1238,7 +1263,11 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
 
     let mut card = div()
         .id("ops-focus-card")
-        .w(px(OPS_FOCUS_CARD_WIDTH))
+        .w(px(if props.chat_target.is_some() {
+            OPS_QUICK_CHAT_WIDTH
+        } else {
+            OPS_FOCUS_CARD_WIDTH
+        }))
         .rounded(px(12.0))
         .border_1()
         .border_color(rgba_u32(accent, 0.34))
@@ -1277,7 +1306,9 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
         ),
     };
 
-    card.child(render_focus_footer(props)).into_any_element()
+    // With the quick chat docked right below, the card stays compact: no hint footer.
+    card.when(props.chat_target.is_none(), |c| c.child(render_focus_footer(props)))
+        .into_any_element()
 }
 
 fn focus_icon_button(
@@ -1519,6 +1550,8 @@ fn focus_button(
 }
 
 const FOCUS_CARD_MAX_SESSIONS: usize = 4;
+/// Fewer rows while the quick chat is docked under the card, to leave it room.
+const FOCUS_CARD_MAX_SESSIONS_CHAT: usize = 3;
 
 fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyElement {
     let col = goal.accent_color();
@@ -1548,10 +1581,23 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
         .bg(rgba_u32(0x020617, 0.55))
         .border_1()
         .border_color(rgba_u32(0xFFFFFF, 0.05));
-    for sess in goal.sessions.iter().take(FOCUS_CARD_MAX_SESSIONS) {
+    let chat_target = props.chat_target.as_deref();
+    let max_sessions = if chat_target.is_some() {
+        FOCUS_CARD_MAX_SESSIONS_CHAT
+    } else {
+        FOCUS_CARD_MAX_SESSIONS
+    };
+    for sess in goal.sessions.iter().take(max_sessions) {
         let sid = sess.id.clone();
         let scol = sess.accent_color();
         let scb = cb.clone();
+        let chatting = chat_target == Some(sess.id.as_str());
+        // While the quick chat is open a row click retargets it instead of opening the Console.
+        let row_action = if chat_target.is_some() {
+            OpsFocusAction::QuickChat(sid.clone())
+        } else {
+            OpsFocusAction::OpenSession(sid.clone())
+        };
         sessions_col = sessions_col.child(
             div()
                 .id(SharedString::from(format!("ops-focus-sess-{}", sess.id)))
@@ -1561,12 +1607,17 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
                 .flex()
                 .items_center()
                 .gap(px(8.0))
+                .when(chatting, |d| {
+                    d.bg(rgba_u32(0x38BDF8, 0.1))
+                        .border_1()
+                        .border_color(rgba_u32(0x38BDF8, 0.45))
+                })
                 .when(!parked, |d| {
                     d.cursor(CursorStyle::PointingHand)
                         .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.06)))
                 })
                 .on_click(move |_: &ClickEvent, _w, _cx| {
-                    emit_focus(scb.as_ref(), parked, OpsFocusAction::OpenSession(sid.clone()));
+                    emit_focus(scb.as_ref(), parked, row_action.clone());
                 })
                 .child(
                     div()
@@ -1602,7 +1653,7 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
                 ),
         );
     }
-    if goal.sessions.len() > FOCUS_CARD_MAX_SESSIONS {
+    if goal.sessions.len() > max_sessions {
         sessions_col = sessions_col.child(
             div()
                 .px(px(8.0))
@@ -1610,7 +1661,7 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
                 .font_family("Cascadia Mono")
                 .text_size(px(10.0))
                 .text_color(rgba_u32(OPEN_SLATE, 0.85))
-                .child(format!("+{} more", goal.sessions.len() - FOCUS_CARD_MAX_SESSIONS)),
+                .child(format!("+{} more", goal.sessions.len() - max_sessions)),
         );
     }
 
@@ -1671,6 +1722,15 @@ fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyEleme
             parked,
             cb.clone(),
             OpsFocusAction::OpenGoal(goal.id.clone()),
+        ))
+        .child(focus_button(
+            "ops-focus-chat".into(),
+            "Chat · N",
+            0x38BDF8,
+            chat_target.is_some_and(|t| goal.owns_chat_target(t)),
+            parked,
+            cb.clone(),
+            OpsFocusAction::QuickChat(goal.quick_chat_target()),
         ))
         .child(div().flex_1())
         .child(focus_button(
@@ -2032,22 +2092,46 @@ mod tests {
     }
 
     #[test]
-    fn focus_hints_expose_fdvaw_and_toggle_filters() {
+    fn focus_hints_expose_fdvn_with_quick_chat() {
         let mut props = OpsFocusCardProps::new("Engineering", focus_goals());
         let hints = ops_focus_hints(&props);
-        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "A", "W"]);
+        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "N"]);
         assert_eq!(hints[0].action, OpsFocusAction::FocusSector("Engineering".into()));
         assert_eq!(hints[1].action, OpsFocusAction::OpenDrawer);
         assert_eq!(hints[2].action, OpsFocusAction::ToggleView);
-        assert_eq!(hints[3].action, OpsFocusAction::SetFilter(OpsFocusFilter::Active));
-        assert_eq!(hints[4].action, OpsFocusAction::SetFilter(OpsFocusFilter::Waiting));
+        let current = props.current().cloned().unwrap();
+        assert_eq!(hints[3].action, OpsFocusAction::QuickChat(current.quick_chat_target()));
         assert!(hints.iter().all(|h| !h.active));
 
-        props.filter = OpsFocusFilter::Waiting;
-        let hints = ops_focus_hints(&props);
-        assert!(hints[4].active);
-        assert_eq!(hints[4].action, OpsFocusAction::SetFilter(OpsFocusFilter::All));
-        assert_eq!(hints[3].action, OpsFocusAction::SetFilter(OpsFocusFilter::Active));
+        props.chat_target = Some(current.quick_chat_target());
+        assert!(ops_focus_hints(&props)[3].active);
+    }
+
+    #[test]
+    fn quick_chat_target_prefers_unread_then_running_then_goal() {
+        let mut goal = focus_goals().remove(0);
+        let s = |id: &str, running: bool, unseen: bool| OpsPanelSession {
+            id: id.into(),
+            title: id.into(),
+            running,
+            error: false,
+            unseen,
+            wave: false,
+            parent_goal_id: None,
+            parent_goal_title: None,
+            updated_at_ms: None,
+        };
+        goal.sessions = vec![s("idle", false, false), s("run", true, false), s("done", false, true)];
+        assert_eq!(goal.quick_chat_target(), "done");
+        goal.sessions.pop();
+        assert_eq!(goal.quick_chat_target(), "run");
+        goal.sessions.pop();
+        assert_eq!(goal.quick_chat_target(), "idle");
+        goal.sessions.clear();
+        assert_eq!(goal.quick_chat_target(), goal.id);
+        let gid = goal.id.clone();
+        assert!(goal.owns_chat_target(&gid));
+        assert!(!goal.owns_chat_target("other"));
     }
 
     #[test]
@@ -2082,9 +2166,15 @@ mod tests {
                     index,
                     now_ms: 160_000,
                     parked: i == 1,
+                    chat_target: None,
                     on_action: None,
                 };
                 let _card = render_ops_focus_card(&props);
+                let chat = OpsFocusCardProps {
+                    chat_target: goals.get(index).map(OpsFocusGoal::quick_chat_target),
+                    ..props
+                };
+                let _docked = render_ops_focus_card(&chat);
             }
         }
     }

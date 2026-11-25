@@ -8,15 +8,16 @@
 
 use crate::ops_ground::{self, paint_ground, paint_wave, wave_radius, Ground, GroundView};
 use crate::ops_model::{
-    status_color, status_of, zone_tint, CosmicBody, OpsCommand, OpsEvent, OpsModel,
+    status_color, status_of, zone_tint, CosmicBody, DockSector, OpsCommand, OpsEvent, OpsModel,
     PlacedSession, SectorFilter, Status, Zone, DONE_GREEN, NEED_AMBER, OPEN_SLATE, RUN_BLUE,
     SCOPE_R_IDLE, SCOPE_R_NOW, SCOPE_R_RUN, WAVE_DONE, WAVE_RUN,
 };
 use crate::ops_panel::{
     render_ops_focus_card, OpsFocusAction, OpsFocusApproval, OpsFocusCardProps, OpsFocusFilter,
     OpsFocusGoal, OpsFocusProposal, OPS_FOCUS_CARD_ANCHOR_Y, OPS_FOCUS_CARD_EST_HEIGHT,
-    OPS_FOCUS_CARD_WIDTH,
+    OPS_FOCUS_CARD_WIDTH, OPS_QUICK_CHAT_MIN_HEIGHT, OPS_QUICK_CHAT_WIDTH,
 };
+use crate::console::ConsoleTarget;
 use crate::console::ConsoleView;
 use crate::win32;
 use async_channel::{Receiver, Sender};
@@ -309,7 +310,7 @@ impl OpsView {
                     let gliding = view.model.tick_glide(dt);
                     let minimized = view.hwnd.is_some_and(win32::is_minimized);
                     // Skip radar repaints while hidden, minimized to taskbar, or covered by the Console.
-                    if view.visible && !minimized && (!view.console_open(cx) || gliding) {
+                    if view.visible && !minimized && (!view.console_modal(cx) || gliding) {
                         cx.notify();
                     }
                 })
@@ -387,6 +388,22 @@ impl OpsView {
 
     fn console_open(&self, cx: &gpui::App) -> bool {
         self.console.as_ref().is_some_and(|c| c.read(cx).is_open())
+    }
+
+    /// The full Console modal is up and covers the radar (the docked quick chat does not).
+    fn console_modal(&self, cx: &gpui::App) -> bool {
+        self.console
+            .as_ref()
+            .is_some_and(|c| c.read(cx).is_open() && !c.read(cx).is_compact())
+    }
+
+    /// Ops id (`sess-…` / `goal-<n>`) the docked quick chat is talking to, when it is open.
+    fn quick_chat_target(&self, cx: &gpui::App) -> Option<String> {
+        let console = self.console.as_ref()?.read(cx);
+        if !console.is_compact() {
+            return None;
+        }
+        quick_chat_ops_id(&console.model.target)
     }
 
     fn close_console(&mut self, cx: &mut Context<Self>) {
@@ -477,6 +494,7 @@ impl OpsView {
     }
 
     fn paint_scene(&self, window: &mut Window, bounds: Bounds<Pixels>, cx: &gpui::App) {
+        let quick_chat_open = self.quick_chat_target(cx).is_some();
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let view = self.ground_view();
         if view.w <= 1.0 || view.h <= 1.0 || view.vw <= 0.0 || view.vh <= 0.0 {
@@ -497,7 +515,7 @@ impl OpsView {
         );
 
         // 2. 20s expanding center pulse wave (disabled while the drawer/console is open).
-        if !self.console_open(cx) {
+        if !self.console_modal(cx) {
             let r = wave_radius(elapsed, self.ground.radius);
             let strength = if self.model.any_running() { 1.0 } else { 0.45 };
             paint_wave(window, bounds, &view, r, self.ground.radius, strength);
@@ -582,7 +600,8 @@ impl OpsView {
 
         // 7. Tactical connector from the 3-o'clock selected circle to the focus card anchor.
         if let Some((cx, cy, reticle_r, accent)) = connector_target {
-            let (card_x, card_y) = focus_card_origin(&self.model).unwrap_or((0.0, 0.0));
+            let (card_x, card_y) =
+                focus_card_origin(&self.model, quick_chat_open).unwrap_or((0.0, 0.0));
             let card_left_x = f32::from(origin.x) + card_x;
             let card_anchor_y = f32::from(origin.y) + card_y + OPS_FOCUS_CARD_ANCHOR_Y;
             if let Some(pts) =
@@ -1091,12 +1110,27 @@ impl OpsView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Keys typed into the Console bubble up here; the radar ignores them while it is open.
-        if self.console_open(cx) {
+        if self.console_modal(cx) {
             if ev.keystroke.key == "escape" {
                 self.close_console(cx);
                 cx.stop_propagation();
             }
             return;
+        }
+        // Quick chat docked: typing in it stays there; with the radar focused, Esc closes it
+        // first and every radar key keeps working (N retargets it to the new selection).
+        if self.console_open(cx) {
+            if self.console.as_ref().is_some_and(|c| c.read(cx).has_focus(window, cx)) {
+                return;
+            }
+            let plain = !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.platform;
+            if plain && ev.keystroke.key == "escape" {
+                self.close_console(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         if (ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
@@ -1216,8 +1250,33 @@ impl OpsView {
         cx.notify();
     }
 
-    fn ops_panel_layer(&self) -> Option<AnyElement> {
-        let mut props = build_ops_focus_props(&self.model)?;
+    fn ops_panel_layer(&self, cx: &gpui::App) -> Option<AnyElement> {
+        let chat_target = self.quick_chat_target(cx);
+        let chat_panel = chat_target
+            .as_ref()
+            .and(self.console.clone())
+            .map(|console| render_quick_chat_panel(console));
+        let Some(mut props) = build_ops_focus_props(&self.model) else {
+            // No focused sector (overview): the quick chat docks on its own at the right edge.
+            let (vw, vh) = self.model.viewport();
+            let chat = chat_panel?;
+            let w = OPS_QUICK_CHAT_WIDTH;
+            let h = (vh as f32 - 2.0 * PANEL_MARGIN_PX - FOCUS_CARD_BOTTOM_RESERVE_PX)
+                .max(OPS_QUICK_CHAT_MIN_HEIGHT);
+            return Some(
+                div()
+                    .absolute()
+                    .top(px(PANEL_MARGIN_PX))
+                    .left(px((vw as f32 - w - PANEL_MARGIN_PX).max(PANEL_MARGIN_PX)))
+                    .w(px(w))
+                    .h(px(h))
+                    .flex()
+                    .flex_col()
+                    .child(chat)
+                    .into_any_element(),
+            );
+        };
+        props.chat_target = chat_target;
         props.now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1226,15 +1285,21 @@ impl OpsView {
         props.on_action = Some(Arc::new(move |action| {
             let _ = tx.try_send(action);
         }));
-        let (left, top) = focus_card_origin(&self.model)?;
-        Some(
-            div()
-                .absolute()
-                .top(px(top))
-                .left(px(left))
-                .child(render_ops_focus_card(&props))
-                .into_any_element(),
-        )
+        let layout = focus_column_layout(&self.model, chat_panel.is_some())?;
+        let column = div()
+            .absolute()
+            .top(px(layout.top))
+            .left(px(layout.left))
+            .w(px(layout.width))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(div().flex_none().child(render_ops_focus_card(&props)));
+        Some(match (chat_panel, layout.height) {
+            // Card on top, quick chat filling the rest of the column down to the zoom controls.
+            (Some(chat), Some(h)) => column.h(px(h)).child(chat).into_any_element(),
+            _ => column.into_any_element(),
+        })
     }
 
     fn hovered_session_label(&self) -> Option<impl IntoElement> {
@@ -1305,15 +1370,80 @@ impl OpsView {
 /// Space kept free under the docked focus card for the bottom zoom controls.
 const FOCUS_CARD_BOTTOM_RESERVE_PX: f32 = 60.0;
 
-/// Screen-space top-left of the focus card, docked beside the focused ring.
-fn focus_card_origin(model: &OpsModel) -> Option<(f32, f32)> {
-    model
-        .focus_card_origin(
+/// Screen-space placement of the right-hand column: the focus card alone, or the card with the
+/// quick chat docked under it (then the column is wider and runs top-to-bottom).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FocusColumnLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    /// Fixed column height while the quick chat is docked; `None` = the card's own height.
+    height: Option<f32>,
+}
+
+fn focus_column_layout(model: &OpsModel, chat_open: bool) -> Option<FocusColumnLayout> {
+    if !chat_open {
+        let (left, top) = model.focus_card_origin(
             OPS_FOCUS_CARD_WIDTH as f64,
             OPS_FOCUS_CARD_EST_HEIGHT as f64,
             FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
-        )
-        .map(|(x, y)| (x as f32, y as f32))
+        )?;
+        return Some(FocusColumnLayout {
+            left: left as f32,
+            top: top as f32,
+            width: OPS_FOCUS_CARD_WIDTH,
+            height: None,
+        });
+    }
+    let (_, vh) = model.viewport();
+    let height = (vh as f32 - PANEL_MARGIN_PX - FOCUS_CARD_BOTTOM_RESERVE_PX)
+        .max(OPS_FOCUS_CARD_EST_HEIGHT * 0.6 + OPS_QUICK_CHAT_MIN_HEIGHT);
+    let (left, top) = model.focus_card_origin(
+        OPS_QUICK_CHAT_WIDTH as f64,
+        height as f64,
+        FOCUS_CARD_BOTTOM_RESERVE_PX as f64,
+    )?;
+    Some(FocusColumnLayout {
+        left: left as f32,
+        top: top as f32,
+        width: OPS_QUICK_CHAT_WIDTH,
+        height: Some(height),
+    })
+}
+
+/// Screen-space top-left of the focus card (top of the right-hand column).
+fn focus_card_origin(model: &OpsModel, chat_open: bool) -> Option<(f32, f32)> {
+    focus_column_layout(model, chat_open).map(|l| (l.left, l.top))
+}
+
+/// Ops selection id for a Console target (inverse of the host's `goal-<n>` mapping).
+fn quick_chat_ops_id(target: &ConsoleTarget) -> Option<String> {
+    match target {
+        ConsoleTarget::Session(id) => Some(id.clone()),
+        ConsoleTarget::Goal(gid) => Some(format!("goal-{gid}")),
+        _ => None,
+    }
+}
+
+/// The shared Console, compact, framed to sit under the focus card. Clicks, wheel and drags on
+/// it never reach the radar underneath.
+fn render_quick_chat_panel(console: Entity<ConsoleView>) -> AnyElement {
+    div()
+        .id("ops-quick-chat")
+        .occlude()
+        .flex_1()
+        .min_h(px(OPS_QUICK_CHAT_MIN_HEIGHT))
+        .w_full()
+        .rounded(px(12.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba_u32(RUN_BLUE, 0.34))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(console)
+        .into_any_element()
 }
 
 /// The focus card floats beside the ring and stops `FOCUS_CARD_BOTTOM_RESERVE_PX` above the
@@ -1384,8 +1514,11 @@ fn ops_command_for_key(key: &str, mods_active: bool, sector_focused: bool) -> Op
         }),
         "d" => Some(OpsCommand::PrevBody),
         "v" | "enter" => Some(OpsCommand::OpenSelected),
+        "n" if sector_focused => Some(OpsCommand::QuickChat),
         "a" => Some(OpsCommand::ToggleFilter(SectorFilter::Running)),
         "w" => Some(OpsCommand::ToggleFilter(SectorFilter::Waiting)),
+        "1" | "2" | "3" | "4" => key.parse().ok().map(OpsCommand::JumpDock),
+        "`" => Some(OpsCommand::JumpBack),
         _ => None,
     }
 }
@@ -1448,6 +1581,7 @@ fn build_ops_focus_props(model: &OpsModel) -> Option<OpsFocusCardProps> {
         index,
         now_ms: 0,
         parked: model.parked(),
+        chat_target: None,
         on_action: None,
     })
 }
@@ -1519,6 +1653,13 @@ fn apply_focus_action(model: &mut OpsModel, action: OpsFocusAction) -> Vec<OpsEv
                 vec![OpsEvent::OpenSession(id)]
             }
         }
+        OpsFocusAction::QuickChat(id) => {
+            if model.parked() || id.is_empty() {
+                Vec::new()
+            } else {
+                vec![OpsEvent::QuickChat(id)]
+            }
+        }
         OpsFocusAction::FocusSector(sector) => {
             let already_focused = model
                 .focus_sector()
@@ -1551,7 +1692,7 @@ impl Render for OpsView {
                     }
                     v.model.is_hover_clickable()
                 });
-                if clickable && !view_entity.read(cx).console_open(cx) {
+                if clickable && !view_entity.read(cx).console_modal(cx) {
                     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                     window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                 }
@@ -1584,7 +1725,7 @@ impl Render for OpsView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, ev: &MouseDownEvent, window, cx| {
-                    if view.console_open(cx) {
+                    if view.console_modal(cx) {
                         return;
                     }
                     view.focus.focus(window);
@@ -1594,7 +1735,7 @@ impl Render for OpsView {
                 }),
             )
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _w, cx| {
-                if view.console_open(cx) {
+                if view.console_modal(cx) {
                     return;
                 }
                 let evs = view
@@ -1609,7 +1750,7 @@ impl Render for OpsView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, ev: &MouseUpEvent, _w, cx| {
-                    if view.console_open(cx) {
+                    if view.console_modal(cx) {
                         return;
                     }
                     let evs = view
@@ -1620,7 +1761,7 @@ impl Render for OpsView {
                 }),
             )
             .on_scroll_wheel(cx.listener(|view, ev: &ScrollWheelEvent, _w, cx| {
-                if view.console_open(cx) {
+                if view.console_modal(cx) {
                     return;
                 }
                 let delta = ev.delta.pixel_delta(px(1.0));
@@ -1637,7 +1778,7 @@ impl Render for OpsView {
             }))
             .child(canvas_el)
             .children(self.zone_pills(cx))
-            .children(self.ops_panel_layer())
+            .children(self.ops_panel_layer(cx))
             .children(self.hovered_session_label())
             .when(zones_empty, |d| {
                 d.child(
@@ -1797,6 +1938,7 @@ impl Render for OpsView {
                     .child(Self::zoom_btn("zoom-out", "−", cx, |_| OpsCommand::ZoomOut))
                     .child(Self::zoom_btn("zoom-reset", "⌖", cx, |_| OpsCommand::ResetView)),
             )
+            .when(sector_focused, |d| d.child(self.sector_dock_bar(cx)))
             .children(self.console_layer(cx))
     }
 }
@@ -1846,6 +1988,118 @@ impl OpsView {
 }
 
 impl OpsView {
+    /// Bottom quick-jump dock shown while a sector is focused: up to 4 recent/active sectors,
+    /// each jumpable with its digit key (`` ` `` jumps back to the previous one).
+    fn sector_dock_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let parked = self.model.parked();
+        let dock = self.model.sector_dock();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba_u32(0xFFFFFF, 0.08))
+            .bg(rgba_u32(0x020617, 0.78));
+        for badge in dock {
+            row = row.child(Self::dock_badge(badge, parked, cx));
+        }
+        row = row.child(
+            div()
+                .px(px(4.0))
+                .font_family("Cascadia Mono")
+                .text_size(px(10.0))
+                .text_color(rgba_u32(0xCBD5E1, 0.45))
+                .child("` BACK"),
+        );
+        div()
+            .absolute()
+            .left(px(PANEL_MARGIN_PX + 140.0))
+            .right(px(OPS_FOCUS_CARD_WIDTH + PANEL_MARGIN_PX * 2.0))
+            .bottom(px(PANEL_MARGIN_PX - 2.0))
+            .flex()
+            .justify_center()
+            .child(row)
+    }
+
+    fn dock_badge(badge: DockSector, parked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let slot = badge.slot;
+        let current = badge.current;
+        let key_col = if current { 0x38BDF8 } else { 0x7DD3FC };
+        let mut el = div()
+            .id(SharedString::from(format!("sector-dock-{slot}")))
+            .h(px(26.0))
+            .max_w(px(180.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if current {
+                rgba_u32(0x38BDF8, 0.9)
+            } else {
+                rgba_u32(0xFFFFFF, 0.14)
+            })
+            .bg(if current {
+                rgba_u32(0x082F49, 0.95)
+            } else {
+                rgba_u32(0x020617, 0.85)
+            })
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .overflow_hidden()
+            .font_family("Cascadia Mono")
+            .text_size(px(11.0))
+            .text_color(if current {
+                rgb(0xFFFFFF)
+            } else {
+                rgba_u32(0xFFFFFF, 0.78)
+            })
+            .child(
+                div()
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(rgba_u32(key_col, if current { 0.8 } else { 0.38 }))
+                    .bg(rgba_u32(key_col, if current { 0.18 } else { 0.0 }))
+                    .text_size(px(10.0))
+                    .text_color(rgb(key_col))
+                    .child(slot.to_string()),
+            )
+            .child(div().size(px(6.0)).flex_none().rounded_full().bg(rgb(badge.tint)))
+            .child(div().truncate().child(badge.name.clone()));
+        if badge.running > 0 {
+            el = el.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x7DD3FC))
+                    .child(format!("▶{}", badge.running)),
+            );
+        }
+        if badge.waiting > 0 {
+            el = el.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(NEED_AMBER))
+                    .child(format!("●{}", badge.waiting)),
+            );
+        }
+        el.when(!parked && !current, |d| {
+            d.cursor_pointer().hover(|s| {
+                s.border_color(rgba_u32(0xFFFFFF, 0.6))
+                    .text_color(rgb(0xFFFFFF))
+                    .bg(rgba_u32(0x0F172A, 0.95))
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |view, _: &ClickEvent, _w, cx| {
+            let evs = view.model.apply(OpsCommand::JumpDock(slot));
+            view.emit_all(evs);
+            cx.notify();
+        }))
+    }
+
     fn zoom_btn(
         id: &'static str,
         label: &'static str,
@@ -2027,6 +2281,20 @@ mod tests {
         ));
         assert!(ops_command_for_key("w", true, true).is_none());
         assert!(ops_command_for_key("f", true, false).is_none());
+        assert!(matches!(
+            ops_command_for_key("1", false, true),
+            Some(OpsCommand::JumpDock(1))
+        ));
+        assert!(matches!(
+            ops_command_for_key("4", false, false),
+            Some(OpsCommand::JumpDock(4))
+        ));
+        assert!(ops_command_for_key("5", false, true).is_none());
+        assert!(ops_command_for_key("2", true, true).is_none());
+        assert!(matches!(
+            ops_command_for_key("`", false, true),
+            Some(OpsCommand::JumpBack)
+        ));
     }
 
     #[test]
@@ -2150,5 +2418,83 @@ mod tests {
         assert_eq!(zoom_controls_right_px(true), PANEL_MARGIN_PX);
         // Zoom row (bottom 16 px + ~26 px tall) fits inside the reserve kept under the card.
         assert!(FOCUS_CARD_BOTTOM_RESERVE_PX >= 16.0 + 26.0 + 8.0);
+    }
+
+    fn quick_chat_model() -> OpsModel {
+        let mut model = OpsModel::default();
+        model.apply(OpsCommand::SetData {
+            bodies: vec![
+                CosmicBody {
+                    id: "goal-1".into(),
+                    title: "Goal 1".into(),
+                    sector: "Relie".into(),
+                    moons: vec![
+                        crate::ops_model::CosmicMoon { id: "sess-a".into(), ..Default::default() },
+                        crate::ops_model::CosmicMoon { id: "sess-b".into(), running: true, ..Default::default() },
+                    ],
+                    ..Default::default()
+                },
+                CosmicBody {
+                    id: "goal-2".into(),
+                    title: "Goal 2".into(),
+                    sector: "Relie".into(),
+                    ..Default::default()
+                },
+            ],
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        model.apply(OpsCommand::Resize { width: 1400.0, height: 860.0 });
+        model
+    }
+
+    #[test]
+    fn n_key_opens_quick_chat_on_best_session_or_goal() {
+        assert!(ops_command_for_key("n", false, false).is_none());
+        assert!(ops_command_for_key("n", true, true).is_none());
+        assert!(matches!(ops_command_for_key("N", false, true), Some(OpsCommand::QuickChat)));
+
+        let mut model = quick_chat_model();
+        apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
+        assert_eq!(model.selected_body_id(), Some("goal-1"));
+        // Running session beats an idle one.
+        assert_eq!(model.apply(OpsCommand::QuickChat), vec![OpsEvent::QuickChat("sess-b".into())]);
+        // A goal without sessions opens a new chat on the goal itself.
+        apply_focus_action(&mut model, OpsFocusAction::Step(1));
+        assert_eq!(model.apply(OpsCommand::QuickChat), vec![OpsEvent::QuickChat("goal-2".into())]);
+
+        assert_eq!(
+            apply_focus_action(&mut model, OpsFocusAction::QuickChat("sess-a".into())),
+            vec![OpsEvent::QuickChat("sess-a".into())]
+        );
+        assert!(apply_focus_action(&mut model, OpsFocusAction::QuickChat(String::new())).is_empty());
+    }
+
+    #[test]
+    fn quick_chat_ids_round_trip_console_targets() {
+        assert_eq!(quick_chat_ops_id(&ConsoleTarget::Session("sess-1".into())), Some("sess-1".into()));
+        assert_eq!(quick_chat_ops_id(&ConsoleTarget::Goal(66)), Some("goal-66".into()));
+        assert_eq!(quick_chat_ops_id(&ConsoleTarget::Setup), None);
+    }
+
+    #[test]
+    fn quick_chat_column_is_wider_and_runs_to_the_zoom_reserve() {
+        let mut model = quick_chat_model();
+        assert!(focus_column_layout(&model, true).is_none());
+        apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
+        let card = focus_column_layout(&model, false).unwrap();
+        assert_eq!(card.width, OPS_FOCUS_CARD_WIDTH);
+        assert!(card.height.is_none());
+
+        let chat = focus_column_layout(&model, true).unwrap();
+        assert_eq!(chat.width, OPS_QUICK_CHAT_WIDTH);
+        let h = chat.height.unwrap();
+        assert!(h >= OPS_QUICK_CHAT_MIN_HEIGHT + 200.0);
+        // Inside the viewport, above the zoom controls.
+        assert!(chat.top >= PANEL_MARGIN_PX - 0.5);
+        assert!(chat.top + h <= 860.0 - FOCUS_CARD_BOTTOM_RESERVE_PX + 0.5);
+        assert!(chat.left + chat.width <= 1400.0);
+        assert_eq!(focus_card_origin(&model, true), Some((chat.left, chat.top)));
     }
 }

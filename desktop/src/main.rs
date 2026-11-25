@@ -547,10 +547,26 @@ fn send_open_console(
     bridge_tx: Option<&async_channel::Sender<console_bridge::ConsoleBridgeEvent>>,
     cache: Option<&Mutex<GoalDetailCache>>,
 ) {
+    send_open_console_as(target, false, cmd_tx, bridge_tx, cache);
+}
+
+/// [`send_open_console`], optionally as the compact quick chat docked beside the Ops focus card.
+fn send_open_console_as(
+    target: ConsoleTarget,
+    compact: bool,
+    cmd_tx: &async_channel::Sender<island_gpui::ConsoleCommand>,
+    bridge_tx: Option<&async_channel::Sender<console_bridge::ConsoleBridgeEvent>>,
+    cache: Option<&Mutex<GoalDetailCache>>,
+) {
     let detail = cache.and_then(|c| c.lock().unwrap().focus(&target));
     // Enqueue Open (and any cached detail) before asking the bridge to fetch so async
     // SetSessionDetail / SetSessionPermissions responses cannot race ahead of Open.
-    let _ = cmd_tx.try_send(island_gpui::ConsoleCommand::Open(target.clone()));
+    let open = if compact {
+        island_gpui::ConsoleCommand::OpenCompact(target.clone())
+    } else {
+        island_gpui::ConsoleCommand::Open(target.clone())
+    };
+    let _ = cmd_tx.try_send(open);
     if let Some(detail) = detail {
         let _ = cmd_tx.try_send(detail);
     }
@@ -566,12 +582,18 @@ fn send_open_console(
 /// Shows the native Console on `target` and tells the bridge to load that target's data
 /// (host-sent `Open` commands don't echo a `TargetChanged` back from the view).
 fn open_console(app: &AppHandle, target: ConsoleTarget) {
+    open_console_as(app, target, false);
+}
+
+/// Like [`open_console`]; `compact` shows it as the quick chat docked under the Ops focus card.
+fn open_console_as(app: &AppHandle, target: ConsoleTarget, compact: bool) {
     let Some(tx) = CONSOLE_CMD.get() else {
         log_island("console not running; cannot open target");
         return;
     };
-    send_open_console(
+    send_open_console_as(
         target,
+        compact,
         tx,
         CONSOLE_BRIDGE.get(),
         CONSOLE_CACHE.get().map(|c| c.as_ref()),
@@ -1009,6 +1031,17 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                 }
                 OpsEvent::SelectGoal(id) => {
                     open_console(&app, console_target_from_ops_selection(id));
+                }
+                OpsEvent::QuickChat(id) => {
+                    let target = console_target_from_ops_selection(id);
+                    if let ConsoleTarget::Session(sid) = &target {
+                        if let Some(tx) = OPS_BRIDGE_CMD.get() {
+                            let _ = tx.try_send(bridge::OpsCommand::MarkSeen {
+                                session_id: sid.clone(),
+                            });
+                        }
+                    }
+                    open_console_as(&app, target, true);
                 }
                 OpsEvent::ClickIntake => {
                     open_console(&app, ConsoleTarget::Hub(island_gpui::console::ConsoleTab::Projects));

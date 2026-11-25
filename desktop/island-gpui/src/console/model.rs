@@ -1401,6 +1401,9 @@ pub struct SettingsState {
 pub enum ConsoleCommand {
     /// Show the console window and navigate to `target`.
     Open(ConsoleTarget),
+    /// Show the console as the compact quick chat docked beside the Ops focus card (no sidebar,
+    /// no modal backdrop) and navigate to `target`.
+    OpenCompact(ConsoleTarget),
     /// Navigate to `target` without changing window visibility.
     Navigate(ConsoleTarget),
     Show,
@@ -1784,6 +1787,9 @@ pub struct ConsoleModel {
     pub settings: SettingsState,
     pub toast: Option<ConsoleToast>,
     pub dictation: ConsoleDictation,
+    /// Quick-chat mode: the Console renders as a small transcript + composer docked under the Ops
+    /// focus card instead of the full modal. Reset by every full `Open` and by `Hide`.
+    pub compact: bool,
 }
 
 impl ConsoleModel {
@@ -2052,11 +2058,15 @@ impl ConsoleModel {
         use ConsoleCommand as C;
         match cmd {
             C::Open(target) => {
+                self.compact = false;
                 self.navigate(target);
-                if !self.visible {
-                    self.visible = true;
-                    return ConsoleEffect::Show;
-                }
+                self.visible = true;
+                ConsoleEffect::Show
+            }
+            C::OpenCompact(target) => {
+                self.compact = true;
+                self.navigate(target);
+                self.visible = true;
                 ConsoleEffect::Show
             }
             C::Navigate(target) => {
@@ -2069,6 +2079,7 @@ impl ConsoleModel {
             }
             C::Hide => {
                 self.visible = false;
+                self.compact = false;
                 ConsoleEffect::Hide
             }
             C::Toggle => {
@@ -2503,6 +2514,19 @@ mod tests {
         drop(rx);
         assert!(sink.is_closed());
         assert!(!sink.emit(ConsoleEvent::Exited));
+    }
+
+    #[test]
+    fn open_compact_is_quick_chat_until_full_open_or_hide() {
+        let mut m = ConsoleModel::default();
+        assert_eq!(m.apply(ConsoleCommand::OpenCompact(ConsoleTarget::Goal(58))), ConsoleEffect::Show);
+        assert!(m.visible && m.compact);
+        assert_eq!(m.target, ConsoleTarget::Goal(58));
+        m.apply(ConsoleCommand::Hide);
+        assert!(!m.visible && !m.compact);
+        m.apply(ConsoleCommand::OpenCompact(ConsoleTarget::Session("s".into())));
+        m.apply(ConsoleCommand::Open(ConsoleTarget::Session("s".into())));
+        assert!(m.visible && !m.compact);
     }
 
     #[test]

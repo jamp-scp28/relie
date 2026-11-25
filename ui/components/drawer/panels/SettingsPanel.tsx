@@ -774,10 +774,11 @@ export default function SettingsPanel({
                           <LocalModelCard
                             endpoint="parakeet"
                             title="Parakeet TDT 0.6B v3 (Local speech-to-text)"
-                            variant={(draft.sttVariant as 'auto' | 'fp32' | 'int8') || 'auto'}
+                            variant={(draft.sttVariant as 'auto' | 'fp32' | 'fp16' | 'int8') || 'auto'}
                             onVariantChange={(v) => setDraft({ ...draft, sttVariant: v })}
                             sizeHints={{
                               fp32: '~2.5 GB in workspace/models/parakeet, ~2.7 GB VRAM',
+                              fp16: '~1.25 GB in workspace/models/parakeet, ~1.4 GB VRAM',
                               int8: '~640 MB in workspace/models/parakeet, CPU / low-RAM',
                             }}
                           />
@@ -788,10 +789,11 @@ export default function SettingsPanel({
                         <LocalModelCard
                           endpoint="kokoro"
                           title="Kokoro-82M (Local text-to-speech, on-demand)"
-                          variant={(draft.ttsVariant as 'auto' | 'fp32' | 'int8') || 'auto'}
+                          variant={(draft.ttsVariant as 'auto' | 'fp32' | 'fp16' | 'int8') || 'auto'}
                           onVariantChange={(v) => setDraft({ ...draft, ttsVariant: v })}
                           sizeHints={{
                             fp32: '~340 MB in workspace/models/kokoro, GPU/CPU',
+                            fp16: '~170 MB in workspace/models/kokoro, GPU/CPU',
                             int8: '~115 MB in workspace/models/kokoro, CPU / low-RAM',
                           }}
                         />

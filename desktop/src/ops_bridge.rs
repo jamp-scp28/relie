@@ -15,7 +15,9 @@
 //! own (`cargo test -p relie-desktop --lib`).
 
 use async_channel::{Receiver, Sender};
-use island_gpui::ops_model::{CosmicBody, CosmicMoon, CosmicRing};
+use island_gpui::ops_model::{
+    CosmicApproval, CosmicBody, CosmicMoon, CosmicProposal, CosmicRing,
+};
 use island_gpui::PendingApproval;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -64,6 +66,12 @@ pub enum OpsEvent {
         session_id: String,
         goal_id: Option<i64>,
     },
+    /// Approve a pending proposal / Decision (`POST /api/proposals/{id}/approve`).
+    ApproveProposal { id: i64 },
+    /// Mark a goal done (`PATCH /api/goals/{id}` with `status: "done"`).
+    CloseGoal { id: i64 },
+    /// Close an agent session (`POST /api/sessions/{id}/close`).
+    CloseSession { session_id: String },
 }
 
 /// What the bridge pushes into the Ops view.
@@ -73,6 +81,7 @@ pub enum OpsCommand {
     SetSessions(Vec<OpsSessionRow>),
     SetProjects(OpsProjects),
     SetApprovals(Vec<PendingApproval>),
+    SetProposals(Vec<OpsProposalRow>),
     /// A live SSE notification from `/api/events`.
     SseEvent(OpsSseEvent),
     /// A new agent session started.
@@ -117,6 +126,24 @@ pub struct OpsSessionRow {
     pub last: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One pending proposal (next step, `[Done]`, `[Review]`, or gate) from `GET /api/proposals`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsProposalRow {
+    pub id: i64,
+    pub session: String,
+    pub text: String,
+    /// step | done | review | gate
+    pub kind: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub engine: Option<String>,
+    pub goal_id: Option<i64>,
+    pub goal_title: Option<String>,
+    pub group_id: Option<i64>,
+    pub group_title: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -248,6 +275,33 @@ pub fn parse_approvals(v: &Value) -> Vec<PendingApproval> {
         .unwrap_or_default()
 }
 
+/// Reads `GET /api/proposals` (`{ proposals: [...] }` or a bare array); rows without an id are skipped.
+pub fn parse_proposals(v: &Value) -> Vec<OpsProposalRow> {
+    let arr = v.get("proposals").unwrap_or(v);
+    arr.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    Some(OpsProposalRow {
+                        id: p.get("id")?.as_i64()?,
+                        session: str_field(p, "session").unwrap_or_default(),
+                        text: str_field(p, "text").unwrap_or_default(),
+                        kind: non_empty_str(p, "kind").unwrap_or_else(|| "step".into()),
+                        title: str_field(p, "title").unwrap_or_default(),
+                        project: non_empty_str(p, "project"),
+                        engine: non_empty_str(p, "engine"),
+                        goal_id: p.get("goal").and_then(Value::as_i64),
+                        goal_title: non_empty_str(p, "goalTitle"),
+                        group_id: p.get("group").and_then(Value::as_i64),
+                        group_title: non_empty_str(p, "groupTitle"),
+                        created_at: str_field(p, "createdAt").unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Maps one `/api/events` SSE JSON payload into an [`OpsSseEvent`]; ignored events return `None`.
 pub fn parse_sse_event(msg: &Value) -> Option<OpsSseEvent> {
     match msg.get("type")?.as_str()? {
@@ -367,6 +421,18 @@ impl OpsClient {
         Ok(resp.json().await.unwrap_or(Value::Null))
     }
 
+    async fn patch(&self, path: &str, body: Value) -> reqwest::Result<Value> {
+        let resp = self
+            .http
+            .patch(self.url(path))
+            .header(TOKEN_HEADER, &self.token)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await.unwrap_or(Value::Null))
+    }
+
     pub async fn goals(&self) -> reqwest::Result<Vec<OpsGoalRow>> {
         Ok(parse_goals(&self.get("/goals").await?))
     }
@@ -381,6 +447,26 @@ impl OpsClient {
 
     pub async fn approvals(&self) -> reqwest::Result<Vec<PendingApproval>> {
         Ok(parse_approvals(&self.get("/approvals").await?))
+    }
+
+    pub async fn proposals(&self) -> reqwest::Result<Vec<OpsProposalRow>> {
+        Ok(parse_proposals(&self.get("/proposals").await?))
+    }
+
+    /// `POST /api/proposals/{id}/approve` with an empty body (server defaults: same engine, no extra details).
+    pub async fn approve_proposal(&self, id: i64) -> reqwest::Result<()> {
+        self.post(&format!("/proposals/{id}/approve"), json!({})).await.map(|_| ())
+    }
+
+    /// `PATCH /api/goals/{id}` with `status: "done"`.
+    pub async fn close_goal(&self, id: i64) -> reqwest::Result<()> {
+        self.patch(&format!("/goals/{id}"), json!({ "status": "done" })).await.map(|_| ())
+    }
+
+    /// `POST /api/sessions/{id}/close`.
+    pub async fn close_session(&self, session_id: &str) -> reqwest::Result<()> {
+        let path = format!("/sessions/{}/close", encode_segment(session_id));
+        self.post(&path, json!({})).await.map(|_| ())
     }
 
     pub async fn answer_approval(
@@ -427,13 +513,14 @@ impl OpsClient {
 // Bridge
 // ---------------------------------------------------------------------------------------------
 
-/// Polls `/api/goals`, `/api/sessions`, `/api/projects`, and `/api/approvals` in parallel.
+/// Polls `/api/goals`, `/api/sessions`, `/api/projects`, `/api/approvals`, and `/api/proposals` in parallel.
 async fn refresh_all(client: &OpsClient, out: &Sender<OpsCommand>) {
-    let (goals, sessions, projects, approvals) = tokio::join!(
+    let (goals, sessions, projects, approvals, proposals) = tokio::join!(
         client.goals(),
         client.sessions(),
         client.projects(),
         client.approvals(),
+        client.proposals(),
     );
     if let Ok(g) = goals {
         let _ = out.try_send(OpsCommand::SetGoals(g));
@@ -446,6 +533,23 @@ async fn refresh_all(client: &OpsClient, out: &Sender<OpsCommand>) {
     }
     if let Ok(a) = approvals {
         let _ = out.try_send(OpsCommand::SetApprovals(a));
+    }
+    if let Ok(p) = proposals {
+        let _ = out.try_send(OpsCommand::SetProposals(p));
+    }
+}
+
+/// Re-reads goals, sessions, and proposals after an action that can change all three.
+async fn refresh_goals_sessions_proposals(client: &OpsClient, out: &Sender<OpsCommand>) {
+    let (goals, sessions, proposals) = tokio::join!(client.goals(), client.sessions(), client.proposals());
+    if let Ok(g) = goals {
+        let _ = out.try_send(OpsCommand::SetGoals(g));
+    }
+    if let Ok(s) = sessions {
+        let _ = out.try_send(OpsCommand::SetSessions(s));
+    }
+    if let Ok(p) = proposals {
+        let _ = out.try_send(OpsCommand::SetProposals(p));
     }
 }
 
@@ -481,8 +585,12 @@ async fn handle_sse_value(val: &Value, client: &OpsClient, out: &Sender<OpsComma
                 let _ = out.try_send(OpsCommand::SetApprovals(a));
             }
         }
-        OpsSseEvent::ProposalsChanged
-        | OpsSseEvent::BatchesChanged
+        OpsSseEvent::ProposalsChanged => {
+            if let Ok(p) = client.proposals().await {
+                let _ = out.try_send(OpsCommand::SetProposals(p));
+            }
+        }
+        OpsSseEvent::BatchesChanged
         | OpsSseEvent::TasksChanged
         | OpsSseEvent::ClockChanged(_)
         | OpsSseEvent::SessionLog { .. } => {}
@@ -595,6 +703,36 @@ fn handle_event(ev: OpsEvent, client: &OpsClient, out: &Sender<OpsCommand>, acti
                 }
             });
         }
+        OpsEvent::ApproveProposal { id } => {
+            tauri::async_runtime::spawn(async move {
+                match c.approve_proposal(id).await {
+                    Ok(()) => refresh_goals_sessions_proposals(&c, &tx).await,
+                    Err(e) => {
+                        let _ = tx.try_send(OpsCommand::Error(short_err(&e)));
+                    }
+                }
+            });
+        }
+        OpsEvent::CloseGoal { id } => {
+            tauri::async_runtime::spawn(async move {
+                match c.close_goal(id).await {
+                    Ok(()) => refresh_goals_sessions_proposals(&c, &tx).await,
+                    Err(e) => {
+                        let _ = tx.try_send(OpsCommand::Error(short_err(&e)));
+                    }
+                }
+            });
+        }
+        OpsEvent::CloseSession { session_id } => {
+            tauri::async_runtime::spawn(async move {
+                match c.close_session(&session_id).await {
+                    Ok(()) => refresh_goals_sessions_proposals(&c, &tx).await,
+                    Err(e) => {
+                        let _ = tx.try_send(OpsCommand::Error(short_err(&e)));
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -656,6 +794,7 @@ pub struct OpsRadarState {
     pub sessions: Vec<OpsSessionRow>,
     pub projects: OpsProjects,
     pub approvals: Vec<PendingApproval>,
+    pub proposals: Vec<OpsProposalRow>,
     pub seen_initial_sessions: bool,
     pub prev_running: HashSet<String>,
     pub unseen: HashMap<String, u64>,
@@ -703,6 +842,10 @@ impl OpsRadarState {
             }
             OpsCommand::SetApprovals(a) => {
                 self.approvals = a;
+                true
+            }
+            OpsCommand::SetProposals(p) => {
+                self.proposals = p;
                 true
             }
             OpsCommand::MarkSeen { session_id } => self.unseen.remove(&session_id).is_some(),
@@ -789,11 +932,19 @@ impl OpsRadarState {
 
             let own_ids: HashSet<&str> = own.iter().map(|s| s.id.as_str()).collect();
             let has_approval = own.iter().any(|s| approval_sessions.contains(s.id.as_str()));
-            let approvals = self
+            let approval_requests: Vec<CosmicApproval> = self
                 .approvals
                 .iter()
                 .filter(|a| a.session_id.as_deref().is_some_and(|id| own_ids.contains(id)))
-                .count() as u32;
+                .map(build_approval)
+                .collect();
+            let approvals = approval_requests.len() as u32;
+            let proposals: Vec<CosmicProposal> = self
+                .proposals
+                .iter()
+                .filter(|p| p.goal_id == Some(g.id))
+                .map(build_proposal)
+                .collect();
             let summary = own
                 .iter()
                 .find_map(|s| s.last.as_deref().and_then(non_empty));
@@ -853,6 +1004,8 @@ impl OpsRadarState {
                 parked: count_u32(g.parked),
                 approvals,
                 last_event_at: g.last_event_at.clone(),
+                proposals,
+                approval_requests,
             });
         }
 
@@ -865,11 +1018,19 @@ impl OpsRadarState {
             }
 
             let has_approval = approval_sessions.contains(s.id.as_str());
-            let approvals = self
+            let approval_requests: Vec<CosmicApproval> = self
                 .approvals
                 .iter()
                 .filter(|a| a.session_id.as_deref() == Some(s.id.as_str()))
-                .count() as u32;
+                .map(build_approval)
+                .collect();
+            let approvals = approval_requests.len() as u32;
+            let proposals: Vec<CosmicProposal> = self
+                .proposals
+                .iter()
+                .filter(|p| p.goal_id.is_none() && p.session == s.id)
+                .map(build_proposal)
+                .collect();
             let running = s.status == "running";
             let project = s
                 .project
@@ -922,6 +1083,8 @@ impl OpsRadarState {
                 parked: 0,
                 approvals,
                 last_event_at: non_empty(&s.updated_at),
+                proposals,
+                approval_requests,
             });
         }
 
@@ -944,6 +1107,28 @@ fn count_u32(v: i64) -> u32 {
 fn non_empty(s: &str) -> Option<String> {
     let trimmed = s.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn build_proposal(p: &OpsProposalRow) -> CosmicProposal {
+    let title = if p.title.trim().is_empty() {
+        p.text.clone()
+    } else {
+        p.title.clone()
+    };
+    CosmicProposal {
+        id: p.id,
+        title,
+        kind: p.kind.clone(),
+    }
+}
+
+fn build_approval(a: &PendingApproval) -> CosmicApproval {
+    CosmicApproval {
+        id: a.id.clone(),
+        session: a.session_id.clone().unwrap_or_default(),
+        tool: a.tool.clone().unwrap_or_default(),
+        summary: a.label().to_string(),
+    }
 }
 
 fn build_moon(s: &OpsSessionRow, unseen_map: &HashMap<String, u64>) -> CosmicMoon {
@@ -1107,6 +1292,7 @@ mod tests {
                     }
                     "/api/projects" => json!({ "projects": ["Engineering"] }),
                     "/api/approvals" => json!([{ "id": "ap-1", "session": "s1", "tool": "Bash", "input": {} }]),
+                    "/api/proposals" => json!({ "proposals": [{ "id": 9, "session": "s1", "text": "next", "kind": "step" }] }),
                     "/api/sessions" if method == "POST" => json!({ "session": { "id": "s2", "project": "Engineering" } }),
                     _ => json!({ "ok": true }),
                 }
@@ -1148,6 +1334,49 @@ mod tests {
         assert!(seen[6].starts_with("POST /api/sessions/s2/messages t0k"));
         assert!(seen[7].starts_with("POST /api/sessions/s2/goal t0k"));
         assert!(seen[7].contains("\"goalId\":55"));
+    }
+
+    #[test]
+    fn parses_proposals_and_skips_rows_without_id() {
+        let p = parse_proposals(&json!({ "proposals": [
+            { "id": 7, "session": "s1", "text": "[Immediate] wire it", "kind": "step", "title": "T",
+              "project": "Engineering", "engine": "claude", "goal": 66, "goalTitle": "ui", "group": null,
+              "groupTitle": null, "createdAt": "2026-11-24T12:00:00Z", "depth": 1 },
+            { "id": 8, "session": "s2", "text": "done", "project": "" },
+            { "session": "s3", "text": "no id" }
+        ] }));
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].id, 7);
+        assert_eq!(p[0].goal_id, Some(66));
+        assert_eq!(p[0].goal_title.as_deref(), Some("ui"));
+        assert_eq!(p[0].group_id, None);
+        assert_eq!(p[0].project.as_deref(), Some("Engineering"));
+        assert_eq!(p[1].kind, "step");
+        assert_eq!(p[1].project, None);
+        assert_eq!(parse_proposals(&json!([{ "id": 1 }])).len(), 1);
+        assert_eq!(parse_sse_event(&json!({ "type": "proposals" })), Some(OpsSseEvent::ProposalsChanged));
+
+        let mut state = OpsRadarState::default();
+        assert!(state.apply(OpsCommand::SetProposals(p)));
+        assert_eq!(state.proposals.len(), 2);
+    }
+
+    #[test]
+    fn client_hits_proposal_and_close_endpoints() {
+        let (base, server) = fake_server(4);
+        let c = OpsClient::with_base(base, "t0k");
+        tauri::async_runtime::block_on(async {
+            assert_eq!(c.proposals().await.unwrap()[0].id, 9);
+            c.approve_proposal(9).await.unwrap();
+            c.close_goal(66).await.unwrap();
+            c.close_session("s 1").await.unwrap();
+        });
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("GET /api/proposals t0k"));
+        assert!(seen[1].starts_with("POST /api/proposals/9/approve t0k"));
+        assert!(seen[2].starts_with("PATCH /api/goals/66 t0k"));
+        assert!(seen[2].contains("\"status\":\"done\""));
+        assert!(seen[3].starts_with("POST /api/sessions/s%201/close t0k"));
     }
 
     #[test]
@@ -1314,9 +1543,39 @@ mod tests {
             id: "ap-1".into(),
             session_id: Some("sess-goal".into()),
             tool: Some("Bash".into()),
-            summary: None,
+            summary: Some("Run cargo test".into()),
             prompt: None,
         }])));
+        assert!(state.apply(OpsCommand::SetProposals(vec![
+            OpsProposalRow {
+                id: 11,
+                session: "sess-goal".into(),
+                text: "Verify build".into(),
+                kind: "verify".into(),
+                title: "Verify build".into(),
+                project: Some("Engineering".into()),
+                engine: Some("gemini".into()),
+                goal_id: Some(64),
+                goal_title: Some("Inspector".into()),
+                group_id: None,
+                group_title: None,
+                created_at: "2026-11-24T20:12:00Z".into(),
+            },
+            OpsProposalRow {
+                id: 12,
+                session: "sess-other".into(),
+                text: "Other goal step".into(),
+                kind: "next".into(),
+                title: "Other goal step".into(),
+                project: Some("Engineering".into()),
+                engine: None,
+                goal_id: Some(99),
+                goal_title: None,
+                group_id: None,
+                group_title: None,
+                created_at: "2026-11-24T20:12:00Z".into(),
+            },
+        ])));
 
         let data = state.build_ops_data();
         assert_eq!(data.bodies.len(), 2);
@@ -1333,6 +1592,15 @@ mod tests {
         assert_eq!(goal.tasks, 4);
         assert_eq!(goal.parked, 3);
         assert_eq!(goal.approvals, 1);
+        assert_eq!(goal.proposals.len(), 1);
+        assert_eq!(goal.proposals[0].id, 11);
+        assert_eq!(goal.proposals[0].title, "Verify build");
+        assert_eq!(goal.proposals[0].kind, "verify");
+        assert_eq!(goal.approval_requests.len(), 1);
+        assert_eq!(goal.approval_requests[0].id, "ap-1");
+        assert_eq!(goal.approval_requests[0].session, "sess-goal");
+        assert_eq!(goal.approval_requests[0].tool, "Bash");
+        assert_eq!(goal.approval_requests[0].summary, "Run cargo test");
         assert_eq!(goal.last_event_at.as_deref(), Some("2026-11-24T20:10:00Z"));
         assert_eq!(goal.moons[0].engine, "gemini");
         assert_eq!(goal.moons[0].status, "running");

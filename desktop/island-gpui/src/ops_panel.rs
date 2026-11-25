@@ -8,6 +8,10 @@
 //!
 //! Includes a keyboard-hint footer (`F` / `D` / `V`) and dispatches user
 //! interactions via [`OpsPanelAction`].
+//!
+//! [`render_ops_focus_card`] is the seamless single-focus HUD card: one goal at a
+//! time with an `ALL` / `A` / `W` filter bar, a stepper, inline Approve / Allow /
+//! Deny / Open / Close buttons and an `F` / `D` / `V` / `A` / `W` footer.
 
 use crate::ops_model::{
     ago, status_color, status_of, CosmicBody, CosmicMoon, CosmicRing, Status, DONE_GREEN,
@@ -877,6 +881,827 @@ fn render_hints_footer(
     row.into_any_element()
 }
 
+// ---------------------------------------------------------------------------
+// Single-focus HUD card
+// ---------------------------------------------------------------------------
+//
+// A seamless card that shows ONE goal of the focused sector at a time:
+// - filter bar (`ALL` / `A` running / `W` waiting on you) with live counts,
+// - stepper (`‹ 2 / 5 ›`) cycling through the filtered goals,
+// - goal + sessions summary,
+// - inline decisions: Approve (proposal), Allow / Deny (approval), Open, Close,
+// - `F` / `D` / `V` / `A` / `W` keyboard-hint footer.
+
+/// Top offset (logical px) where the Ops HUD card is anchored inside the Ops view.
+pub const OPS_PANEL_ANCHOR_Y_PX: f32 = 16.0;
+
+/// Smart filter applied to the goals of the focused sector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpsFocusFilter {
+    /// Every goal in the sector.
+    #[default]
+    All,
+    /// `A`: goals with running work (goal or any session running).
+    Active,
+    /// `W`: goals waiting on the user (needs-you, proposal or approval pending).
+    Waiting,
+}
+
+impl OpsFocusFilter {
+    /// All filters in filter-bar order.
+    pub const ALL: [OpsFocusFilter; 3] = [Self::All, Self::Active, Self::Waiting];
+
+    /// Short key shown on the filter chip.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Active => "A",
+            Self::Waiting => "W",
+        }
+    }
+
+    /// Human label (tooltips / footer).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Running",
+            Self::Waiting => "Waiting",
+        }
+    }
+
+    /// Accent color of the chip.
+    pub fn color(self) -> u32 {
+        match self {
+            Self::All => 0x7DD3FC,
+            Self::Active => RUN_BLUE,
+            Self::Waiting => NEED_AMBER,
+        }
+    }
+
+    /// Whether `goal` passes this filter.
+    pub fn matches(self, goal: &OpsFocusGoal) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => goal.is_active(),
+            Self::Waiting => goal.is_waiting(),
+        }
+    }
+
+    /// Pressing a filter key again toggles back to [`OpsFocusFilter::All`].
+    pub fn toggled(self, current: OpsFocusFilter) -> OpsFocusFilter {
+        if self == current {
+            Self::All
+        } else {
+            self
+        }
+    }
+}
+
+/// A pending plan / proposal on a goal that the user can approve.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpsFocusProposal {
+    pub id: String,
+    pub summary: String,
+}
+
+/// A pending tool/permission approval on a goal (Allow / Deny).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpsFocusApproval {
+    pub id: String,
+    pub summary: String,
+    pub session_id: Option<String>,
+}
+
+/// One goal shown by the focus card.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OpsFocusGoal {
+    pub id: String,
+    pub title: String,
+    pub sector: String,
+    pub ring: CosmicRing,
+    pub status: Status,
+    pub running: bool,
+    pub wave: bool,
+    pub unseen: u32,
+    pub done_at: Option<u64>,
+    pub sessions: Vec<OpsPanelSession>,
+    pub proposal: Option<OpsFocusProposal>,
+    pub approval: Option<OpsFocusApproval>,
+}
+
+impl OpsFocusGoal {
+    /// Builds a focus goal from a legacy [`OpsPanelItem`] (no proposal/approval).
+    pub fn from_item(item: &OpsPanelItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            title: item.display_title().to_string(),
+            sector: item.sector.clone(),
+            ring: item.ring,
+            status: item.status,
+            running: item.running,
+            wave: item.wave,
+            unseen: item.unseen,
+            done_at: item.done_at,
+            sessions: item.sessions.clone(),
+            proposal: None,
+            approval: None,
+        }
+    }
+
+    /// Builds a focus goal straight from a [`CosmicBody`].
+    pub fn from_body(body: &CosmicBody) -> Self {
+        Self::from_item(&OpsPanelItem::from_body(body))
+    }
+
+    /// Number of sessions currently running.
+    pub fn running_sessions(&self) -> usize {
+        self.sessions.iter().filter(|s| s.running).count()
+    }
+
+    /// Goal has live work (goal itself or any session running).
+    pub fn is_active(&self) -> bool {
+        self.running || self.status == Status::Run || self.running_sessions() > 0
+    }
+
+    /// Goal is waiting on the user.
+    pub fn is_waiting(&self) -> bool {
+        self.status == Status::Now || self.proposal.is_some() || self.approval.is_some()
+    }
+
+    /// Accent color for the goal.
+    pub fn accent_color(&self) -> u32 {
+        if self.approval.is_some() || self.proposal.is_some() {
+            NEED_AMBER
+        } else {
+            status_color(self.status, self.wave)
+        }
+    }
+
+    /// One-line sessions summary, e.g. `3 >_ · 1 running · 1 error`.
+    pub fn sessions_summary(&self) -> String {
+        if self.sessions.is_empty() {
+            return "No sessions".to_string();
+        }
+        let mut out = format!("{} >_", self.sessions.len());
+        let run = self.running_sessions();
+        if run > 0 {
+            out.push_str(&format!(" · {run} running"));
+        }
+        let err = self.sessions.iter().filter(|s| s.error).count();
+        if err > 0 {
+            out.push_str(&format!(" · {err} error"));
+        }
+        let unread = self.sessions.iter().filter(|s| s.unseen && !s.running).count();
+        if unread > 0 {
+            out.push_str(&format!(" · {unread} unread"));
+        }
+        out
+    }
+}
+
+/// Actions emitted by [`render_ops_focus_card`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpsFocusAction {
+    SetFilter(OpsFocusFilter),
+    /// Move the stepper by `-1` / `+1` (wraps).
+    Step(i32),
+    ApproveProposal { goal_id: String, proposal_id: String },
+    AllowApproval { goal_id: String, approval_id: String },
+    DenyApproval { goal_id: String, approval_id: String },
+    OpenGoal(String),
+    OpenSession(String),
+    FocusSector(String),
+    OpenDrawer,
+    ToggleView,
+    Close,
+}
+
+/// Callback type for [`OpsFocusCardProps::on_action`].
+pub type OpsFocusActionHandler = Arc<dyn Fn(OpsFocusAction) + Send + Sync>;
+
+/// Input properties for [`render_ops_focus_card`].
+#[derive(Clone, Default)]
+pub struct OpsFocusCardProps {
+    pub sector: String,
+    pub goals: Vec<OpsFocusGoal>,
+    pub filter: OpsFocusFilter,
+    /// Stepper position inside the *filtered* list (clamped when rendering).
+    pub index: usize,
+    pub now_ms: u64,
+    pub parked: bool,
+    pub on_action: Option<OpsFocusActionHandler>,
+}
+
+impl fmt::Debug for OpsFocusCardProps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpsFocusCardProps")
+            .field("sector", &self.sector)
+            .field("goals", &self.goals)
+            .field("filter", &self.filter)
+            .field("index", &self.index)
+            .field("now_ms", &self.now_ms)
+            .field("parked", &self.parked)
+            .field("has_on_action", &self.on_action.is_some())
+            .finish()
+    }
+}
+
+impl OpsFocusCardProps {
+    pub fn new(sector: impl Into<String>, goals: Vec<OpsFocusGoal>) -> Self {
+        Self {
+            sector: sector.into(),
+            goals,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_on_action(mut self, handler: OpsFocusActionHandler) -> Self {
+        self.on_action = Some(handler);
+        self
+    }
+
+    /// Goals passing `filter`.
+    pub fn filtered_by(&self, filter: OpsFocusFilter) -> Vec<&OpsFocusGoal> {
+        self.goals.iter().filter(|g| filter.matches(g)).collect()
+    }
+
+    /// Goals passing the active filter.
+    pub fn filtered(&self) -> Vec<&OpsFocusGoal> {
+        self.filtered_by(self.filter)
+    }
+
+    /// Count for a filter chip.
+    pub fn count(&self, filter: OpsFocusFilter) -> usize {
+        self.goals.iter().filter(|g| filter.matches(g)).count()
+    }
+
+    /// Clamped stepper position and total (`(0, 0)` when empty).
+    pub fn position(&self) -> (usize, usize) {
+        let total = self.count(self.filter);
+        if total == 0 {
+            (0, 0)
+        } else {
+            (self.index.min(total - 1), total)
+        }
+    }
+
+    /// Goal currently in focus.
+    pub fn current(&self) -> Option<&OpsFocusGoal> {
+        let (idx, total) = self.position();
+        if total == 0 {
+            None
+        } else {
+            self.filtered().into_iter().nth(idx)
+        }
+    }
+}
+
+/// Wrapping stepper arithmetic: new index after moving `delta` within `len` items.
+pub fn ops_focus_step(index: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len_i = len as i64;
+    ((index.min(len - 1) as i64 + delta as i64).rem_euclid(len_i)) as usize
+}
+
+/// Footer hint definition for the focus card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsFocusHint {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub action: OpsFocusAction,
+    /// Highlighted (e.g. the active filter).
+    pub active: bool,
+}
+
+/// Returns the `F` / `D` / `V` / `A` / `W` hints of the focus card footer.
+/// `A` and `W` toggle their filter (pressing the active one returns to `ALL`).
+pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 5] {
+    let focus_target = props
+        .current()
+        .map(|g| g.sector.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| props.sector.clone());
+    [
+        OpsFocusHint {
+            key: "F",
+            label: "Focus",
+            action: OpsFocusAction::FocusSector(focus_target),
+            active: false,
+        },
+        OpsFocusHint {
+            key: "D",
+            label: "Drawer",
+            action: OpsFocusAction::OpenDrawer,
+            active: false,
+        },
+        OpsFocusHint {
+            key: "V",
+            label: "View",
+            action: OpsFocusAction::ToggleView,
+            active: false,
+        },
+        OpsFocusHint {
+            key: "A",
+            label: "Running",
+            action: OpsFocusAction::SetFilter(OpsFocusFilter::Active.toggled(props.filter)),
+            active: props.filter == OpsFocusFilter::Active,
+        },
+        OpsFocusHint {
+            key: "W",
+            label: "Waiting",
+            action: OpsFocusAction::SetFilter(OpsFocusFilter::Waiting.toggled(props.filter)),
+            active: props.filter == OpsFocusFilter::Waiting,
+        },
+    ]
+}
+
+fn emit_focus(handler: Option<&OpsFocusActionHandler>, parked: bool, action: OpsFocusAction) {
+    if !parked {
+        if let Some(cb) = handler {
+            cb(action);
+        }
+    }
+}
+
+/// Renders the seamless single-focus HUD card.
+pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
+    let current = props.current().cloned();
+    let accent = current.as_ref().map(|g| g.accent_color()).unwrap_or(RUN_BLUE);
+
+    let mut card = div()
+        .id("ops-focus-card")
+        .w(px(OPS_PANEL_WIDTH))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(rgba_u32(accent, 0.28))
+        .bg(rgba_u32(0x020617, 0.86))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(render_focus_top(props))
+        .child(render_focus_filter_bar(props));
+
+    card = match current {
+        Some(goal) => card.child(render_focus_goal(&goal, props)),
+        None => card.child(
+            div()
+                .px(px(12.0))
+                .py(px(18.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Cascadia Mono")
+                .text_size(px(10.5))
+                .text_color(rgba_u32(OPEN_SLATE, 0.75))
+                .child(match props.filter {
+                    OpsFocusFilter::All => "NO GOALS IN SECTOR",
+                    OpsFocusFilter::Active => "NOTHING RUNNING",
+                    OpsFocusFilter::Waiting => "NOTHING WAITING ON YOU",
+                }),
+        ),
+    };
+
+    card.child(render_focus_footer(props)).into_any_element()
+}
+
+fn focus_icon_button(
+    id: &'static str,
+    glyph: &'static str,
+    enabled: bool,
+    handler: Option<OpsFocusActionHandler>,
+    action: OpsFocusAction,
+) -> AnyElement {
+    div()
+        .id(id)
+        .size(px(20.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Cascadia Mono")
+        .text_size(px(11.0))
+        .text_color(rgba_u32(0xCBD5E1, if enabled { 0.8 } else { 0.3 }))
+        .when(enabled, |d| {
+            d.cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.08)).text_color(rgb(0xFFFFFF)))
+        })
+        .on_click(move |_: &ClickEvent, _w, _cx| {
+            if enabled {
+                emit_focus(handler.as_ref(), false, action.clone());
+            }
+        })
+        .child(glyph)
+        .into_any_element()
+}
+
+fn render_focus_top(props: &OpsFocusCardProps) -> AnyElement {
+    let (idx, total) = props.position();
+    let can_step = total > 1 && !props.parked;
+    let stepper_label = if total == 0 {
+        "0 / 0".to_string()
+    } else {
+        format!("{} / {}", idx + 1, total)
+    };
+    let sector = if props.sector.is_empty() {
+        "ALL SECTORS".to_string()
+    } else {
+        props.sector.to_uppercase()
+    };
+
+    div()
+        .px(px(12.0))
+        .pt(px(9.0))
+        .pb(px(4.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .font_family("Cascadia Mono")
+                .text_size(px(9.5))
+                .text_color(rgba_u32(0x7DD3FC, 0.85))
+                .truncate()
+                .child(format!("SECTOR · {sector}")),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(focus_icon_button(
+                    "ops-focus-prev",
+                    "‹",
+                    can_step,
+                    props.on_action.clone(),
+                    OpsFocusAction::Step(-1),
+                ))
+                .child(
+                    div()
+                        .min_w(px(36.0))
+                        .flex()
+                        .justify_center()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.0))
+                        .text_color(rgba_u32(0xE2E8F0, 0.85))
+                        .child(stepper_label),
+                )
+                .child(focus_icon_button(
+                    "ops-focus-next",
+                    "›",
+                    can_step,
+                    props.on_action.clone(),
+                    OpsFocusAction::Step(1),
+                ))
+                .child(focus_icon_button(
+                    "ops-focus-close",
+                    "✕",
+                    !props.parked,
+                    props.on_action.clone(),
+                    OpsFocusAction::Close,
+                )),
+        )
+        .into_any_element()
+}
+
+fn render_focus_filter_bar(props: &OpsFocusCardProps) -> AnyElement {
+    let mut bar = div().px(px(12.0)).pb(px(8.0)).flex().items_center().gap(px(5.0));
+    for filter in OpsFocusFilter::ALL {
+        let active = props.filter == filter;
+        let col = filter.color();
+        let count = props.count(filter);
+        let cb = props.on_action.clone();
+        let parked = props.parked;
+        bar = bar.child(
+            div()
+                .id(SharedString::from(format!("ops-focus-filter-{}", filter.key())))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgba_u32(col, if active { 0.8 } else { 0.22 }))
+                .bg(rgba_u32(col, if active { 0.18 } else { 0.0 }))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .font_family("Cascadia Mono")
+                .text_size(px(9.5))
+                .text_color(rgba_u32(col, if active { 1.0 } else { 0.7 }))
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.border_color(rgba_u32(col, 0.8)))
+                })
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_focus(cb.as_ref(), parked, OpsFocusAction::SetFilter(filter));
+                })
+                .child(filter.key())
+                .child(
+                    div()
+                        .text_color(rgba_u32(0xE2E8F0, if active { 0.9 } else { 0.55 }))
+                        .child(count.to_string()),
+                ),
+        );
+    }
+    bar.into_any_element()
+}
+
+fn focus_button(
+    id: SharedString,
+    label: &'static str,
+    color: u32,
+    primary: bool,
+    parked: bool,
+    handler: Option<OpsFocusActionHandler>,
+    action: OpsFocusAction,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(rgba_u32(color, if primary { 0.7 } else { 0.35 }))
+        .bg(rgba_u32(color, if primary { 0.2 } else { 0.06 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Cascadia Mono")
+        .text_size(px(10.0))
+        .text_color(rgb(if primary { 0xF8FAFC } else { color }))
+        .when(!parked, |d| {
+            d.cursor(CursorStyle::PointingHand).hover(move |s| {
+                s.border_color(rgba_u32(color, 0.95))
+                    .bg(rgba_u32(color, 0.3))
+            })
+        })
+        .on_click(move |_: &ClickEvent, _w, _cx| {
+            emit_focus(handler.as_ref(), parked, action.clone());
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn render_focus_goal(goal: &OpsFocusGoal, props: &OpsFocusCardProps) -> AnyElement {
+    let col = goal.accent_color();
+    let parked = props.parked;
+    let cb = props.on_action.clone();
+
+    let mut badges = div().flex().flex_wrap().gap(px(5.0));
+    badges = badges
+        .child(pill_badge(status_label(goal.status, goal.wave), status_color(goal.status, goal.wave)))
+        .child(pill_badge(ring_label(goal.ring), 0x7DD3FC));
+    if goal.unseen > 0 {
+        badges = badges.child(pill_badge(&format!("{} UNSEEN", goal.unseen), DONE_GREEN));
+    }
+    if goal.status == Status::Done {
+        if let Some(done_at) = goal.done_at {
+            badges = badges.child(pill_badge(&ago(done_at, props.now_ms), DONE_GREEN));
+        }
+    }
+
+    let mut sessions_col = div().flex().flex_col().gap(px(3.0));
+    for sess in goal.sessions.iter().take(3) {
+        let sid = sess.id.clone();
+        let scol = sess.accent_color();
+        let scb = cb.clone();
+        sessions_col = sessions_col.child(
+            div()
+                .id(SharedString::from(format!("ops-focus-sess-{}", sess.id)))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(rgba_u32(0xFFFFFF, 0.05)))
+                })
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_focus(scb.as_ref(), parked, OpsFocusAction::OpenSession(sid.clone()));
+                })
+                .child(div().size(px(6.0)).flex_none().rounded_full().bg(rgb(scol)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .text_color(rgb(0xE2E8F0))
+                        .truncate()
+                        .child(if sess.title.is_empty() {
+                            sess.id.clone()
+                        } else {
+                            sess.title.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(9.0))
+                        .text_color(rgba_u32(scol, 0.85))
+                        .child(sess.state_label()),
+                ),
+        );
+    }
+    if goal.sessions.len() > 3 {
+        sessions_col = sessions_col.child(
+            div()
+                .pl(px(6.0))
+                .font_family("Cascadia Mono")
+                .text_size(px(9.0))
+                .text_color(rgba_u32(OPEN_SLATE, 0.8))
+                .child(format!("+{} more", goal.sessions.len() - 3)),
+        );
+    }
+
+    // Decision callout (proposal / approval), then the action row.
+    let decision = goal
+        .approval
+        .as_ref()
+        .map(|a| ("NEEDS APPROVAL", a.summary.clone()))
+        .or_else(|| goal.proposal.as_ref().map(|p| ("PROPOSAL", p.summary.clone())));
+
+    let mut actions = div().flex().flex_wrap().gap(px(5.0));
+    if let Some(approval) = &goal.approval {
+        actions = actions
+            .child(focus_button(
+                "ops-focus-allow".into(),
+                "Allow",
+                DONE_GREEN,
+                true,
+                parked,
+                cb.clone(),
+                OpsFocusAction::AllowApproval {
+                    goal_id: goal.id.clone(),
+                    approval_id: approval.id.clone(),
+                },
+            ))
+            .child(focus_button(
+                "ops-focus-deny".into(),
+                "Deny",
+                ERROR_RED,
+                false,
+                parked,
+                cb.clone(),
+                OpsFocusAction::DenyApproval {
+                    goal_id: goal.id.clone(),
+                    approval_id: approval.id.clone(),
+                },
+            ));
+    } else if let Some(proposal) = &goal.proposal {
+        actions = actions.child(focus_button(
+            "ops-focus-approve".into(),
+            "Approve",
+            NEED_AMBER,
+            true,
+            parked,
+            cb.clone(),
+            OpsFocusAction::ApproveProposal {
+                goal_id: goal.id.clone(),
+                proposal_id: proposal.id.clone(),
+            },
+        ));
+    }
+    actions = actions
+        .child(focus_button(
+            "ops-focus-open".into(),
+            "Open",
+            0x7DD3FC,
+            goal.approval.is_none() && goal.proposal.is_none(),
+            parked,
+            cb.clone(),
+            OpsFocusAction::OpenGoal(goal.id.clone()),
+        ))
+        .child(focus_button(
+            "ops-focus-close-btn".into(),
+            "Close",
+            0x94A3B8,
+            false,
+            parked,
+            cb,
+            OpsFocusAction::Close,
+        ));
+
+    div()
+        .mx(px(8.0))
+        .mb(px(8.0))
+        .px(px(10.0))
+        .py(px(9.0))
+        .rounded(px(7.0))
+        .bg(rgba_u32(0x0B1528, 0.6))
+        .border_l_2()
+        .border_color(rgba_u32(col, 0.85))
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xF8FAFC))
+                .truncate()
+                .child(goal.title.clone()),
+        )
+        .child(badges)
+        .child(
+            div()
+                .font_family("Cascadia Mono")
+                .text_size(px(9.5))
+                .text_color(rgba_u32(0x94A3B8, 0.9))
+                .child(goal.sessions_summary()),
+        )
+        .when(!goal.sessions.is_empty(), |d| d.child(sessions_col))
+        .when_some(decision, |d, (eyebrow, summary)| {
+            d.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(rgba_u32(NEED_AMBER, 0.08))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .font_family("Cascadia Mono")
+                            .text_size(px(9.0))
+                            .text_color(rgb(NEED_AMBER))
+                            .child(eyebrow),
+                    )
+                    .when(!summary.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xE2E8F0))
+                                .child(summary),
+                        )
+                    }),
+            )
+        })
+        .child(actions)
+        .into_any_element()
+}
+
+fn render_focus_footer(props: &OpsFocusCardProps) -> AnyElement {
+    let mut row = div()
+        .px(px(12.0))
+        .py(px(6.0))
+        .border_t_1()
+        .border_color(rgba_u32(0xFFFFFF, 0.06))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(4.0));
+
+    for hint in ops_focus_hints(props) {
+        let action = hint.action.clone();
+        let cb = props.on_action.clone();
+        let parked = props.parked;
+        let key_col = if hint.active { NEED_AMBER } else { 0x7DD3FC };
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("ops-focus-hint-{}", hint.key)))
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .when(!parked, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.text_color(rgb(0xFFFFFF)))
+                })
+                .on_click(move |_: &ClickEvent, _w, _cx| {
+                    emit_focus(cb.as_ref(), parked, action.clone());
+                })
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgba_u32(key_col, if hint.active { 0.8 } else { 0.38 }))
+                        .bg(rgba_u32(key_col, if hint.active { 0.18 } else { 0.0 }))
+                        .font_family("Cascadia Mono")
+                        .text_size(px(9.0))
+                        .text_color(rgb(key_col))
+                        .child(hint.key),
+                )
+                .child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(9.0))
+                        .text_color(rgba_u32(0xCBD5E1, 0.72))
+                        .child(hint.label),
+                ),
+        );
+    }
+    row.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,5 +1835,133 @@ mod tests {
         let _sess = render_ops_panel(&OpsPanelProps::new(OpsPanelMode::SessionSummary {
             session,
         }));
+    }
+
+    fn focus_goals() -> Vec<OpsFocusGoal> {
+        let running = OpsFocusGoal::from_body(&sample_body("g1", CosmicRing::Run, true, 0));
+        let needs_you = OpsFocusGoal::from_body(&sample_body("g2", CosmicRing::Now, false, 0));
+        let mut proposal = OpsFocusGoal::from_body(&sample_body("g3", CosmicRing::Idle, false, 1));
+        proposal.proposal = Some(OpsFocusProposal {
+            id: "p1".into(),
+            summary: "Plan: 3 tasks".into(),
+        });
+        let mut approval = OpsFocusGoal::from_body(&sample_body("g4", CosmicRing::Run, true, 0));
+        approval.approval = Some(OpsFocusApproval {
+            id: "a1".into(),
+            summary: "Run cargo test".into(),
+            session_id: Some("sess-g4".into()),
+        });
+        let idle = OpsFocusGoal::from_body(&sample_body("g5", CosmicRing::Idle, false, 0));
+        vec![running, needs_you, proposal, approval, idle]
+    }
+
+    #[test]
+    fn focus_filters_split_running_and_waiting() {
+        let props = OpsFocusCardProps::new("Engineering", focus_goals());
+        assert_eq!(props.count(OpsFocusFilter::All), 5);
+        let active: Vec<_> = props
+            .filtered_by(OpsFocusFilter::Active)
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        assert_eq!(active, ["g1", "g4"]);
+        let waiting: Vec<_> = props
+            .filtered_by(OpsFocusFilter::Waiting)
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        assert_eq!(waiting, ["g2", "g3", "g4"]);
+        assert_eq!(
+            OpsFocusFilter::ALL.map(|f| f.key()),
+            ["ALL", "A", "W"]
+        );
+    }
+
+    #[test]
+    fn focus_stepper_clamps_and_wraps() {
+        let mut props = OpsFocusCardProps::new("Engineering", focus_goals());
+        props.filter = OpsFocusFilter::Waiting;
+        props.index = 99;
+        assert_eq!(props.position(), (2, 3));
+        assert_eq!(props.current().map(|g| g.id.as_str()), Some("g4"));
+
+        assert_eq!(ops_focus_step(0, -1, 3), 2);
+        assert_eq!(ops_focus_step(2, 1, 3), 0);
+        assert_eq!(ops_focus_step(99, 1, 3), 0);
+        assert_eq!(ops_focus_step(0, 1, 0), 0);
+
+        let empty = OpsFocusCardProps::new("Engineering", vec![]);
+        assert_eq!(empty.position(), (0, 0));
+        assert!(empty.current().is_none());
+    }
+
+    #[test]
+    fn focus_goal_summary_and_accent() {
+        let goals = focus_goals();
+        assert_eq!(goals[0].sessions_summary(), "1 >_ · 1 running");
+        assert_eq!(goals[2].accent_color(), NEED_AMBER);
+        assert!(goals[3].is_active() && goals[3].is_waiting());
+        assert!(!goals[4].is_active() && !goals[4].is_waiting());
+        let mut bare = goals[4].clone();
+        bare.sessions.clear();
+        assert_eq!(bare.sessions_summary(), "No sessions");
+    }
+
+    #[test]
+    fn focus_hints_expose_fdvaw_and_toggle_filters() {
+        let mut props = OpsFocusCardProps::new("Engineering", focus_goals());
+        let hints = ops_focus_hints(&props);
+        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "A", "W"]);
+        assert_eq!(hints[0].action, OpsFocusAction::FocusSector("Engineering".into()));
+        assert_eq!(hints[1].action, OpsFocusAction::OpenDrawer);
+        assert_eq!(hints[2].action, OpsFocusAction::ToggleView);
+        assert_eq!(hints[3].action, OpsFocusAction::SetFilter(OpsFocusFilter::Active));
+        assert_eq!(hints[4].action, OpsFocusAction::SetFilter(OpsFocusFilter::Waiting));
+        assert!(hints.iter().all(|h| !h.active));
+
+        props.filter = OpsFocusFilter::Waiting;
+        let hints = ops_focus_hints(&props);
+        assert!(hints[4].active);
+        assert_eq!(hints[4].action, OpsFocusAction::SetFilter(OpsFocusFilter::All));
+        assert_eq!(hints[3].action, OpsFocusAction::SetFilter(OpsFocusFilter::Active));
+    }
+
+    #[test]
+    fn emit_focus_respects_parked_flag() {
+        let log: Arc<Mutex<Vec<OpsFocusAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_cb = log.clone();
+        let handler: OpsFocusActionHandler = Arc::new(move |a| log_cb.lock().unwrap().push(a));
+        emit_focus(Some(&handler), true, OpsFocusAction::Close);
+        assert!(log.lock().unwrap().is_empty());
+        emit_focus(Some(&handler), false, OpsFocusAction::Step(1));
+        assert_eq!(*log.lock().unwrap(), vec![OpsFocusAction::Step(1)]);
+    }
+
+    #[test]
+    fn render_ops_focus_card_builds_for_every_state() {
+        assert!(OPS_PANEL_ANCHOR_Y_PX >= 0.0);
+        let _empty = render_ops_focus_card(&OpsFocusCardProps::new("", vec![]));
+        let goals = focus_goals();
+        for (i, filter) in [
+            OpsFocusFilter::All,
+            OpsFocusFilter::Active,
+            OpsFocusFilter::Waiting,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for index in 0..goals.len() {
+                let props = OpsFocusCardProps {
+                    sector: "Engineering".into(),
+                    goals: goals.clone(),
+                    filter,
+                    index,
+                    now_ms: 160_000,
+                    parked: i == 1,
+                    on_action: None,
+                };
+                let _card = render_ops_focus_card(&props);
+            }
+        }
     }
 }

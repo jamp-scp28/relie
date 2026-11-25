@@ -291,7 +291,13 @@ pub fn goal_spec(prompt: &str) -> Option<(String, String, String)> {
 }
 
 /// Replaces NEXT_STEPS_RULE when the session works toward a goal. `depth` = approved steps in this chain so far.
+#[cfg(test)]
 pub fn goal_rule(title: &str, done_when: &str, non_goals: &str, depth: i64, max_depth: i64, room: i64) -> String {
+    goal_rule_with_cap(title, done_when, non_goals, depth, max_depth, room, 2)
+}
+
+/// Like [`goal_rule`], but allows specifying the max `<next-steps>` count shown in the prompt (e.g. `8` for `/batch-plan`).
+pub fn goal_rule_with_cap(title: &str, done_when: &str, non_goals: &str, depth: i64, max_depth: i64, room: i64, step_cap: i64) -> String {
     let done_when = if done_when.trim().is_empty() { "(not written yet: judge from the goal title; say what you assumed)" } else { done_when };
     let non_goals = if non_goals.trim().is_empty() { "anything the goal doesn't need" } else { non_goals };
     let mut out = format!(
@@ -309,7 +315,7 @@ pub fn goal_rule(title: &str, done_when: &str, non_goals: &str, depth: i64, max_
              toward DONE WHEN, one per line, prefixed [Immediate] / [Next] / [Verify], each a self-contained instruction for an \
              autonomous agent. Critical/high bugs you found that block the goal count; polish, refactors and new features \
              don't. No commit / push / stage steps: Relie raises the goal's commit and push gates itself.\nIf DONE WHEN is met, the block holds exactly one line: `- [Done] <evidence: tests run, files, commit>`.",
-            room.min(2)
+            room.min(step_cap.max(1))
         );
     }
     out += "\nIdeas outside this goal (nice-to-haves, other features, cleanups) go in a <parked> block, one per line; the user \
@@ -402,6 +408,17 @@ fn same_words(a: &str, b: &str) -> bool {
     }
     let shared = wa.intersection(&wb).count() as f64;
     shared * 2.0 / (wa.len() + wb.len()) as f64 >= 0.6
+}
+
+/// True when a step is tagged with a wave prefix (`[Wave 1]`, `[W2]`, ...), e.g. from `/batch-plan`.
+pub fn is_wave_step(step: &str) -> bool {
+    let t = step.trim_start();
+    if let (Some(rest), Some(end)) = (t.strip_prefix('['), t.find(']')) {
+        let tag = rest[..end.saturating_sub(1)].trim().to_ascii_lowercase();
+        let num = tag.strip_prefix("wave").map(str::trim).or_else(|| tag.strip_prefix('w'));
+        return num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    }
+    false
 }
 
 /// A commit / push / stage chore ("[Immediate] In relie, commit the goal #4 files...", "Push main"). Goal sessions get

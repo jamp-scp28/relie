@@ -3,7 +3,8 @@
 //! goal, `[Done]` closes it once the user confirms, and off-goal ideas are parked instead of becoming Decisions.
 //! Also file claims: which uncommitted files each live session edited in a shared repo.
 use super::{e500, emit, AppState, Error, Result};
-use crate::domain::agents::{done_step, goal_rule, GoalStatus, NEXT_STEPS_RULE};
+pub(crate) use crate::domain::agents::is_wave_step;
+use crate::domain::agents::{done_step, goal_rule_with_cap, GoalStatus, NEXT_STEPS_RULE};
 use crate::infra::{db, gitstatus};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -206,12 +207,28 @@ pub fn dismiss_parked(s: &AppState, id: i64) -> Result<Value> {
     Ok(json!({ "ok": true }))
 }
 
+/// True when the user's prompt invokes `/batch-plan`.
+fn is_batch_plan_prompt(prompt: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .any(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '-').eq_ignore_ascii_case("/batch-plan"))
+}
+
 /// The end-of-turn rule for this session: its goal's block, or the generic next-steps rule (with the chain cap).
+#[cfg(test)]
 pub fn turn_rule(c: &rusqlite::Connection, session: &str) -> String {
+    turn_rule_for_prompt(c, session, "")
+}
+
+/// Like [`turn_rule`], but raises the step cap when the prompt invokes `/batch-plan`.
+pub fn turn_rule_for_prompt(c: &rusqlite::Connection, session: &str, prompt: &str) -> String {
     let (goal, _, depth) = db::session_lineage(c, session).unwrap_or((None, None, 0));
     if let Some(g) = goal.and_then(|g| db::get_goal(c, g).ok().flatten()).filter(|g| g.is_open()) {
-        let room = g.max_open - db::open_proposals_for_goal(c, g.id, session).unwrap_or(0);
-        let mut rule = goal_rule(&g.title, &g.done_when, &g.non_goals, depth, g.max_depth, room);
+        let batch_plan = is_batch_plan_prompt(prompt);
+        let max_open = if batch_plan { g.max_open.max(10) } else { g.max_open };
+        let step_cap = if batch_plan { 8 } else { 2 };
+        let room = max_open - db::open_proposals_for_goal(c, g.id, session).unwrap_or(0);
+        let mut rule = goal_rule_with_cap(&g.title, &g.done_when, &g.non_goals, depth, g.max_depth, room, step_cap);
         if g.status == "reopened" {
             rule += &postmortem_note(c, &g);
         }
@@ -343,17 +360,6 @@ fn place_steps(
     }
     Ok(saved.len())
 }
-/// True when a step is tagged with a wave prefix (`[Wave 1]`, `[W2]`, ...), e.g. from `/batch-plan`.
-pub(crate) fn is_wave_step(step: &str) -> bool {
-    let t = step.trim_start();
-    if let (Some(rest), Some(end)) = (t.strip_prefix('['), t.find(']')) {
-        let tag = rest[..end.saturating_sub(1)].trim().to_ascii_lowercase();
-        let num = tag.strip_prefix("wave").map(str::trim).or_else(|| tag.strip_prefix('w'));
-        return num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    }
-    false
-}
-
 /// True when the agent emitted wave-tagged steps (`[Wave 1]`, `[W2]`, ...), e.g. via `/batch-plan`.
 fn is_wave_plan(steps: &[String]) -> bool {
     steps.iter().any(|s| is_wave_step(s))
@@ -532,6 +538,8 @@ mod claim_tests {
         assert_eq!((goal.status.as_str(), goal.reopen_count), ("reopened", 1));
         let rule = turn_rule(&c, "s");
         assert!(rule.contains("postmortems/") && rule.contains("refresh logs you out"), "{rule}");
+        let batch_rule = turn_rule_for_prompt(&c, "s", "do /batch-plan please");
+        assert!(batch_rule.contains("at most 8 step(s)"), "{batch_rule}");
         assert_eq!(db::lessons(&c, Some("relie"), 5).unwrap(), vec!["lesson: test refresh, not just login".to_string()]);
         let kinds: Vec<String> = db::goal_events(&c, g, None, 50).unwrap().into_iter().rev().map(|e| e.kind).collect();
         assert_eq!(kinds, ["created", "status", "decision", "status", "status", "decision", "status", "reopen", "status", "lesson"]);

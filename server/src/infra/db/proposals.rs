@@ -99,18 +99,20 @@ pub fn replace_proposals_in_goal(
         }
     }
 
-    // Also include declined steps for this project
-    if let Some(ref proj) = project {
-        let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
-        if let Ok(declined) = declined_since(c, proj, &since) {
-            for d in declined {
-                existing.push(d);
-            }
-        }
-    }
+    // Also gather declined steps for this project (skipped for explicit `/batch-plan` wave steps so
+    // re-running `/batch-plan` after dismissing an earlier plan doesn't silently drop waves).
+    let declined: Vec<String> = project
+        .as_deref()
+        .and_then(|proj| {
+            let since = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+            declined_since(c, proj, &since).ok()
+        })
+        .unwrap_or_default();
 
     // Commit/push chores: a goal's gates already ask for them; elsewhere one pending per project is enough.
-    let mut vcs_pending = goal.is_some() || existing.iter().any(|e| crate::domain::agents::is_vcs_step(e));
+    let mut vcs_pending = goal.is_some()
+        || existing.iter().any(|e| crate::domain::agents::is_vcs_step(e))
+        || declined.iter().any(|e| crate::domain::agents::is_vcs_step(e));
     let mut saved = Vec::new();
     for step in steps {
         let clean = step.trim();
@@ -126,8 +128,12 @@ pub fn replace_proposals_in_goal(
             }
             vcs_pending = true;
         }
-        // Check against existing items AND against steps already saved in this turn
-        if crate::domain::agents::is_duplicate_step(clean, &existing) || crate::domain::agents::is_duplicate_step(clean, &saved) {
+        // Check against active items, saved steps in this turn, and (for non-wave steps) recent declined steps.
+        let is_wave = crate::domain::agents::is_wave_step(clean);
+        if crate::domain::agents::is_duplicate_step(clean, &existing)
+            || crate::domain::agents::is_duplicate_step(clean, &saved)
+            || (!is_wave && crate::domain::agents::is_duplicate_step(clean, &declined))
+        {
             continue;
         }
         c.execute(
@@ -314,6 +320,40 @@ mod tests {
         assert!(texts.contains(&"Commit files"));
         assert!(texts.contains(&"Goal met"));
         assert!(texts.contains(&"Review chain"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn replace_proposals_in_goal_keeps_wave_steps_even_if_declined() {
+        let ws = std::env::temp_dir().join(format!("relie-prop-waves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&ws);
+        let c = crate::infra::db::open(&ws).unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let g = crate::infra::db::add_goal(&c, Some("Engineering"), "Sector inspector", "panel works", "", &now).unwrap();
+        c.execute(
+            "INSERT INTO sessions (id, title, status, engine, project, goal_id, created_at, updated_at) VALUES ('s1', 'Plan', 'idle', 'claude', 'Engineering', ?1, ?2, ?2)",
+            params![g, now],
+        ).unwrap();
+
+        // Simulate user dismissing an earlier /batch-plan and a regular step
+        add_declined(&c, "Engineering", "[Wave 1] Add metadata fields to CosmicBody in ops_model.rs", &now).unwrap();
+        add_declined(&c, "Engineering", "[Wave 1] Create ops_panel.rs and export in lib.rs", &now).unwrap();
+        add_declined(&c, "Engineering", "[Wave 2] Populate CosmicBody fields in ops_bridge.rs", &now).unwrap();
+        add_declined(&c, "Engineering", "[Next] Add telemetry for failed restores", &now).unwrap();
+
+        let proposed = vec![
+            "[Wave 1] Add metadata fields to CosmicBody in ops_model.rs".to_string(),
+            "[Wave 1] Create ops_panel.rs and export in lib.rs".to_string(),
+            "[Wave 2] Populate CosmicBody fields in ops_bridge.rs".to_string(),
+            "[Wave 2] Wire render_ops_panel in ops_view.rs".to_string(),
+            "[Next] Add telemetry for failed restores".to_string(),
+        ];
+
+        let saved = replace_proposals_in_goal(&c, "s1", &proposed, &[], Some(g), 10, &now).unwrap();
+        assert_eq!(saved.len(), 4, "all 4 wave steps should survive even when previously declined, got {saved:?}");
+        assert!(!saved.iter().any(|s| s.contains("telemetry")), "non-wave declined step should still be filtered");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

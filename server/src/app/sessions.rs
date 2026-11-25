@@ -1337,7 +1337,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     note += &plugins::skill_note(&s.ws, &prompt).unwrap_or_default();
     // Every turn: end-of-turn continuation steps ("Next up"), kept apart from mid-task AskUserQuestion.
     // ...or, when it works toward a goal, the goal's scope and caps (enforced again in Rust when the turn ends).
-    note += &super::goals::turn_rule(&s.db.lock().unwrap(), id);
+    note += &super::goals::turn_rule_for_prompt(&s.db.lock().unwrap(), id, &prompt);
     // Parallel sessions on the same repo: what the others have uncommitted edits in.
     note += &super::goals::claims_note(&s.db.lock().unwrap(), id, &dirs);
     // Pending priorities and open decisions so the agent avoids proposing duplicates

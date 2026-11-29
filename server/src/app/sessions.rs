@@ -1399,10 +1399,6 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     if let Some(learned) = super::learned_skills::learned_plugin(&s.ws) {
         plugins.push(learned);
     }
-    // claude already lists your Claude skills itself; agy only learns of them from the briefing.
-    if engine == "agy" {
-        plugins.push(crate::infra::plugins::claude_skills(std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())));
-    }
     let mut briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
     let mem_block = {
         let c = s.db.lock();

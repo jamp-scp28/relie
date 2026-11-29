@@ -16,6 +16,7 @@ gpui = { version = "0.2.2", default-features = false }
 async-channel = "2"
 # The robot face is RobotFace.tsx's SVG, rasterized with the same resvg/image versions gpui already builds.
 resvg = { version = "0.45", default-features = false }
+mermaid-svg = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }

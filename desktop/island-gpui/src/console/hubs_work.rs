@@ -30,7 +30,11 @@ use gpui::{
     Rgba, SharedString, Window,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
+
+/// Callback invoked when the user clicks "Open" on a Library document to preview it inline.
+pub type FilePreviewHandler = Rc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 
 // ───────────────────────────── theme palette ─────────────────────────────
 
@@ -1026,11 +1030,21 @@ pub fn render(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
 
 /// Renders the specified work hub tab inside the Brain Console content pane.
 pub fn render_work_hub(tab: ConsoleTab, model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
+    render_work_hub_with_preview(tab, model, sink, None)
+}
+
+/// Renders the specified work hub tab with an optional native file-preview callback (used by Library).
+pub fn render_work_hub_with_preview(
+    tab: ConsoleTab,
+    model: &ConsoleModel,
+    sink: &ConsoleSink,
+    on_preview: Option<FilePreviewHandler>,
+) -> AnyElement {
     let ui = read_ui();
     match tab {
         ConsoleTab::Projects => render_projects_hub(model, sink, &ui),
         ConsoleTab::History => render_history_hub(model, sink, &ui),
-        ConsoleTab::Library => render_library_hub(model, sink, &ui),
+        ConsoleTab::Library => render_library_hub(model, sink, &ui, on_preview.as_ref()),
         ConsoleTab::Links => render_links_hub(model, sink, &ui),
         ConsoleTab::Launchpad => render_launchpad_hub(model, sink, &ui),
         ConsoleTab::Learn => render_learn_hub(model, sink, &ui),
@@ -2285,7 +2299,12 @@ fn render_history_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
 
 // ───────────────────────────── 3. LIBRARY HUB ─────────────────────────────
 
-fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiState) -> AnyElement {
+fn render_library_hub(
+    model: &ConsoleModel,
+    sink: &ConsoleSink,
+    ui: &WorkHubUiState,
+    on_preview: Option<&FilePreviewHandler>,
+) -> AnyElement {
     let lib = &model.work.library;
     let query = ui
         .library_search_draft
@@ -2505,6 +2524,7 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                     sink,
                     ui,
                     true,
+                    on_preview,
                 ));
             }
             if hits.len() > visible {
@@ -2533,6 +2553,7 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                 &dupes,
                 sink,
                 ui,
+                on_preview,
             ));
         }
         // Root-level documents (paginated so large roots stay responsive)
@@ -2550,6 +2571,7 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                     sink,
                     ui,
                     false,
+                    on_preview,
                 ));
             }
             if tree.docs.len() > visible {
@@ -2648,6 +2670,7 @@ fn render_library_folder_node(
     dupes: &HashMap<String, usize>,
     sink: &ConsoleSink,
     ui: &WorkHubUiState,
+    on_preview: Option<&FilePreviewHandler>,
 ) -> AnyElement {
     let expanded = is_library_folder_expanded(&ui.library_expanded_folders, &node.path);
     let collapsed = !expanded;
@@ -2802,6 +2825,7 @@ fn render_library_folder_node(
                             dupes,
                             sink,
                             ui,
+                            on_preview,
                         ));
                     }
                     // Direct files paginated so huge folders never stall layout
@@ -2818,6 +2842,7 @@ fn render_library_folder_node(
                             sink,
                             ui,
                             false,
+                            on_preview,
                         ));
                     }
                     if node.docs.len() > visible {
@@ -2854,6 +2879,7 @@ fn render_library_doc_row(
     sink: &ConsoleSink,
     ui: &WorkHubUiState,
     show_category: bool,
+    on_preview: Option<&FilePreviewHandler>,
 ) -> AnyElement {
     let dup_count = dupes.get(&doc_dup_key(doc)).copied().unwrap_or(1);
     let confirm_trash = ui
@@ -2861,6 +2887,8 @@ fn render_library_doc_row(
         .as_deref()
         .is_some_and(|p| p == doc.path);
 
+    let open_path = doc.path.clone();
+    let title_open_path = doc.path.clone();
     let reveal_sink = sink.clone();
     let reveal_path = doc.path.clone();
     let ask_sink = sink.clone();
@@ -2882,10 +2910,20 @@ fn render_library_doc_row(
         meta = format!("{cat} · {meta}");
     }
 
-    let mut row_actions = div()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
+    let mut row_actions = div().flex().items_center().gap(px(4.0));
+    if let Some(cb) = on_preview {
+        let cb_btn = Rc::clone(cb);
+        row_actions = row_actions.child(small_chip_btn(
+            format!("lib-open-{id_suffix}"),
+            "Open",
+            AZURE,
+            true,
+            move |_, window, cx| {
+                cb_btn(&open_path, window, cx);
+            },
+        ));
+    }
+    row_actions = row_actions
         .child(small_chip_btn(
             format!("lib-ask-{id_suffix}"),
             "Ask",
@@ -2984,14 +3022,26 @@ fn render_library_doc_row(
                         .gap(px(6.0))
                         .min_w(px(0.0))
                         .flex_1()
-                        .child(
-                            div()
+                        .child({
+                            let mut title = div()
+                                .id(SharedString::from(format!("lib-doc-name-{id_suffix}")))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(INK))
                                 .truncate()
-                                .child(doc.name.clone()),
-                        )
+                                .child(doc.name.clone());
+                            if let Some(cb) = on_preview {
+                                let cb_title = Rc::clone(cb);
+                                title = title
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(AZURE)))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        cb_title(&title_open_path, window, cx);
+                                    });
+                            }
+                            title
+                        })
                         .when(dup_count > 1, |d| {
                             d.child(pill_badge(format!("×{dup_count}"), APRICOT))
                         })

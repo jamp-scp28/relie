@@ -19,8 +19,9 @@
 //! [`ConsoleEvent::TargetChanged`] locally (so in-panel links navigate instantly) and then forwards
 //! every event unchanged to the host's event channel.
 
+use crate::console::file_preview::{self, FilePreviewState};
 use crate::console::hubs_system::{self, render_system_hub};
-use crate::console::hubs_work::render_work_hub;
+use crate::console::hubs_work::{render_work_hub_with_preview, FilePreviewHandler};
 use crate::console::model::{
     ConsoleCommand, ConsoleDictation, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink,
     ConsoleTab, ConsoleTarget, GoalKind, GoalUiAction, HubGroup, PasteTarget, ToastKind,
@@ -34,6 +35,8 @@ use gpui::{
     FontWeight, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, Subscription, Task, Window,
 };
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 // ───────────────────────────── palette ─────────────────────────────
@@ -214,6 +217,110 @@ fn is_dictation_key(ks: &Keystroke) -> bool {
     ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("d")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkAction {
+    OpenExternalUrl(String),
+    PreviewFile(PathBuf),
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Classifies a clicked chat link into either an external URL (opened in the OS browser)
+/// or a local file path (opened in the native GPUI file preview modal).
+pub(crate) fn classify_chat_link(raw_url: &str, workspace: Option<&Path>) -> Option<LinkAction> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return Some(LinkAction::OpenExternalUrl(trimmed.to_string()));
+    }
+    if lower.starts_with("file://") {
+        let mut rest = &trimmed[7..];
+        if let Some(after_local) = rest
+            .strip_prefix("localhost/")
+            .or_else(|| rest.strip_prefix("LOCALHOST/"))
+        {
+            rest = &rest[rest.len() - after_local.len() - 1..];
+        }
+        let no_frag = rest.split(['#', '?']).next().unwrap_or(rest);
+        let decoded = percent_decode_path(no_frag);
+        let bytes = decoded.as_bytes();
+        // Strip leading slash before Windows drive letter: `/C:/foo` -> `C:/foo`.
+        let normalized = if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            &decoded[1..]
+        } else {
+            decoded.as_str()
+        };
+        if normalized.is_empty() {
+            return None;
+        }
+        return Some(LinkAction::PreviewFile(PathBuf::from(normalized)));
+    }
+
+    let clean = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(clean);
+    if candidate.is_absolute() {
+        return Some(LinkAction::PreviewFile(candidate.to_path_buf()));
+    }
+    if let Some(ws) = workspace {
+        let direct = ws.join(clean);
+        if direct.exists() {
+            return Some(LinkAction::PreviewFile(direct));
+        }
+        let in_library = ws.join("library").join(clean);
+        if in_library.exists() {
+            return Some(LinkAction::PreviewFile(in_library));
+        }
+        return Some(LinkAction::PreviewFile(direct));
+    }
+    Some(LinkAction::PreviewFile(candidate.to_path_buf()))
+}
+
+/// Resolves a Library document path (typically relative to `<workspace>/library/`) to a filesystem path.
+pub(crate) fn resolve_library_file_path(workspace: Option<&Path>, raw_path: &str) -> PathBuf {
+    let trimmed = raw_path.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(ws) = workspace {
+        let rel = trimmed.trim_start_matches(['/', '\\']);
+        let direct = ws.join(rel);
+        if direct.exists() {
+            return direct;
+        }
+        return ws.join("library").join(rel);
+    }
+    p.to_path_buf()
+}
+
 /// Root GPUI view for the native Brain Console. It has no window of its own: the Ops radar
 /// window hosts it as a modal layer (see `OpsView`), showing it while `model.visible`.
 pub struct ConsoleView {
@@ -234,6 +341,8 @@ pub struct ConsoleView {
     dictation_down: Option<Instant>,
     /// Quick chat opened on a goal: open its new-chat draft once the goal detail arrives.
     compact_goal_chat_pending: bool,
+    /// Native modal previewer state for Library documents and clicked chat file links.
+    file_preview: FilePreviewState,
     toasts: Vec<ToastEntry>,
     next_toast_id: u64,
     /// Last hub shown, so switching back from Sessions & Goals lands where the user was.
@@ -326,6 +435,7 @@ impl ConsoleView {
             pending_scroll_to_bottom: initial_is_session,
             dictation_down: None,
             compact_goal_chat_pending: false,
+            file_preview: FilePreviewState::default(),
             toasts: Vec::new(),
             next_toast_id: 1,
             last_hub: ConsoleTarget::default(),
@@ -887,6 +997,18 @@ impl ConsoleView {
             return;
         }
 
+        if self.file_preview.is_open()
+            && key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.shift
+        {
+            self.file_preview.close();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // Quick chat: Esc closes it (no back-stack), Ctrl+E grows it into the full Console.
         if self.model.compact && !m.alt && !m.shift {
             if key == "escape" && !m.control {
@@ -1209,22 +1331,81 @@ impl ConsoleView {
         cx.stop_propagation();
     }
 
+    // ── file preview & chat links ──
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        let ws = if !self.model.settings.workspace.trim().is_empty() {
+            self.model.settings.workspace.trim()
+        } else if !self.model.system.core.workspace.trim().is_empty() {
+            self.model.system.core.workspace.trim()
+        } else {
+            return None;
+        };
+        Some(PathBuf::from(ws))
+    }
+
+    fn open_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.file_preview = FilePreviewState::open_path(path);
+        cx.notify();
+    }
+
+    fn handle_chat_link(&mut self, raw_url: &str, cx: &mut Context<Self>) {
+        let ws = self.workspace_root();
+        match classify_chat_link(raw_url, ws.as_deref()) {
+            Some(LinkAction::OpenExternalUrl(url)) => {
+                if let Err(err) = file_preview::open_externally(Path::new(&url)) {
+                    self.push_toast(ToastKind::Error, err, cx);
+                    cx.notify();
+                }
+            }
+            Some(LinkAction::PreviewFile(path)) => {
+                self.open_file_preview(path, cx);
+            }
+            None => {}
+        }
+    }
+
     // ── rendering ──
 
-    fn render_body(&self, window: &Window) -> AnyElement {
+    fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match &self.model.target {
-            ConsoleTarget::Session(_) | ConsoleTarget::Goal(_) => session::render_with_focus(
-                &self.model,
-                &self.sink,
-                session::ComposerFocus {
-                    composer: Some((&self.composer_focus, self.composer_focus.is_focused(window))),
-                    goal_chat: Some((&self.goal_chat_focus, self.goal_chat_focus.is_focused(window))),
-                    session_scroll: Some(&self.session_scroll),
-                },
-            ),
+            ConsoleTarget::Session(_) | ConsoleTarget::Goal(_) => {
+                let link_entity = cx.entity().downgrade();
+                let on_link_click: selectable::LinkClickHandler =
+                    Rc::new(move |url, _window, app| {
+                        let url = url.to_string();
+                        let _ = link_entity.update(app, |view, cx| {
+                            view.handle_chat_link(&url, cx);
+                        });
+                    });
+                session::render_with_focus(
+                    &self.model,
+                    &self.sink,
+                    session::ComposerFocus {
+                        composer: Some((&self.composer_focus, self.composer_focus.is_focused(window))),
+                        goal_chat: Some((
+                            &self.goal_chat_focus,
+                            self.goal_chat_focus.is_focused(window),
+                        )),
+                        session_scroll: Some(&self.session_scroll),
+                        on_link_click: Some(on_link_click),
+                    },
+                )
+            }
             ConsoleTarget::Setup => render_setup_wizard(&self.model, &self.sink),
             ConsoleTarget::Hub(tab) => match tab.group() {
-                HubGroup::Work => render_work_hub(*tab, &self.model, &self.sink),
+                HubGroup::Work => {
+                    let preview_entity = cx.entity().downgrade();
+                    let on_preview: FilePreviewHandler = Rc::new(move |rel_path, _window, app| {
+                        let rel_path = rel_path.to_string();
+                        let _ = preview_entity.update(app, |view, cx| {
+                            let ws = view.workspace_root();
+                            let path = resolve_library_file_path(ws.as_deref(), &rel_path);
+                            view.open_file_preview(path, cx);
+                        });
+                    });
+                    render_work_hub_with_preview(*tab, &self.model, &self.sink, Some(on_preview))
+                }
                 HubGroup::System => render_system_hub(*tab, &self.model, &self.sink),
                 HubGroup::Settings => render_settings_panel(&self.model, &self.sink),
             },
@@ -1976,7 +2157,21 @@ impl Render for ConsoleView {
             self.render_header(cx).into_any_element()
         };
         let toasts = self.render_toasts(cx);
-        let body = self.render_body(window);
+        let body = self.render_body(window, cx);
+        let preview_entity = cx.entity().downgrade();
+        let preview_modal = file_preview::render_file_preview_modal(
+            &self.file_preview,
+            move |action, _window, app| {
+                let _ = preview_entity.update(app, |view, cx| {
+                    if let Some(msg) =
+                        file_preview::handle_file_preview_action(&mut view.file_preview, action, cx)
+                    {
+                        view.push_toast(ToastKind::Info, msg, cx);
+                    }
+                    cx.notify();
+                });
+            },
+        );
         match mode_of(&self.model.target) {
             ConsoleMode::Hubs => self.last_hub = self.model.target.clone(),
             ConsoleMode::Work => self.last_work = Some(self.model.target.clone()),
@@ -2039,6 +2234,7 @@ impl Render for ConsoleView {
                     .child(header)
                     .child(div().flex_1().min_h_0().overflow_hidden().child(body)),
             )
+            .children(preview_modal)
             .children(toasts)
     }
 }
@@ -2055,6 +2251,37 @@ mod tests {
         assert_eq!(resolve_shell_key("h", true, false, false), Some(ShellKey::Home));
         assert_eq!(resolve_shell_key("h", false, true, false), None);
         assert_eq!(resolve_shell_key("h", false, false, true), None);
+    }
+
+    #[test]
+    fn classify_chat_link_routes_http_file_uri_and_relative_paths() {
+        assert_eq!(
+            classify_chat_link("https://example.com/path?a=1", None),
+            Some(LinkAction::OpenExternalUrl("https://example.com/path?a=1".into()))
+        );
+        assert_eq!(
+            classify_chat_link("file:///C:/Users/demo/My%20Notes.md#L10-L20", None),
+            Some(LinkAction::PreviewFile(PathBuf::from("C:/Users/demo/My Notes.md")))
+        );
+        let ws = Path::new("C:/relie-ws");
+        assert_eq!(
+            classify_chat_link("library/Relie/spec.md#L5", Some(ws)),
+            Some(LinkAction::PreviewFile(ws.join("library/Relie/spec.md")))
+        );
+        assert_eq!(classify_chat_link("   ", None), None);
+    }
+
+    #[test]
+    fn resolve_library_file_path_joins_workspace_library() {
+        let ws = Path::new("C:/relie-ws");
+        assert_eq!(
+            resolve_library_file_path(Some(ws), "Relie/architecture.md"),
+            ws.join("library").join("Relie/architecture.md")
+        );
+        assert_eq!(
+            resolve_library_file_path(Some(ws), "C:/abs/doc.md"),
+            PathBuf::from("C:/abs/doc.md")
+        );
     }
 
     #[test]

@@ -7,10 +7,14 @@
 //! - [`hubs_work`]: work hub panels (Projects, Jobs, Launchpad, Library, Links, History, Learn,
 //!   Routines, Memories).
 //! - [`hubs_system`]: system hub panels (Plugins, MCPs, Core Info).
+//! - [`mermaid`]: pure-Rust Mermaid-to-SVG rendering and rasterization with content-hash caching.
 //! - [`settings`]: Settings tabs and Setup Wizard.
+//! - [`file_preview`]: modal file previewer for `.md`, text/code, and image files.
 
+pub mod file_preview;
 pub mod hubs_system;
 pub mod hubs_work;
+pub mod mermaid;
 pub mod model;
 pub mod session;
 pub mod settings;

@@ -131,8 +131,12 @@ impl Plugin {
 
     /// True when the plugin's code map exists under `ws` and at least one file in `self.dir` is newer than it.
     pub fn is_map_stale(&self, ws: &Path) -> bool {
-        let map_file = ws.join(self.map_rel_path());
-        let Ok(map_mtime) = std::fs::metadata(&map_file).and_then(|m| m.modified()) else {
+        self.is_map_file_stale(&ws.join(self.map_rel_path()))
+    }
+
+    /// True when `map_file` exists and at least one file in `self.dir` is newer than it.
+    pub fn is_map_file_stale(&self, map_file: &Path) -> bool {
+        let Ok(map_mtime) = std::fs::metadata(map_file).and_then(|m| m.modified()) else {
             return false;
         };
         newest_mtime(&self.dir).is_some_and(|src_mtime| src_mtime > map_mtime)

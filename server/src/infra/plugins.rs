@@ -113,6 +113,8 @@ pub fn read_plugin(dir: &Path, private: bool) -> Plugin {
         version,
         mention: gate,
         config,
+        map_path: None,
+        map_stale: false,
         skills,
         tools,
     }
@@ -188,6 +190,20 @@ pub fn scan_all(ws: &Path) -> Vec<Plugin> {
                     "Setup needed".into()
                 }),
             });
+        }
+        let ws_map = ws.join("maps").join("plugins").join(format!("{}.md", p.name));
+        let workflow_map = p.dir.join("WORKFLOW.md");
+        let map_file = if ws_map.is_file() {
+            Some(ws_map)
+        } else if workflow_map.is_file() {
+            Some(workflow_map)
+        } else {
+            None
+        };
+        if let Some(file) = map_file {
+            let abs = std::path::absolute(&file).unwrap_or_else(|_| file.clone());
+            p.map_path = Some(crate::domain::plugins::slash(&abs));
+            p.map_stale = p.is_map_file_stale(&file);
         }
         p
     };
@@ -537,6 +553,61 @@ version: 1
         assert!(delete_plugin(&root, "../secrets").is_err() && root.join("secrets").exists());
         assert!(delete_plugin(&root, "documents").is_err()); // built-in
         assert_eq!(repo_name("https://github.com/org/relie-plugin-jira.git/"), "relie-plugin-jira");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populates_map_path_and_staleness_with_workflow_fallback() {
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("relie-plugins-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p = root.join("plugins/mapped");
+        std::fs::create_dir_all(p.join("tools")).unwrap();
+        let tool = p.join("tools/run.py");
+        std::fs::write(&tool, "# run\n").unwrap();
+
+        let find_mapped = || scan_all(&root).into_iter().find(|pk| pk.name == "mapped").unwrap();
+
+        // 1. Neither workspace map nor WORKFLOW.md exists.
+        let none = find_mapped();
+        assert_eq!(none.map_path, None);
+        assert!(!none.map_stale);
+
+        let now = SystemTime::now();
+        let older = now - Duration::from_secs(60);
+        let newer = now + Duration::from_secs(60);
+
+        // 2. WORKFLOW.md fallback when workspace/maps/plugins/<name>.md is absent.
+        let workflow = p.join("WORKFLOW.md");
+        std::fs::write(&workflow, "# workflow\n").unwrap();
+        std::fs::File::options().write(true).open(&tool).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&workflow).unwrap().set_modified(now).unwrap();
+
+        let wf_fresh = find_mapped();
+        assert!(wf_fresh.map_path.as_deref().is_some_and(|s| s.ends_with("/plugins/mapped/WORKFLOW.md")));
+        assert!(!wf_fresh.map_stale);
+
+        std::fs::File::options().write(true).open(&tool).unwrap().set_modified(newer).unwrap();
+        let wf_stale = find_mapped();
+        assert!(wf_stale.map_stale);
+
+        // 3. workspace/maps/plugins/<name>.md takes precedence over WORKFLOW.md.
+        let ws_map = root.join("maps/plugins/mapped.md");
+        std::fs::create_dir_all(ws_map.parent().unwrap()).unwrap();
+        std::fs::write(&ws_map, "# map\n").unwrap();
+        std::fs::File::options().write(true).open(&tool).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&ws_map).unwrap().set_modified(now).unwrap();
+
+        let ws_fresh = find_mapped();
+        assert!(ws_fresh.map_path.as_deref().is_some_and(|s| s.ends_with("/maps/plugins/mapped.md")));
+        assert!(!ws_fresh.map_stale);
+
+        std::fs::File::options().write(true).open(&tool).unwrap().set_modified(newer).unwrap();
+        let ws_stale = find_mapped();
+        assert!(ws_stale.map_path.as_deref().is_some_and(|s| s.ends_with("/maps/plugins/mapped.md")));
+        assert!(ws_stale.map_stale);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -8,7 +8,9 @@
 //!   Routines, Memories).
 //! - [`hubs_system`]: system hub panels (Plugins, MCPs, Core Info).
 //! - [`settings`]: Settings tabs and Setup Wizard.
+//! - [`file_preview`]: modal file previewer for `.md`, text/code, and image files.
 
+pub mod file_preview;
 pub mod hubs_system;
 pub mod hubs_work;
 pub mod model;

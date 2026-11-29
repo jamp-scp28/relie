@@ -16,18 +16,20 @@ use crate::console::model::{
     SessionPermissions, SessionSummary, SessionTurn, SessionUiAction, TurnRole,
     one_line_title,
 };
-use crate::selectable::{selectable_styled, selectable_text, SelectableText};
+use crate::selectable::{selectable_styled, selectable_text, LinkClickHandler, SelectableText};
 use crate::text_input::{
     scrollable_text_box, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
 };
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
-    MouseButton, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
+    div, img, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle,
+    Hsla, MouseButton, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 // ───────────────────────────── palette & styling helpers ─────────────────────────────
@@ -666,13 +668,31 @@ pub fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
     blocks
 }
 
-/// Parses inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`)
-/// into plain display text plus non-overlapping, sorted GPUI [`HighlightStyle`] byte ranges.
-pub fn parse_inline_markdown(text: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+/// Parses inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`,
+/// and bare `http(s)://` / `file://` URLs) into plain display text, non-overlapping sorted GPUI
+/// [`HighlightStyle`] byte ranges, and clickable `(byte_range, url)` link spans.
+pub fn parse_inline_markdown(
+    text: &str,
+) -> (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, String)>,
+) {
     let mut out = String::with_capacity(text.len());
     let mut runs: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
+
+    let link_highlight = || HighlightStyle {
+        color: Some(rgb(ACCENT_SKY).into()),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(rgb(ACCENT_SKY).into()),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
 
     while i < text.len() {
         // Inline code: `...`
@@ -706,29 +726,57 @@ pub fn parse_inline_markdown(text: &str) -> (String, Vec<(Range<usize>, Highligh
                         let label = &text[i + 1..label_end];
                         let url = &text[label_end + 2..label_end + 2 + close_paren];
                         if !label.is_empty() && !label.contains('\n') && !url.contains('\n') {
-                            let (inner, _) = parse_inline_markdown(label);
+                            let (inner, _, _) = parse_inline_markdown(label);
                             let start = out.len();
                             out.push_str(&inner);
                             let end = out.len();
                             if start < end {
-                                runs.push((
-                                    start..end,
-                                    HighlightStyle {
-                                        color: Some(rgb(ACCENT_SKY).into()),
-                                        underline: Some(UnderlineStyle {
-                                            thickness: px(1.0),
-                                            color: Some(rgb(ACCENT_SKY).into()),
-                                            wavy: false,
-                                        }),
-                                        ..Default::default()
-                                    },
-                                ));
+                                runs.push((start..end, link_highlight()));
+                                let trimmed_url = url.trim();
+                                if !trimmed_url.is_empty() {
+                                    links.push((start..end, trimmed_url.to_string()));
+                                }
                             }
                             i = label_end + 2 + close_paren + 1;
                             continue;
                         }
                     }
                 }
+            }
+        }
+
+        // Bare URL: https://..., http://..., file://...
+        let bare_scheme_len = if text[i..].starts_with("https://") {
+            Some(8)
+        } else if text[i..].starts_with("http://") || text[i..].starts_with("file://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(scheme_len) = bare_scheme_len {
+            let rest = &text[i..];
+            let raw_end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ']'))
+                .unwrap_or(rest.len());
+            let mut url_slice = &rest[..raw_end];
+            while let Some(last) = url_slice.chars().last() {
+                let trim_punct = matches!(last, '.' | ',' | ';' | ':' | '!' | '?');
+                let trim_unbalanced_paren = last == ')'
+                    && url_slice.matches(')').count() > url_slice.matches('(').count();
+                if trim_punct || trim_unbalanced_paren {
+                    url_slice = &url_slice[..url_slice.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            if url_slice.len() > scheme_len {
+                let start = out.len();
+                out.push_str(url_slice);
+                let end = out.len();
+                runs.push((start..end, link_highlight()));
+                links.push((start..end, url_slice.to_string()));
+                i += url_slice.len();
+                continue;
             }
         }
 
@@ -761,10 +809,13 @@ pub fn parse_inline_markdown(text: &str) -> (String, Vec<(Range<usize>, Highligh
             if let Some(rel_end) = text[i + 2..].find(delim) {
                 let inner = &text[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
-                    let (plain_inner, inner_runs) = parse_inline_markdown(inner);
+                    let (plain_inner, inner_runs, inner_links) = parse_inline_markdown(inner);
                     let start = out.len();
                     out.push_str(&plain_inner);
                     let end = out.len();
+                    for (r, url) in inner_links {
+                        links.push((start + r.start..start + r.end, url));
+                    }
                     if inner_runs.is_empty() {
                         runs.push((
                             start..end,
@@ -868,17 +919,25 @@ pub fn parse_inline_markdown(text: &str) -> (String, Vec<(Range<usize>, Highligh
         i += ch.len_utf8();
     }
 
-    (out, runs)
+    (out, runs, links)
 }
 
-fn render_inline_text(text: &str) -> SelectableText {
-    let (plain, runs) = parse_inline_markdown(text);
-    if runs.is_empty() {
+fn render_inline_text(text: &str, on_link: Option<&LinkClickHandler>) -> SelectableText {
+    let (plain, runs, links) = parse_inline_markdown(text);
+    let mut el = if runs.is_empty() {
         selectable_text(plain)
     } else {
         let styled = StyledText::new(plain.clone()).with_highlights(runs);
         selectable_styled(plain, styled)
+    };
+    if !links.is_empty() {
+        el = el.with_links(links);
+        if let Some(handler) = on_link {
+            let h = Rc::clone(handler);
+            el = el.on_link_click(move |url, window, cx| h(url, window, cx));
+        }
     }
+    el
 }
 
 /// Partitioned proposals for the Goal Inspector.
@@ -1179,12 +1238,13 @@ fn option_letter(index: usize) -> String {
 
 // ───────────────────────────── public render entry points ─────────────────────────────
 
-/// Optional GPUI focus handles, focus state, and scroll handle for the Session & Goal panels.
-#[derive(Clone, Copy, Default)]
+/// Optional GPUI focus handles, focus state, scroll handle, and link handler for the Session & Goal panels.
+#[derive(Clone, Default)]
 pub struct ComposerFocus<'a> {
     pub composer: Option<(&'a gpui::FocusHandle, bool)>,
     pub goal_chat: Option<(&'a gpui::FocusHandle, bool)>,
     pub session_scroll: Option<&'a ScrollHandle>,
+    pub on_link_click: Option<LinkClickHandler>,
 }
 
 /// Unified GPUI entry point rendering either the Session Console or the Goal Inspector
@@ -1201,13 +1261,23 @@ pub fn render_with_focus(
     focus: ComposerFocus<'_>,
 ) -> AnyElement {
     match &model.target {
-        ConsoleTarget::Session(_) => {
-            render_session_panel_with_focus(model, sink, focus.composer, focus.session_scroll)
-        }
+        ConsoleTarget::Session(_) => render_session_panel_with_focus(
+            model,
+            sink,
+            focus.composer,
+            focus.session_scroll,
+            focus.on_link_click.as_ref(),
+        ),
         ConsoleTarget::Goal(_) => render_goal_panel_with_focus(model, sink, focus.goal_chat),
         _ => {
             if model.session.is_some() {
-                render_session_panel_with_focus(model, sink, focus.composer, focus.session_scroll)
+                render_session_panel_with_focus(
+                    model,
+                    sink,
+                    focus.composer,
+                    focus.session_scroll,
+                    focus.on_link_click.as_ref(),
+                )
             } else if model.goal.is_some() {
                 render_goal_panel_with_focus(model, sink, focus.goal_chat)
             } else {
@@ -1223,7 +1293,7 @@ pub fn render_with_focus(
 /// Renders the native GPUI Session Console: header, permissions bar, scrollable turns + live logs,
 /// approval / `AskUserQuestion` cards, queued follow-ups, and Send/Redirect/Queue/Stop/Close composer.
 pub fn render_session_panel(model: &ConsoleModel, sink: &ConsoleSink) -> AnyElement {
-    render_session_panel_with_focus(model, sink, None, None)
+    render_session_panel_with_focus(model, sink, None, None, None)
 }
 
 fn render_session_panel_with_focus(
@@ -1231,6 +1301,7 @@ fn render_session_panel_with_focus(
     sink: &ConsoleSink,
     composer_focus: Option<(&gpui::FocusHandle, bool)>,
     session_scroll: Option<&ScrollHandle>,
+    on_link: Option<&LinkClickHandler>,
 ) -> AnyElement {
     let Some(detail) = resolve_session(model) else {
         return render_empty_state(
@@ -1264,6 +1335,7 @@ fn render_session_panel_with_focus(
             live_running,
             &approvals,
             session_scroll,
+            on_link,
             sink,
         ))
         .child(render_session_composer(
@@ -1859,6 +1931,7 @@ fn render_session_stream(
     running: bool,
     approvals: &[&SessionApproval],
     session_scroll: Option<&ScrollHandle>,
+    on_link: Option<&LinkClickHandler>,
     sink: &ConsoleSink,
 ) -> gpui::Stateful<gpui::Div> {
     let show_logs = running
@@ -1954,7 +2027,9 @@ fn render_session_stream(
                         detail.turns[hidden..]
                             .iter()
                             .enumerate()
-                            .map(|(i, turn)| render_turn_card(hidden + i, turn).into_any_element()),
+                            .map(|(i, turn)| {
+                                render_turn_card(hidden + i, turn, on_link).into_any_element()
+                            }),
                     );
                     items
                 })
@@ -1971,7 +2046,11 @@ fn render_session_stream(
         )
 }
 
-fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div> {
+fn render_turn_card(
+    idx: usize,
+    turn: &SessionTurn,
+    on_link: Option<&LinkClickHandler>,
+) -> gpui::Stateful<gpui::Div> {
     let ts = short_timestamp(&turn.created_at);
     match turn.role {
         TurnRole::User => {
@@ -2116,9 +2195,171 @@ fn render_turn_card(idx: usize, turn: &SessionTurn) -> gpui::Stateful<gpui::Div>
                             )
                         }),
                 )
-                .children(blocks.iter().map(render_message_block))
+                .children(blocks.iter().enumerate().map(|(block_idx, block)| {
+                    render_message_block(block, idx, block_idx, on_link)
+                }))
         }
     }
+}
+
+fn mermaid_block_key(turn_idx: usize, block_idx: usize, content: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    turn_idx.hash(&mut hasher);
+    block_idx.hash(&mut hasher);
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+thread_local! {
+    /// Set of Mermaid block keys currently toggled to "Source" view (default is Diagram).
+    static MERMAID_SOURCE_BLOCKS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+}
+
+fn is_mermaid_source_mode(key: u64) -> bool {
+    MERMAID_SOURCE_BLOCKS.with(|set| set.borrow().contains(&key))
+}
+
+fn set_mermaid_source_mode(key: u64, show_source: bool) {
+    MERMAID_SOURCE_BLOCKS.with(|set| {
+        let mut set = set.borrow_mut();
+        if show_source {
+            if set.len() > 256 {
+                set.clear();
+            }
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    });
+}
+
+fn render_mermaid_block(turn_idx: usize, block_idx: usize, content: &str) -> gpui::Div {
+    let key = mermaid_block_key(turn_idx, block_idx, content);
+    let show_source = is_mermaid_source_mode(key);
+
+    let toggle_btn = |id_prefix: &'static str, label: &'static str, active: bool, target_source: bool| {
+        div()
+            .id((id_prefix, key as usize))
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .font_family(mono_font())
+            .text_size(px(9.5))
+            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .bg(if active {
+                alpha(ACCENT_SKY, 0.20)
+            } else {
+                alpha(0xFFFFFF, 0.0)
+            })
+            .text_color(rgb(if active { ACCENT_SKY } else { TEXT_FAINT }))
+            .hover(move |s| {
+                if active {
+                    s
+                } else {
+                    s.bg(alpha(0xFFFFFF, 0.06)).text_color(rgb(TEXT_BODY))
+                }
+            })
+            .on_click(move |_: &ClickEvent, window, cx| {
+                set_mermaid_source_mode(key, target_source);
+                cx.stop_propagation();
+                window.refresh();
+            })
+            .child(label)
+    };
+
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .font_family(mono_font())
+                .text_size(px(9.5))
+                .text_color(rgb(TEXT_FAINT))
+                .child("mermaid"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(6.0))
+                .bg(alpha(0xFFFFFF, 0.04))
+                .border_1()
+                .border_color(alpha(0xFFFFFF, 0.08))
+                .child(toggle_btn("mermaid-diagram", "Diagram", !show_source, false))
+                .child(toggle_btn("mermaid-source", "Source", show_source, true)),
+        );
+
+    let body = if show_source {
+        div()
+            .font_family(mono_font())
+            .text_size(px(11.0))
+            .line_height(px(16.0))
+            .text_color(rgb(0xCBD5E1))
+            .child(selectable_text(content.to_string()))
+    } else {
+        match crate::console::mermaid::render_mermaid_image(content) {
+            Ok(image) => div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(rgb(0xF8FAFC))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    img(image)
+                        .max_w_full()
+                        .max_h(px(420.0))
+                        .object_fit(ObjectFit::Contain),
+                ),
+            Err(err) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(alpha(ACCENT_AMBER, 0.12))
+                        .border_1()
+                        .border_color(alpha(ACCENT_AMBER, 0.35))
+                        .font_family(mono_font())
+                        .text_size(px(10.0))
+                        .text_color(rgb(ACCENT_AMBER))
+                        .child(format!("Mermaid diagram error: {err}")),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(rgb(0xCBD5E1))
+                        .child(selectable_text(content.to_string())),
+                ),
+        }
+    };
+
+    div()
+        .w_full()
+        .p(px(9.0))
+        .rounded(px(8.0))
+        .bg(alpha(BG_WELL, 0.88))
+        .border_1()
+        .border_color(alpha(0xFFFFFF, 0.08))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(header)
+        .child(body)
 }
 
 fn cached_message_blocks(text: &str) -> Arc<Vec<MessageBlock>> {
@@ -2144,14 +2385,19 @@ fn cached_message_blocks(text: &str) -> Arc<Vec<MessageBlock>> {
     })
 }
 
-fn render_message_block(block: &MessageBlock) -> gpui::Div {
+fn render_message_block(
+    block: &MessageBlock,
+    turn_idx: usize,
+    block_idx: usize,
+    on_link: Option<&LinkClickHandler>,
+) -> gpui::Div {
     match block {
         MessageBlock::Heading(h) => div()
             .pt(px(4.0))
             .text_size(px(13.5))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(TEXT_PRIMARY))
-            .child(render_inline_text(h)),
+            .child(render_inline_text(h, on_link)),
         MessageBlock::Bullet(item) => div()
             .pl(px(8.0))
             .flex()
@@ -2172,7 +2418,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .text_color(rgb(TEXT_BODY))
-                    .child(render_inline_text(item)),
+                    .child(render_inline_text(item, on_link)),
             ),
         MessageBlock::OrderedItem { marker, text } => div()
             .pl(px(6.0))
@@ -2194,7 +2440,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .text_color(rgb(TEXT_BODY))
-                    .child(render_inline_text(text)),
+                    .child(render_inline_text(text, on_link)),
             ),
         MessageBlock::Quote(q) => div()
             .pl(px(10.0))
@@ -2204,7 +2450,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .text_color(rgb(TEXT_MUTED))
-            .child(render_inline_text(q)),
+            .child(render_inline_text(q, on_link)),
         MessageBlock::Rule => div()
             .w_full()
             .h(px(1.0))
@@ -2237,7 +2483,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
                             .font_weight(FontWeight::BOLD)
                             .line_height(px(16.0))
                             .text_color(rgb(TEXT_PRIMARY))
-                            .child(render_inline_text(h))
+                            .child(render_inline_text(h, on_link))
                     })),
             )
             .children(rows.iter().enumerate().map(|(r_idx, row)| {
@@ -2257,9 +2503,12 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
                             .text_size(px(11.5))
                             .line_height(px(16.0))
                             .text_color(rgb(TEXT_BODY))
-                            .child(render_inline_text(cell))
+                            .child(render_inline_text(cell, on_link))
                     }))
             })),
+        MessageBlock::Code { lang, content } if lang.trim().eq_ignore_ascii_case("mermaid") => {
+            render_mermaid_block(turn_idx, block_idx, content)
+        }
         MessageBlock::Code { lang, content } => div()
             .w_full()
             .p(px(9.0))
@@ -2291,7 +2540,7 @@ fn render_message_block(block: &MessageBlock) -> gpui::Div {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .text_color(rgb(TEXT_BODY))
-            .child(render_inline_text(p)),
+            .child(render_inline_text(p, on_link)),
     }
 }
 
@@ -5329,7 +5578,7 @@ mod tests {
     #[test]
     fn parse_inline_markdown_strips_delimiters_and_builds_non_overlapping_runs() {
         let input = "**Yes** `relie.exe` [link](file:///C:/repo) *note* ~~old~~ 2 * 3";
-        let (plain, runs) = parse_inline_markdown(input);
+        let (plain, runs, links) = parse_inline_markdown(input);
         assert_eq!(plain, "Yes relie.exe link note old 2 * 3");
         assert_eq!(runs.len(), 5);
         for pair in runs.windows(2) {
@@ -5345,6 +5594,37 @@ mod tests {
         assert_eq!(runs[3].1.font_style, Some(FontStyle::Italic));
         assert_eq!(&plain[runs[4].0.clone()], "old");
         assert!(runs[4].1.strikethrough.is_some());
+        assert_eq!(links.len(), 1);
+        assert_eq!(&plain[links[0].0.clone()], "link");
+        assert_eq!(links[0].1, "file:///C:/repo");
+    }
+
+    #[test]
+    fn parse_inline_markdown_extracts_bare_and_bold_link_spans() {
+        let input = "See **[Docs](https://example.com/docs)** and https://rust-lang.org/learn.";
+        let (plain, runs, links) = parse_inline_markdown(input);
+        assert_eq!(plain, "See Docs and https://rust-lang.org/learn.");
+        for pair in runs.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+        assert_eq!(links.len(), 2);
+        assert_eq!(&plain[links[0].0.clone()], "Docs");
+        assert_eq!(links[0].1, "https://example.com/docs");
+        assert_eq!(&plain[links[1].0.clone()], "https://rust-lang.org/learn");
+        assert_eq!(links[1].1, "https://rust-lang.org/learn");
+    }
+
+    #[test]
+    fn mermaid_source_toggle_defaults_to_diagram_and_switches_per_block() {
+        let k1 = mermaid_block_key(0, 0, "flowchart TD\nA-->B");
+        let k2 = mermaid_block_key(0, 1, "flowchart TD\nA-->B");
+        assert!(!is_mermaid_source_mode(k1));
+        assert!(!is_mermaid_source_mode(k2));
+        set_mermaid_source_mode(k1, true);
+        assert!(is_mermaid_source_mode(k1));
+        assert!(!is_mermaid_source_mode(k2));
+        set_mermaid_source_mode(k1, false);
+        assert!(!is_mermaid_source_mode(k1));
     }
 
     #[test]

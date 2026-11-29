@@ -1290,7 +1290,7 @@ pub fn estimate_prompt_chars(memories: &[MemoryRow]) -> usize {
     if memories.is_empty() {
         return 0;
     }
-    const HEADER: &str = "Persistent memories (use memory_save / memory_delete to keep current):";
+    const HEADER: &str = "Persistent memories (use the memory tool, save / delete, to keep current):";
     let mut total = HEADER.len();
     for m in memories {
         let content_clean: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");

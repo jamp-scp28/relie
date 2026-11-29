@@ -4,6 +4,9 @@
 //! `list` and `call`.
 //!
 //! Audiences:
+//! Built-ins are one tool per domain with an `action` enum (`session`, `memory`, `skill`, `guide`, ...); the old flat
+//! names (`memory_save`, `list_sessions`, ...) still resolve through `LEGACY`.
+//!
 //! - `Agent`: agent sessions. Built-ins only. They run plugin scripts through their shell, scoped to their own
 //!   links and @mention grants, so plugins aren't served here a second time.
 //! - `Talk`: the Talking Agent. Every built-in, the session/goal/approval actions, and the O(1) plugin meta-tools
@@ -33,40 +36,122 @@ struct Builtin {
     name: &'static str,
     talk_only: bool,
     description: &'static str,
-    schema: fn() -> Value,
+    schema: fn(Audience) -> Value,
 }
+
+/// Actions of the action-enum domain tools: `(tool, action, talk_only)`. One tool per domain, with an `action`
+/// enum (the pattern `clock_action` started), keeps the eager schema cost per turn low: agents see 7 tools, not 13.
+const ACTIONS: &[(&str, &str, bool)] = &[
+    ("session", "list", false),
+    ("session", "focus", false),
+    ("session", "send", false),
+    ("session", "create", true),
+    ("session", "stop", true),
+    ("session", "close", true),
+    ("session", "answer", true),
+    ("project", "focus", true),
+    ("project", "create_goal", true),
+    ("memory", "save", false),
+    ("memory", "list", false),
+    ("memory", "delete", false),
+    ("skill", "save", false),
+    ("skill", "delete", false),
+    ("guide", "show", false),
+    ("guide", "clear", false),
+];
+
+/// Pre-consolidation flat tool names, still callable (reflex, saved voice routines, older prompts and skills):
+/// `(old name, tool, action)`.
+const LEGACY: &[(&str, &str, &str)] = &[
+    ("list_sessions", "session", "list"),
+    ("focus_session", "session", "focus"),
+    ("send_to_session", "session", "send"),
+    ("create_session", "session", "create"),
+    ("stop_session", "session", "stop"),
+    ("close_session", "session", "close"),
+    ("answer_approval", "session", "answer"),
+    ("focus_project", "project", "focus"),
+    ("create_goal", "project", "create_goal"),
+    ("memory_save", "memory", "save"),
+    ("memory_list", "memory", "list"),
+    ("memory_delete", "memory", "delete"),
+    ("skill_save", "skill", "save"),
+    ("skill_delete", "skill", "delete"),
+    ("guide_show", "guide", "show"),
+    ("guide_clear", "guide", "clear"),
+];
+
+fn actions(tool: &str, audience: Audience) -> Vec<&'static str> {
+    ACTIONS
+        .iter()
+        .filter(|(t, _, talk_only)| *t == tool && (audience == Audience::Talk || !talk_only))
+        .map(|(_, a, _)| *a)
+        .collect()
+}
+
+fn action_allowed(tool: &str, action: &str, audience: Audience) -> bool {
+    actions(tool, audience).contains(&action)
+}
+
+/// `{type: object, properties, required}` with an `action` enum of what `audience` may do on `tool`.
+fn action_schema(tool: &str, audience: Audience, mut props: serde_json::Map<String, Value>) -> Value {
+    props.insert("action".into(), json!({ "type": "string", "enum": actions(tool, audience) }));
+    json!({ "type": "object", "properties": props, "required": ["action"] })
+}
+
+fn props(v: Value) -> serde_json::Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    }
+}
+
+const NEW_PROJECT_HINT: &str = "Only true when the user explicitly asked to create a NEW project (\"create new project X\"). \
+Otherwise the name must match an existing project; close misspellings are matched automatically.";
 
 const BUILTINS: &[Builtin] = &[
     Builtin {
-        name: "list_sessions",
+        name: "session",
         talk_only: false,
-        description: "List Relie agent sessions (id, status, project, goal, prompt). Open ones by default.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "include_closed": { "type": "boolean", "description": "Include closed sessions (default false)." },
-                "query": { "type": "string", "description": "Optional search filter." }
-            }})
+        description: "Relie agent sessions. list: sessions (id, status, project, goal, prompt), open ones unless include_closed. \
+focus: show session `id` in the Relie UI. send: send `message` to session `id` (resumes it if idle, queued if busy).",
+        schema: |a| {
+            let mut p = props(json!({
+                "id": { "type": "string", "description": "Session ID (sess-...)." },
+                "message": { "type": "string" },
+                "include_closed": { "type": "boolean" },
+                "query": { "type": "string", "description": "list: search filter." }
+            }));
+            if a == Audience::Talk {
+                p.extend(props(json!({
+                    "id": { "type": "string", "description": "Session ID (sess-...), or the approval ID (ap-...) for answer." },
+                    "prompt": { "type": "string", "description": "create: what the new agent should do." },
+                    "project": { "type": "string", "description": "create: optional existing project to file it under." },
+                    "new_project": { "type": "boolean", "description": NEW_PROJECT_HINT },
+                    "allow": { "type": "boolean", "description": "answer: allow or deny the pending approval." },
+                    "answers": { "type": "array", "description": "answer, AskUserQuestion only (allow it): one entry per question.",
+                        "items": { "type": "object", "properties": {
+                            "question": { "type": "string", "description": "The exact question text." },
+                            "answer": { "type": "string", "description": "The chosen option's label, or the user's own words." }
+                        }, "required": ["question", "answer"] } }
+                })));
+                p.insert("message".into(), json!({ "type": "string", "description": "send: prompt text. answer: optional note for the agent." }));
+            }
+            action_schema("session", a, p)
         },
     },
     Builtin {
-        name: "focus_session",
-        talk_only: false,
-        description: "Show a session in the Relie Desktop UI.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "string", "description": "Session ID (sess-...)." }
-            }, "required": ["id"] })
-        },
-    },
-    Builtin {
-        name: "send_to_session",
-        talk_only: false,
-        description: "Send a message to an existing Relie session; it resumes if idle, or is queued if the session is busy.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "string", "description": "Target session ID." },
-                "message": { "type": "string", "description": "Prompt text to send." }
-            }, "required": ["id", "message"] })
+        name: "project",
+        talk_only: true,
+        description: "Relie projects. focus: show `project` in the Relie UI. create_goal: create a goal titled `title` \
+(optionally in `project`, with `done_when`).",
+        schema: |a| {
+            action_schema("project", a, props(json!({
+                "project": { "type": "string", "description": "Existing project name (create_goal: optional)." },
+                "new_project": { "type": "boolean", "description": NEW_PROJECT_HINT },
+                "title": { "type": "string", "description": "create_goal: goal title." },
+                "done_when": { "type": "string", "description": "create_goal: optional definition of done." }
+            })))
         },
     },
     Builtin {
@@ -74,7 +159,7 @@ const BUILTINS: &[Builtin] = &[
         talk_only: false,
         description: "Inspect or drive the Relie Work Clock: status, in (clock in), out (clock out), pause, back (end the pause), \
 snooze (push the next pause), skip (skip this pause).",
-        schema: || {
+        schema: |_| {
             json!({ "type": "object", "properties": {
                 "action": { "type": "string", "enum": ["status", "in", "out", "pause", "back", "snooze", "skip"] },
                 "note": { "type": "string", "description": "Optional note for the work block (clock in)." },
@@ -86,7 +171,7 @@ snooze (push the next pause), skip (skip this pause).",
         name: "duck_audio",
         talk_only: false,
         description: "Lower (duck) or restore other Windows apps' audio so Relie's voice is clearly heard.",
-        schema: || {
+        schema: |_| {
             json!({ "type": "object", "properties": {
                 "active": { "type": "boolean", "description": "true to duck other apps, false to restore." },
                 "factor": { "type": "number", "description": "Volume multiplier when ducking (default 0.10)." }
@@ -94,105 +179,39 @@ snooze (push the next pause), skip (skip this pause).",
         },
     },
     Builtin {
-        name: "create_session",
-        talk_only: true,
-        description: "Start a new Relie agent session that works on a task.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "prompt": { "type": "string", "description": "What the agent should do." },
-                "project": { "type": "string", "description": "Optional existing project to file it under." },
-                "new_project": { "type": "boolean", "description": "Only true when the user explicitly asked to create a NEW project (\"create new project X\"). Otherwise the name must match an existing project; close misspellings are matched automatically." }
-            }, "required": ["prompt"] })
-        },
-    },
-    Builtin {
-        name: "stop_session",
-        talk_only: true,
-        description: "Stop a running Relie agent session (it stays open).",
-        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
-    },
-    Builtin {
-        name: "close_session",
-        talk_only: true,
-        description: "Close a Relie agent session.",
-        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
-    },
-    Builtin {
-        name: "create_goal",
-        talk_only: true,
-        description: "Create a goal in a Relie project.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "title": { "type": "string" },
-                "project": { "type": "string", "description": "Optional existing project." },
-                "new_project": { "type": "boolean", "description": "Only true when the user explicitly asked to create a NEW project (\"create new project X\"). Otherwise the name must match an existing project; close misspellings are matched automatically." },
-                "done_when": { "type": "string", "description": "Optional definition of done." }
-            }, "required": ["title"] })
-        },
-    },
-    Builtin {
-        name: "focus_project",
-        talk_only: true,
-        description: "Show a project in the Relie Desktop UI.",
-        schema: || json!({ "type": "object", "properties": { "project": { "type": "string" } }, "required": ["project"] }),
-    },
-    Builtin {
-        name: "answer_approval",
-        talk_only: true,
-        description: "Allow or deny a pending approval (ap-...) an agent is waiting on. For an AskUserQuestion approval, allow it and pass `answers` with the user's choice for each question.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "string", "description": "Approval ID (ap-...)." },
-                "allow": { "type": "boolean" },
-                "message": { "type": "string", "description": "Optional note for the agent." },
-                "answers": { "type": "array", "description": "AskUserQuestion only: one entry per question.",
-                    "items": { "type": "object", "properties": {
-                        "question": { "type": "string", "description": "The exact question text." },
-                        "answer": { "type": "string", "description": "The chosen option's label, or the user's own words." }
-                    }, "required": ["question", "answer"] } }
-            }, "required": ["id", "allow"] })
-        },
-    },
-    Builtin {
         name: "screen_context",
         talk_only: false,
         description: "Inspect the current Windows foreground window, process name, cursor position, and visible control rects (privacy denylist enforced).",
-        schema: || json!({ "type": "object", "properties": {
+        schema: |_| json!({ "type": "object", "properties": {
             "include_controls": { "type": "boolean", "description": "Include visible child controls (default true)." }
         } }),
     },
     Builtin {
-        name: "guide_show",
+        name: "guide",
         talk_only: false,
-        description: "Show a click-through guided walkthrough highlight on screen with fading guidance (full lasso -> ring hint -> solo).",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "step_key": { "type": "string", "description": "Stable key for fading guidance, e.g. 'excel:export'." },
-                "caption": { "type": "string", "description": "Short step instruction." },
-                "detail": { "type": "string", "description": "Optional longer explanation." },
+        description: "On-screen walkthrough overlay. show: click-through highlight of rect x/y/width/height with `caption`, \
+fading guidance per `step_key` (full lasso -> ring hint -> solo). clear: remove the active highlight.",
+        schema: |a| {
+            action_schema("guide", a, props(json!({
+                "step_key": { "type": "string", "description": "e.g. 'excel:export'." },
+                "caption": { "type": "string" },
+                "detail": { "type": "string" },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
                 "width": { "type": "integer" },
                 "height": { "type": "integer" },
                 "step": { "type": "integer" },
                 "total": { "type": "integer" },
-                "force": { "type": "boolean" }
-            }, "required": ["step_key", "caption", "x", "y", "width", "height"] })
+                "force": { "type": "boolean" },
+                "reason": { "type": "string" }
+            })))
         },
-    },
-    Builtin {
-        name: "guide_clear",
-        talk_only: false,
-        description: "Clear the active walkthrough highlight overlay.",
-        schema: || json!({ "type": "object", "properties": {
-            "reason": { "type": "string", "description": "Optional reason for clearing." }
-        } }),
     },
     Builtin {
         name: "voice_routine",
         talk_only: true,
         description: "Save, run, list, or delete deterministic voice routines (macros).",
-        schema: || {
+        schema: |_| {
             json!({ "type": "object", "properties": {
                 "action": { "type": "string", "enum": ["save_recent", "run", "list", "delete"] },
                 "name": { "type": "string", "description": "Routine name (required for save_recent, run, delete)." }
@@ -203,70 +222,39 @@ snooze (push the next pause), skip (skip this pause).",
         name: "calculate",
         talk_only: true,
         description: "Evaluate an arithmetic expression accurately (+, -, *, /, %, ^, parentheses).",
-        schema: || {
+        schema: |_| {
             json!({ "type": "object", "properties": {
                 "expression": { "type": "string", "description": "Arithmetic expression, e.g. '2423 * 2342' or '(150 + 45) / 3'." }
             }, "required": ["expression"] })
         },
     },
     Builtin {
-        name: "memory_save",
+        name: "memory",
         talk_only: false,
-        description: "Remember a durable fact, preference or decision across sessions. Saving the same key again (in the same \
-scope) updates it. Omit project for a global memory.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "key": { "type": "string", "description": "Short stable name, e.g. 'editor' or 'deploy-target'." },
-                "content": { "type": "string", "description": "The fact itself, one or two sentences." },
-                "kind": { "type": "string", "description": "Optional category: memory (default), preference, decision, fact." },
-                "project": { "type": "string", "description": "Optional project to scope it to; omit for global." },
-                "session": { "type": "string", "description": "Optional session ID (sess-...) the memory came from." }
-            }, "required": ["key", "content"] })
+        description: "Durable memories across sessions. save: `content` under `key` (same key + project updates it). \
+list: a project's memories plus global ones, or all. delete: by `id`, or by `key` + its project.",
+        schema: |a| {
+            action_schema("memory", a, props(json!({
+                "key": { "type": "string", "description": "Short stable name, e.g. 'deploy-target'." },
+                "content": { "type": "string", "description": "The fact, one or two sentences." },
+                "kind": { "type": "string", "description": "memory (default), preference, decision or fact." },
+                "project": { "type": "string", "description": "Project scope; omit for global." },
+                "session": { "type": "string", "description": "Source session ID (sess-...)." },
+                "id": { "type": "integer" }
+            })))
         },
     },
     Builtin {
-        name: "memory_delete",
+        name: "skill",
         talk_only: false,
-        description: "Forget a saved memory, by id or by key (plus its project when it is project-scoped).",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "integer", "description": "Memory id (from memory_list)." },
-                "key": { "type": "string", "description": "Memory key, used when id is not given." },
-                "project": { "type": "string", "description": "Project scope of the key; omit for a global memory." }
-            }})
-        },
-    },
-    Builtin {
-        name: "memory_list",
-        talk_only: false,
-        description: "List saved memories. With project: that project's memories plus the global ones; without: all.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "project": { "type": "string", "description": "Optional project filter." }
-            }})
-        },
-    },
-    Builtin {
-        name: "skill_save",
-        talk_only: false,
-        description: "Save (or update) a learned skill: a reusable how-to that later agents see in their briefing. \
-Stored as learned-skills/<slug>/SKILL.md.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "name": { "type": "string", "description": "Skill name; slugified for the folder." },
-                "description": { "type": "string", "description": "One line: when to use this skill." },
-                "body": { "type": "string", "description": "Markdown instructions (the steps)." }
-            }, "required": ["name", "description", "body"] })
-        },
-    },
-    Builtin {
-        name: "skill_delete",
-        talk_only: false,
-        description: "Delete a learned skill by name.",
-        schema: || {
-            json!({ "type": "object", "properties": {
-                "name": { "type": "string", "description": "Skill name (or its slug)." }
-            }, "required": ["name"] })
+        description: "Learned skills: reusable how-tos later agents see in their briefing (learned-skills/<slug>/SKILL.md). \
+save: create or update `name` with `description` and `body`. delete: remove `name`.",
+        schema: |a| {
+            action_schema("skill", a, props(json!({
+                "name": { "type": "string", "description": "Skill name (or its slug); slugified for the folder." },
+                "description": { "type": "string", "description": "save: one line, when to use this skill." },
+                "body": { "type": "string", "description": "save: Markdown instructions (the steps)." }
+            })))
         },
     },
 ];
@@ -276,7 +264,7 @@ pub fn list(s: &AppState, audience: Audience) -> Vec<Value> {
     let mut out: Vec<Value> = BUILTINS
         .iter()
         .filter(|b| audience == Audience::Talk || !b.talk_only)
-        .map(|b| json!({ "name": b.name, "description": b.description, "inputSchema": (b.schema)() }))
+        .map(|b| json!({ "name": b.name, "description": b.description, "inputSchema": (b.schema)(audience) }))
         .collect();
     if audience == Audience::Talk {
         out.extend(plugins::mcp_tools(&s.ws));
@@ -315,192 +303,214 @@ fn talk_project(s: &AppState, args: &Value) -> Result<(Option<String>, Option<St
     })
 }
 
+/// A call as `(tool, args)` in the current form: a legacy flat name becomes its domain tool with `action` set.
+pub fn canonical(name: &str, args: &Value) -> (String, Value) {
+    match LEGACY.iter().find(|(old, _, _)| *old == name) {
+        Some((_, tool, action)) => {
+            let mut a = match args {
+                Value::Object(m) => m.clone(),
+                _ => serde_json::Map::new(),
+            };
+            a.insert("action".into(), json!(action));
+            (tool.to_string(), Value::Object(a))
+        }
+        None => (name.to_string(), args.clone()),
+    }
+}
+
 /// Runs one tool and records it for voice routine capture. `Err` is a message for the model, not a crash.
 pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
     let res = call_raw(s, audience, name, args).await;
     if res.is_ok() {
-        routines::record_step(name, args);
+        let (tool, args) = canonical(name, args);
+        routines::record_step(&tool, &args);
     }
     res
 }
 
 /// Runs one tool without recording it into the recent-steps macro buffer (used by routine replay and reflex).
 pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
-    if let Some(b) = BUILTINS.iter().find(|b| b.name == name) {
-        if b.talk_only && audience != Audience::Talk {
-            return Err(format!("Unknown tool: {name}"));
+    let (tool, canon) = canonical(name, args);
+    let args = &canon;
+    let Some(b) = BUILTINS.iter().find(|b| b.name == tool) else {
+        if audience == Audience::Talk {
+            if let Some(res) = plugins::run_mcp_tool(&s.ws, name, args).await {
+                return res;
+            }
         }
-        let e = |e: super::Error| e.to_string();
-        return match name {
-            "list_sessions" => {
-                sessions::list(s, args["include_closed"].as_bool().unwrap_or(false), args["query"].as_str()).map_err(e)
-            }
-            "focus_session" => {
-                let id = need(args, "id")?;
-                emit(s, json!({ "type": "focus_session", "session": id }));
-                Ok(json!({ "ok": true, "focused": id }))
-            }
-            "send_to_session" => {
-                let (id, msg) = (need(args, "id")?, need(args, "message")?);
-                sessions::send(s, &id, msg, None, Some(true)).await.map_err(e)
-            }
-            "clock_action" => match text(args, "action").as_str() {
-                "" | "status" => Ok(clock::get(s)),
-                action => clock::apply(s, action, &text(args, "note"), args["minutes"].as_i64()).map_err(e),
-            },
-            "duck_audio" => {
-                let active = args["active"].as_bool().unwrap_or(false);
-                let factor = args["factor"].as_f64().map(|f| f as f32);
-                crate::infra::audio_duck::set_ducked(active, factor)
-                    .await
-                    .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(crate::infra::audio_duck::DEFAULT_DUCK_FACTOR) }))
-            }
-            "create_session" => {
-                let (project, note) = talk_project(s, args)?;
-                let res = sessions::create(s, need(args, "prompt")?, None, project.clone()).await.map_err(e)?;
-                Ok(json!({ "ok": true, "session": res["session"]["id"], "project": project, "note": note }))
-            }
-            "stop_session" => {
-                let id = need(args, "id")?;
-                sessions::stop(s, &id);
-                Ok(json!({ "ok": true, "stopped": id }))
-            }
-            "close_session" => {
-                let id = need(args, "id")?;
-                sessions::close(s, &id);
-                Ok(json!({ "ok": true, "closed": id }))
-            }
-            "create_goal" => {
-                let (project, note) = talk_project(s, args)?;
-                let res = goals::create(s, project.as_deref(), &need(args, "title")?, &text(args, "done_when"), "", None)
-                    .map_err(e)?;
-                Ok(json!({ "ok": true, "goal": res["goal"]["id"], "project": project, "note": note }))
-            }
-            "focus_project" => {
-                let p = match sessions::resolve_project(s, &need(args, "project")?, false)? {
-                    sessions::ProjectPick::Existing(p) | sessions::ProjectPick::New(p) => p,
-                };
-                super::talking::set_focused_project(Some(&p));
-                emit(s, json!({ "type": "focus_project", "project": p }));
-                Ok(json!({ "ok": true, "focused": p }))
-            }
-            "answer_approval" => {
-                let id = need(args, "id")?;
-                let allow = args["allow"].as_bool().ok_or("allow is required")?;
-                let answers = approval_answers(&args["answers"]);
-                approvals::answer(s, &id, allow, answers, opt_text(args, "message")).map_err(e)?;
-                Ok(json!({ "ok": true, "id": id, "allow": allow }))
-            }
-            "screen_context" => {
-                let ctx = tokio::task::spawn_blocking(screen::capture_context)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(serde_json::to_value(ctx).unwrap_or_else(|_| json!({})))
-            }
-            "guide_show" => {
-                let step_key = need(args, "step_key")?;
-                let caption = need(args, "caption")?;
-                let detail = text(args, "detail");
-                let rect = screen::Rect {
-                    x: args["x"].as_i64().ok_or("x is required")? as i32,
-                    y: args["y"].as_i64().ok_or("y is required")? as i32,
-                    width: args["width"].as_i64().unwrap_or(120).max(16) as i32,
-                    height: args["height"].as_i64().unwrap_or(40).max(16) as i32,
-                };
-                let step = args["step"].as_u64().unwrap_or(1) as usize;
-                let total = args["total"].as_u64().unwrap_or(1) as usize;
-                let force = args["force"].as_bool().unwrap_or(false);
-                let g = guide::show(s, &step_key, &caption, &detail, rect, step, total, force);
-                Ok(serde_json::to_value(g).unwrap_or_else(|_| json!({ "ok": true })))
-            }
-            "guide_clear" => {
-                guide::clear(s);
-                Ok(json!({ "ok": true }))
-            }
-            "voice_routine" => match text(args, "action").as_str() {
-                "save_recent" => {
-                    let name = need(args, "name")?;
-                    let r = routines::save_recent(s, &name)?;
-                    Ok(serde_json::to_value(r).unwrap_or_else(|_| json!({ "ok": true })))
-                }
-                "run" => {
-                    let name = need(args, "name")?;
-                    Box::pin(routines::run(s, &name)).await
-                }
-                "list" => {
-                    let list = routines::list(s)?;
-                    Ok(serde_json::to_value(list).unwrap_or_else(|_| json!([])))
-                }
-                "delete" => {
-                    let name = need(args, "name")?;
-                    let deleted = routines::delete(s, &name)?;
-                    Ok(json!({ "ok": true, "deleted": deleted }))
-                }
-                other => Err(format!("Unsupported voice_routine action: {other}")),
-            },
-            "calculate" => {
-                let expr = need(args, "expression")?;
-                let val = calc::eval_expr(&expr)?;
-                let formatted = calc::format_number(val);
-                Ok(json!({ "expression": expr, "result": formatted, "numeric": val }))
-            }
-            "memory_save" => {
-                let (key, content) = (need(args, "key")?, need(args, "content")?);
-                let (project, session) = (opt_text(args, "project"), opt_text(args, "session"));
-                let now = chrono::Utc::now().to_rfc3339();
-                let mem = {
-                    let c = s.db.lock();
-                    db::upsert_memory(&c, &key, &content, &text(args, "kind"), project.as_deref(), session.as_deref(), &now)
-                        .map_err(|e| e.to_string())?
-                };
-                emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "save", "key": mem.key, "project": mem.project }));
-                Ok(json!({ "ok": true, "memory": mem }))
-            }
-            "memory_delete" => {
-                let project = opt_text(args, "project");
-                let deleted = {
-                    let c = s.db.lock();
-                    match (args["id"].as_i64(), opt_text(args, "key")) {
-                        (Some(id), _) => db::delete_memory(&c, id),
-                        (None, Some(key)) => db::delete_memory_by_key(&c, &key, project.as_deref()),
-                        (None, None) => return Err("id or key is required".into()),
-                    }
-                    .map_err(|e| e.to_string())?
-                };
-                if deleted {
-                    emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "delete", "project": project }));
-                }
-                Ok(json!({ "ok": true, "deleted": deleted }))
-            }
-            "memory_list" => {
-                let c = s.db.lock();
-                let list = db::list_memories(&c, opt_text(args, "project").as_deref()).map_err(|e| e.to_string())?;
-                Ok(json!({ "memories": list }))
-            }
-            "skill_save" => {
-                let skill =
-                    learned_skills::save_learned_skill(&s.ws, &need(args, "name")?, &need(args, "description")?, &need(args, "body")?)
-                        .map_err(e)?;
-                emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "save", "name": skill.name }));
-                Ok(json!({ "ok": true, "skill": skill }))
-            }
-            "skill_delete" => {
+        return Err(format!("Unknown tool: {name}"));
+    };
+    if b.talk_only && audience != Audience::Talk {
+        return Err(format!("Unknown tool: {name}"));
+    }
+    let action = text(args, "action");
+    if ACTIONS.iter().any(|(t, _, _)| *t == tool) && !action_allowed(&tool, &action, audience) {
+        return Err(if tool != name {
+            format!("Unknown tool: {name}")
+        } else {
+            format!("Unsupported {tool} action: {action:?} (use one of {})", actions(&tool, audience).join(", "))
+        });
+    }
+    let e = |e: super::Error| e.to_string();
+    match (tool.as_str(), action.as_str()) {
+        ("session", "list") => {
+            sessions::list(s, args["include_closed"].as_bool().unwrap_or(false), args["query"].as_str()).map_err(e)
+        }
+        ("session", "focus") => {
+            let id = need(args, "id")?;
+            emit(s, json!({ "type": "focus_session", "session": id }));
+            Ok(json!({ "ok": true, "focused": id }))
+        }
+        ("session", "send") => {
+            let (id, msg) = (need(args, "id")?, need(args, "message")?);
+            sessions::send(s, &id, msg, None, Some(true)).await.map_err(e)
+        }
+        ("session", "create") => {
+            let (project, note) = talk_project(s, args)?;
+            let res = sessions::create(s, need(args, "prompt")?, None, project.clone()).await.map_err(e)?;
+            Ok(json!({ "ok": true, "session": res["session"]["id"], "project": project, "note": note }))
+        }
+        ("session", "stop") => {
+            let id = need(args, "id")?;
+            sessions::stop(s, &id);
+            Ok(json!({ "ok": true, "stopped": id }))
+        }
+        ("session", "close") => {
+            let id = need(args, "id")?;
+            sessions::close(s, &id);
+            Ok(json!({ "ok": true, "closed": id }))
+        }
+        ("session", "answer") => {
+            let id = need(args, "id")?;
+            let allow = args["allow"].as_bool().ok_or("allow is required")?;
+            let answers = approval_answers(&args["answers"]);
+            approvals::answer(s, &id, allow, answers, opt_text(args, "message")).map_err(e)?;
+            Ok(json!({ "ok": true, "id": id, "allow": allow }))
+        }
+        ("project", "create_goal") => {
+            let (project, note) = talk_project(s, args)?;
+            let res = goals::create(s, project.as_deref(), &need(args, "title")?, &text(args, "done_when"), "", None).map_err(e)?;
+            Ok(json!({ "ok": true, "goal": res["goal"]["id"], "project": project, "note": note }))
+        }
+        ("project", "focus") => {
+            let p = match sessions::resolve_project(s, &need(args, "project")?, false)? {
+                sessions::ProjectPick::Existing(p) | sessions::ProjectPick::New(p) => p,
+            };
+            super::talking::set_focused_project(Some(&p));
+            emit(s, json!({ "type": "focus_project", "project": p }));
+            Ok(json!({ "ok": true, "focused": p }))
+        }
+        ("clock_action", _) => match action.as_str() {
+            "" | "status" => Ok(clock::get(s)),
+            action => clock::apply(s, action, &text(args, "note"), args["minutes"].as_i64()).map_err(e),
+        },
+        ("duck_audio", _) => {
+            let active = args["active"].as_bool().unwrap_or(false);
+            let factor = args["factor"].as_f64().map(|f| f as f32);
+            crate::infra::audio_duck::set_ducked(active, factor)
+                .await
+                .map(|_| json!({ "ok": true, "active": active, "factor": factor.unwrap_or(crate::infra::audio_duck::DEFAULT_DUCK_FACTOR) }))
+        }
+        ("screen_context", _) => {
+            let ctx = tokio::task::spawn_blocking(screen::capture_context).await.map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(ctx).unwrap_or_else(|_| json!({})))
+        }
+        ("guide", "show") => {
+            let step_key = need(args, "step_key")?;
+            let caption = need(args, "caption")?;
+            let detail = text(args, "detail");
+            let rect = screen::Rect {
+                x: args["x"].as_i64().ok_or("x is required")? as i32,
+                y: args["y"].as_i64().ok_or("y is required")? as i32,
+                width: args["width"].as_i64().unwrap_or(120).max(16) as i32,
+                height: args["height"].as_i64().unwrap_or(40).max(16) as i32,
+            };
+            let step = args["step"].as_u64().unwrap_or(1) as usize;
+            let total = args["total"].as_u64().unwrap_or(1) as usize;
+            let force = args["force"].as_bool().unwrap_or(false);
+            let g = guide::show(s, &step_key, &caption, &detail, rect, step, total, force);
+            Ok(serde_json::to_value(g).unwrap_or_else(|_| json!({ "ok": true })))
+        }
+        ("guide", "clear") => {
+            guide::clear(s);
+            Ok(json!({ "ok": true }))
+        }
+        ("voice_routine", _) => match action.as_str() {
+            "save_recent" => {
                 let name = need(args, "name")?;
-                let deleted = learned_skills::delete_learned_skill(&s.ws, &name).map_err(e)?;
-                if deleted {
-                    emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "delete", "name": name }));
-                }
+                let r = routines::save_recent(s, &name)?;
+                Ok(serde_json::to_value(r).unwrap_or_else(|_| json!({ "ok": true })))
+            }
+            "run" => {
+                let name = need(args, "name")?;
+                Box::pin(routines::run(s, &name)).await
+            }
+            "list" => {
+                let list = routines::list(s)?;
+                Ok(serde_json::to_value(list).unwrap_or_else(|_| json!([])))
+            }
+            "delete" => {
+                let name = need(args, "name")?;
+                let deleted = routines::delete(s, &name)?;
                 Ok(json!({ "ok": true, "deleted": deleted }))
             }
-            _ => Err(format!("Unknown tool: {name}")),
-        };
-    }
-    if audience == Audience::Talk {
-        if let Some(res) = plugins::run_mcp_tool(&s.ws, name, args).await {
-            return res;
+            other => Err(format!("Unsupported voice_routine action: {other}")),
+        },
+        ("calculate", _) => {
+            let expr = need(args, "expression")?;
+            let val = calc::eval_expr(&expr)?;
+            let formatted = calc::format_number(val);
+            Ok(json!({ "expression": expr, "result": formatted, "numeric": val }))
         }
+        ("memory", "save") => {
+            let (key, content) = (need(args, "key")?, need(args, "content")?);
+            let (project, session) = (opt_text(args, "project"), opt_text(args, "session"));
+            let now = chrono::Utc::now().to_rfc3339();
+            let mem = {
+                let c = s.db.lock();
+                db::upsert_memory(&c, &key, &content, &text(args, "kind"), project.as_deref(), session.as_deref(), &now)
+                    .map_err(|e| e.to_string())?
+            };
+            emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "save", "key": mem.key, "project": mem.project }));
+            Ok(json!({ "ok": true, "memory": mem }))
+        }
+        ("memory", "delete") => {
+            let project = opt_text(args, "project");
+            let deleted = {
+                let c = s.db.lock();
+                match (args["id"].as_i64(), opt_text(args, "key")) {
+                    (Some(id), _) => db::delete_memory(&c, id),
+                    (None, Some(key)) => db::delete_memory_by_key(&c, &key, project.as_deref()),
+                    (None, None) => return Err("id or key is required".into()),
+                }
+                .map_err(|e| e.to_string())?
+            };
+            if deleted {
+                emit(s, json!({ "type": "memories_changed", "what": "memory", "action": "delete", "project": project }));
+            }
+            Ok(json!({ "ok": true, "deleted": deleted }))
+        }
+        ("memory", "list") => {
+            let c = s.db.lock();
+            let list = db::list_memories(&c, opt_text(args, "project").as_deref()).map_err(|e| e.to_string())?;
+            Ok(json!({ "memories": list }))
+        }
+        ("skill", "save") => {
+            let skill = learned_skills::save_learned_skill(&s.ws, &need(args, "name")?, &need(args, "description")?, &need(args, "body")?)
+                .map_err(e)?;
+            emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "save", "name": skill.name }));
+            Ok(json!({ "ok": true, "skill": skill }))
+        }
+        ("skill", "delete") => {
+            let name = need(args, "name")?;
+            let deleted = learned_skills::delete_learned_skill(&s.ws, &name).map_err(e)?;
+            if deleted {
+                emit(s, json!({ "type": "memories_changed", "what": "skill", "action": "delete", "name": name }));
+            }
+            Ok(json!({ "ok": true, "deleted": deleted }))
+        }
+        _ => Err(format!("Unknown tool: {name}")),
     }
-    Err(format!("Unknown tool: {name}"))
 }
 
 /// `answer_approval`'s `answers` list as the `{question: answer}` map AskUserQuestion takes (a map passes through).
@@ -539,11 +549,22 @@ mod tests {
     #[test]
     fn talk_only_tools_stay_out_of_the_agent_list() {
         let agent: Vec<_> = BUILTINS.iter().filter(|b| !b.talk_only).map(|b| b.name).collect();
-        assert!(agent.contains(&"clock_action") && !agent.contains(&"create_session"));
+        assert_eq!(agent, ["session", "clock_action", "duck_audio", "screen_context", "guide", "memory", "skill"]);
+        assert_eq!(BUILTINS.len(), 10);
         for b in BUILTINS {
-            let sch = (b.schema)();
-            assert_eq!(sch["type"], "object", "{}", b.name);
-            assert!(sch["properties"].as_object().is_some_and(|p| !p.is_empty()), "{} needs properties (Gemini)", b.name);
+            for a in [Audience::Agent, Audience::Talk] {
+                let sch = (b.schema)(a);
+                assert_eq!(sch["type"], "object", "{}", b.name);
+                assert!(sch["properties"].as_object().is_some_and(|p| !p.is_empty()), "{} needs properties (Gemini)", b.name);
+            }
+        }
+        let session = |a| (BUILTINS[0].schema)(a)["properties"]["action"]["enum"].clone();
+        assert_eq!(session(Audience::Agent), json!(["list", "focus", "send"]));
+        assert_eq!(session(Audience::Talk), json!(["list", "focus", "send", "create", "stop", "close", "answer"]));
+        assert!((BUILTINS[0].schema)(Audience::Agent)["properties"].get("prompt").is_none(), "talk-only params stay out");
+        for (old, tool, action) in LEGACY {
+            assert!(ACTIONS.contains(&(tool, action, ACTIONS.iter().find(|x| x.0 == *tool && x.1 == *action).unwrap().2)), "{old}");
+            assert_eq!(canonical(old, &json!({ "id": "x" })), (tool.to_string(), json!({ "id": "x", "action": action })));
         }
         assert_eq!(Audience::from_query(Some("talk")), Audience::Talk);
         assert_eq!(Audience::from_query(None), Audience::Agent);
@@ -576,9 +597,10 @@ mod tests {
         db::ensure_memories_table(&s.db.lock()).unwrap();
         let mut rx = s.events.subscribe();
         let names: Vec<_> = list(&s, Audience::Agent).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        for n in ["memory_save", "memory_delete", "memory_list", "skill_save", "skill_delete"] {
+        for n in ["memory", "skill"] {
             assert!(names.contains(&n.to_string()), "{n} must reach agents");
         }
+        assert!(call(&s, Audience::Agent, "memory", &json!({ "action": "nope" })).await.unwrap_err().starts_with("Unsupported memory action"));
         let changed = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
             let v: Value = serde_json::from_str(&rx.try_recv().expect("an event")).unwrap();
             assert_eq!(v["type"], "memories_changed");
@@ -593,7 +615,7 @@ mod tests {
         assert_eq!(changed(&mut rx)["what"], "memory");
         call(&s, Audience::Agent, "memory_save", &json!({ "key": "tz", "content": "UTC-5" })).await.unwrap();
         changed(&mut rx);
-        let listed = call(&s, Audience::Agent, "memory_list", &json!({ "project": "Relie" })).await.unwrap();
+        let listed = call(&s, Audience::Agent, "memory", &json!({ "action": "list", "project": "Relie" })).await.unwrap();
         assert_eq!(listed["memories"].as_array().unwrap().len(), 2);
 
         let gone = call(&s, Audience::Agent, "memory_delete", &json!({ "key": "editor", "project": "Relie" })).await.unwrap();
@@ -606,7 +628,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no event when nothing was deleted");
         assert!(call(&s, Audience::Agent, "memory_delete", &json!({})).await.is_err());
 
-        let sk = call(&s, Audience::Agent, "skill_save", &json!({ "name": "Fix Lock", "description": "Resolve lockfiles", "body": "Run it." }))
+        let sk = call(&s, Audience::Agent, "skill", &json!({ "action": "save", "name": "Fix Lock", "description": "Resolve lockfiles", "body": "Run it." }))
             .await
             .unwrap();
         assert_eq!(sk["skill"]["name"], "fix-lock");
@@ -623,13 +645,16 @@ mod tests {
         let s = state();
         let names = |a| list(&s, a).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let (agent, talk) = (names(Audience::Agent), names(Audience::Talk));
-        assert!(agent.iter().all(|n| !n.starts_with("plugin_")) && !agent.contains(&"create_session".to_string()));
-        assert!(talk.contains(&"plugin_discover".to_string()) && talk.contains(&"plugin_run".to_string()) && talk.contains(&"create_session".to_string()));
+        assert!(agent.iter().all(|n| !n.starts_with("plugin_")) && !agent.contains(&"project".to_string()));
+        assert!(talk.contains(&"plugin_discover".to_string()) && talk.contains(&"plugin_run".to_string()) && talk.contains(&"project".to_string()));
         assert!(talk.iter().filter(|n| n.starts_with("plugin_")).count() == 2);
-        for n in ["plugin_discover", "plugin_run", "plugin_music", "create_session", "focus_project"] {
+        for n in ["plugin_discover", "plugin_run", "plugin_music", "create_session", "focus_project", "project", "calculate"] {
             assert!(call(&s, Audience::Agent, n, &json!({})).await.unwrap_err().starts_with("Unknown tool"), "{n}");
         }
+        let denied = call(&s, Audience::Agent, "session", &json!({ "action": "create", "prompt": "x" })).await.unwrap_err();
+        assert!(denied.starts_with("Unsupported session action"), "{denied}");
         assert_eq!(call(&s, Audience::Talk, "create_session", &json!({})).await.unwrap_err(), "prompt is required");
+        assert_eq!(call(&s, Audience::Talk, "session", &json!({ "action": "create" })).await.unwrap_err(), "prompt is required");
         let out = call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap();
         assert!(out.to_string().contains("exit"), "{out}");
         let legacy = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();

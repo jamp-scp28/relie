@@ -633,25 +633,35 @@ pub async fn transcribe_agy(mut samples: Vec<f32>, model: &str, lang: Option<&st
     })
 }
 
-/// `agy` has no `--mcp-config` flag and ignores `.mcp.json` in `current_dir`, so `relie-backend` is
-/// registered in agy's MCP registry with the live port. Once per port per process: spawning `agy mcp add`
-/// on every voice turn added dead air before speech.
-async fn ensure_agy_mcp(port: u16, token: &str) {
-    static AGY_MCP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-    if AGY_MCP_PORT.load(Ordering::Relaxed) == port {
+/// Older builds registered `relie-backend?audience=talk` in agy's *global* MCP registry
+/// (`~/.gemini/config/mcp_config.json`) for one-shot narration. Every agy coding session then loaded it
+/// next to the per-session `relie-backend` passed over ACP: 36 eager tools (Talk tools leaked to coding
+/// agents, the 13 Agent tools twice). Narration needs no tools, and the warm voice talker passes its MCP
+/// per session, so nothing needs the global entry: remove a stale one left by an older build (startup, once).
+pub async fn remove_stale_agy_relie_mcp() {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
         return;
+    };
+    let path = std::path::Path::new(&home).join(".gemini").join("config").join("mcp_config.json");
+    let Some(cfg) = std::fs::read_to_string(path).ok().and_then(|c| serde_json::from_str::<Value>(&c).ok()) else {
+        return;
+    };
+    let entry = &cfg["mcpServers"]["relie-backend"];
+    let url = entry["url"].as_str().or_else(|| entry["serverUrl"].as_str()).unwrap_or_default();
+    if !url.contains("/api/mcp/relie") {
+        return; // not ours (or absent): leave the user's registry alone
     }
-    let header = format!("{}: {token}", crate::api::http::TOKEN_HEADER);
-    let url = format!("http://127.0.0.1:{port}/api/mcp/relie?audience=talk");
-    let added = Command::new(cli::agy_bin())
-        .args(["mcp", "add", "--type", "http", "--header", &header, "relie-backend", &url])
+    match Command::new(cli::agy_bin())
+        .args(["mcp", "remove", "relie-backend"])
         .envs(cli::NO_SELF_UPDATE)
         .creation_flags(crate::infra::os::NO_WINDOW)
         .stdin(Stdio::null())
         .output()
-        .await;
-    if added.is_ok_and(|o| o.status.success()) {
-        AGY_MCP_PORT.store(port, Ordering::Relaxed);
+        .await
+    {
+        Ok(o) if o.status.success() => println!("[relie] removed stale global agy MCP entry relie-backend"),
+        Ok(o) => eprintln!("[relie] agy mcp remove relie-backend failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => eprintln!("[relie] agy mcp remove relie-backend failed: {e}"),
     }
 }
 
@@ -709,7 +719,8 @@ pub async fn talk_cli(
             c
         }
         "agy" => {
-            ensure_agy_mcp(port, token).await;
+            // No relie-backend here: this path only narrates (no tools), and agy can only take MCPs from its
+            // global registry, which every agy coding session would inherit (see `remove_stale_agy_relie_mcp`).
             let mut c = Command::new(cli::agy_bin());
             c.args([
                 "--model",

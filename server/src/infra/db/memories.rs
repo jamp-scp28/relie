@@ -210,7 +210,7 @@ pub fn format_memories_block(memories: &[Memory], max_chars: usize) -> String {
     if memories.is_empty() || max_chars == 0 {
         return String::new();
     }
-    let header = "Persistent memories (use memory_save / memory_delete to keep current):";
+    let header = "Persistent memories (use the memory tool, save / delete, to keep current):";
     if header.len() > max_chars {
         return String::new();
     }

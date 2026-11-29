@@ -1,6 +1,8 @@
 # Skill: Remember
 **Description:** Save durable cross-session memories (`memory_save` / `memory_delete`) or reusable procedural skills (`skill_save` / `skill_delete`) on `/remember`, `/learn`, or user corrections.
 
+**Tools:** on the `relie-backend` MCP these are two tools with an `action` field: `memory` (`save` / `list` / `delete`) and `skill` (`save` / `delete`). Below, `memory_save` means `memory` with `action: "save"`, `skill_delete` means `skill` with `action: "delete"`, and so on.
+
 Use this skill to turn corrections, durable preferences, environment facts, and repeatable workflows into persistent knowledge without polluting the prompt.
 
 ## Triggers

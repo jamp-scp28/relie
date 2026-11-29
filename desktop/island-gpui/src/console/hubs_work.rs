@@ -891,7 +891,7 @@ pub fn estimate_memory_prompt_chars(memories: &[MemoryRow]) -> usize {
     if memories.is_empty() {
         return 0;
     }
-    let header = "Persistent memories (use memory_save / memory_delete to keep current):";
+    let header = "Persistent memories (use the memory tool, save / delete, to keep current):";
     let mut total = header.len();
     for m in memories {
         let scope = m

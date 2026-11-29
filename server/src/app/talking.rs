@@ -308,9 +308,9 @@ pub enum StreamEvent {
 const SYS_ASK_STREAM: &str = "You are Relie's talking assistant. Speak concisely in 1-3 short natural sentences (no markdown, \
 no bullet lists, no code blocks) in the same language the user used. The current Relie state (open goals, open sessions, \
 pending approvals, clock) comes with each message: answer from it when it suffices, it is faster.\n\
-You have Relie's tools (natively, or as the `relie-backend` MCP server on a CLI): list_sessions, focus_session, \
-send_to_session, create_session, stop_session, close_session, create_goal, focus_project, answer_approval, clock_action, \
-duck_audio, screen_context, guide_show, guide_clear, voice_routine, calculate, plus `plugin_discover` and `plugin_run` to inspect and \
+You have Relie's tools (natively, or as the `relie-backend` MCP server on a CLI): session (list, focus, send, create, \
+stop, close, answer an approval), project (focus, create_goal), memory, skill, guide, clock_action, duck_audio, \
+screen_context, voice_routine, calculate, plus `plugin_discover` and `plugin_run` to inspect and \
 run Relie plugins (music playback, Jira, documents, brief...). Call `plugin_discover` when you need a plugin's exact flags, \
 and use `plugin_run`'s `grep`/`max_lines` options to keep large outputs short. Call a tool when the user asks you to act or to see \
 something the state doesn't show. You may say one short phrase before a tool call (e.g. \"On it.\"); after it, say \
@@ -321,7 +321,7 @@ user explicitly says to create a new one (then new_project: true); if Relie says
 /// Budget for the persistent-memories block appended to the Talking Agent's system prompt.
 const MEMORIES_MAX_CHARS: usize = 2400;
 
-/// The project the user last focused through the Talking Agent (`focus_project`); its memories join the global ones.
+/// The project the user last focused through the Talking Agent (`project` focus); its memories join the global ones.
 static FOCUSED_PROJECT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn set_focused_project(project: Option<&str>) {
@@ -1009,13 +1009,13 @@ fn followup_context(n: &Narrated, secs_ago: u64) -> String {
     );
     match &n.approval_id {
         Some(id) => out.push_str(&format!(
-            "\nIt is pending approval {id}. If the user's words answer it, call answer_approval with id={id}: for a \
+            "\nIt is pending approval {id}. If the user's words answer it, call session with action=answer and id={id}: for a \
 question, allow=true and answers=[{{\"question\": \"<exact question text>\", \"answer\": \"<chosen option label, or \
 their own words>\"}}] (an option letter means that option); for a permission, allow=true or false, with their note as message."
         )),
         None => out.push_str(&format!(
             "\nIf the user's words are an instruction for that agent (e.g. \"keep going\", \"do the first one\", \"now \
-commit it\"), call send_to_session with id={} and their instruction written out as a clear prompt.",
+commit it\"), call session with action=send, id={} and their instruction written out as a clear prompt.",
             n.session_id
         )),
     }
@@ -1434,11 +1434,11 @@ mod tests {
             next_steps: vec![],
         };
         let ctx = followup_context(&n, 5);
-        assert!(ctx.contains("answer_approval with id=ap-3") && ctx.contains("Which db?"));
+        assert!(ctx.contains("action=answer and id=ap-3") && ctx.contains("Which db?"));
         n.approval_id = None;
         n.next_steps = vec!["Ship it".into()];
         let ctx = followup_context(&n, 5);
-        assert!(ctx.contains("send_to_session with id=sess-1") && ctx.contains("1. Ship it"));
+        assert!(ctx.contains("action=send, id=sess-1") && ctx.contains("1. Ship it"));
     }
 
     #[test]

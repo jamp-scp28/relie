@@ -21,17 +21,14 @@ fn recent() -> &'static Mutex<VecDeque<RecordedStep>> {
     RECENT_STEPS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-const SKIP_TOOLS: &[&str] = &[
-    "voice_routine",
-    "list_sessions",
-    "screen_context",
-    "guide_show",
-    "guide_clear",
-];
+/// Read-only or overlay calls that make no sense to replay: whole tools, or `(tool, action)` pairs.
+const SKIP_TOOLS: &[&str] = &["voice_routine", "screen_context", "guide"];
+const SKIP_ACTIONS: &[(&str, &str)] = &[("session", "list"), ("memory", "list")];
 
-/// Records an executed tool call so "save that as a routine: <name>" can capture it.
+/// Records an executed tool call (in its `relie_tools::canonical` form) so "save that as a routine: <name>" can capture it.
 pub fn record_step(tool: &str, args: &Value) {
-    if SKIP_TOOLS.contains(&tool) {
+    let action = args["action"].as_str().unwrap_or_default();
+    if SKIP_TOOLS.contains(&tool) || SKIP_ACTIONS.contains(&(tool, action)) {
         return;
     }
     let now = Utc::now();

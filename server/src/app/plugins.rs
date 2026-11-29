@@ -195,42 +195,59 @@ pub fn read_dirs(plugins: &[Plugin]) -> Vec<String> {
     dirs
 }
 
-/// The skills + tools part of an agent's first-turn briefing. Gated tools the session wasn't given are listed
-/// with the mention they need, so the agent can tell the user what to say.
+/// The skills + tools part of an agent's first-turn briefing. Unmentioned `@mention` plugins are collapsed
+/// to a single `Gated` line, and mapped plugins get a 1-line `CODEMAP.md` pointer.
 pub fn briefing(plugins: &[Plugin], services: &[String], project: Option<&str>) -> String {
     let mut skills = String::new();
     let mut tools = String::new();
+    let mut gated: Vec<String> = Vec::new();
+    let mut maps = String::new();
     for p in plugins {
         let is_open = open_for(p, services);
-        // Only list skills if the plugin is open for this session
-        if is_open {
-            for s in &p.skills {
-                if !s.contexts.is_empty() {
-                    let matches_ctx = project.is_some_and(|proj| {
-                        let p = proj.to_ascii_lowercase();
-                        s.contexts.iter().any(|c| p.contains(c))
-                    }) || services.iter().any(|svc| {
-                        let sv = svc.to_ascii_lowercase();
-                        s.contexts.iter().any(|c| sv.contains(c))
-                    });
-                    if !matches_ctx {
-                        continue;
-                    }
+        if !is_open {
+            if let Some(m) = &p.mention {
+                let tag = format!("@{m}");
+                if !gated.iter().any(|g| g == &tag) {
+                    gated.push(tag);
                 }
-                skills += &format!("- {} ({}): {}\n", s.name, slash(&s.file), s.description);
             }
+            continue;
+        }
+        // Only list skills if the plugin is open for this session
+        for s in &p.skills {
+            if !s.contexts.is_empty() {
+                let matches_ctx = project.is_some_and(|proj| {
+                    let p = proj.to_ascii_lowercase();
+                    s.contexts.iter().any(|c| p.contains(c))
+                }) || services.iter().any(|svc| {
+                    let sv = svc.to_ascii_lowercase();
+                    s.contexts.iter().any(|c| sv.contains(c))
+                });
+                if !matches_ctx {
+                    continue;
+                }
+            }
+            skills += &format!("- {} ({}): {}\n", s.name, slash(&s.file), s.description);
         }
         for t in &p.tools {
-            match (&p.mention, is_open) {
-                (Some(m), false) => tools += &format!("- {}: only when the user mentions @{m}. {}\n", t.name, t.description),
-                _ => tools += &format!("- {}: `{}` {}\n", t.name, t.command, t.description),
-            }
+            tools += &format!("- {}: `{}` {}\n", t.name, t.command, t.description);
+        }
+        if let Some(map_path) = &p.map_path {
+            let stale = if p.map_stale { " (stale)" } else { "" };
+            maps += &format!("- {}: {map_path}{stale}\n", p.name);
         }
     }
-    format!(
+    if !gated.is_empty() {
+        tools += &format!("Gated (require @mention in prompt to unlock): {}\n", gated.join(", "));
+    }
+    let mut out = format!(
         "Skills (read the matching SKILL.md before acting; it may call a tool by its file name):\n{skills}\
          Helper scripts (optional plugin tools; you may also run git, gh, and other CLI tools directly):\n{tools}"
-    )
+    );
+    if !maps.is_empty() {
+        out.push_str(&format!("Plugin maps (read CODEMAP.md before exploring plugin source):\n{maps}"));
+    }
+    out
 }
 
 /// @mentions that open a plugin's tools (e.g. "drive"), for the services list. Active plugins only.
@@ -373,13 +390,64 @@ mod tests {
     fn gated_tools_need_their_mention() {
         let tool = |n: &str| Tool { name: n.into(), description: "does it".into(), command: format!("powershell -NoProfile -File C:/p/{n}") };
         let open = Plugin { name: "git".into(), dir: "C:/r/plugins/git".into(), private: false, mention: None, skills: vec![], tools: vec![tool("git.ps1")], ..Default::default() };
-        let gated = Plugin { name: "campus".into(), dir: "C:/ws/plugins/campus".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![tool("campus.ps1")], ..Default::default() };
-        let plugins = [open, gated];
+        let campus = Plugin { name: "campus".into(), dir: "C:/ws/plugins/campus".into(), private: true, mention: Some("campus".into()), skills: vec![], tools: vec![tool("campus.ps1"), tool("campus-sync.ps1")], ..Default::default() };
+        let drive = Plugin { name: "drive".into(), dir: "C:/ws/plugins/drive".into(), private: true, mention: Some("drive".into()), skills: vec![], tools: vec![tool("drive.ps1")], ..Default::default() };
+        let plugins = [open, campus, drive];
         assert_eq!(allowed_tools(&plugins, &[]).len(), 1);
-        assert_eq!(allowed_tools(&plugins, &["campus".into()]).len(), 2);
+        assert_eq!(allowed_tools(&plugins, &["campus".into()]).len(), 3);
+
         let b = briefing(&plugins, &[], None);
-        assert!(b.contains("`powershell -NoProfile -File C:/p/git.ps1`") && b.contains("campus.ps1: only when the user mentions @campus"));
+        assert!(b.contains("`powershell -NoProfile -File C:/p/git.ps1`"), "{b}");
+        assert!(!b.contains("campus.ps1") && !b.contains("drive.ps1"), "{b}");
+        let gated_lines: Vec<&str> = b.lines().filter(|l| l.starts_with("Gated")).collect();
+        assert_eq!(gated_lines.len(), 1, "{b}");
+        assert!(gated_lines[0].contains("@campus") && gated_lines[0].contains("@drive"), "{b}");
+
+        let b_campus = briefing(&plugins, &["campus".into()], None);
+        assert!(b_campus.contains("campus.ps1") && b_campus.contains("campus-sync.ps1"), "{b_campus}");
+        let gated_campus: Vec<&str> = b_campus.lines().filter(|l| l.starts_with("Gated")).collect();
+        assert_eq!(gated_campus.len(), 1, "{b_campus}");
+        assert!(!gated_campus[0].contains("@campus") && gated_campus[0].contains("@drive"), "{b_campus}");
+
         assert_eq!(read_dirs(&plugins), vec!["C:/r/plugins"]);
+    }
+
+    #[test]
+    fn briefing_emits_map_pointers_for_mapped_plugins() {
+        let fresh = Plugin {
+            name: "demo".into(),
+            dir: "C:/ws/plugins/demo".into(),
+            map_path: Some("maps/plugins/demo/CODEMAP.md".into()),
+            map_stale: false,
+            ..Default::default()
+        };
+        let stale = Plugin {
+            name: "old".into(),
+            dir: "C:/ws/plugins/old".into(),
+            map_path: Some("maps/plugins/old/CODEMAP.md".into()),
+            map_stale: true,
+            ..Default::default()
+        };
+        let unmapped = Plugin {
+            name: "plain".into(),
+            dir: "C:/ws/plugins/plain".into(),
+            ..Default::default()
+        };
+        let gated_mapped = Plugin {
+            name: "secret".into(),
+            dir: "C:/ws/plugins/secret".into(),
+            private: true,
+            mention: Some("secret".into()),
+            map_path: Some("maps/plugins/secret/CODEMAP.md".into()),
+            ..Default::default()
+        };
+        let plugins = [fresh, stale, unmapped, gated_mapped];
+
+        let b = briefing(&plugins, &[], None);
+        assert!(b.contains("- demo: maps/plugins/demo/CODEMAP.md\n"), "{b}");
+        assert!(b.contains("- old: maps/plugins/old/CODEMAP.md (stale)\n"), "{b}");
+        assert!(!b.contains("plain:"), "{b}");
+        assert!(!b.contains("maps/plugins/secret/CODEMAP.md"), "{b}");
     }
 
     #[tokio::test]

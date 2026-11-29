@@ -1187,6 +1187,8 @@ pub struct PluginRow {
     pub skills: Vec<PluginSkillRow>,
     pub tools: Vec<PluginToolRow>,
     pub config_fields: Vec<PluginConfigField>,
+    pub map_path: Option<String>,
+    pub map_stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
@@ -2949,5 +2951,20 @@ mod tests {
         });
         assert_eq!(m.goal.as_ref().unwrap().goal_id, 61);
         assert!(!m.goal.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn plugin_row_deserializes_map_fields_with_camel_case_and_defaults() {
+        let with_map: PluginRow = serde_json::from_str(
+            r#"{"name":"codemap","mapPath":"maps/codemap.md","mapStale":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_map.name, "codemap");
+        assert_eq!(with_map.map_path.as_deref(), Some("maps/codemap.md"));
+        assert!(with_map.map_stale);
+
+        let without_map: PluginRow = serde_json::from_str(r#"{"name":"brief"}"#).unwrap();
+        assert_eq!(without_map.map_path, None);
+        assert!(!without_map.map_stale);
     }
 }

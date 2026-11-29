@@ -455,13 +455,17 @@ fn header_button(
 }
 
 fn render_inline_text(text: &str) -> SelectableText {
-    let (plain, runs) = parse_inline_markdown(text);
-    if runs.is_empty() {
+    let (plain, runs, links) = parse_inline_markdown(text);
+    let mut el = if runs.is_empty() {
         selectable_text(plain)
     } else {
         let styled = StyledText::new(plain.clone()).with_highlights(runs);
         selectable_styled(plain, styled)
+    };
+    if !links.is_empty() {
+        el = el.with_links(links);
     }
+    el
 }
 
 fn render_markdown_block(block: &MessageBlock) -> gpui::Div {

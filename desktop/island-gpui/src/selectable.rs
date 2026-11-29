@@ -17,6 +17,13 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+
+/// Callback invoked when a link in [`SelectableText`] is clicked without drag selection.
+pub type LinkClickHandler = Rc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
+
+/// Maximum pointer travel (in logical pixels) still treated as a click rather than a drag.
+const CLICK_SLOP_PX: f32 = 3.0;
 
 /// Sky-blue translucent highlight behind selected text (readable on dark slate surfaces).
 fn selection_bg() -> Hsla {
@@ -37,6 +44,8 @@ struct SelectableEntry {
     bounds: Bounds<Pixels>,
     text: SharedString,
     layout: TextLayout,
+    links: Vec<(Range<usize>, String)>,
+    on_link_click: Option<LinkClickHandler>,
 }
 
 #[derive(Default)]
@@ -45,6 +54,8 @@ struct WindowSelection {
     anchor: Option<TextPos>,
     head: Option<TextPos>,
     dragging: bool,
+    mouse_down_pos: Option<Point<Pixels>>,
+    drag_moved: bool,
 }
 
 impl WindowSelection {
@@ -53,6 +64,8 @@ impl WindowSelection {
         self.anchor = None;
         self.head = None;
         self.dragging = false;
+        self.mouse_down_pos = None;
+        self.drag_moved = false;
         had
     }
 
@@ -98,10 +111,18 @@ impl TextSelectionState {
         bounds: Bounds<Pixels>,
         text: SharedString,
         layout: TextLayout,
+        links: Vec<(Range<usize>, String)>,
+        on_link_click: Option<LinkClickHandler>,
     ) -> usize {
         let ws = self.window_mut(window_id);
         let idx = ws.entries.len();
-        ws.entries.push(SelectableEntry { bounds, text, layout });
+        ws.entries.push(SelectableEntry {
+            bounds,
+            text,
+            layout,
+            links,
+            on_link_click,
+        });
         idx
     }
 
@@ -112,11 +133,15 @@ impl TextSelectionState {
         bounds: Bounds<Pixels>,
         text: SharedString,
         layout: TextLayout,
+        links: Vec<(Range<usize>, String)>,
+        on_link_click: Option<LinkClickHandler>,
     ) {
         if let Some(entry) = self.window_mut(window_id).entries.get_mut(idx) {
             entry.bounds = bounds;
             entry.text = text;
             entry.layout = layout;
+            entry.links = links;
+            entry.on_link_click = on_link_click;
         }
     }
 }
@@ -154,6 +179,8 @@ pub fn on_mouse_down(ev: &MouseDownEvent, window: &Window, cx: &mut App) -> bool
         ws.anchor = Some(TextPos { entry_idx: hit.entry_idx, byte_idx: 0 });
         ws.head = Some(TextPos { entry_idx: hit.entry_idx, byte_idx: len });
         ws.dragging = false;
+        ws.mouse_down_pos = None;
+        ws.drag_moved = false;
         return true;
     }
 
@@ -163,6 +190,8 @@ pub fn on_mouse_down(ev: &MouseDownEvent, window: &Window, cx: &mut App) -> bool
         ws.anchor = Some(TextPos { entry_idx: hit.entry_idx, byte_idx: start });
         ws.head = Some(TextPos { entry_idx: hit.entry_idx, byte_idx: end });
         ws.dragging = false;
+        ws.mouse_down_pos = None;
+        ws.drag_moved = false;
         return true;
     }
 
@@ -170,6 +199,8 @@ pub fn on_mouse_down(ev: &MouseDownEvent, window: &Window, cx: &mut App) -> bool
     ws.anchor = Some(hit);
     ws.head = Some(hit);
     ws.dragging = true;
+    ws.mouse_down_pos = Some(ev.position);
+    ws.drag_moved = false;
     had_selection
 }
 
@@ -182,6 +213,11 @@ pub fn on_mouse_move(ev: &MouseMoveEvent, window: &Window, cx: &mut App) -> bool
     if !ws.dragging {
         return false;
     }
+    if let Some(down_pos) = ws.mouse_down_pos {
+        if exceeded_click_slop(down_pos, ev.position) {
+            ws.drag_moved = true;
+        }
+    }
     let Some(hit) = hit_test(&ws.entries, ev.position, true) else {
         return false;
     };
@@ -192,19 +228,44 @@ pub fn on_mouse_move(ev: &MouseMoveEvent, window: &Window, cx: &mut App) -> bool
     true
 }
 
-/// Handles a left `MouseUpEvent` on the window root. Returns `true` if selection changed.
-pub fn on_mouse_up(ev: &MouseUpEvent, window: &Window, cx: &mut App) -> bool {
+/// Handles a left `MouseUpEvent` on the window root. Returns `true` if selection changed
+/// or a link click callback was triggered.
+pub fn on_mouse_up(ev: &MouseUpEvent, window: &mut Window, cx: &mut App) -> bool {
     let wid = window.window_handle().window_id();
-    let Some(ws) = cx.default_global::<TextSelectionState>().windows.get_mut(&wid) else {
-        return false;
+    let link_click = {
+        let Some(ws) = cx.default_global::<TextSelectionState>().windows.get_mut(&wid) else {
+            return false;
+        };
+        if !ws.dragging {
+            return false;
+        }
+        ws.dragging = false;
+        let had_selection = ws.has_non_empty_selection();
+        let drag_moved =
+            ws.drag_moved || ws.mouse_down_pos.is_some_and(|p| exceeded_click_slop(p, ev.position));
+        ws.mouse_down_pos = None;
+        ws.drag_moved = false;
+
+        if ev.click_count <= 1 && !had_selection {
+            ws.anchor = None;
+            ws.head = None;
+        }
+
+        if ev.click_count <= 1 && !had_selection && !drag_moved {
+            hit_test(&ws.entries, ev.position, false).and_then(|hit| {
+                let entry = ws.entries.get(hit.entry_idx)?;
+                let url = link_at(&entry.links, hit.byte_idx)?;
+                let cb = entry.on_link_click.clone()?;
+                Some((url.to_string(), cb))
+            })
+        } else {
+            None
+        }
     };
-    if !ws.dragging {
-        return false;
-    }
-    ws.dragging = false;
-    if ev.click_count <= 1 && !ws.has_non_empty_selection() {
-        ws.anchor = None;
-        ws.head = None;
+
+    if let Some((url, cb)) = link_click {
+        cb(&url, window, cx);
+        return true;
     }
     false
 }
@@ -246,6 +307,8 @@ pub fn selectable_text(text: impl Into<SharedString>) -> SelectableText {
         styled,
         text: s,
         entry_idx: None,
+        links: Vec::new(),
+        on_link_click: None,
     }
 }
 
@@ -256,6 +319,8 @@ pub fn selectable_styled(plain: impl Into<SharedString>, styled: StyledText) -> 
         styled,
         text: plain.into(),
         entry_idx: None,
+        links: Vec::new(),
+        on_link_click: None,
     }
 }
 
@@ -264,6 +329,25 @@ pub struct SelectableText {
     styled: StyledText,
     text: SharedString,
     entry_idx: Option<usize>,
+    links: Vec<(Range<usize>, String)>,
+    on_link_click: Option<LinkClickHandler>,
+}
+
+impl SelectableText {
+    /// Attaches clickable link byte ranges and their target URLs/identifiers.
+    pub fn with_links(mut self, links: Vec<(Range<usize>, String)>) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// Registers a callback invoked when a link range is clicked without drag selection.
+    pub fn on_link_click(
+        mut self,
+        handler: impl Fn(&str, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_link_click = Some(Rc::new(handler));
+        self
+    }
 }
 
 impl Element for SelectableText {
@@ -301,12 +385,35 @@ impl Element for SelectableText {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         window.set_cursor_style(CursorStyle::IBeam, &hitbox);
 
+        let layout = self.styled.layout().clone();
+        for (range, _) in &self.links {
+            for rect in text_range_rects(&layout, range.clone()) {
+                let link_hitbox = window.insert_hitbox(rect, HitboxBehavior::Normal);
+                window.set_cursor_style(CursorStyle::PointingHand, &link_hitbox);
+            }
+        }
+
         let wid = window.window_handle().window_id();
         let global = cx.default_global::<TextSelectionState>();
         if let Some(idx) = self.entry_idx {
-            global.update_entry(wid, idx, bounds, self.text.clone(), self.styled.layout().clone());
+            global.update_entry(
+                wid,
+                idx,
+                bounds,
+                self.text.clone(),
+                layout,
+                self.links.clone(),
+                self.on_link_click.clone(),
+            );
         } else {
-            let idx = global.push_entry(wid, bounds, self.text.clone(), self.styled.layout().clone());
+            let idx = global.push_entry(
+                wid,
+                bounds,
+                self.text.clone(),
+                layout,
+                self.links.clone(),
+                self.on_link_click.clone(),
+            );
             self.entry_idx = Some(idx);
         }
     }
@@ -346,53 +453,72 @@ impl IntoElement for SelectableText {
     }
 }
 
-fn paint_selection_quads(layout: &TextLayout, range: Range<usize>, window: &mut Window) {
+fn text_range_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
     let layout_len = layout.len();
     if layout_len == 0 {
-        return;
+        return Vec::new();
     }
     let start = range.start.min(layout_len);
     let end = range.end.min(layout_len);
     if start >= end {
-        return;
+        return Vec::new();
     }
     let (Some(p1), Some(p2)) = (layout.position_for_index(start), layout.position_for_index(end))
     else {
-        return;
+        return Vec::new();
     };
 
     let line_height = layout.line_height();
     let bounds = layout.bounds();
-    let bg = selection_bg();
 
     if (p1.y - p2.y).abs() < px(1.0) {
-        if p2.x > p1.x {
-            let rect = Bounds::from_corners(p1, point(p2.x, p1.y + line_height));
-            window.paint_quad(fill(rect, bg));
-        }
-        return;
+        return if p2.x > p1.x {
+            vec![Bounds::from_corners(p1, point(p2.x, p1.y + line_height))]
+        } else {
+            Vec::new()
+        };
     }
 
+    let mut rects = Vec::new();
     // First visual line: from `p1.x` to the right edge of the text bounds.
     if bounds.right() > p1.x {
-        let first = Bounds::from_corners(p1, point(bounds.right(), p1.y + line_height));
-        window.paint_quad(fill(first, bg));
+        rects.push(Bounds::from_corners(p1, point(bounds.right(), p1.y + line_height)));
     }
-
     // Any intermediate wrapped lines between first and last.
     if p2.y - p1.y > line_height * 1.5 {
-        let mid = Bounds::from_corners(
+        rects.push(Bounds::from_corners(
             point(bounds.left(), p1.y + line_height),
             point(bounds.right(), p2.y),
-        );
-        window.paint_quad(fill(mid, bg));
+        ));
     }
-
     // Last visual line: from the left edge of the text bounds to `p2.x`.
     if p2.x > bounds.left() {
-        let last = Bounds::from_corners(point(bounds.left(), p2.y), point(p2.x, p2.y + line_height));
-        window.paint_quad(fill(last, bg));
+        rects.push(Bounds::from_corners(
+            point(bounds.left(), p2.y),
+            point(p2.x, p2.y + line_height),
+        ));
     }
+    rects
+}
+
+fn paint_selection_quads(layout: &TextLayout, range: Range<usize>, window: &mut Window) {
+    let bg = selection_bg();
+    for rect in text_range_rects(layout, range) {
+        window.paint_quad(fill(rect, bg));
+    }
+}
+
+fn link_at(links: &[(Range<usize>, String)], byte_idx: usize) -> Option<&str> {
+    links
+        .iter()
+        .find(|(range, _)| range.contains(&byte_idx))
+        .map(|(_, url)| url.as_str())
+}
+
+fn exceeded_click_slop(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    let dx = f32::from(b.x - a.x);
+    let dy = f32::from(b.y - a.y);
+    dx * dx + dy * dy > CLICK_SLOP_PX * CLICK_SLOP_PX
 }
 
 fn hit_test(
@@ -584,5 +710,38 @@ mod tests {
         assert_eq!(clamp_char_boundary(s, 4), 3);
         assert_eq!(clamp_char_boundary(s, 5), 5);
         assert_eq!(clamp_char_boundary(s, 99), 5);
+    }
+
+    #[test]
+    fn link_at_matches_half_open_byte_ranges() {
+        let links = vec![
+            (4..12, "https://example.com".to_string()),
+            (20..25, "file:///tmp/a.rs".to_string()),
+        ];
+        assert_eq!(link_at(&links, 3), None);
+        assert_eq!(link_at(&links, 4), Some("https://example.com"));
+        assert_eq!(link_at(&links, 11), Some("https://example.com"));
+        assert_eq!(link_at(&links, 12), None);
+        assert_eq!(link_at(&links, 20), Some("file:///tmp/a.rs"));
+        assert_eq!(link_at(&links, 24), Some("file:///tmp/a.rs"));
+        assert_eq!(link_at(&links, 25), None);
+    }
+
+    #[test]
+    fn click_slop_distinguishes_jitter_from_drag() {
+        let origin = point(px(10.0), px(20.0));
+        assert!(!exceeded_click_slop(origin, point(px(10.0), px(20.0))));
+        assert!(!exceeded_click_slop(origin, point(px(12.0), px(22.0))));
+        assert!(exceeded_click_slop(origin, point(px(14.0), px(20.0))));
+        assert!(exceeded_click_slop(origin, point(px(10.0), px(23.5))));
+    }
+
+    #[test]
+    fn selectable_text_builder_stores_links_and_callback() {
+        let el = selectable_text("visit docs here")
+            .with_links(vec![(6..10, "https://docs.rs".to_string())])
+            .on_link_click(|_url, _window, _cx| {});
+        assert_eq!(el.links, vec![(6..10, "https://docs.rs".to_string())]);
+        assert!(el.on_link_click.is_some());
     }
 }

@@ -85,6 +85,10 @@ pub struct Plugin {
     pub mention: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<PluginConfigSchema>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_path: Option<String>,
+    #[serde(default)]
+    pub map_stale: bool,
     pub skills: Vec<Skill>,
     pub tools: Vec<Tool>,
 }
@@ -111,10 +115,47 @@ impl Default for Plugin {
             version: None,
             mention: None,
             config: None,
+            map_path: None,
+            map_stale: false,
             skills: Vec::new(),
             tools: Vec::new(),
         }
     }
+}
+
+impl Plugin {
+    /// Workspace-relative path where this plugin's code map lives.
+    pub fn map_rel_path(&self) -> String {
+        format!("maps/plugins/{}/CODEMAP.md", self.name)
+    }
+
+    /// True when the plugin's code map exists under `ws` and at least one file in `self.dir` is newer than it.
+    pub fn is_map_stale(&self, ws: &Path) -> bool {
+        let map_file = ws.join(self.map_rel_path());
+        let Ok(map_mtime) = std::fs::metadata(&map_file).and_then(|m| m.modified()) else {
+            return false;
+        };
+        newest_mtime(&self.dir).is_some_and(|src_mtime| src_mtime > map_mtime)
+    }
+}
+
+fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut latest: Option<std::time::SystemTime> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(name.as_ref(), ".git" | "node_modules" | "target" | "__pycache__" | ".venv") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let mtime = if meta.is_dir() { newest_mtime(&path) } else { meta.modified().ok() };
+        if let Some(t) = mtime {
+            latest = Some(latest.map_or(t, |cur| cur.max(t)));
+        }
+    }
+    latest
 }
 
 /// Forward slashes: the same string works in prompts, allow rules and both shells.
@@ -255,5 +296,45 @@ mod tests {
         assert_eq!(contexts("# Skill\n**Contexts:** Alpha, Beta\n"), vec!["alpha", "beta"]);
         assert_eq!(contexts("---\nname: s\ncontexts: [\"finance\", stocks]\n---\n"), vec!["finance", "stocks"]);
         assert!(contexts("# Skill\n**Description:** General\n").is_empty());
+    }
+
+    #[test]
+    fn plugin_map_rel_path_and_staleness() {
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("relie-plugin-map-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let plugin_dir = root.join("plugins").join("demo");
+        std::fs::create_dir_all(plugin_dir.join("tools")).unwrap();
+
+        let src_file = plugin_dir.join("tools").join("run.py");
+        std::fs::write(&src_file, "# demo\n").unwrap();
+
+        let p = Plugin { name: "demo".into(), dir: plugin_dir.clone(), ..Default::default() };
+        assert_eq!(p.map_path, None);
+        assert!(!p.map_stale);
+        assert_eq!(p.map_rel_path(), "maps/plugins/demo/CODEMAP.md");
+        // No map file yet -> not stale.
+        assert!(!p.is_map_stale(&ws));
+
+        let map_file = ws.join(p.map_rel_path());
+        std::fs::create_dir_all(map_file.parent().unwrap()).unwrap();
+        std::fs::write(&map_file, "# map\n").unwrap();
+
+        let now = SystemTime::now();
+        let older = now - Duration::from_secs(60);
+        let newer = now + Duration::from_secs(60);
+
+        // Source is older than map -> fresh.
+        std::fs::File::options().write(true).open(&src_file).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&map_file).unwrap().set_modified(now).unwrap();
+        assert!(!p.is_map_stale(&ws));
+
+        // Source is newer than map -> stale.
+        std::fs::File::options().write(true).open(&src_file).unwrap().set_modified(newer).unwrap();
+        assert!(p.is_map_stale(&ws));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

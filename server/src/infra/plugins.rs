@@ -113,6 +113,8 @@ pub fn read_plugin(dir: &Path, private: bool) -> Plugin {
         version,
         mention: gate,
         config,
+        map_path: None,
+        map_stale: false,
         skills,
         tools,
     }

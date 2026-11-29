@@ -845,6 +845,36 @@ impl PluginsUiState {
         });
     }
 
+    pub fn map_plugin(&mut self, plugin: &PluginRow, sink: &ConsoleSink) {
+        let out_path = format!("maps/plugins/{}.md", plugin.name);
+        let prompt = if plugin.dir.trim().is_empty() {
+            format!(
+                "Read plugin '{}' and generate a concise code map at `{out_path}` covering its skills, tools, entry points, and configuration.",
+                plugin.name
+            )
+        } else {
+            format!(
+                "Read plugin '{}' at `{}` and generate a concise code map at `{out_path}` covering its skills, tools, entry points, and configuration.",
+                plugin.name, plugin.dir
+            )
+        };
+        sink.emit(ConsoleEvent::CreateSession {
+            prompt,
+            engine: None,
+            project: None,
+            goal_id: None,
+        });
+        let action = if plugin.map_path.is_some() {
+            "Re-map"
+        } else {
+            "Map"
+        };
+        self.banner = Some((
+            true,
+            format!("{action} session started for plugin '{}' ({out_path}).", plugin.name),
+        ));
+    }
+
     pub fn create_skill_from_idea(&mut self, sink: &ConsoleSink) -> bool {
         let idea = self.new_skill_idea.trim();
         if idea.is_empty() {
@@ -3241,6 +3271,8 @@ pub fn render_plugins(
 
                 let p_toggle = p.clone();
                 let toggle_sink = sink.clone();
+                let p_map = p.clone();
+                let map_sink = sink.clone();
                 let p_name_expand = p.name.clone();
                 let p_cfg = p.clone();
 
@@ -3280,6 +3312,10 @@ pub fn render_plugins(
 
                 if let Some(mention) = &p.mention {
                     badges_row = badges_row.child(badge(format!("@{mention}"), ACCENT_SKY));
+                }
+
+                if p.map_stale {
+                    badges_row = badges_row.child(badge("Stale", ACCENT_AMBER));
                 }
 
                 if configurable {
@@ -3356,6 +3392,18 @@ pub fn render_plugins(
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(action_button(
+                                        SharedString::from(format!("plugin-map-{}", p.name)),
+                                        if p.map_path.is_some() { "Re-map" } else { "Map" },
+                                        Some(if p.map_stale { ACCENT_AMBER } else { ACCENT_SKY }),
+                                        false,
+                                        move |_, window, _| {
+                                            let plugin = p_map.clone();
+                                            let sk = map_sink.clone();
+                                            with_ui_state(|s| s.plugins.map_plugin(&plugin, &sk));
+                                            window.refresh();
+                                        },
+                                    ))
                                     .child(action_button(
                                         SharedString::from(format!("plugin-toggle-{}", p.name)),
                                         if p.enabled { "Active" } else { "Disabled" },
@@ -6356,12 +6404,22 @@ mod tests {
         let (sink, _rx) = ConsoleSink::channel();
         let mut model = ConsoleModel::new(true);
         model.apply(ConsoleCommand::SetJobs(vec![sample_job(1, "jira-sync", true, true)]));
-        model.apply(ConsoleCommand::SetPlugins(vec![PluginRow {
-            name: "google-drive".into(),
-            enabled: true,
-            configured: Some(false),
-            ..Default::default()
-        }]));
+        model.apply(ConsoleCommand::SetPlugins(vec![
+            PluginRow {
+                name: "google-drive".into(),
+                enabled: true,
+                configured: Some(false),
+                ..Default::default()
+            },
+            PluginRow {
+                name: "jira-api".into(),
+                dir: "plugins/jira-api".into(),
+                enabled: true,
+                map_path: Some("maps/plugins/jira-api.md".into()),
+                map_stale: true,
+                ..Default::default()
+            },
+        ]));
         model.apply(ConsoleCommand::SetMcps(vec![McpServerRow {
             name: "github".into(),
             alias: "github".into(),
@@ -6398,5 +6456,61 @@ mod tests {
             let _el = render(&model, &sink);
             let _el2 = render_system_hub(tab, &model, &sink);
         }
+    }
+
+    #[test]
+    fn plugins_map_and_remap_emit_create_session() {
+        let (sink, rx) = ConsoleSink::channel();
+        let mut ui = PluginsUiState::default();
+
+        let unmapped = PluginRow {
+            name: "jira-api".into(),
+            dir: "plugins/jira-api".into(),
+            enabled: true,
+            map_path: None,
+            map_stale: false,
+            ..Default::default()
+        };
+        ui.map_plugin(&unmapped, &sink);
+        match rx.try_recv().unwrap() {
+            ConsoleEvent::CreateSession {
+                prompt,
+                engine,
+                project,
+                goal_id,
+            } => {
+                assert!(prompt.contains("maps/plugins/jira-api.md"));
+                assert!(prompt.contains("plugins/jira-api"));
+                assert_eq!(engine, None);
+                assert_eq!(project, None);
+                assert_eq!(goal_id, None);
+            }
+            other => panic!("expected CreateSession, got {other:?}"),
+        }
+        assert!(ui
+            .banner
+            .as_ref()
+            .is_some_and(|(ok, msg)| *ok && msg.starts_with("Map session started")));
+
+        let stale = PluginRow {
+            name: "custom-kit".into(),
+            dir: "workspace/plugins/custom-kit".into(),
+            enabled: true,
+            map_path: Some("maps/plugins/custom-kit/CODEMAP.md".into()),
+            map_stale: true,
+            ..Default::default()
+        };
+        ui.map_plugin(&stale, &sink);
+        match rx.try_recv().unwrap() {
+            ConsoleEvent::CreateSession { prompt, .. } => {
+                assert!(prompt.contains("maps/plugins/custom-kit.md"));
+                assert!(prompt.contains("workspace/plugins/custom-kit"));
+            }
+            other => panic!("expected CreateSession, got {other:?}"),
+        }
+        assert!(ui
+            .banner
+            .as_ref()
+            .is_some_and(|(ok, msg)| *ok && msg.starts_with("Re-map session started")));
     }
 }

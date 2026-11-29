@@ -292,7 +292,7 @@ pub struct OpsPanelHint {
     pub action: OpsPanelAction,
 }
 
-/// Returns the `F`/`D`/`V` keyboard hints shown in the panel footer.
+/// Returns the `F`/`B`/`V` keyboard hints shown in the panel footer.
 pub fn ops_panel_hints(mode: &OpsPanelMode) -> [OpsPanelHint; 3] {
     let focus_target = match mode {
         OpsPanelMode::SectorList { sector, .. } => sector.clone(),
@@ -308,7 +308,7 @@ pub fn ops_panel_hints(mode: &OpsPanelMode) -> [OpsPanelHint; 3] {
             action: OpsPanelAction::FocusSector(focus_target),
         },
         OpsPanelHint {
-            key: "D",
+            key: "B",
             label: "Drawer",
             action: OpsPanelAction::OpenDrawer,
         },
@@ -1296,24 +1296,20 @@ pub struct OpsFocusHint {
 }
 
 /// Returns the `F` / `D` / `V` / `N` hints of the focus card footer (`A` / `W` live in the
-/// filter bar right under the header).
+/// filter bar right under the header). While a sector is focused, `F` steps forward (`NextBody`)
+/// and `D` steps back (`PrevBody`), matching `ops_command_for_key`.
 pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 4] {
-    let focus_target = props
-        .current()
-        .map(|g| g.sector.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| props.sector.clone());
     [
         OpsFocusHint {
             key: "F",
-            label: "Focus",
-            action: OpsFocusAction::FocusSector(focus_target),
+            label: "Next",
+            action: OpsFocusAction::Step(1),
             active: false,
         },
         OpsFocusHint {
             key: "D",
-            label: "Drawer",
-            action: OpsFocusAction::OpenDrawer,
+            label: "Back",
+            action: OpsFocusAction::Step(-1),
             active: false,
         },
         OpsFocusHint {
@@ -3708,7 +3704,7 @@ mod tests {
             selected_id: None,
         };
         let hints = ops_panel_hints(&mode);
-        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V"]);
+        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "B", "V"]);
         assert_eq!(hints[0].action, OpsPanelAction::FocusSector("Engineering".into()));
         assert_eq!(hints[1].action, OpsPanelAction::OpenDrawer);
         assert_eq!(hints[2].action, OpsPanelAction::ToggleView);
@@ -3836,8 +3832,9 @@ mod tests {
         let mut props = OpsFocusCardProps::new("Engineering", focus_goals());
         let hints = ops_focus_hints(&props);
         assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "N"]);
-        assert_eq!(hints[0].action, OpsFocusAction::FocusSector("Engineering".into()));
-        assert_eq!(hints[1].action, OpsFocusAction::OpenDrawer);
+        assert_eq!(hints.each_ref().map(|h| h.label), ["Next", "Back", "View", "Chat"]);
+        assert_eq!(hints[0].action, OpsFocusAction::Step(1));
+        assert_eq!(hints[1].action, OpsFocusAction::Step(-1));
         assert_eq!(hints[2].action, OpsFocusAction::ToggleView);
         let current = props.current().cloned().unwrap();
         assert_eq!(hints[3].action, OpsFocusAction::QuickChat(current.quick_chat_target()));

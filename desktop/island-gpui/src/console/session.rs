@@ -18,7 +18,8 @@ use crate::console::model::{
 };
 use crate::selectable::{selectable_styled, selectable_text, SelectableText};
 use crate::text_input::{
-    scrollable_text_box, TextBuffer, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+    clamp_scroll_y, scrollable_text_box, TextBuffer, TextInputRenderStyle, TextKeyAction,
+    TextKeyConfig,
 };
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, FontStyle, FontWeight, HighlightStyle, Hsla,
@@ -3737,6 +3738,22 @@ pub fn should_offer_batch_run(steps: &[&GoalProposal]) -> bool {
                 .any(|p| parse_wave_tag(&p.text).0.is_some() || parse_wave_tag(&p.title).0.is_some()))
 }
 
+/// Returns the step proposals that should render as standalone cards below the batch review
+/// form. While a [`BatchDraft`] is open, every proposal already represented in `draft.tasks` is
+/// omitted so the user doesn't see the same items duplicated underneath the review panel.
+pub fn visible_step_proposals<'a>(
+    steps: &[&'a GoalProposal],
+    draft: Option<&BatchDraft>,
+) -> Vec<&'a GoalProposal> {
+    match draft {
+        None => steps.to_vec(),
+        Some(d) => {
+            let covered: HashSet<i64> = d.tasks.iter().map(|t| t.proposal_id).collect();
+            steps.iter().copied().filter(|p| !covered.contains(&p.id)).collect()
+        }
+    }
+}
+
 fn render_proposals_section(
     model: &ConsoleModel,
     detail: &GoalDetailState,
@@ -3755,6 +3772,8 @@ fn render_proposals_section(
             None
         }
     });
+    let standalone_steps = visible_step_proposals(steps, detail.batch_draft.as_ref());
+    let reviewing_batch = detail.batch_draft.is_some();
 
     div()
         .p(px(12.0))
@@ -3776,11 +3795,15 @@ fn render_proposals_section(
                         .font_family(mono_font())
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(format!("PROPOSED NEXT STEPS ({})", steps.len())),
+                        .text_color(if reviewing_batch { rgb(ACCENT_SKY) } else { rgb(TEXT_MUTED) })
+                        .child(if reviewing_batch {
+                            format!("PROPOSED NEXT STEPS ({}) · BATCH REVIEW", steps.len())
+                        } else {
+                            format!("PROPOSED NEXT STEPS ({})", steps.len())
+                        }),
                 )
                 // Opens the review (agent, model, wave per task); Launch lives in the review.
-                .when(detail.batch_draft.is_none(), |d| {
+                .when(!reviewing_batch, |d| {
                     d.when_some(batch_draft_opt.clone(), |d, draft| {
                         let count = draft.active_count();
                         let s = sink.clone();
@@ -3807,7 +3830,7 @@ fn render_proposals_section(
                 sink,
             ))
         })
-        .when(steps.is_empty(), |d| {
+        .when(steps.is_empty() && !reviewing_batch, |d| {
             d.child(
                 div()
                     .py(px(12.0))
@@ -3818,7 +3841,7 @@ fn render_proposals_section(
             )
         })
         .children(
-            steps
+            standalone_steps
                 .iter()
                 .map(|p| render_step_proposal_card(p, sink)),
         )
@@ -3904,6 +3927,22 @@ fn picker_chip(
     on_press: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     action_button(id, label, if selected { Some(ACCENT_SKY) } else { None }, selected, false, on_press)
+}
+
+thread_local! {
+    /// Per-slot scroll handles for open model picker dropdowns so GPUI's wheel events stay
+    /// isolated to the menu instead of also scrolling `#goal-inspector-scroll`.
+    static MODEL_DROPDOWN_SCROLLS: RefCell<HashMap<usize, ScrollHandle>> =
+        RefCell::new(HashMap::new());
+}
+
+fn model_dropdown_scroll(slot: usize) -> ScrollHandle {
+    MODEL_DROPDOWN_SCROLLS.with(|m| {
+        m.borrow_mut()
+            .entry(slot)
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    })
 }
 
 /// Agent chips (Claude / Antigravity) and a compact scrollable dropdown for the picked agent's
@@ -4010,6 +4049,7 @@ fn render_agent_model_picker(
                           on_pick: Box<dyn Fn() + 'static>| {
             div()
                 .id(id)
+                .flex_none()
                 .w_full()
                 .px(px(9.0))
                 .py(px(5.0))
@@ -4035,12 +4075,27 @@ fn render_agent_model_picker(
                 .when(selected, |d| d.child(div().text_size(px(10.5)).child("✓")))
         };
 
+        let scroll_handle = model_dropdown_scroll(slot);
+        let wheel_handle = scroll_handle.clone();
         let mut menu = div()
             .id(("pick-model-menu", slot))
             .ml(px(57.0))
             .max_w(px(360.0))
             .max_h(px(210.0))
             .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .on_scroll_wheel(move |_, window, cx| {
+                // GPUI 0.2 otherwise propagates wheel events to `#goal-inspector-scroll`,
+                // causing the whole panel to jump while scrolling through model options.
+                let max = f32::from(wheel_handle.max_offset().height);
+                if max > 0.5 {
+                    let mut off = wheel_handle.offset();
+                    off.y = px(clamp_scroll_y(f32::from(off.y), max));
+                    wheel_handle.set_offset(off);
+                }
+                cx.stop_propagation();
+                window.refresh();
+            })
             .p(px(4.0))
             .rounded(px(9.0))
             .bg(alpha(BG_WELL, 0.98))
@@ -5906,5 +5961,36 @@ second line"));
         assert!(!should_offer_batch_run(&[&plain_step]));
         assert!(should_offer_batch_run(&[&wave_step]));
         assert!(should_offer_batch_run(&[&plain_step, &plain_step]));
+    }
+
+    #[test]
+    fn visible_step_proposals_hides_items_already_in_open_batch_draft() {
+        let p1 = GoalProposal {
+            id: 10,
+            session: "sess-1".into(),
+            title: "Step 1".into(),
+            text: "[Wave 1] Step 1".into(),
+            ..Default::default()
+        };
+        let p2 = GoalProposal {
+            id: 11,
+            session: "sess-1".into(),
+            title: "Step 2".into(),
+            text: "[Wave 2] Step 2".into(),
+            ..Default::default()
+        };
+        let p3 = GoalProposal {
+            id: 12,
+            session: "sess-1".into(),
+            title: "Step 3".into(),
+            text: "New step arrived later".into(),
+            ..Default::default()
+        };
+        let draft = build_batch_draft_from_proposals(83, None, &[&p1, &p2]);
+        assert_eq!(visible_step_proposals(&[&p1, &p2], None).len(), 2);
+        assert!(visible_step_proposals(&[&p1, &p2], Some(&draft)).is_empty());
+        let extra = visible_step_proposals(&[&p1, &p2, &p3], Some(&draft));
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].id, 12);
     }
 }

@@ -26,12 +26,15 @@ use crate::console::model::{
     SettingsTab, SettingsValues,
 };
 use crate::text_input::{
-    render_text_buffer, ActiveCursor, TextInputRenderStyle, TextKeyAction, TextKeyConfig,
+    clamp_scroll_y, render_text_buffer, ActiveCursor, TextInputRenderStyle, TextKeyAction,
+    TextKeyConfig,
 };
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, FontWeight, Hsla, SharedString, Window,
+    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, FontWeight, Hsla, ScrollHandle,
+    SharedString, Window,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 // ───────────────────────────── palette ─────────────────────────────
 
@@ -827,6 +830,20 @@ fn workspace_section(settings: &SettingsState, ui: &SettingsUiState, sink: &Cons
     .child(hint("Type a path and press Enter. Relie moves to it after a restart."))
 }
 
+thread_local! {
+    static SETTINGS_MODEL_SCROLLS: RefCell<HashMap<String, ScrollHandle>> =
+        RefCell::new(HashMap::new());
+}
+
+fn settings_model_scroll(key: &str) -> ScrollHandle {
+    SETTINGS_MODEL_SCROLLS.with(|m| {
+        m.borrow_mut()
+            .entry(key.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    })
+}
+
 fn model_choices(
     engine: ConsoleEngine,
     current: &str,
@@ -896,6 +913,7 @@ fn model_choices(
                         model_id: String| {
             div()
                 .id(id)
+                .flex_none()
                 .w_full()
                 .px(px(9.0))
                 .py(px(5.0))
@@ -927,12 +945,25 @@ fn model_choices(
                 .when(selected, |d| d.child(div().text_size(px(10.5)).child("✓")))
         };
 
+        let scroll_handle = settings_model_scroll(id_prefix);
+        let wheel_handle = scroll_handle.clone();
         let mut menu = div()
             .id(SharedString::from(format!("model-menu-{id_prefix}")))
             .w_full()
             .max_w(px(380.0))
             .max_h(px(210.0))
             .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .on_scroll_wheel(move |_, window, cx| {
+                let max = f32::from(wheel_handle.max_offset().height);
+                if max > 0.5 {
+                    let mut off = wheel_handle.offset();
+                    off.y = px(clamp_scroll_y(f32::from(off.y), max));
+                    wheel_handle.set_offset(off);
+                }
+                cx.stop_propagation();
+                window.refresh();
+            })
             .p(px(4.0))
             .rounded(px(9.0))
             .bg(alpha(BG_CARD, 0.98))

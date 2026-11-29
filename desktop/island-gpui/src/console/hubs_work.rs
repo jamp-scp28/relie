@@ -106,11 +106,12 @@ pub struct WorkHubUiState {
     // History
     pub history_search_draft: Option<String>,
 
-    // Library
+    // Library (folders default to collapsed for fast rendering on large libraries)
     pub library_search_draft: Option<String>,
     pub library_new_folder_open: bool,
     pub library_new_folder_path: String,
-    pub library_collapsed_folders: HashSet<String>,
+    pub library_expanded_folders: HashSet<String>,
+    pub library_visible_limits: HashMap<String, usize>,
     pub library_confirm_trash: Option<String>,
 
     // Links
@@ -473,6 +474,105 @@ pub fn build_library_tree(docs: &[LibraryDocRow], folders: &[String]) -> Library
         node.docs.push(d.clone());
     }
     root.into_node(String::new(), "library".to_string())
+}
+
+/// Default number of files rendered at once inside an expanded Library folder (or root).
+pub const LIBRARY_FOLDER_PAGE_SIZE: usize = 25;
+/// Default number of FTS5 search hits rendered at once before "Show more".
+pub const LIBRARY_SEARCH_PAGE_SIZE: usize = 40;
+
+/// Borrowed folder node used during rendering so large libraries never clone every `LibraryDocRow`
+/// (and its summary/snippet strings) on every frame.
+struct LibraryFolderRef<'a> {
+    path: String,
+    name: String,
+    docs: Vec<&'a LibraryDocRow>,
+    children: Vec<LibraryFolderRef<'a>>,
+    total_docs: usize,
+}
+
+fn build_library_tree_ref<'a>(
+    docs: &'a [LibraryDocRow],
+    folders: &[String],
+) -> LibraryFolderRef<'a> {
+    #[derive(Default)]
+    struct NodeBuilder<'a> {
+        docs: Vec<&'a LibraryDocRow>,
+        dirs: BTreeMap<String, NodeBuilder<'a>>,
+    }
+
+    impl<'a> NodeBuilder<'a> {
+        fn into_node(mut self, path: String, name: String) -> LibraryFolderRef<'a> {
+            self.docs
+                .sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            let mut total = self.docs.len();
+            let mut children = Vec::with_capacity(self.dirs.len());
+            for (child_name, child_builder) in self.dirs {
+                let child_path = if path.is_empty() {
+                    child_name.clone()
+                } else {
+                    format!("{path}/{child_name}")
+                };
+                let child = child_builder.into_node(child_path, child_name);
+                total += child.total_docs;
+                children.push(child);
+            }
+            LibraryFolderRef {
+                path,
+                name,
+                docs: self.docs,
+                children,
+                total_docs: total,
+            }
+        }
+    }
+
+    let mut root = NodeBuilder::default();
+    for f in folders {
+        if let Some(clean) = normalize_library_folder(f) {
+            let mut node = &mut root;
+            for seg in clean.split('/') {
+                node = node.dirs.entry(seg.to_string()).or_default();
+            }
+        }
+    }
+    for d in docs {
+        let mut node = &mut root;
+        if let Some(clean_cat) = normalize_library_folder(&d.category) {
+            for seg in clean_cat.split('/') {
+                node = node.dirs.entry(seg.to_string()).or_default();
+            }
+        }
+        node.docs.push(d);
+    }
+    root.into_node(String::new(), "library".to_string())
+}
+
+/// Library folders are collapsed by default so opening the drawer never lays out hundreds of rows.
+pub fn is_library_folder_expanded(expanded: &HashSet<String>, path: &str) -> bool {
+    expanded.contains(path)
+}
+
+/// Toggles a Library folder's expanded state. Collapsing a folder also collapses its expanded
+/// descendants and resets their pagination limits so re-opening starts lightweight.
+pub fn toggle_library_folder(
+    expanded: &mut HashSet<String>,
+    limits: &mut HashMap<String, usize>,
+    path: &str,
+) {
+    if expanded.remove(path) {
+        let prefix = format!("{path}/");
+        expanded.retain(|p| !p.starts_with(&prefix));
+        limits.remove(path);
+        limits.retain(|k, _| !k.starts_with(&prefix));
+    } else {
+        expanded.insert(path.to_string());
+    }
+}
+
+/// Computes how many items to render for a folder/search list given the current pagination limit.
+pub fn library_visible_count(total: usize, limit: Option<usize>, page_size: usize) -> usize {
+    total.min(limit.unwrap_or(page_size).max(page_size))
 }
 
 /// Returns FTS5 results when the server has answered the active query, otherwise falls back to
@@ -2223,13 +2323,19 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                 false,
                 move |val, window| {
                     search_sink.emit(ConsoleEvent::SearchLibrary { query: val.clone() });
-                    update_ui(window, move |s| s.library_search_draft = Some(val));
+                    update_ui(window, move |s| {
+                        s.library_search_draft = Some(val);
+                        s.library_visible_limits.remove("__search__");
+                    });
                 },
                 move |window| {
                     clear_sink.emit(ConsoleEvent::SearchLibrary {
                         query: String::new(),
                     });
-                    update_ui(window, |s| s.library_search_draft = Some(String::new()));
+                    update_ui(window, |s| {
+                        s.library_search_draft = Some(String::new());
+                        s.library_visible_limits.remove("__search__");
+                    });
                 },
             ))
             .child(
@@ -2288,7 +2394,21 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                                 goal_id: None,
                             });
                         },
-                    )),
+                    ))
+                    .when(!ui.library_expanded_folders.is_empty(), |d| {
+                        d.child(action_btn(
+                            "lib-collapse-all",
+                            "Collapse all",
+                            MUTED,
+                            false,
+                            |_, window, _| {
+                                update_ui(window, |s| {
+                                    s.library_expanded_folders.clear();
+                                    s.library_visible_limits.clear();
+                                });
+                            },
+                        ))
+                    }),
             )
             .into_any_element(),
     );
@@ -2372,7 +2492,12 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
         if hits.is_empty() {
             body.push(empty_state_card("No FTS5 matches for this query."));
         } else {
-            for (idx, doc) in hits.iter().enumerate() {
+            let visible = library_visible_count(
+                hits.len(),
+                ui.library_visible_limits.get("__search__").copied(),
+                LIBRARY_SEARCH_PAGE_SIZE,
+            );
+            for (idx, doc) in hits.iter().take(visible).enumerate() {
                 body.push(render_library_doc_row(
                     doc,
                     &format!("fts-{idx}"),
@@ -2382,25 +2507,22 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                     true,
                 ));
             }
+            if hits.len() > visible {
+                body.push(render_library_pagination_row(
+                    "__search__",
+                    visible,
+                    hits.len(),
+                    LIBRARY_SEARCH_PAGE_SIZE,
+                ));
+            }
         }
     } else if lib.documents.is_empty() && lib.folders.is_empty() {
         body.push(empty_state_card(
             "The library is empty. Open in Explorer to drop files, or ask Relie to organize a PDF.",
         ));
     } else {
-        let tree = build_library_tree(&lib.documents, &lib.folders);
-        // Root-level documents
-        for (idx, doc) in tree.docs.iter().enumerate() {
-            body.push(render_library_doc_row(
-                doc,
-                &format!("root-{idx}"),
-                &dupes,
-                sink,
-                ui,
-                false,
-            ));
-        }
-        // Top-level & nested folders
+        let tree = build_library_tree_ref(&lib.documents, &lib.folders);
+        // Top-level & nested folders (all collapsed by default)
         for folder in &tree.children {
             body.push(render_library_folder_node(
                 folder,
@@ -2412,6 +2534,32 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
                 sink,
                 ui,
             ));
+        }
+        // Root-level documents (paginated so large roots stay responsive)
+        if !tree.docs.is_empty() {
+            let visible = library_visible_count(
+                tree.docs.len(),
+                ui.library_visible_limits.get("__root__").copied(),
+                LIBRARY_FOLDER_PAGE_SIZE,
+            );
+            for (idx, doc) in tree.docs.iter().take(visible).enumerate() {
+                body.push(render_library_doc_row(
+                    doc,
+                    &format!("root-{idx}"),
+                    &dupes,
+                    sink,
+                    ui,
+                    false,
+                ));
+            }
+            if tree.docs.len() > visible {
+                body.push(render_library_pagination_row(
+                    "__root__",
+                    visible,
+                    tree.docs.len(),
+                    LIBRARY_FOLDER_PAGE_SIZE,
+                ));
+            }
         }
     }
 
@@ -2425,9 +2573,74 @@ fn render_library_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiSt
     )
 }
 
+fn render_library_pagination_row(
+    key: &str,
+    visible: usize,
+    total: usize,
+    step: usize,
+) -> AnyElement {
+    let remaining = total.saturating_sub(visible);
+    let next_batch = remaining.min(step);
+    let more_key = key.to_string();
+    let all_key = key.to_string();
+    let more_limit = visible.saturating_add(step);
+
+    div()
+        .w_full()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .bg(alpha(SURFACE_ALT, 0.55))
+        .border_1()
+        .border_color(alpha(BORDER_HEX, 0.14))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .font_family("Cascadia Mono")
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .child(format!("Showing {visible} of {total} files")),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(small_chip_btn(
+                    format!("lib-more-{key}"),
+                    format!("Show {next_batch} more"),
+                    AZURE,
+                    false,
+                    move |_, window, _| {
+                        let k = more_key.clone();
+                        update_ui(window, move |s| {
+                            s.library_visible_limits.insert(k, more_limit);
+                        });
+                    },
+                ))
+                .child(small_chip_btn(
+                    format!("lib-all-{key}"),
+                    format!("Show all ({total})"),
+                    MUTED,
+                    false,
+                    move |_, window, _| {
+                        let k = all_key.clone();
+                        update_ui(window, move |s| {
+                            s.library_visible_limits.insert(k, total);
+                        });
+                    },
+                )),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_library_folder_node(
-    node: &LibraryFolderNode,
+    node: &LibraryFolderRef<'_>,
     depth: usize,
     gaps: &HashMap<String, Vec<String>>,
     lib_tags: &HashMap<String, String>,
@@ -2436,7 +2649,8 @@ fn render_library_folder_node(
     sink: &ConsoleSink,
     ui: &WorkHubUiState,
 ) -> AnyElement {
-    let collapsed = ui.library_collapsed_folders.contains(&node.path);
+    let expanded = is_library_folder_expanded(&ui.library_expanded_folders, &node.path);
+    let collapsed = !expanded;
     let missing = if depth == 0 {
         gaps.get(&node.name).map_or(0, Vec::len)
     } else {
@@ -2452,6 +2666,12 @@ fn render_library_folder_node(
     let tag_sink = sink.clone();
     let tag_path = node.path.clone();
     let next_proj = next_project_tag(current_proj, projects);
+
+    let count_badge = if node.children.is_empty() {
+        format!("{}", node.total_docs)
+    } else {
+        format!("{} · {} sub", node.total_docs, node.children.len())
+    };
 
     let mut header_right = div().flex().items_center().gap(px(5.0));
     if depth == 0 {
@@ -2508,7 +2728,7 @@ fn render_library_folder_node(
         .child(
             div()
                 .w_full()
-                .rounded(px(11.0))
+                .rounded(px(10.0))
                 .bg(rgb(SURFACE_CARD))
                 .border_1()
                 .border_color(alpha(BORDER_HEX, 0.16))
@@ -2518,8 +2738,8 @@ fn render_library_folder_node(
                 .child(
                     div()
                         .w_full()
-                        .px(px(11.0))
-                        .py(px(8.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
                         .bg(alpha(SURFACE_ALT, 0.85))
                         .flex()
                         .flex_wrap()
@@ -2540,9 +2760,11 @@ fn render_library_folder_node(
                                 .on_click(move |_, window, _| {
                                     let p = toggle_path.clone();
                                     update_ui(window, move |s| {
-                                        if !s.library_collapsed_folders.remove(&p) {
-                                            s.library_collapsed_folders.insert(p);
-                                        }
+                                        toggle_library_folder(
+                                            &mut s.library_expanded_folders,
+                                            &mut s.library_visible_limits,
+                                            &p,
+                                        );
                                     });
                                 })
                                 .child(
@@ -2559,26 +2781,17 @@ fn render_library_folder_node(
                                         .text_color(rgb(INK_BRIGHT))
                                         .child(node.name.clone()),
                                 )
-                                .child(pill_badge(format!("{}", node.total_docs), MUTED)),
+                                .child(pill_badge(count_badge, MUTED)),
                         )
                         .child(header_right),
                 )
-                .when(!collapsed, |d| {
+                .when(expanded, |d| {
                     let mut inner = div()
-                        .p(px(8.0))
+                        .p(px(7.0))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0));
-                    for (idx, doc) in node.docs.iter().enumerate() {
-                        inner = inner.child(render_library_doc_row(
-                            doc,
-                            &format!("{}-d-{idx}", node.path),
-                            dupes,
-                            sink,
-                            ui,
-                            false,
-                        ));
-                    }
+                        .gap(px(5.0));
+                    // Subfolders first (each collapsed by default for fast navigation)
                     for child in &node.children {
                         inner = inner.child(render_library_folder_node(
                             child,
@@ -2589,6 +2802,30 @@ fn render_library_folder_node(
                             dupes,
                             sink,
                             ui,
+                        ));
+                    }
+                    // Direct files paginated so huge folders never stall layout
+                    let visible = library_visible_count(
+                        node.docs.len(),
+                        ui.library_visible_limits.get(&node.path).copied(),
+                        LIBRARY_FOLDER_PAGE_SIZE,
+                    );
+                    for (idx, doc) in node.docs.iter().take(visible).enumerate() {
+                        inner = inner.child(render_library_doc_row(
+                            doc,
+                            &format!("{}-d-{idx}", node.path),
+                            dupes,
+                            sink,
+                            ui,
+                            false,
+                        ));
+                    }
+                    if node.docs.len() > visible {
+                        inner = inner.child(render_library_pagination_row(
+                            &node.path,
+                            visible,
+                            node.docs.len(),
+                            LIBRARY_FOLDER_PAGE_SIZE,
                         ));
                     }
                     if node.docs.is_empty() && node.children.is_empty() {
@@ -2711,18 +2948,23 @@ fn render_library_doc_row(
         ));
     }
 
-    let preview = doc
-        .snippet
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| doc.summary.as_deref().filter(|s| !s.trim().is_empty()));
+    // Only render the extra preview line in FTS5 search results (where snippets explain the match);
+    // folder browsing stays single-line and lightweight for fast scrolling.
+    let preview = if show_category {
+        doc.snippet
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| doc.summary.as_deref().filter(|s| !s.trim().is_empty()))
+    } else {
+        None
+    };
 
     div()
         .w_full()
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
-        .bg(alpha(SURFACE_INPUT, 0.75))
+        .px(px(8.0))
+        .py(px(if show_category { 7.0 } else { 5.0 }))
+        .rounded(px(7.0))
+        .bg(alpha(SURFACE_INPUT, 0.72))
         .border_1()
         .border_color(alpha(BORDER_HEX, 0.12))
         .flex()
@@ -4972,6 +5214,48 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn library_explorer_defaults_collapsed_and_paginates() {
+        let mut expanded = HashSet::new();
+        let mut limits = HashMap::new();
+
+        // Collapsed by default.
+        assert!(!is_library_folder_expanded(&expanded, "Taxes"));
+        assert!(!is_library_folder_expanded(&expanded, "Taxes/2025"));
+
+        // Expanding parent and child, plus bumping pagination limits.
+        toggle_library_folder(&mut expanded, &mut limits, "Taxes");
+        toggle_library_folder(&mut expanded, &mut limits, "Taxes/2025");
+        limits.insert("Taxes".into(), 50);
+        limits.insert("Taxes/2025".into(), 75);
+        limits.insert("Other".into(), 50);
+        assert!(is_library_folder_expanded(&expanded, "Taxes"));
+        assert!(is_library_folder_expanded(&expanded, "Taxes/2025"));
+
+        // Collapsing parent also collapses descendants and resets their limits, leaving siblings alone.
+        toggle_library_folder(&mut expanded, &mut limits, "Taxes");
+        assert!(!is_library_folder_expanded(&expanded, "Taxes"));
+        assert!(!is_library_folder_expanded(&expanded, "Taxes/2025"));
+        assert!(!limits.contains_key("Taxes"));
+        assert!(!limits.contains_key("Taxes/2025"));
+        assert_eq!(limits.get("Other"), Some(&50));
+
+        // Pagination caps large folders to LIBRARY_FOLDER_PAGE_SIZE until expanded.
+        assert_eq!(library_visible_count(10, None, LIBRARY_FOLDER_PAGE_SIZE), 10);
+        assert_eq!(
+            library_visible_count(180, None, LIBRARY_FOLDER_PAGE_SIZE),
+            LIBRARY_FOLDER_PAGE_SIZE
+        );
+        assert_eq!(
+            library_visible_count(180, Some(60), LIBRARY_FOLDER_PAGE_SIZE),
+            60
+        );
+        assert_eq!(
+            library_visible_count(180, Some(500), LIBRARY_FOLDER_PAGE_SIZE),
+            180
+        );
     }
 
     #[test]

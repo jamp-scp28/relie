@@ -3,7 +3,10 @@
 **Mission control for your AI coding agents.** Run several Claude Code and Antigravity sessions at once, keep each one on its goal, and stay in charge of every commit, push and permission from one native Windows app (or from your phone).
 
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)
-![Status: Private](https://img.shields.io/badge/Status-Private-555.svg)
+![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
+![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-B7410E.svg)
+
+![Ops radar: every project, goal and live agent at a glance](docs/screenshots/ops-radar.png)
 
 ---
 
@@ -86,6 +89,81 @@ Capabilities live in plugins (Markdown skills plus PowerShell or Python tools), 
 
 ---
 
+## A quick tour
+
+| | |
+| :---: | :---: |
+| ![Ops radar with a project sector focused](docs/screenshots/ops-sector.png) | ![Omnibar with project and engine pickers](docs/screenshots/omnibar.png) |
+| **Ops radar.** Projects are sectors, goals orbit them, and anything waiting on you lights up. | **Omnibar.** `Ctrl+Alt+K` from anywhere: type a prompt, pick project, engine and model, send. |
+| ![Next-steps board with approve and decline](docs/screenshots/next-steps.png) | ![A gate waiting for approval](docs/screenshots/gates.png) |
+| **Next steps.** Each turn ends with a short board of proposals. Approve one and a new agent picks it up. | **Gates.** Commits, pushes and promotes always stop here and wait for your tap. |
+| ![Console session transcript](docs/screenshots/console-session.png) | ![Island companion with a pending approval](docs/screenshots/island.png) |
+| **Console.** Transcripts, goal and batch progress, plus every hub, all from the keyboard. | **Island.** The always-on-top companion: voice state, approvals and Point & Ask. |
+
+## Working with it
+
+Relie is keyboard-first. A normal loop looks like this:
+
+1. **`Ctrl+Alt+K`** opens the Omnibar from any app. Type what you want, pick the project (or let Relie match an existing goal), and press `Enter`.
+2. The agent runs in the background. The **Ops radar** shows it as *working*, then *waiting on you* when it needs a permission, an answer or a gate.
+3. When the turn ends you get a **next-steps board**. Approve the step you want and a fresh agent starts with the brief already loaded. Decline the rest and Relie won't suggest them again.
+4. **Commit and push gates** appear once the work looks done. You review the diff and approve, or leave it.
+5. Too busy to type? **Hold `Ctrl+Alt+S`** and say it. **Tap** it instead to ask about whatever is on screen.
+
+### Hotkeys
+
+**Anywhere in Windows**
+
+| Keys | What it does |
+| :--- | :--- |
+| `Ctrl+Alt+K` | Open or close the Omnibar |
+| `Ctrl+Alt+S` (hold) | Push-to-talk with the voice agent |
+| `Ctrl+Alt+S` (tap) | Point & Ask about what's on screen |
+
+**Omnibar**
+
+| Keys | What it does |
+| :--- | :--- |
+| `Enter` | Send |
+| `Shift+Enter` / `Ctrl+Enter` | New line |
+| `↑` / `↓` | Move through suggestions, between lines, or through jump-to-session matches |
+| `Tab` | Accept the highlighted suggestion |
+| `@` / `/` | Mention a plugin or folder / run a command |
+| `Ctrl+D` | Dictate (tap to toggle, hold to talk) |
+| `Ctrl+V` | Paste text or an image |
+| `Esc` | Clear the selection, dismiss suggestions, then close |
+
+**Ops radar**
+
+| Keys | What it does |
+| :--- | :--- |
+| `J` / `K` or `↓` / `↑` | Next / previous goal |
+| `F` | Focus the selected sector (inside a sector: next goal) |
+| `Enter` or `V` | Open the selected goal |
+| `N` | Quick chat on the selected goal (sector focused) |
+| `E` | Show the full prompt (sector focused) |
+| `R` | Rename the selected goal (sector focused) |
+| `A` / `W` | Show only running / only waiting work |
+| `1` to `4` | Jump to the sector in that dock slot |
+| `` ` `` | Jump back to the previous sector |
+| `+` / `-` / `0` | Zoom in / out / overview |
+| `B` or `Ctrl+B` | Open the drawer (Console) |
+| `Esc` | Step back out |
+
+**Console**
+
+| Keys | What it does |
+| :--- | :--- |
+| `Ctrl+1` … `Ctrl+0` | Jump to a hub (Projects, Jobs, Launchpad, Plugins, MCPs, Library, Links, History, Learn, Routines) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous hub |
+| `Ctrl+G` | Jump to the current session's goal |
+| `Ctrl+R` | Refresh |
+| `H` or `Ctrl+H` | Back to the radar |
+| `Esc` | Back |
+| `Ctrl+D` | Dictate into the reply box |
+
+---
+
 ## Private by design
 
 Everything stays on your machine: your workspace, the SQLite database, your documents and your secrets. Agents run with your own CLI login.
@@ -108,7 +186,7 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 - Optional, detected in **Settings → System Checks**: `pandoc`, `typst`, `python` + `pymupdf`, `ffmpeg`
 
 ### Install
-1. Get the latest `Relie_x.x.x_x64-setup.exe` from the project's releases.
+1. Get the latest `Relie_x.x.x_x64-setup.exe` from [Releases](https://github.com/jamp-scp28/relie/releases).
 2. Run it. It's a per-user install and needs no admin rights.
    > The installer isn't code-signed yet, so SmartScreen may warn you on first launch. Click **More info → Run anyway**.
 3. On first launch Relie creates your workspace in `Documents\Relie`. You can move it later in **Settings → Workspace**.
@@ -133,6 +211,25 @@ See [`scripts/README.md`](scripts/README.md) for versioning and the release pipe
 
 ---
 
+## Tech stack
+
+Relie is one Rust workspace that builds one Windows executable. There is no Electron and no web UI. The server runs inside the desktop process, and every window is drawn natively on the GPU.
+
+| Layer | What we use | Why |
+| :--- | :--- | :--- |
+| Language | **Rust** (stable, 2021 edition) | One fast binary with low RAM use, and the same language from UI to database |
+| UI | **[GPUI](https://www.gpui.rs/)** (Zed's GPU UI framework, vendored in `desktop/vendor/gpui`) | Native, GPU-rendered windows that open instantly. No browser engine |
+| App shell | **Tauri 2** (tray, single-instance, autostart, global shortcuts, NSIS installer). It opens no webview windows | Mature Windows plumbing we didn't want to write ourselves |
+| Server | **Axum** + **Tokio**, SSE event stream, MCP endpoint | Async HTTP API on loopback, shared by the desktop, Telegram and the agents |
+| Storage | **SQLite** (`rusqlite`, bundled) with **FTS5** for library search | A single local file. Nothing to install or run |
+| Agents | `claude` via **`claude-agent-acp`** and `agy acp`, over the **Agent Client Protocol** | Runs the CLIs you already pay for, with structured permissions and events |
+| Code maps | **tree-sitter** (Rust, Python, JS/TS, C#, Go, Java) | Fast, accurate definition maps without a language server |
+| Voice | **ONNX Runtime** (`ort`, DirectML/CUDA) running **Parakeet TDT 0.6B** (STT) and **Kokoro** (TTS), `cpal` + `rodio` for audio | Local GPU speech, with cloud fallback |
+| Security | Windows **DPAPI** for secrets, `ring` for tokens | Secrets stay tied to your Windows account |
+| Remote | **Telegram Bot API** | A phone client without building a mobile app |
+| Plugins | Markdown skills + **PowerShell** / **Python** tools | Anyone can add a capability without touching Rust |
+| Spaced repetition | **FSRS** | A modern scheduling algorithm for the Learn cards |
+
 ## How it's built
 
 ```text
@@ -151,4 +248,16 @@ relie/
 
 ---
 
-© 2026 Relie. All rights reserved. Private repository, not licensed for redistribution.
+## Contributing
+
+Issues and pull requests are welcome. Run `cargo test -q -p relie-server --lib` and `cargo test -q -p island-gpui` before you open a PR.
+
+## License
+
+Relie is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later**. See [`LICENSE`](LICENSE).
+
+In short, you can use, study, change and share it. If you distribute a modified version, you have to share its source under the same license.
+
+Third-party code keeps its own license. GPUI (`desktop/vendor/gpui`) is Apache-2.0 © Zed Industries. The voice models are downloaded at first use under their own licenses.
+
+© 2026 Jorge Molano

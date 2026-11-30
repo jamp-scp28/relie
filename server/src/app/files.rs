@@ -115,11 +115,41 @@ pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
     Ok(real)
 }
 
+/// Sensitive credential/key directories or filenames that must never be served by the file preview endpoint.
+fn is_sensitive_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy().to_ascii_lowercase();
+            if matches!(s.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | "secrets" | "browser") {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || matches!(lower.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || lower.ends_with(".dpapi")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `real` (a resolved canonical path) is allowed to be previewed in Relie's viewer:
-/// - Inside the workspace: allowed except Relie's private folders (secrets/, browser/, relie.db*)
-/// - Outside the workspace: linked folders, project repos, and user documents are allowed,
-///   while private/system files remain protected.
+/// - Inside the workspace: allowed except Relie's private folders (secrets/, browser/, relie.db*, settings.json)
+/// - Inside a configured linked folder or the workspace's parent directory (user repos/projects)
+/// - Never sensitive credential/key files or arbitrary system files outside those roots.
 pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
+    if is_sensitive_path(real) {
+        return false;
+    }
     let under = |root: &Path| std::fs::canonicalize(root).ok().and_then(|r| real.strip_prefix(r).ok().map(Path::to_path_buf));
     if let Some(rel) = under(ws) {
         let rel_str = rel.to_string_lossy();
@@ -132,15 +162,13 @@ pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
     if links.iter().any(|l| under(l).is_some()) {
         return true;
     }
-    // Parent of workspace (covering all user repositories and projects)
+    // Parent of workspace (covering sibling user repositories and projects)
     if let Some(parent) = ws.parent() {
         if under(parent).is_some() {
             return true;
         }
     }
-    // Any file outside workspace that is not marked private to Relie
-    let s = real.to_string_lossy();
-    !private_to_relie(&s)
+    false
 }
 
 /// Days a session's scratch folder (scratch/<session-id>/) outlives its last write.
@@ -203,19 +231,27 @@ mod tests {
     #[test]
     fn previews_stay_in_the_workspace_and_links() {
         let root = std::env::temp_dir().join(format!("relie-view-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("relie-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["ws/output", "ws/secrets", "repo", "other"] {
+        let _ = std::fs::remove_dir_all(&outside);
+        for d in ["ws/output", "ws/secrets", "repo/.ssh", "other"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for f in ["ws/output/a.md", "ws/secrets/api.json", "repo/b.json", "other/c.txt"] {
+        std::fs::create_dir_all(&outside).unwrap();
+        for f in ["ws/output/a.md", "ws/secrets/api.json", "repo/b.json", "repo/.env", "repo/.ssh/id_rsa", "other/c.txt"] {
             std::fs::write(root.join(f), "x").unwrap();
         }
+        std::fs::write(outside.join("d.txt"), "x").unwrap();
         let (ws, links) = (root.join("ws"), vec![root.join("repo")]);
-        let ok = |f: &str| allowed(&std::fs::canonicalize(root.join(f)).unwrap(), &ws, &links);
-        assert!(ok("ws/output/a.md") && ok("repo/b.json"));
-        assert!(!ok("ws/secrets/api.json"), "Relie's secrets stay private");
-        assert!(ok("other/c.txt"), "files outside the workspace can be previewed if not private");
+        let ok = |p: PathBuf| allowed(&std::fs::canonicalize(p).unwrap(), &ws, &links);
+        assert!(ok(root.join("ws/output/a.md")) && ok(root.join("repo/b.json")));
+        assert!(ok(root.join("other/c.txt")), "sibling folders under ws.parent() are allowed");
+        assert!(!ok(root.join("ws/secrets/api.json")), "Relie's secrets stay private");
+        assert!(!ok(root.join("repo/.env")), ".env files must not be served");
+        assert!(!ok(root.join("repo/.ssh/id_rsa")), "SSH keys must not be served");
+        assert!(!ok(outside.join("d.txt")), "arbitrary files outside workspace/links/parent must be refused");
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
 

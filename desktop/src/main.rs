@@ -1053,7 +1053,7 @@ fn main() {
             tauri::async_runtime::spawn(server);
 
             // Floating Robot Face overlay + Omnibar + 2D Ops main window + Console: native GPUI windows (DX11)
-            // on a shared loop. If GPUI can't start, Relie keeps running headless (server, tray, Telegram).
+            // on a shared loop. If GPUI can't start, Relie keeps running headless (server, tray).
             match island_gpui::spawn_shared(
                 island_gpui::IslandOptions { start_visible: true },
                 island_gpui::OmnibarOptions::default(),

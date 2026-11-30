@@ -56,7 +56,7 @@ const CHECKS: &[Check] = &[
     Check { name: "python", required: false, what: "PDF text and unlocking (documents plugin)", install: "winget install Python.Python.3.12, then: pip install pymupdf requests" },
     Check { name: "pandoc", required: false, what: "Converting documents and previewing Word files", install: "winget install JohnMacFarlane.Pandoc" },
     Check { name: "typst", required: false, what: "Typst documents (reports) to PDF/Word", install: "winget install Typst.Typst" },
-    Check { name: "ffmpeg", required: false, what: "Voice notes from Telegram", install: "winget install Gyan.FFmpeg" },
+    Check { name: "ffmpeg", required: false, what: "Audio/video media conversion", install: "winget install Gyan.FFmpeg" },
 ];
 
 /// Which programs are installed (and their versions). Python also needs the pymupdf module.

@@ -1,11 +1,11 @@
 //! Work clock: clock in, work in blocks (50 min by default) and take an active pause (7 min) between them.
-//! The server owns the timer (state is the open row of work_blocks), so the UI and Telegram stay in sync and a
-//! restart doesn't lose it. When a block ends: pause prompt → Start / +10 min / Skip. A prompt ignored for 10 min
-//! counts as a missed pause and the next block starts quietly; a pause ends by itself when its time is up.
+//! The server owns the timer (state is the open row of work_blocks), so a restart doesn't lose it. When a block
+//! ends: pause prompt → Start / +10 min / Skip. A prompt ignored for 10 min counts as a missed pause and the next
+//! block starts quietly; a pause ends by itself when its time is up.
 use super::{emit, AppState, Error, Result};
 use crate::domain::clock::{tick_for, Tick};
 use crate::domain::settings::Settings;
-use crate::infra::{db, telegram_bot};
+use crate::infra::db;
 use chrono::{Local, TimeZone};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -87,7 +87,8 @@ fn state(c: &Connection, now: i64, cfg: &Settings) -> rusqlite::Result<Value> {
     })
 }
 
-/// One line for Telegram.
+/// One-line summary of the current clock state.
+#[allow(dead_code)]
 pub fn describe(v: &Value) -> String {
     let t = &v["today"];
     let (worked, pauses) = (t["workedMin"].as_i64().unwrap_or(0), t["pauses"].as_i64().unwrap_or(0));
@@ -108,7 +109,7 @@ fn notify(s: &AppState, event: Option<&str>) -> Value {
     st
 }
 
-/// Runs a user action from the UI or Telegram; returns the new state.
+/// Runs a user action from the UI; returns the new state.
 pub fn apply(s: &AppState, action: &str, note: &str, minutes: Option<i64>) -> Result<Value> {
     let cfg = s.settings.read().unwrap().clone();
     act(&s.db.lock(), action, note, minutes, Local::now().timestamp(), &cfg)?;
@@ -120,7 +121,7 @@ pub fn get(s: &AppState) -> Value {
     state(&s.db.lock(), Local::now().timestamp(), &cfg).unwrap_or_else(|e| json!({ "status": "off", "error": e.to_string() }))
 }
 
-/// Every 20 s: prompt pauses, count ignored ones as missed, end pauses. Telegram gets the prompt with buttons.
+/// Every 20 s: prompt pauses, count ignored ones as missed, end pauses.
 pub fn start_clock(s: AppState) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(20));
@@ -129,24 +130,8 @@ pub fn start_clock(s: AppState) {
             let cfg = s.settings.read().unwrap().clone();
             let event = tick(&s.db.lock(), Local::now().timestamp(), &cfg);
             let Ok(Some(event)) = event else { continue };
-            let st = notify(&s, Some(event));
+            let _ = notify(&s, Some(event));
             println!("[relie] clock: {event}");
-            let ws = s.ws.clone();
-            match event {
-                "pause_due" => {
-                    let text = format!(
-                        "☕ Pause time{}. Stand up, drink water, look away from the screen for a few minutes.",
-                        st["note"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" ({n})")).unwrap_or_default()
-                    );
-                    let buttons = [("Start pause", "clock:pause"), ("+10 min", "clock:snooze"), ("Skip", "clock:skip")];
-                    tokio::spawn(async move { telegram_bot::push(&ws, &text, &buttons, false).await });
-                }
-                "pause_over" => {
-                    let text = format!("💪 Back to work · next pause at {}", hhmm(st["endsAt"].as_i64().unwrap_or(0)));
-                    tokio::spawn(async move { telegram_bot::push(&ws, &text, &[], true).await });
-                }
-                _ => {} // a missed pause stays quiet
-            }
         }
     });
 }

@@ -368,11 +368,6 @@ pub fn get(id: &str) -> Result<Value> {
     store().lock().get(id).map(Surface::to_json).ok_or_else(|| Error::NotFound(format!("no surface {id}")))
 }
 
-/// Snapshot of `(components, data, rev)` for a live surface, used by Telegram serialization.
-pub fn snapshot(id: &str) -> Option<(Vec<Value>, Value, u64)> {
-    store().lock().get(id).map(|sf| (sf.components.clone(), sf.data.clone(), sf.rev))
-}
-
 /// Applies the agent's messages in order and streams each to the UI. Stops at the first bad one
 /// (earlier ones stay applied, as they already reached the UI).
 pub fn apply(s: &AppState, owner: Option<&str>, messages: &[Value]) -> Result<Value> {

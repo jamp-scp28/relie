@@ -9,7 +9,7 @@ workspace/
   library/             your documents (Library hub); library/Learn/<Subject>/ = study material and cards
   downloads/ output/   inbox and extracted text
   trash/               what Relie moved away (it never deletes)
-  secrets/             tokens, encrypted for your Windows account (Telegram, Google Drive)
+  secrets/             tokens, encrypted for your Windows account (Google Drive, voice API keys)
   relie.db             sessions, priorities, clock, study progress (rebuilt indexes + your history)
 ```
 

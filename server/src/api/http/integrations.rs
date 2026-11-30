@@ -28,12 +28,30 @@ pub struct CallbackQ {
     error: Option<String>,
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Google redirects the browser here after consent.
-pub async fn drive_callback(Query(q): Query<CallbackQ>) -> Html<String> {
-    let msg = google_drive::finish_login(q.state.as_deref(), q.code, q.error.as_deref());
-    Html(format!(
-        "<!doctype html><meta charset=utf-8><title>Relie</title><body style=\"font:16px system-ui;padding:3em\"><h2>{msg}</h2>You can close this tab.</body>"
-    ))
+pub async fn drive_callback(Query(q): Query<CallbackQ>) -> impl IntoResponse {
+    let msg = escape_html(&google_drive::finish_login(q.state.as_deref(), q.code, q.error.as_deref()));
+    (
+        [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'")],
+        Html(format!(
+            "<!doctype html><meta charset=utf-8><title>Relie</title><body style=\"font:16px system-ui;padding:3em\"><h2>{msg}</h2>You can close this tab.</body>"
+        )),
+    )
 }
 
 #[derive(Deserialize)]

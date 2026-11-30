@@ -290,11 +290,6 @@ pub fn act(s: &AppState, action: &str, b: &Value, via: &str) -> Result<Value> {
     Ok(v)
 }
 
-/// Whether a Telegram text should be taken as the answer to the current card.
-pub fn awaiting_typed_answer() -> bool {
-    STUDY.lock().as_ref().is_some_and(|st| st.via == "telegram" && !st.revealed)
-}
-
 /// The session in progress, or {active: false}.
 pub fn current(s: &AppState) -> Value {
     let guard = STUDY.lock();

@@ -15,7 +15,6 @@ mod plugins;
 mod planning;
 mod settings;
 mod surfaces;
-mod telegram_setup;
 
 use crate::app::{AppState, Error};
 use crate::infra::sse_ring::{parse_last_event_id, Replay};
@@ -81,13 +80,12 @@ async fn events(State(s): State<AppState>, headers: HeaderMap) -> impl IntoRespo
     ([(header::CACHE_CONTROL, "no-cache, no-transform")], Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-/// The API under /api, plus the pages a browser opens directly at the root (OAuth callback, Telegram setup).
+/// The API under /api, plus the OAuth callback page a browser opens directly at the root.
 /// The UI is native (GPUI, in the desktop shell): the server serves no web UI.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api())
         .route("/drive/callback", get(integrations::drive_callback))
-        .route("/telegram/setup", get(telegram_setup::setup_page).post(telegram_setup::setup_save))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::check))
         .with_state(state)
 }
@@ -244,13 +242,10 @@ fn api() -> Router<AppState> {
         .route("/models/refresh", post(settings::refresh_models))
         .route("/settings/checks", get(settings::checks))
         .route("/settings/checks/claude", post(settings::test_claude))
-        .route("/settings/telegram", get(settings::telegram).delete(settings::telegram_forget))
-        .route("/settings/telegram/token", post(settings::telegram_token))
         .route("/settings/drive/client", post(settings::drive_client))
         .route("/settings/drive/token", delete(settings::drive_sign_out))
         .route("/settings/voice-keys", get(settings::voice_keys).post(settings::voice_key_save))
         .route("/settings/voice-keys/{provider}", delete(settings::voice_key_delete))
-        .route("/telegram/status", get(telegram_setup::status))
 }
 
 /// POST /api/titles/refresh: triggers a background short-title refresh for goals, sessions, and proposals.

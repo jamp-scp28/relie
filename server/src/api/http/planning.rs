@@ -139,13 +139,35 @@ pub struct OpenTargetReq {
     pub target: String,
 }
 
+/// Extensions that Windows ShellExecuteW("open") would execute instead of opening in a viewer.
+/// Files with these extensions are revealed in Explorer rather than launched.
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "msp", "mst", "scr", "pif", "cpl", "hta", "lnk", "url",
+    "ps1", "ps2", "psc1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "reg", "inf",
+    "jar", "msc", "appref-ms", "application", "gadget", "dll", "sys", "drv", "ocx", "scf", "sh",
+];
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let ext = e.to_ascii_lowercase();
+            EXECUTABLE_EXTENSIONS.contains(&ext.as_str())
+        })
+        .unwrap_or(false)
+}
+
 /// POST /api/open: opens an external URL in the default browser, or reveals/opens a local file.
+/// Executable/script files are never launched via ShellExecuteW — they are only revealed in Explorer.
 pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>) -> Answer {
     let t = r.target.trim();
     if t.is_empty() {
         return Err(Error::Bad("Target is required".into()));
     }
     if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("mailto:") {
+        if !crate::domain::shortcuts::openable(t) {
+            return Err(Error::Bad("Invalid or unsafe URL".into()));
+        }
         crate::infra::os::open_url(t).map_err(e500)?;
         return Ok(Json(json!({ "opened": t })));
     }
@@ -171,9 +193,10 @@ pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>
     } else {
         let p = std::path::PathBuf::from(&clean);
         if p.is_dir() {
-            p
+            std::fs::canonicalize(&p).unwrap_or(p)
         } else if s.ws.join(&p).is_dir() {
-            s.ws.join(&p)
+            let jp = s.ws.join(&p);
+            std::fs::canonicalize(&jp).unwrap_or(jp)
         } else {
             return Err(Error::NotFound(format!("File or directory not found: {clean}")));
         }
@@ -182,11 +205,29 @@ pub async fn open_target(State(s): State<AppState>, Json(r): Json<OpenTargetReq>
     if full.is_dir() {
         crate::infra::os::reveal(&full).map_err(e500)?;
     } else if full.exists() {
-        if crate::infra::os::open_url(&full.to_string_lossy()).is_err() {
+        if !files::allowed(&full, &s.ws, &links) || is_executable_file(&full) {
+            crate::infra::os::reveal(&full).map_err(e500)?;
+        } else if crate::infra::os::open_url(&full.to_string_lossy()).is_err() {
             crate::infra::os::reveal(&full).map_err(e500)?;
         }
     } else {
         return Err(Error::NotFound(format!("File not found: {clean}")));
     }
     Ok(Json(json!({ "opened": t })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn executable_extensions_are_never_launched() {
+        for bad in ["tool.exe", "run.BAT", "script.ps1", "evil.vbs", "shortcut.lnk", "drop.msi", "a.cmd"] {
+            assert!(is_executable_file(Path::new(bad)), "should block {bad}");
+        }
+        for ok in ["notes.md", "report.pdf", "photo.png", "main.rs", "doc.docx"] {
+            assert!(!is_executable_file(Path::new(ok)), "should allow {ok}");
+        }
+    }
 }

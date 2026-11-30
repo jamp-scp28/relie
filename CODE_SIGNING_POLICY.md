@@ -37,7 +37,7 @@ This program will not transfer any information to other networked systems unless
 Relie has **no telemetry, analytics, crash reporting or automatic update checks**. Its server listens on loopback (`127.0.0.1`) only. The program connects to the network only for features you turn on or actions you take:
 
 - **Agent CLIs** you install and sign in to yourself (Claude Code, Antigravity), which talk to their own providers under your account.
-- **Integrations you configure**: Telegram bot (`api.telegram.org`), Google APIs (Drive, Calendar, Text-to-Speech, Gemini), OpenAI or Groq speech APIs, and MCP servers you connect (for example Atlassian), each only with credentials you enter.
+- **Integrations you configure**: Google APIs (Drive, Calendar, Text-to-Speech, Gemini), OpenAI or Groq speech APIs, and MCP servers you connect (for example Atlassian), each only with credentials you enter.
 - **Downloads you start**: speech models from Hugging Face and the ONNX Runtime package from NuGet, fetched only when you enable local voice features.
 - **Links you open**, such as GitHub release pages.
 

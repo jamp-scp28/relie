@@ -1,6 +1,6 @@
 # Starts Relie from source. By default it runs the desktop app (relie-desktop): the Rust server in-process plus the
-# native GPUI windows (island, omnibar, Ops radar, Console). -ServerOnly runs the headless server alone (API, agents,
-# Telegram) instead. It runs in its own window so you can watch its logs; close it (or Ctrl+C in it) to stop.
+# native GPUI windows (island, omnibar, Ops radar, Console). -ServerOnly runs the headless server alone (API, agents)
+# instead. It runs in its own window so you can watch its logs; close it (or Ctrl+C in it) to stop.
 # Anything already running is left alone, so running this twice is harmless.
 #
 #   .\start.ps1                 desktop app (server + native UI)

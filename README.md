@@ -44,7 +44,7 @@ Every piece of work is a **goal** with a clear "done when". Relie enforces scope
 
 ### You approve the moments that matter
 - **Gates.** Commit, merge, push and promote-to-prod are detected by Relie at the end of each turn and always wait for your tap. They never run on autopilot.
-- **Permission prompts and questions** from headless agents show up as Allow / Deny cards, right on the desktop or in Telegram.
+- **Permission prompts and questions** from headless agents show up as Allow / Deny cards, right on the desktop.
 - **Next steps** come back as a short board of proposals (`[Immediate]`, `[Next]`, `[Verify]`, `[Optional]`). Approve one and a new agent starts with full context. Decline it and Relie remembers not to suggest it again.
 
 ### Autopilot, with brakes
@@ -69,9 +69,6 @@ A fast **native desktop app** (Rust + GPUI, no browser engine):
 - **Brain Console.** Session transcripts, goal and batch progress, Decision Packets, plus hubs for Projects, Jobs, Launchpad, Plugins, MCPs, Library, Links, History, Learn, Routines, Memories, Notes and Settings.
 - **Island.** A small always-on-top companion that shows voice state, pending approvals and Point & Ask. It's excluded from screen capture.
 
-### Run it from your phone
-Pair your own Telegram bot and you can send prompts, files, photos or voice notes, approve gates and permissions, switch engine or model, and pick up any session. Desktop and phone stay in sync live.
-
 ### Voice, built in and local-first
 - **Push-to-talk anywhere** (`Ctrl+Alt+S`) with a voice agent that can start sessions, approve steps, run routines and control the work clock.
 - **Point & Ask.** Tap the hotkey to ask about whatever is on screen. A privacy denylist skips password managers and private windows.
@@ -80,7 +77,7 @@ Pair your own Telegram bot and you can send prompts, files, photos or voice note
 
 ### Your day, next to your agents
 - **Priorities.** P1 to P3 tasks with due dates and reminders. Agents and the Jira plugin can file them for you.
-- **Work clock.** Focus and break timer with reminders on desktop and Telegram.
+- **Work clock.** Focus and break timer with desktop reminders.
 - **Notes.** Quick plain-text scratchpad (`Ctrl+N`) right inside the Console and Ops radar.
 - **Learn.** Drop in study material, let an agent write the flashcards, and review them on an FSRS spaced-repetition schedule.
 - **Background jobs.** Run plugin tools or agent prompts on a schedule, for example pulling Jira tickets every hour, and file the results under a project.
@@ -205,7 +202,7 @@ Requires **Rust (stable)**.
 
 ```powershell
 .\start.ps1               # desktop app: server + native windows
-.\start.ps1 -ServerOnly   # headless server only (API, agents, Telegram)
+.\start.ps1 -ServerOnly   # headless server only (API, agents)
 ```
 
 Tests and installer build:
@@ -229,13 +226,12 @@ Relie is one Rust workspace that builds one Windows executable. There is no Elec
 | Language | **Rust** (stable, 2021 edition) | One fast binary with low RAM use, and the same language from UI to database |
 | UI | **[GPUI](https://www.gpui.rs/)** (Zed's GPU UI framework, vendored in `desktop/vendor/gpui`) | Native, GPU-rendered windows that open instantly. No browser engine |
 | App shell | **Tauri 2** (tray, single-instance, autostart, global shortcuts, NSIS/MSI installers). It opens no webview windows | Mature Windows plumbing we didn't want to write ourselves |
-| Server | **Axum** + **Tokio**, SSE event stream, MCP endpoint | Async HTTP API on loopback, shared by the desktop, Telegram and the agents |
+| Server | **Axum** + **Tokio**, SSE event stream, MCP endpoint | Async HTTP API on loopback, shared by the desktop and the agents |
 | Storage | **SQLite** (`rusqlite`, bundled) with **FTS5** for library search | A single local file. Nothing to install or run |
 | Agents | `claude` via **`claude-agent-acp`** and `agy acp`, over the **Agent Client Protocol** | Runs the CLIs you already pay for, with structured permissions and events |
 | Code maps & safety | **tree-sitter** (Rust, Python, JS/TS, C#, Go, Java) + native impact analysis & embedded security scanner | Fast definition maps, blast-radius scoring and pre-merge security checks without a language server |
 | Voice | **ONNX Runtime** (`ort`, DirectML/CUDA) running **Parakeet TDT 0.6B** (STT) and **Kokoro** (TTS), `cpal` + `rodio` for audio | Local GPU speech, with cloud fallback |
 | Security | Windows **DPAPI** for secrets, `ring` for tokens | Secrets stay tied to your Windows account |
-| Remote | **Telegram Bot API** | A phone client without building a mobile app |
 | Plugins | Markdown skills + **PowerShell** / **Python** tools | Anyone can add a capability without touching Rust |
 | Spaced repetition | **FSRS** | A modern scheduling algorithm for the Learn cards |
 
@@ -248,9 +244,9 @@ relie/
 ├── server/              Rust (Axum + SQLite) core, runs in-process in the desktop app
 │   └── src/
 │       ├── domain/      Pure rules (paths, clock, FSRS, review, settings)
-│       ├── infra/       OS and IO adapters (SQLite, CLI/ACP spawning, preflight, DPAPI, Telegram, ONNX voice)
+│       ├── infra/       OS and IO adapters (SQLite, CLI/ACP spawning, preflight, DPAPI, ONNX voice)
 │       ├── app/         Use cases (sessions, goals, gates, autopilot, batches, review, brief, limits, narration, jobs...)
-│       └── api/         Loopback HTTP API, SSE event stream, MCP endpoint, Telegram bot
+│       └── api/         Loopback HTTP API, SSE event stream, MCP endpoint
 ├── plugins/             Built-in skill and tool plugins
 └── workspace.example/   Template for a fresh workspace
 ```

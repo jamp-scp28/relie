@@ -1931,7 +1931,7 @@ fn tab_body(
             .child(
                 section(
                     "Connected services",
-                    "Jira, Google Drive and Telegram are configured from their plugin's settings.",
+                    "Jira and Google Drive are configured from their plugin's settings.",
                 ),
             ),
         SettingsTab::Programs => col.child(programs_section(settings, sink)).child(

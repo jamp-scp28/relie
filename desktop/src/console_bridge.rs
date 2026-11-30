@@ -285,9 +285,6 @@ pub enum ConsoleBridgeEvent {
     ChooseWorkspace { path: String },
     RunSettingsChecks,
     TestClaudeCheck,
-    LoadTelegramStatus,
-    SetTelegramToken { token: String },
-    ForgetTelegram,
     LoadDriveStatus,
     SaveDriveClient { json_bytes: Vec<u8> },
     DriveLogin,
@@ -346,7 +343,6 @@ pub enum ConsoleBridgeCommand {
     SetPluginInspect(Value),
     SetPluginConfig { name: String, config: Value },
     SetSettingsChecks(Value),
-    SetTelegramStatus(Value),
     SetDriveStatus(Value),
     SetVoiceKeys(Value),
     SetLocalModelStatus { model: String, status: Value },
@@ -1860,18 +1856,6 @@ impl ConsoleClient {
 
     pub async fn test_claude_check(&self) -> ClientResult<Value> {
         self.post_empty("/settings/checks/claude").await
-    }
-
-    pub async fn telegram_status(&self) -> ClientResult<Value> {
-        self.get("/settings/telegram").await
-    }
-
-    pub async fn set_telegram_token(&self, token: &str) -> ClientResult<Value> {
-        self.post("/settings/telegram/token", json!({ "token": token })).await
-    }
-
-    pub async fn forget_telegram(&self) -> ClientResult<Value> {
-        self.delete("/settings/telegram").await
     }
 
     pub async fn drive_status(&self) -> ClientResult<Value> {
@@ -3440,38 +3424,6 @@ fn handle_event(
             tauri::async_runtime::spawn(async move {
                 match c.test_claude_check().await {
                     Ok(_) => { let _ = tx.try_send(ConsoleBridgeCommand::Note("Claude CLI check passed".into())); }
-                    Err(e) => send_err(&tx, e),
-                }
-            });
-        }
-        ConsoleBridgeEvent::LoadTelegramStatus => {
-            tauri::async_runtime::spawn(async move {
-                match c.telegram_status().await {
-                    Ok(v) => { let _ = tx.try_send(ConsoleBridgeCommand::SetTelegramStatus(v)); }
-                    Err(e) => send_err(&tx, e),
-                }
-            });
-        }
-        ConsoleBridgeEvent::SetTelegramToken { token } => {
-            tauri::async_runtime::spawn(async move {
-                match c.set_telegram_token(&token).await {
-                    Ok(_) => {
-                        if let Ok(v) = c.telegram_status().await {
-                            let _ = tx.try_send(ConsoleBridgeCommand::SetTelegramStatus(v));
-                        }
-                    }
-                    Err(e) => send_err(&tx, e),
-                }
-            });
-        }
-        ConsoleBridgeEvent::ForgetTelegram => {
-            tauri::async_runtime::spawn(async move {
-                match c.forget_telegram().await {
-                    Ok(_) => {
-                        if let Ok(v) = c.telegram_status().await {
-                            let _ = tx.try_send(ConsoleBridgeCommand::SetTelegramStatus(v));
-                        }
-                    }
                     Err(e) => send_err(&tx, e),
                 }
             });

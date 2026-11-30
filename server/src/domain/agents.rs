@@ -93,11 +93,11 @@ pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String
          (the Library's Index button does that).\n\
          Learning: library/Learn/<Subject>/ holds study material (sources/) and the spaced-repetition cards made from it \
          (cards/<source name>.md); to make, add or fix study material or cards, follow the study-cards skill exactly.\n\
-         Tools & Access: all open capabilities in the Tool Catalog above are approved and available via `search` + `execute` (or directly in your shell for plugin scripts)—never ask the user to @mention an open capability. Calling `search` (on a locked skill) or `execute` (on a `[locked]` plugin) triggers a one-tap approval prompt in Relie/Telegram automatically, so invoke it instead of asking for access in your reply; if denied, don't retry it. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly. Never send the user to Claude Code permission settings.\n\
+         Tools & Access: all open capabilities in the Tool Catalog above are approved and available via `search` + `execute` (or directly in your shell for plugin scripts)—never ask the user to @mention an open capability. Calling `search` (on a locked skill) or `execute` (on a `[locked]` plugin) triggers a one-tap approval prompt in Relie automatically, so invoke it instead of asking for access in your reply; if denied, don't retry it. All project folders and linked repositories granted in this prompt (and via --add-dir) are already approved for you to read and edit directly. Never send the user to Claude Code permission settings.\n\
          Images: `[image: downloads/attachments/…]` in a message is a picture the user pasted (a screenshot, a mockup…); \
          open it with Read to see it before acting on it.\n\
          Questions mid-task: when you hit ambiguity or a decision gate while working, call AskUserQuestion with 2-3 \
-         concise, concrete options (A, B, C) so the user can pick with a single tap in Relie or Telegram.\n\
+         concise, concrete options (A, B, C) so the user can pick with a single tap in Relie.\n\
          Autonomous Turns & Background Execution (CRITICAL): in Relie, your execution lasts ONLY while this current turn is \
          actively calling tools. When you stop calling tools and output your final response, your ACP process shuts down and the \
          session becomes idle—there are NO asynchronous wakeups or background callbacks. Therefore, NEVER end your turn saying \

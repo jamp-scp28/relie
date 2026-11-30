@@ -1,4 +1,4 @@
-//! Settings, setup checks and the optional connections (Telegram, Google Drive).
+//! Settings, setup checks and optional connections (Google Drive, voice API keys).
 use super::Answer;
 use crate::app::{connections, settings, AppState};
 use axum::{body::Bytes, extract::{Path, State}, Json};
@@ -39,23 +39,6 @@ pub async fn checks() -> Answer {
 
 pub async fn test_claude() -> Answer {
     settings::test_claude().await.map(Json)
-}
-
-pub async fn telegram(State(s): State<AppState>) -> Answer {
-    Ok(Json(connections::telegram_status(&s)))
-}
-
-#[derive(Deserialize)]
-pub struct TokenReq {
-    token: String,
-}
-
-pub async fn telegram_token(State(s): State<AppState>, Json(r): Json<TokenReq>) -> Answer {
-    connections::telegram_set_token(&s, &r.token).await.map(Json)
-}
-
-pub async fn telegram_forget(State(s): State<AppState>) -> Answer {
-    connections::telegram_forget(&s).map(Json)
 }
 
 /// POST /settings/drive/client with the OAuth client JSON file as the body.

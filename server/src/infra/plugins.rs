@@ -265,10 +265,19 @@ fn repo_name(from: &str) -> &str {
     from.trim_end_matches(['/', '\\']).trim_end_matches(".git").rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("plugin")
 }
 
-/// `git clone --depth 1 <url> <dest>`; "--" stops a URL like "--upload-plugin=..." from being read as an option.
+/// `git clone --depth 1 <url> <dest>`; only remote git transports are allowed, `protocol.ext.allow=never` blocks
+/// arbitrary command execution, and "--" stops a URL like "--upload-pack=..." from being parsed as an option.
 async fn clone(url: &str, dest: &Path) -> Result<(), String> {
+    let trimmed = url.trim();
+    let ok_scheme = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@");
+    if !ok_scheme {
+        return Err("Plugin git URL must use https://, http://, ssh://, or git@".into());
+    }
     let out = tokio::process::Command::new("git")
-        .args(["clone", "--depth", "1", "--", url])
+        .args(["-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", trimmed])
         .creation_flags(crate::infra::os::NO_WINDOW)
         .arg(dest)
         .output()

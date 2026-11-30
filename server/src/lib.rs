@@ -1,7 +1,7 @@
 //! Relie server. Onion layout, dependencies point inward:
-//!   api/     ways in: the local HTTP API (UI, plugin tools) and the Telegram bot
+//!   api/     ways in: the local HTTP API (UI, plugin tools)
 //!   app/     use cases: what Relie does (sessions, library, clock, study, ...)
-//!   infra/   the outside world: SQLite, agent CLIs, pandoc, Google Drive, Telegram, plugins on disk
+//!   infra/   the outside world: SQLite, agent CLIs, pandoc, Google Drive, plugins on disk
 //!   domain/  rules: pure logic, no I/O
 //!
 //! A library so the dev binary (main.rs, run by start.ps1) and the desktop app run the same server.
@@ -85,7 +85,6 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
     tokio::spawn(infra::voice::remove_stale_agy_relie_mcp());
     // Local voice models (Parakeet/Kokoro) load lazily via /voice/warm, /voice/duck, and narration hooks.
     app::voice::start_gpu_model_unloader();
-    api::telegram::start(state.clone());
 
     let plugins: Vec<String> = infra::plugins::scan(&ws).into_iter().map(|p| if p.private { format!("{} (private)", p.name) } else { p.name }).collect();
     println!("[relie] http://127.0.0.1:{port} · workspace {} · {docs} documents · plugins: {}", ws.display(), plugins.join(", "));

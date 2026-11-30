@@ -788,7 +788,6 @@ pub fn bridge_event_to_console(cmd: ConsoleBridgeCommand) -> Vec<ConsoleCommand>
         | B::SetLinkMap { .. }
         | B::SetPluginInspect(_)
         | B::SetPluginConfig { .. }
-        | B::SetTelegramStatus(_)
         | B::SetDriveStatus(_)
         | B::SetStudyState(_)
         | B::MessageSent { .. } => Vec::new(),

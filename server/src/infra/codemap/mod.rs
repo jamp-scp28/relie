@@ -456,6 +456,67 @@ pub fn build(repo: &Path, title: &str, out_dir: &Path, tokens: usize, force: boo
     })
 }
 
+/// Extracts `FileTags` in memory for the given repo-relative `files` without touching any on-disk cache.
+pub(super) fn extract_files_in_memory(repo: &Path, files: &[String]) -> Vec<(String, FileTags)> {
+    let work: Vec<(&str, Lang, (u64, u64))> = files
+        .iter()
+        .filter_map(|rel| {
+            let lang = Lang::of(rel)?;
+            let st = stat(&repo.join(rel))?;
+            Some((rel.as_str(), lang, st))
+        })
+        .collect();
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(work.len());
+    let chunk = work.len().div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = work
+            .chunks(chunk)
+            .map(|slice| {
+                sc.spawn(move || {
+                    let mut parser = Parser::new();
+                    let mut queries: HashMap<Lang, Option<Query>> = HashMap::new();
+                    let mut out = Vec::with_capacity(slice.len());
+                    for &(rel, lang, (mtime, size)) in slice {
+                        let mut tags = FileTags { mtime, size, ..Default::default() };
+                        let query = queries
+                            .entry(lang)
+                            .or_insert_with(|| compile(&lang.language(), &lang.query_src()));
+                        if let Some(query) = query {
+                            if size <= MAX_FILE_BYTES && parser.set_language(&lang.language()).is_ok() {
+                                if let Ok(bytes) = std::fs::read(repo.join(rel)) {
+                                    let src = String::from_utf8_lossy(&bytes);
+                                    tags = FileTags { mtime, size, ..extract(&mut parser, query, &src) };
+                                }
+                            }
+                        }
+                        out.push((rel.to_string(), tags));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+/// Builds a full `Cache` for `repo` completely in memory without writing `CODEMAP.md` or `tags.json`.
+pub(super) fn build_cache_in_memory(repo: &Path) -> Cache {
+    let files = list_files(repo);
+    let parsed = extract_files_in_memory(repo, &files);
+    Cache {
+        version: CACHE_VERSION,
+        tokens: DEFAULT_TOKENS,
+        files: parsed.into_iter().collect(),
+    }
+}
+
 fn lang_name(l: Lang) -> &'static str {
     match l {
         Lang::Rust => "Rust",

@@ -15,8 +15,8 @@ Audit the branch diff for **contract integrity** (types, schemas, wire formats, 
    - Every new behavior, parser, state transition, or bug fix has a targeted test covering both happy path and failure/edge cases.
    - Tests assert real behavior and observable outputs rather than tautologies, over-mocked stubs, or relaxed assertions.
    - Existing tests were not weakened, skipped, or deleted to make the suite pass.
-   - Review `impact_delta` (`untouched_callers`, `cochange_gaps`, `test_gaps`) to verify untouched callers still satisfy updated contracts, co-change partners are not left out of sync, and changed files have matching test coverage.
-3. **Verification & security integrity:** Check `verify_cmd` status (including whether the run covers all modified crates/packages) and any reported `security_findings`.
+   - Review `impactDelta` (`changedSymbols`, `impactedCallers`, `impactedFiles`, `breakingChanges`, `hazards` — where co-change and test gaps appear) to verify untouched callers still satisfy updated contracts, co-change partners are not left out of sync, and changed files have matching test coverage.
+3. **Verification & security integrity:** Check `verify_cmd` status (including whether the run covers all modified crates/packages) and any reported `securityFindings`.
 4. **Outcome check:** Verify planned outcomes against the diff and record them in `outcomes`.
 
 ## Evidence-Ceiling Guidelines

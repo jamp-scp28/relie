@@ -1492,14 +1492,14 @@ pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Resul
             "type": "http",
             "name": "relie-backend",
             "url": &relie_mcp_url,
-            "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &*s.token }]
+            "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &*s.agent_token }]
         }));
         turn_mcp.native.insert(
             "relie-backend".into(),
             json!({
                 "type": "http",
                 "url": &relie_mcp_url,
-                "headers": { crate::api::http::TOKEN_HEADER: &*s.token }
+                "headers": { crate::api::http::TOKEN_HEADER: &*s.agent_token }
             }),
         );
         for (name, why) in &turn_mcp.skipped {
@@ -1925,7 +1925,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(),
+            token: "t".into(), agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

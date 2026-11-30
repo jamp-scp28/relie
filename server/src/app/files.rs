@@ -24,7 +24,12 @@ pub fn local_file(s: &AppState, link: Option<&str>, path: &str) -> Result<PathBu
 
 /// Resolves a file path or link reference (workspace-relative, absolute, source/..., linked folder, etc.)
 /// into an existing canonical filesystem path.
+/// Only the workspace and linked folders are search roots; never the workspace's parent or the user's home.
 pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBuf> {
+    resolve_in(&s.ws, raw, links)
+}
+
+fn resolve_in(ws: &Path, raw: &str, links: &[PathBuf]) -> Option<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -60,7 +65,7 @@ pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBu
     }
 
     // 2. Relative to workspace
-    let ws_path = s.ws.join(p);
+    let ws_path = ws.join(p);
     if ws_path.exists() {
         return std::fs::canonicalize(&ws_path).ok();
     }
@@ -73,34 +78,11 @@ pub fn resolve_path(s: &AppState, raw: &str, links: &[PathBuf]) -> Option<PathBu
         }
     }
 
-    // 4. Relative to workspace's parent (e.g. repos/relie/... when workspace is source/relie-workspace)
-    if let Some(parent) = s.ws.parent() {
-        let pp = parent.join(p);
-        if pp.exists() {
-            return std::fs::canonicalize(&pp).ok();
-        }
-        // 5. If raw path is "source/...", workspace parent is "source", so parent's parent + p resolves
-        if let Some(gparent) = parent.parent() {
-            let gp = gparent.join(p);
-            if gp.exists() {
-                return std::fs::canonicalize(&gp).ok();
-            }
-        }
-    }
-
-    // 6. Relative to user's home / profile folder (e.g. ~ / %USERPROFILE%)
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
-        let hp = home.join(p);
-        if hp.exists() {
-            return std::fs::canonicalize(&hp).ok();
-        }
-    }
-
     None
 }
 
 /// A file an agent pointed at in a reply, for the viewer: workspace-relative ("output/report.md"),
-/// repository-relative ("source/.../file.md"), linked folder, or absolute.
+/// linked-folder-relative, or absolute (still confined to the workspace and linked folders by `allowed`).
 pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
     let links: Vec<PathBuf> = db::list_links(&s.db.lock())
         .map_err(e500)?
@@ -115,8 +97,26 @@ pub fn viewable_path(s: &AppState, raw: &str) -> Result<PathBuf> {
     Ok(real)
 }
 
-/// Sensitive credential/key directories or filenames that must never be served by the file preview endpoint.
-fn is_sensitive_path(path: &Path) -> bool {
+/// `real` (a resolved canonical path) is allowed to be previewed in Relie's viewer only when it sits
+/// inside the workspace (minus Relie's private folders, its database and settings) or a linked folder,
+/// and is not a credential/key/database file (`is_sensitive_path`). Everything else on disk is refused.
+pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
+    if is_sensitive_path(real) {
+        return false;
+    }
+    let under = |root: &Path| std::fs::canonicalize(root).ok().and_then(|r| real.strip_prefix(r).ok().map(Path::to_path_buf));
+    if let Some(rel) = under(ws) {
+        let rel_str = rel.to_string_lossy();
+        return !(private_to_relie(&rel_str) || rel_str.starts_with("relie.db") || rel_str == "settings.json");
+    }
+    links.iter().any(|l| under(l).is_some())
+}
+
+/// Files that hold credentials, keys or whole databases, never served wherever they live: anything under
+/// `.ssh`/`.aws`/`.gnupg`/`.kube`/`secrets`/`browser`, `.env*`, SSH private keys, `credentials.json`,
+/// `*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.dpapi`, `plugins.json`, `.git/config`, `.npmrc`, `.netrc`/`_netrc`,
+/// `.pypirc`, `*.db`, `*.sqlite*` and `*.kdbx`.
+pub fn is_sensitive_path(path: &Path) -> bool {
     for comp in path.components() {
         if let std::path::Component::Normal(seg) = comp {
             let s = seg.to_string_lossy().to_ascii_lowercase();
@@ -125,50 +125,28 @@ fn is_sensitive_path(path: &Path) -> bool {
             }
         }
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || matches!(lower.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json")
-            || lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.ends_with(".p12")
-            || lower.ends_with(".pfx")
-            || lower.ends_with(".dpapi")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// `real` (a resolved canonical path) is allowed to be previewed in Relie's viewer:
-/// - Inside the workspace: allowed except Relie's private folders (secrets/, browser/, relie.db*, settings.json)
-/// - Inside a configured linked folder or the workspace's parent directory (user repos/projects)
-/// - Never sensitive credential/key files or arbitrary system files outside those roots.
-pub fn allowed(real: &Path, ws: &Path, links: &[PathBuf]) -> bool {
-    if is_sensitive_path(real) {
-        return false;
-    }
-    let under = |root: &Path| std::fs::canonicalize(root).ok().and_then(|r| real.strip_prefix(r).ok().map(Path::to_path_buf));
-    if let Some(rel) = under(ws) {
-        let rel_str = rel.to_string_lossy();
-        if private_to_relie(&rel_str) || rel_str.starts_with("relie.db") || rel_str == "settings.json" {
-            return false;
-        }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
+    if name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json" | "plugins.json" | ".npmrc" | ".netrc" | "_netrc" | ".pypirc"
+        )
+        || [".pem", ".key", ".p12", ".pfx", ".dpapi"].iter().any(|e| name.ends_with(e))
+    {
         return true;
     }
-    // Linked folders
-    if links.iter().any(|l| under(l).is_some()) {
+    if name == "config"
+        && path.parent().and_then(Path::file_name).is_some_and(|p| p.eq_ignore_ascii_case(".git"))
+    {
         return true;
     }
-    // Parent of workspace (covering sibling user repositories and projects)
-    if let Some(parent) = ws.parent() {
-        if under(parent).is_some() {
-            return true;
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() || ext == "db" => {
+            ext == "db" || ext.starts_with("db-") || ext.starts_with("sqlite") || ext == "kdbx"
         }
+        _ => false,
     }
-    false
 }
 
 /// Days a session's scratch folder (scratch/<session-id>/) outlives its last write.
@@ -234,24 +212,69 @@ mod tests {
         let outside = std::env::temp_dir().join(format!("relie-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
-        for d in ["ws/output", "ws/secrets", "repo/.ssh", "other"] {
+        for d in ["ws/output", "ws/secrets", "repo/.git", "repo/.ssh", "other"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         std::fs::create_dir_all(&outside).unwrap();
-        for f in ["ws/output/a.md", "ws/secrets/api.json", "repo/b.json", "repo/.env", "repo/.ssh/id_rsa", "other/c.txt"] {
+        let files = [
+            "ws/output/a.md", "ws/secrets/api.json", "ws/settings.json", "ws/relie.db", "ws/plugins.json",
+            "repo/b.json", "repo/.git/config", "repo/.npmrc", "repo/.netrc", "repo/.pypirc", "repo/app.db",
+            "repo/data.sqlite", "repo/data.sqlite3", "repo/vault.kdbx", "repo/.env", "repo/.ssh/id_rsa",
+            "other/c.txt", "ws.txt",
+        ];
+        for f in files {
             std::fs::write(root.join(f), "x").unwrap();
         }
         std::fs::write(outside.join("d.txt"), "x").unwrap();
         let (ws, links) = (root.join("ws"), vec![root.join("repo")]);
-        let ok = |p: PathBuf| allowed(&std::fs::canonicalize(p).unwrap(), &ws, &links);
-        assert!(ok(root.join("ws/output/a.md")) && ok(root.join("repo/b.json")));
-        assert!(ok(root.join("other/c.txt")), "sibling folders under ws.parent() are allowed");
-        assert!(!ok(root.join("ws/secrets/api.json")), "Relie's secrets stay private");
-        assert!(!ok(root.join("repo/.env")), ".env files must not be served");
-        assert!(!ok(root.join("repo/.ssh/id_rsa")), "SSH keys must not be served");
-        assert!(!ok(outside.join("d.txt")), "arbitrary files outside workspace/links/parent must be refused");
+        let ok = |f: &str| allowed(&std::fs::canonicalize(root.join(f)).unwrap(), &ws, &links);
+        assert!(ok("ws/output/a.md") && ok("repo/b.json"));
+        assert!(!ok("ws/secrets/api.json"), "Relie's secrets stay private");
+        assert!(!ok("ws/settings.json") && !ok("ws/relie.db"));
+        assert!(!ok("other/c.txt"), "files outside the workspace and links are refused");
+        assert!(!ok("ws.txt"), "the workspace's parent is not a preview root");
+        assert!(!allowed(&std::fs::canonicalize(outside.join("d.txt")).unwrap(), &ws, &links));
+        for f in ["ws/plugins.json", "repo/.git/config", "repo/.npmrc", "repo/.netrc", "repo/.pypirc",
+                  "repo/app.db", "repo/data.sqlite", "repo/data.sqlite3", "repo/vault.kdbx", "repo/.env",
+                  "repo/.ssh/id_rsa"] {
+            assert!(!ok(f), "{f} must never be previewed");
+        }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn sensitive_paths_are_recognised() {
+        for p in ["plugins.json", "a/PLUGINS.JSON", "r/.git/config", "r/.GIT/Config", "h/.npmrc", "h/.netrc",
+                  "h/_netrc", "h/.pypirc", "x.db", "relie.db-wal", "x.sqlite", "x.sqlite3", "x.sqlite-journal",
+                  "k/Vault.KDBX", ".env", ".env.local", "h/.ssh/known_hosts", "id_ed25519", "c.pem", "s.pfx"] {
+            assert!(is_sensitive_path(Path::new(p)), "{p}");
+        }
+        for p in ["notes.md", "r/config", "r/.github/config", "db.md", "plugins.json.md", "x.dbx", "src/db/mod.rs"] {
+            assert!(!is_sensitive_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn resolve_path_ignores_workspace_parent_and_home() {
+        let root = std::env::temp_dir().join(format!("relie-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ws/output")).unwrap();
+        std::fs::write(root.join("ws/output/a.md"), "x").unwrap();
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        std::fs::write(root.join("sibling.txt"), "x").unwrap();
+        std::fs::write(root.join("repo/r.md"), "x").unwrap();
+        let ws = root.join("ws");
+        let canon = |f: &str| std::fs::canonicalize(root.join(f)).ok();
+        assert_eq!(resolve_in(&ws, "output/a.md", &[]), canon("ws/output/a.md"));
+        assert_eq!(resolve_in(&ws, "r.md", &[root.join("repo")]), canon("repo/r.md"));
+        assert_eq!(resolve_in(&ws, "sibling.txt", &[]), None, "workspace parent is not a search root");
+        let dir = root.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(resolve_in(&ws, &format!("{dir}/sibling.txt"), &[]), None, "nor its parent");
+        // An absolute path still resolves, but `allowed` refuses it outside the workspace and links.
+        let abs = resolve_in(&ws, &root.join("sibling.txt").to_string_lossy(), &[]).unwrap();
+        assert!(!allowed(&abs, &ws, &[]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

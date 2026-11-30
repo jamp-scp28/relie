@@ -517,7 +517,7 @@ pub fn spawn_acp(bin: &str, args: &[String], links_env: &str, s: &AppState, carg
         .env("CLAUDE_CODE_EXECUTABLE", crate::infra::cli::claude_bin())
         .env("RELIE_LINKS", links_env)
         .env("RELIE_PORT", s.port.to_string())
-        .env("RELIE_TOKEN", &*s.token)
+        .env("RELIE_TOKEN", &*s.agent_token)
         .current_dir(&s.ws)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -881,8 +881,7 @@ pub async fn run_turn_with_cmd(
     let mut tracked_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut logged_tools: HashSet<String> = HashSet::new();
     let mut reply = String::new();
-    let auto_approve = matches!(cfg.permission_mode, "auto" | "bypassPermissions")
-        || (cfg.engine == "agy" && cfg.permission_mode != "default");
+    let auto_approve = matches!(cfg.permission_mode, "auto" | "bypassPermissions");
     let mut rpc_seq: i64 = 0;
     let mut next_id = || {
         rpc_seq += 1;
@@ -1507,7 +1506,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "tok".into(),
+            token: "tok".into(), agent_token: "agent-tok".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

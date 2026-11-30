@@ -260,6 +260,7 @@ mod tests {
             mcp: Default::default(),
             port: 0,
             token: "t".into(),
+            agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

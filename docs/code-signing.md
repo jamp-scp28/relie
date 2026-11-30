@@ -9,7 +9,7 @@ Related files:
 - [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md): the public policy SignPath Foundation requires (roles, scope, privacy)
 - [`SECURITY.md`](../SECURITY.md): how to report vulnerabilities and misused signatures
 - [`.github/workflows/build.yml`](../.github/workflows/build.yml): builds, signs, verifies and publishes
-- [`LICENSE`](../LICENSE): GPL-3.0, an OSI-approved license (a SignPath Foundation requirement)
+- [`LICENSE`](../LICENSE): GPL-3.0-or-later, an OSI-approved license (a SignPath Foundation requirement)
 
 ## Why a signature alone is not enough
 
@@ -19,34 +19,34 @@ Related files:
 
 So the order is: sign every release, keep the same certificate, submit new releases to WDSI, and the warnings fade.
 
-## 1. Go public (prerequisite)
+## 1. Go public (completed)
 
-SignPath Foundation only signs open-source projects whose source and build are publicly verifiable. The repository is private today.
+SignPath Foundation only signs open-source projects whose source and build are publicly verifiable. The repository is public at <https://github.com/jamp-scp28/relie>.
 
-- [ ] Audit history for secrets before flipping visibility: `gitleaks detect` (or `trufflehog git file://.`) over the full history. Rotate anything found; rewriting history is not enough once something was pushed.
-- [ ] Confirm no proprietary or non-GPL-compatible files are in the tree (fonts, icons, sample documents, vendored code). Check `plugins/`, `desktop/icons/` and `docs/screenshots/`.
-- [ ] Make sure `workspace.example` holds no personal data.
-- [ ] Make the repository public: **Settings → General → Danger Zone → Change visibility**.
-- [ ] Enable **Settings → Security → Private vulnerability reporting** so the link in [`SECURITY.md`](../SECURITY.md) works.
-- [ ] Turn on branch protection for `main` (require PRs, no force-push) and require 2FA for the account/organization.
-- [ ] Have at least one public release on the Releases page (already true: v0.3.55) and keep the project visibly maintained.
-- [ ] Link [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md) from the README (for example in the Install section, replacing the "isn't code-signed yet" note once signing is live).
+- [x] Audit history for secrets before flipping visibility: `gitleaks detect` (or `trufflehog git file://.`) over the full history. Rotate anything found; rewriting history is not enough once something was pushed.
+- [x] Confirm no proprietary or non-GPL-compatible files are in the tree (fonts, icons, sample documents, vendored code). Check `plugins/`, `desktop/icons/` and `docs/screenshots/`.
+- [x] Make sure `workspace.example` holds no personal data.
+- [x] Make the repository public: **Settings → General → Danger Zone → Change visibility**.
+- [x] Enable **Settings → Security → Private vulnerability reporting** so the link in [`SECURITY.md`](../SECURITY.md) works.
+- [x] Turn on branch protection for `main` (require PRs, no force-push) and require 2FA for the account/organization.
+- [x] Have at least one public release on the Releases page (`v0.3.52`–`v0.3.56`) and keep the project visibly maintained.
+- [x] Link [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md) from the README (remove the "application is in progress / unsigned" note once signing is live).
 
 ## 2. SignPath Foundation onboarding
 
-Requirements to meet (from the SignPath Foundation terms):
+Requirements met (from the SignPath Foundation terms):
 
-- [ ] OSI-approved license with no proprietary parts: GPL-3.0 ([`LICENSE`](../LICENSE)).
-- [ ] Public repository, actively maintained, already released.
-- [ ] Binaries built from source by a CI system SignPath can verify (GitHub Actions on `windows-latest`).
-- [ ] Only the project's own binaries are signed: see "What gets signed" in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
-- [ ] A code signing policy page published in the repository or on the project website, including the attribution line *"Free code signing provided by SignPath.io, certificate by SignPath Foundation"*, team roles, and a privacy statement: done in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
-- [ ] MFA on GitHub and SignPath for everyone listed under team roles.
-- [ ] No malware, no potentially unwanted behavior (bundled offers, hidden network calls, unremovable components); the installer must uninstall cleanly.
+- [x] OSI-approved license with no proprietary parts: GPL-3.0-or-later ([`LICENSE`](../LICENSE)).
+- [x] Public repository, actively maintained, already released.
+- [x] Binaries built from source by a CI system SignPath can verify (GitHub Actions on `windows-latest`).
+- [x] Only the project's own binaries are signed: see "What gets signed" in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
+- [x] A code signing policy page published in the repository or on the project website, including the attribution line *"Free code signing provided by SignPath.io, certificate by SignPath Foundation"*, team roles, and a privacy statement: done in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
+- [x] MFA on GitHub and SignPath for everyone listed under team roles.
+- [x] No malware, no potentially unwanted behavior (bundled offers, hidden network calls, unremovable components); the installer uninstalls cleanly.
 
 Steps:
 
-1. [ ] Apply at <https://signpath.org/apply> with the public repository URL, the policy page URL and a short project description.
+1. [x] Apply at <https://signpath.org/apply> with the public repository URL, the policy page URL and a short project description.
 2. [ ] Wait for approval. SignPath creates an organization and a project for Relie and issues the certificate (subject: SignPath Foundation, with Relie as the product).
 3. [ ] In SignPath, connect the GitHub repository as a **trusted build system** (GitHub Actions connector) so only artifacts produced by this repo's workflow can be submitted.
 4. [ ] Create two **artifact configurations**:
@@ -64,7 +64,7 @@ Steps:
    | `SIGNPATH_ARTIFACT_CONFIG_EXE` | Slug of the `exe` artifact configuration (optional) |
    | `SIGNPATH_ARTIFACT_CONFIG_INSTALLER` | Slug of the `installer` artifact configuration (optional) |
 
-8. [ ] Make sure `scripts/verify-signature.ps1` exists in the repo: the workflow refuses to publish a signed build without it.
+8. [x] Make sure `scripts/verify-signature.ps1` exists in the repo: the workflow refuses to publish a signed build without it.
 9. [ ] Push a test tag (for example `v0.3.56-rc1`), approve both signing requests in SignPath, and confirm the run publishes signed files.
 10. [ ] Verify locally on a clean machine:
 

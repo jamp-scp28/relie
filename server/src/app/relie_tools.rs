@@ -722,11 +722,17 @@ mod tests {
         assert!(denied.starts_with("Unsupported session action"), "{denied}");
         assert_eq!(call(&s, Audience::Talk, "create_session", &json!({})).await.unwrap_err(), "prompt is required");
         assert_eq!(call(&s, Audience::Talk, "session", &json!({ "action": "create" })).await.unwrap_err(), "prompt is required");
-        let out = call(&s, Audience::Talk, "execute", &json!({ "target": "plugin:music", "cli_args": ["status"] })).await.unwrap();
-        assert!(out.to_string().contains("exit"), "{out}");
-        let legacy_run = call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap();
-        assert!(legacy_run.to_string().contains("exit"), "{legacy_run}");
-        let legacy = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();
-        assert!(legacy.to_string().contains("exit"), "{legacy}");
+        // `music status` exits 1 on headless CI runners without Apple Music installed, which returns
+        // `Err(json_with_exitCode)`; either way, the plugin was dispatched rather than rejected as unknown.
+        let call_text = |res: Result<Value, String>| match res {
+            Ok(v) => v.to_string(),
+            Err(e) => e,
+        };
+        let out = call_text(call(&s, Audience::Talk, "execute", &json!({ "target": "plugin:music", "cli_args": ["status"] })).await);
+        assert!(out.contains("exit"), "{out}");
+        let legacy_run = call_text(call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await);
+        assert!(legacy_run.contains("exit"), "{legacy_run}");
+        let legacy = call_text(call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await);
+        assert!(legacy.contains("exit"), "{legacy}");
     }
 }

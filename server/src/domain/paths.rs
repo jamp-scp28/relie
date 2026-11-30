@@ -98,9 +98,31 @@ pub fn is_git_worktree(dir: &Path) -> bool {
 /// True when `path` is equal to or nested inside `root` (handles non-existent paths and Windows case-insensitivity).
 pub fn is_inside_dir(path: &Path, root: &Path) -> bool {
     let norm = |p: &Path| -> PathBuf {
-        let abs = std::fs::canonicalize(p)
-            .or_else(|_| std::path::absolute(p))
-            .unwrap_or_else(|_| p.to_path_buf());
+        let abs = if let Ok(c) = std::fs::canonicalize(p) {
+            c
+        } else {
+            // Walk up to the deepest existing ancestor and canonicalize it so Windows 8.3 short names
+            // (e.g. `RUNNER~1` vs `runneradmin`) and junctions match the canonicalized root.
+            let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+            let mut tail = Vec::new();
+            let mut cur = full.as_path();
+            let mut resolved = None;
+            while let Some(parent) = cur.parent() {
+                if let Some(name) = cur.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                if let Ok(canon) = std::fs::canonicalize(parent) {
+                    let mut out = canon;
+                    for seg in tail.into_iter().rev() {
+                        out.push(seg);
+                    }
+                    resolved = Some(out);
+                    break;
+                }
+                cur = parent;
+            }
+            resolved.unwrap_or(full)
+        };
         // Strip Windows verbatim prefix `\\?\` so canonicalized and non-canonicalized paths compare equal.
         let s = abs.to_string_lossy();
         let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);

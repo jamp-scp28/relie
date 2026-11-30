@@ -12,7 +12,7 @@
     "active": true,
     "targets": ["nsis", "msi"],
     "publisher": "Jorge Molano",
-    "copyright": "Copyright (C) 2026 Jorge Molano. Licensed under GPL-3.0.",
+    "copyright": "Copyright (C) 2026 Jorge Molano. Licensed under GPL-3.0-or-later.",
     "category": "Productivity",
     "shortDescription": "Relie desktop assistant",
     "longDescription": "Relie is a local desktop assistant that wraps Claude Code with projects, goals, a document library and a native tray island.",

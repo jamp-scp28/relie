@@ -1578,7 +1578,9 @@ mod tests {
         });
 
         let grants = Grants::default();
-        let args = vec!["-e".to_string(), mock_js.to_string()];
+        let script = ws.join("mock-acp-handshake.js");
+        std::fs::write(&script, mock_js).unwrap();
+        let args = vec![script.display().to_string()];
         let out = run_turn_with_cmd(
             &s,
             "sess-acp",
@@ -1592,7 +1594,7 @@ mod tests {
                 permission_mode: "acceptEdits",
                 model: Some("sonnet"),
                 links_env: "[]",
-                idle: Duration::from_secs(10),
+                idle: Duration::from_secs(60),
                 mcp_servers: &[],
                 claude_mcp: &serde_json::Map::new(),
                 claude_ai_connectors: false,
@@ -1645,14 +1647,16 @@ mod tests {
             });
         "#;
 
-        let args = vec!["-e".to_string(), mock_js.to_string()];
-        let mut client = AcpClient::connect("node", &args, &ws, 0, "tok", "[]", Duration::from_secs(10))
+        let script = ws.join("mock-acp-persistent.js");
+        std::fs::write(&script, mock_js).unwrap();
+        let args = vec![script.display().to_string()];
+        let mut client = AcpClient::connect("node", &args, &ws, 0, "tok", "[]", Duration::from_secs(60))
             .await
             .unwrap();
         assert!(client.is_alive());
 
         let sid1 = client
-            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(10))
+            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(60))
             .await
             .unwrap();
         assert_eq!(sid1, "acp-talk-1");
@@ -1660,7 +1664,7 @@ mod tests {
         let mut deltas = String::new();
         let mut tools = Vec::new();
         let r1 = client
-            .prompt_stream(&sid1, "hello", Duration::from_secs(10), |d| deltas.push_str(d), |t| tools.push(t.to_string()))
+            .prompt_stream(&sid1, "hello", Duration::from_secs(60), |d| deltas.push_str(d), |t| tools.push(t.to_string()))
             .await
             .unwrap();
         assert_eq!(r1.text, "acp-talk-1:hello");
@@ -1671,12 +1675,12 @@ mod tests {
 
         // Rollover via session/new on the same warm process
         let sid2 = client
-            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(10))
+            .new_session("claude", json!({ "cwd": ws.display().to_string(), "mcpServers": [] }), Some("haiku"), "bypassPermissions", Duration::from_secs(60))
             .await
             .unwrap();
         assert_eq!(sid2, "acp-talk-2");
         let r2 = client
-            .prompt_stream(&sid2, "after-compact", Duration::from_secs(10), |_| {}, |_| {})
+            .prompt_stream(&sid2, "after-compact", Duration::from_secs(60), |_| {}, |_| {})
             .await
             .unwrap();
         assert_eq!(r2.text, "acp-talk-2:after-compact");

@@ -45,7 +45,7 @@ Your workspace, database, documents and secrets stay on your machine; secrets ar
 
 ## License
 
-Relie is free software licensed under the [GNU General Public License v3.0](LICENSE). The repository contains no proprietary components.
+Relie is free software licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`). The repository contains no proprietary components.
 
 ## Reporting a problem
 

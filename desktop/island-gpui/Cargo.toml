@@ -2,6 +2,7 @@
 name = "island-gpui"
 version = "0.3.39"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Native GPUI (DirectX 11) replacement for Relie's floating `island` WebView2 window."
 

@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod models;
 pub mod plugins;
 pub mod paths;
+pub mod review;
 pub mod settings;
 pub mod shortcuts;
 pub mod tasks;

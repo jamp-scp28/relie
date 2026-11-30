@@ -175,7 +175,7 @@ pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
     let now = chrono::Utc::now().to_rfc3339();
     let asks = {
         let c = s.db.lock();
-        if db::is_batch_worker(&c, session) {
+        if db::is_batch_worker(&c, session) || db::find_review_by_session(&c, session).ok().flatten().is_some() {
             return;
         }
         match gather(&c, &s.ws, session) {

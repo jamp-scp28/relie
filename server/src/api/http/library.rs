@@ -154,7 +154,7 @@ pub struct FileQ {
 
 const TEXT: &[&str] = &[
     "md", "markdown", "txt", "csv", "tsv", "json", "typ", "log", "yml", "yaml", "toml", "xml", "html", "htm", "svg", "rs", "py", "js",
-    "jsx", "ts", "tsx", "ps1", "sh", "bash", "zsh", "bib", "tex", "ini", "env", "css", "scss", "sass", "less", "sql", "c", "cpp", "cc",
+    "jsx", "ts", "tsx", "ps1", "sh", "bash", "zsh", "bib", "tex", "ini", "css", "scss", "sass", "less", "sql", "c", "cpp", "cc",
     "cxx", "h", "hpp", "cs", "go", "java", "kt", "kts", "swift", "rb", "php", "lua", "r", "dart", "vue", "svelte", "astro", "bat", "cmd",
 ];
 
@@ -176,12 +176,18 @@ fn media_type(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// Strip characters that could inject headers or break `Content-Disposition` parameters.
+fn sanitize_disposition_filename(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0' | '"' | ';' | '/' | '\\')).collect();
+    if clean.is_empty() { "download".into() } else { clean }
+}
+
 async fn serve(file: PathBuf, as_html: bool) -> Result<Response, Error> {
     if !file.is_file() {
         return Err(Error::NotFound("File not found".into()));
     }
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let name = file.file_name().unwrap_or_default().to_string_lossy().replace('"', "");
+    let name = sanitize_disposition_filename(&file.file_name().unwrap_or_default().to_string_lossy());
     let sandbox = (header::CONTENT_SECURITY_POLICY, "sandbox");
     let nosniff = (header::X_CONTENT_TYPE_OPTIONS, "nosniff");
 
@@ -235,5 +241,14 @@ mod tests {
         assert_eq!(media_type("svg"), Some("text/plain; charset=utf-8"));
         assert_eq!(media_type("pdf"), Some("application/pdf"));
         assert_eq!(media_type("exe"), None);
+        assert_eq!(media_type("env"), None);
+    }
+
+    #[test]
+    fn sanitize_disposition_filename_strips_unsafe_chars_and_defaults_empty() {
+        assert_eq!(sanitize_disposition_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_disposition_filename("bad\r\n\0\";/\\name.txt"), "badname.txt");
+        assert_eq!(sanitize_disposition_filename(""), "download");
+        assert_eq!(sanitize_disposition_filename("\r\n\0\";/\\"), "download");
     }
 }

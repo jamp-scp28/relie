@@ -7,6 +7,47 @@ use crate::infra::mcp::{self, scan_all};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::RwLock};
 
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+}
+
+fn is_allowed_mcp_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    for prefix in ["http://127.0.0.1", "http://localhost"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let authority_rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+            return authority_rest.is_empty()
+                || authority_rest
+                    .strip_prefix(':')
+                    .is_some_and(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()));
+        }
+    }
+    false
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "AUTH", "PASS", "COOKIE"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+fn redact_map(map: &HashMap<String, String>) -> HashMap<String, String> {
+    map.iter()
+        .map(|(k, v)| {
+            let val = if is_sensitive_key(k) {
+                "***".to_string()
+            } else {
+                v.clone()
+            };
+            (k.clone(), val)
+        })
+        .collect()
+}
+
 /// Returns all configured MCP servers with metadata and aliases.
 pub fn list(s: &AppState) -> Value {
     let servers: Vec<Value> = scan_all(&s.ws)
@@ -19,9 +60,9 @@ pub fn list(s: &AppState) -> Value {
                 "serverType": srv.server_type,
                 "command": srv.command,
                 "args": srv.args,
-                "env": srv.env,
+                "env": redact_map(&srv.env),
                 "url": srv.url,
-                "headers": srv.headers,
+                "headers": redact_map(&srv.headers),
                 "source": srv.source,
                 "readOnly": srv.read_only,
                 "description": srv.description,
@@ -49,10 +90,21 @@ pub fn add(s: &AppState, mut server: McpServerConfig) -> Result<Value> {
         return Err(bad("Transport type must be 'stdio', 'http', or 'sse'"));
     }
 
-    if (server.server_type == "http" || server.server_type == "sse")
-        && server.url.as_deref().unwrap_or("").trim().is_empty()
+    if server.url.as_deref().is_some_and(has_control_chars)
+        || server.command.as_deref().is_some_and(has_control_chars)
+        || server.args.iter().any(|a| has_control_chars(a))
     {
-        return Err(bad("URL is required for HTTP or SSE MCP servers"));
+        return Err(bad("URL, command, and args must not contain control characters"));
+    }
+
+    if server.server_type == "http" || server.server_type == "sse" {
+        let url = server.url.as_deref().unwrap_or("").trim();
+        if url.is_empty() {
+            return Err(bad("URL is required for HTTP or SSE MCP servers"));
+        }
+        if !is_allowed_mcp_url(url) {
+            return Err(bad("MCP server URL must use https:// or local http://127.0.0.1 / http://localhost"));
+        }
     }
 
     if server.server_type == "stdio" && server.command.as_deref().unwrap_or("").trim().is_empty() {
@@ -186,4 +238,164 @@ pub fn get_acp_servers(s: &AppState, granted_names: &[String]) -> TurnServers {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_state(tag: &str) -> (AppState, PathBuf) {
+        let ws = std::env::temp_dir().join(format!("relie-mcp-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )),
+            procs: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            sse: Default::default(),
+            mcp: Default::default(),
+            port: 0,
+            token: "t".into(),
+            agent_token: "agent-t".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+            activity: Default::default(),
+        };
+        (state, ws)
+    }
+
+    fn http_server(name: &str, transport: &str, url: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: name.into(),
+            server_type: transport.into(),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some(url.into()),
+            headers: HashMap::new(),
+            source: "relie".into(),
+            read_only: false,
+            description: None,
+        }
+    }
+
+    fn stdio_server(name: &str, command: &str, args: Vec<String>) -> McpServerConfig {
+        McpServerConfig {
+            name: name.into(),
+            server_type: "stdio".into(),
+            command: Some(command.into()),
+            args,
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::new(),
+            source: "relie".into(),
+            read_only: false,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn add_validates_http_and_sse_urls() {
+        let (s, ws) = test_state("urls");
+
+        for bad_url in [
+            "http://example.com/mcp",
+            "http://10.0.0.1:8080/sse",
+            "http://localhost.evil.com/mcp",
+            "http://127.0.0.1.evil.com/mcp",
+            "http://localhost@evil.com/mcp",
+            "http://localhost:8080@evil.com/mcp",
+            "ftp://example.com/mcp",
+            "https://",
+        ] {
+            let err = add(&s, http_server("bad_http_srv", "http", bad_url)).unwrap_err();
+            assert!(matches!(err, Error::Bad(_)), "expected Bad for {bad_url}");
+            let err = add(&s, http_server("bad_sse_srv", "sse", bad_url)).unwrap_err();
+            assert!(matches!(err, Error::Bad(_)), "expected Bad for sse {bad_url}");
+        }
+
+        assert!(add(&s, http_server("good_https", "http", "https://mcp.example.com/v1")).is_ok());
+        assert!(add(&s, http_server("good_local_host", "sse", "http://localhost:3000/sse")).is_ok());
+        assert!(add(&s, http_server("good_local_ip", "http", "http://127.0.0.1:8080/mcp")).is_ok());
+        assert!(add(&s, http_server("good_local_bare", "http", "http://localhost/mcp")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn add_rejects_control_chars_in_url_command_and_args() {
+        let (s, ws) = test_state("ctrl");
+
+        for ch in ["\0", "\r", "\n"] {
+            let bad_url = format!("https://example.com/mcp{ch}evil");
+            assert!(matches!(
+                add(&s, http_server("ctrl_url", "http", &bad_url)),
+                Err(Error::Bad(_))
+            ));
+
+            let bad_cmd = format!("node{ch}evil");
+            assert!(matches!(
+                add(&s, stdio_server("ctrl_cmd", &bad_cmd, vec![])),
+                Err(Error::Bad(_))
+            ));
+
+            let bad_arg = format!("--arg{ch}evil");
+            assert!(matches!(
+                add(&s, stdio_server("ctrl_arg", "node", vec![bad_arg])),
+                Err(Error::Bad(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn list_redacts_sensitive_env_and_header_keys() {
+        let (s, ws) = test_state("redact");
+
+        let mut env = HashMap::new();
+        env.insert("API_KEY".into(), "secret-key".into());
+        env.insert("github_token".into(), "ghp_123".into());
+        env.insert("CLIENT_SECRET".into(), "shhh".into());
+        env.insert("AUTH_HEADER".into(), "bearer".into());
+        env.insert("DB_PASSWORD".into(), "hunter2".into());
+        env.insert("SESSION_COOKIE".into(), "abc".into());
+        env.insert("NODE_ENV".into(), "production".into());
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".into(), "Bearer xyz".into());
+        headers.insert("X-Api-Key".into(), "k123".into());
+        headers.insert("Cookie".into(), "sid=1".into());
+        headers.insert("Content-Type".into(), "application/json".into());
+
+        let mut srv = stdio_server("test_relie_redact_srv", "npx", vec!["-y".into(), "srv".into()]);
+        srv.env = env;
+        srv.headers = headers;
+        add(&s, srv).unwrap();
+
+        let listed = list(&s);
+        let found = listed["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "test_relie_redact_srv")
+            .expect("added server should appear in list");
+
+        for k in ["API_KEY", "github_token", "CLIENT_SECRET", "AUTH_HEADER", "DB_PASSWORD", "SESSION_COOKIE"] {
+            assert_eq!(found["env"][k], "***", "env {k} should be redacted");
+        }
+        assert_eq!(found["env"]["NODE_ENV"], "production");
+
+        for k in ["Authorization", "X-Api-Key", "Cookie"] {
+            assert_eq!(found["headers"][k], "***", "header {k} should be redacted");
+        }
+        assert_eq!(found["headers"]["Content-Type"], "application/json");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

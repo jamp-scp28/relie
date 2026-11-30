@@ -34,11 +34,79 @@ fn explorer_raw_arg(win_path: &str, is_dir: bool) -> String {
     }
 }
 
+/// Extensions blocked from being handed to `ShellExecuteW` on local paths.
+const BLOCKED_EXTENSIONS: &[&str] = &["exe", "bat", "cmd", "ps1", "vbs", "msi", "lnk", "hta", "js"];
+
+/// Returns `true` if `s` begins with a URI scheme (other than a single-letter Windows drive prefix like `C:`).
+fn has_non_drive_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    let prefix = &s[..colon];
+    if prefix.is_empty() || prefix.contains(['/', '\\']) {
+        return false;
+    }
+    !(prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic())
+}
+
+fn validate_reveal_path(path: &Path) -> std::io::Result<()> {
+    if path.to_string_lossy().contains(['\0', '\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path contains forbidden control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_open_target(url: &str) -> std::io::Result<()> {
+    if url.contains(['\0', '\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "URL or path contains forbidden control characters",
+        ));
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "URL or path is empty",
+        ));
+    }
+    if has_non_drive_scheme(trimmed) {
+        if !crate::domain::shortcuts::openable(trimmed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Disallowed URI scheme or characters",
+            ));
+        }
+        return Ok(());
+    }
+    let clean = trimmed.trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    if let Some(ext) = Path::new(clean).extension().and_then(|e| e.to_str()) {
+        let base_ext = ext.split(':').next().unwrap_or(ext);
+        if BLOCKED_EXTENSIONS.iter().any(|b| base_ext.eq_ignore_ascii_case(b)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to open blocked file extension: .{base_ext}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Shows a folder in Explorer, or a file selected in its folder.
 pub fn reveal(path: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
 
+    validate_reveal_path(path)?;
     let win_path = normalize_explorer_path(path);
+    if win_path.contains(['\0', '\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path contains forbidden control characters",
+        ));
+    }
     let mut cmd = std::process::Command::new("explorer.exe");
     cmd.raw_arg(explorer_raw_arg(&win_path, path.is_dir()));
     cmd.spawn().map(drop)
@@ -47,6 +115,7 @@ pub fn reveal(path: &Path) -> std::io::Result<()> {
 /// Hands a link to its registered app (default browser, mail, music) via ShellExecuteW.
 /// Uses the system's configured default browser instead of hardcoding explorer.exe (which often falls back to Edge).
 pub fn open_url(url: &str) -> std::io::Result<()> {
+    validate_open_target(url)?;
     let wide_url: Vec<u16> = OsStr::new(url).encode_wide().chain(std::iter::once(0)).collect();
     let wide_op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
     let res = unsafe {
@@ -96,5 +165,80 @@ mod tests {
             explorer_raw_arg(r"C:\ws\library\Learn\Italian A1\unit 1, notes.pdf", false),
             r#"/select,"C:\ws\library\Learn\Italian A1\unit 1, notes.pdf""#
         );
+    }
+
+    #[test]
+    fn rejects_control_characters_in_reveal_and_open_url() {
+        for bad in [
+            "C:\\docs\\a\0b.txt",
+            "C:\\docs\\a\rb.txt",
+            "C:\\docs\\a\nb.txt",
+            "https://example.com/\0",
+            "https://example.com/\r\n",
+        ] {
+            let err = reveal(Path::new(bad)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "reveal({bad:?})");
+            let err = open_url(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "open_url({bad:?})");
+        }
+        assert_eq!(open_url("").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(open_url("   ").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validates_non_drive_uri_schemes_via_openable() {
+        for ok in [
+            "https://example.com/path?a=1",
+            "HTTP://example.com",
+            "mailto:user@example.com",
+            "music://music.apple.com/album/1",
+            "musics://example.com",
+            "itmss://example.com",
+        ] {
+            assert!(validate_open_target(ok).is_ok(), "expected ok for {ok}");
+        }
+
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=secret",
+            "shell:AppsFolder",
+            "ftp://example.com/file",
+            "https://example.com/\"&calc",
+        ] {
+            let err = open_url(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "expected InvalidInput for {bad}");
+        }
+    }
+
+    #[test]
+    fn blocks_executable_script_and_shortcut_extensions_on_local_paths() {
+        let blocked_exts = ["exe", "bat", "cmd", "ps1", "vbs", "msi", "lnk", "hta", "js"];
+        for ext in blocked_exts {
+            let candidates = [
+                format!(r"C:\Users\jorge\evil.{ext}"),
+                format!(r"C:/Users/jorge/evil.{}", ext.to_ascii_uppercase()),
+                format!(r"\\?\C:\Users\jorge\evil.{ext}"),
+                format!(r"\\nas\share\evil.{ext}"),
+                format!(r"relative\evil.{ext}"),
+                format!(r"C:\Users\jorge\evil.{ext}."),
+                format!(r"C:\Users\jorge\evil.{ext}:zone"),
+            ];
+            for path in candidates {
+                let err = open_url(&path).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "expected block for {path}");
+            }
+        }
+
+        for ok in [
+            r"C:\Users\jorge\notes.pdf",
+            r"\\?\C:\Users\jorge\readme.md",
+            r"\\nas\share\report.docx",
+            r"library/Relie/wiki/notes.txt",
+        ] {
+            assert!(validate_open_target(ok).is_ok(), "expected ok for {ok}");
+        }
     }
 }

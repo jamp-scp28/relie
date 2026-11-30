@@ -23,6 +23,7 @@ const MODEL_FP16_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releas
 const MODEL_INT8_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx";
 const VOICES_URL: &str = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin";
 const ORT_DML_NUGET_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1";
+const ORT_DML_WIN_X64_SHA256: &str = "903c92c54acc57caa77d44d4c856c829eb82f5cf6755b47367a8153bd3fabeb6";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -328,6 +329,42 @@ pub(crate) async fn download_to_file(
     Ok(())
 }
 
+/// Verifies that `bytes` matches `expected_hex` (case-insensitive SHA-256 hex digest).
+pub(crate) fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut actual_hex = String::with_capacity(actual.as_ref().len() * 2);
+    for b in actual.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    let expected = expected_hex.trim();
+    if !actual_hex.eq_ignore_ascii_case(expected) {
+        return Err(format!("SHA-256 mismatch: expected {expected}, got {actual_hex}"));
+    }
+    Ok(())
+}
+
+/// Extracts `runtimes/win-x64/native/onnxruntime.dll` from a NuGet zip archive after rejecting
+/// any path-traversal entries (`..`) and verifying its SHA-256 against `expected_sha256`.
+fn extract_verified_ort_dll(nupkg: &[u8], expected_sha256: &str) -> Result<Vec<u8>, String> {
+    let cursor = std::io::Cursor::new(nupkg);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("ONNX Runtime zip error: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        let name = entry.name().replace('\\', "/");
+        if name.contains("..") {
+            return Err(format!("Unsafe zip entry path: {name}"));
+        }
+        if name.ends_with("runtimes/win-x64/native/onnxruntime.dll") {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf).map_err(|e| format!("Extract onnxruntime.dll: {e}"))?;
+            verify_sha256(&buf, expected_sha256)?;
+            return Ok(buf);
+        }
+    }
+    Err("onnxruntime.dll not found inside Microsoft.ML.OnnxRuntime.DirectML package".into())
+}
+
 /// Fetches `onnxruntime.dll` (DirectML build) into `dir` unless it is already there.
 pub(crate) async fn download_ort_directml(
     client: &reqwest::Client,
@@ -371,25 +408,10 @@ pub(crate) async fn download_ort_directml(
             percent: calc_percent(done, total, 0, 10),
         }));
     }
-    let cursor = std::io::Cursor::new(nupkg);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("ONNX Runtime zip error: {e}"))?;
-    let mut extracted = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
-        let name = entry.name().replace('\\', "/");
-        if name.ends_with("runtimes/win-x64/native/onnxruntime.dll") {
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut buf).map_err(|e| format!("Extract onnxruntime.dll: {e}"))?;
-            let tmp = dll_dest.with_extension("tmp");
-            std::fs::write(&tmp, &buf).map_err(|e| format!("Write onnxruntime.dll: {e}"))?;
-            std::fs::rename(&tmp, &dll_dest).map_err(|e| format!("Rename onnxruntime.dll: {e}"))?;
-            extracted = true;
-            break;
-        }
-    }
-    if !extracted {
-        return Err("onnxruntime.dll not found inside Microsoft.ML.OnnxRuntime.DirectML package".into());
-    }
+    let buf = extract_verified_ort_dll(&nupkg, ORT_DML_WIN_X64_SHA256)?;
+    let tmp = dll_dest.with_extension("tmp");
+    std::fs::write(&tmp, &buf).map_err(|e| format!("Write onnxruntime.dll: {e}"))?;
+    std::fs::rename(&tmp, &dll_dest).map_err(|e| format!("Rename onnxruntime.dll: {e}"))?;
     Ok(())
 }
 
@@ -1436,5 +1458,70 @@ mod tests {
             assert_eq!(st["executionProvider"], "DirectML", "Kokoro FP16 must run on DirectML");
         }
         assert_eq!(st["loadedVariant"], "fp16");
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn verify_sha256_accepts_matching_hex_and_rejects_mismatch() {
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_sha256(b"abc", expected).is_ok());
+        assert!(verify_sha256(b"abc", &expected.to_uppercase()).is_ok());
+        assert!(verify_sha256(b"abc", &format!("  {expected}  ")).is_ok());
+
+        let err = verify_sha256(b"abcd", expected).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_verified_ort_dll_rejects_path_traversal() {
+        let payload = b"fake-dll";
+        let expected = "2468b44c9a2e98bb997f2cf6c4c63c9be14d43a210f31932e59429c8fd614896";
+        let zip_with_dotdot_dll = build_test_zip(&[("../runtimes/win-x64/native/onnxruntime.dll", payload)]);
+        let err = extract_verified_ort_dll(&zip_with_dotdot_dll, expected).unwrap_err();
+        assert!(err.contains("Unsafe zip entry path"), "unexpected error: {err}");
+
+        let zip_with_other_dotdot = build_test_zip(&[
+            ("foo/../bar.txt", b"x"),
+            ("runtimes/win-x64/native/onnxruntime.dll", payload),
+        ]);
+        let err2 = extract_verified_ort_dll(&zip_with_other_dotdot, expected).unwrap_err();
+        assert!(err2.contains("Unsafe zip entry path"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn extract_verified_ort_dll_verifies_hash_and_extracts_valid_entry() {
+        let payload = b"abc";
+        let sha_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let valid_zip = build_test_zip(&[
+            ("lib/net8.0/readme.txt", b"hello"),
+            ("runtimes/win-x64/native/onnxruntime.dll", payload),
+        ]);
+
+        let extracted = extract_verified_ort_dll(&valid_zip, sha_abc).unwrap();
+        assert_eq!(extracted, payload);
+
+        let err = extract_verified_ort_dll(&valid_zip, ORT_DML_WIN_X64_SHA256).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_verified_ort_dll_errors_when_missing() {
+        let zip = build_test_zip(&[("runtimes/linux-x64/native/libonnxruntime.so", b"elf")]);
+        let err = extract_verified_ort_dll(&zip, ORT_DML_WIN_X64_SHA256).unwrap_err();
+        assert!(err.contains("not found"), "unexpected error: {err}");
     }
 }

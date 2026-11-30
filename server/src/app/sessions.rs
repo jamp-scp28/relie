@@ -1122,7 +1122,7 @@ async fn refresh_mcp_for(s: &AppState, names: &[String]) {
     }
 }
 
-async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
+pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     let s = &s;
     let id = id.as_str();
     let names = mentions(&prompt);

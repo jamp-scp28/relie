@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 const RESOLVER_PREFIX: &str = "[Resolve & Unblock]";
 
-fn batch_lock(batch_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn batch_lock(batch_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock();
@@ -44,6 +44,10 @@ pub struct BatchTaskInput {
     pub engine: Option<String>,
     pub model: Option<String>,
     pub skip: Option<bool>,
+    #[serde(alias = "owned_files")]
+    pub owned_files: Option<Vec<String>>,
+    #[serde(alias = "expected_outcome")]
+    pub expected_outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +59,8 @@ pub struct StartBatchRequest {
     pub repo_root: Option<String>,
     pub max_concurrency: Option<usize>,
     pub proposal_ids_to_consume: Option<Vec<i64>>,
+    #[serde(alias = "expected_result")]
+    pub expected_result: Option<String>,
     pub tasks: Vec<BatchTaskInput>,
 }
 
@@ -163,6 +169,9 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
             String::new()
         };
         db::set_batch_integration_branches(&c, bid, &int_branch, "", &now).map_err(e500)?;
+        if let Some(exp) = req.expected_result.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            db::set_batch_expected_result(&c, bid, Some(exp), &now).map_err(e500)?;
+        }
 
         for (i, t) in req.tasks.iter().enumerate() {
             let t_title = t.title.trim();
@@ -173,7 +182,7 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
             let prompt = t.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(t_title);
             let extra = t.extra_context.as_deref().map(str::trim).unwrap_or("");
             let wave = t.wave.unwrap_or(1).max(1);
-            db::add_batch_task(
+            let tid = db::add_batch_task(
                 &c,
                 bid,
                 i as i64,
@@ -187,6 +196,18 @@ pub async fn start_batch(s: &AppState, req: StartBatchRequest) -> Result<Value> 
                 &now,
             )
             .map_err(e500)?;
+            let owned: Vec<String> = t
+                .owned_files
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty())
+                .collect();
+            let outcome = t.expected_outcome.as_deref().map(str::trim).unwrap_or("");
+            if !owned.is_empty() || !outcome.is_empty() {
+                db::set_task_contract(&c, tid, &owned, outcome, &now).map_err(e500)?;
+            }
         }
 
         if let Some(ref pids) = req.proposal_ids_to_consume {
@@ -391,18 +412,24 @@ pub fn dispatch_ready<'a>(s: &'a AppState, batch_id: i64) -> std::pin::Pin<Box<d
 }
 
 pub async fn on_session_done(s: &AppState, session_id: &str, ok: bool, err_msg: Option<&str>) {
-    let (task, batch) = {
+    let (found, is_review) = {
         let c = s.db.lock();
-        let Some(t) = db::find_task_by_session(&c, session_id).ok().flatten() else {
-            return;
-        };
-        if t.status != "running" {
-            return;
+        if let Some(t) = db::find_task_by_session(&c, session_id).ok().flatten() {
+            if t.status != "running" {
+                (None, false)
+            } else {
+                (db::get_batch_row(&c, t.batch_id).ok().flatten().map(|b| (t, b)), false)
+            }
+        } else {
+            let rev = db::find_review_by_session(&c, session_id).ok().flatten().is_some();
+            (None, rev)
         }
-        let Some(b) = db::get_batch_row(&c, t.batch_id).ok().flatten() else {
-            return;
-        };
-        (t, b)
+    };
+    let Some((task, batch)) = found else {
+        if is_review {
+            super::review::on_review_session_done(s, session_id, ok, err_msg).await;
+        }
+        return;
     };
 
     let is_resolver = task.title.starts_with(RESOLVER_PREFIX);
@@ -608,12 +635,6 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
         (b, tasks)
     };
 
-    if !batch.integration_worktree.is_empty() && !batch.repo_root.is_empty() {
-        let r = batch.repo_root.clone();
-        let iw = batch.integration_worktree.clone();
-        let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&iw))).await;
-    }
-
     let has_failures = tasks.iter().any(|t| t.status == "failed" || t.status == "conflict");
     let new_status = if has_failures { "failed" } else { "completed" };
     let has_int_commits = if new_status == "completed" && !batch.repo_root.is_empty() && !batch.integration_branch.is_empty() {
@@ -626,8 +647,65 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
     } else {
         false
     };
+
+    let repo_cfg = if !batch.repo_root.is_empty() {
+        super::gates::load_repo_config(&s.ws, &batch.repo_root)
+    } else {
+        super::gates::RepoConfig::default()
+    };
+
+    let mut temp_preflight_wt: Option<std::path::PathBuf> = None;
+    let preflight_pkt = if new_status == "completed" && has_int_commits {
+        let needs_wt = repo_cfg.review.verify_cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) || repo_cfg.review.flowmap;
+        let effective_wt = if !batch.integration_worktree.is_empty() && Path::new(&batch.integration_worktree).exists() {
+            std::path::PathBuf::from(&batch.integration_worktree)
+        } else if needs_wt {
+            let repo = Path::new(&batch.repo_root);
+            let repo_name = repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into());
+            let p = worktree::worktree_base(repo, Some(&s.ws)).join(format!("{repo_name}-b{batch_id}-pre"));
+            let r_clone = batch.repo_root.clone();
+            let p_clone = p.clone();
+            let ws_clone = s.ws.clone();
+            let ib = batch.integration_branch.clone();
+            let attached = tokio::task::spawn_blocking(move || {
+                worktree::ensure_outside_workspace(&p_clone, &ws_clone)?;
+                worktree::attach_worktree(Path::new(&r_clone), &p_clone, &ib)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .is_some();
+            if attached {
+                temp_preflight_wt = Some(p.clone());
+                p
+            } else {
+                std::path::PathBuf::from(&batch.repo_root)
+            }
+        } else {
+            std::path::PathBuf::from(&batch.repo_root)
+        };
+        super::review::run_and_persist_preflight(s, &batch, &tasks, &effective_wt).await
+    } else {
+        None
+    };
+
+    if let Some(ref pre_wt) = temp_preflight_wt {
+        let r = batch.repo_root.clone();
+        let pw = pre_wt.clone();
+        let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), &pw)).await;
+    }
+
+    if !batch.integration_worktree.is_empty() && !batch.repo_root.is_empty() {
+        let r = batch.repo_root.clone();
+        let iw = batch.integration_worktree.clone();
+        let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(Path::new(&r), Path::new(&iw))).await;
+    }
+
     let now = chrono::Utc::now().to_rfc3339();
-    {
+    let should_auto_review = {
         let c = s.db.lock();
         let _ = db::set_batch_integration_worktree(&c, batch_id, "", &now);
         let _ = db::update_batch_status(&c, batch_id, new_status, &now);
@@ -644,10 +722,32 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
         if let Some(g) = batch.goal_id {
             let _ = db::add_event(&c, g, "note", None, &format!("batch #{batch_id} {new_status}"), &now);
         }
-    }
+
+        if new_status == "completed" && has_int_commits {
+            let policy = repo_cfg.review.auto_review.as_deref().unwrap_or("off");
+            let is_critical = preflight_pkt
+                .as_ref()
+                .is_some_and(|p| p.risk_tier == crate::domain::review::RiskTier::Critical);
+            let has_pending_fix_followup = db::list_batch_reviews(&c, batch_id)
+                .ok()
+                .and_then(|revs| revs.into_iter().last())
+                .is_some_and(|r| r.verdict.as_deref() == Some("CHANGES_REQUESTED"));
+            policy == "always" || (policy == "critical" && is_critical) || has_pending_fix_followup
+        } else {
+            false
+        }
+    };
+
+    drop(_guard);
     emit(s, json!({ "type": "batches" }));
     emit(s, json!({ "type": "proposals" }));
     emit(s, json!({ "type": "goals" }));
+
+    if should_auto_review {
+        if let Err(e) = super::review::start_review(s, batch_id, Default::default()).await {
+            eprintln!("[relie] auto-review for batch #{batch_id}: {e}");
+        }
+    }
 }
 
 pub async fn merge_batch_to_base(s: &AppState, batch_id: i64) -> Result<Value> {

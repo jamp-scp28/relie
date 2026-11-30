@@ -1548,6 +1548,10 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             let (reply, parked) = crate::domain::agents::split_parked(&reply);
             let (reply, goal_status) = crate::domain::agents::split_goal_status(&reply);
             let (reply, lesson) = crate::domain::agents::split_lesson(&reply);
+            let (reply, spoken) = crate::domain::agents::split_spoken(&reply);
+            if let Some(sp) = spoken {
+                super::talking::set_session_spoken(&id, sp);
+            }
             let (role, text, status) = match &outcome {
                 Ok(_) => ("agent", reply.as_str(), "idle"),
                 Err(e) if e == "Redirected by user" => ("agent", REDIRECTED, "idle"),

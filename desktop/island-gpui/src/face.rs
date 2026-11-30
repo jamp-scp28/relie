@@ -141,9 +141,16 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
             let flap = if level > 0.02 {
                 level
             } else {
-                (0.45 * (t * 8.5).sin().abs() * (0.6 + 0.4 * (t * 2.4).sin()) + 0.04 * (t * 21.0).sin()).max(0.0)
+                (0.55 * (t * 8.5).sin().abs() * (0.65 + 0.35 * (t * 2.4).sin()) + 0.06 * (t * 21.0).sin()).max(0.0)
             };
-            Targets { mouth: 0.14 + flap.min(1.0) * 0.86, smile: 0.2, glow: 0.4 + flap * 0.35, ..base }
+            let flap = flap.min(1.0);
+            Targets {
+                mouth: 0.16 + flap * 0.84,
+                smile: 0.25,
+                glow: 0.62 + flap * 0.38,
+                pupil: 1.02 + flap * 0.20,
+                ..base
+            }
         }
         FaceMode::Alert => Targets {
             eye_open: 1.2,
@@ -290,43 +297,30 @@ impl FaceAnim {
 }
 
 /// Static `<defs>` for the cyber-visor avatar. `{GLOW}`, `{ACCENT}`, `{ACCENT_HI}`, and `{ACCENT_LO}` are
-/// replaced with the mode's HUD palette (preserving `relie.svg`'s signature cyan in Idle).
-const SVG_DEFS: &str = r##"<defs><radialGradient id="halo"><stop offset="45%" stop-color="{GLOW}" stop-opacity="0.34"/><stop offset="100%" stop-color="{GLOW}" stop-opacity="0"/></radialGradient><clipPath id="visor-clip"><rect x="122" y="72" width="268" height="364" rx="134"/></clipPath><radialGradient id="visor-bg" cx="50%" cy="44%" r="60%"><stop offset="0%" stop-color="#1e2a34"/><stop offset="68%" stop-color="#141d24"/><stop offset="100%" stop-color="#0e151b"/></radialGradient><radialGradient id="left-eye-aura" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ff8c38" stop-opacity="0.45"/><stop offset="55%" stop-color="#e86a17" stop-opacity="0.16"/><stop offset="100%" stop-color="#e86a17" stop-opacity="0"/></radialGradient><radialGradient id="left-pupil" cx="44%" cy="42%" r="54%"><stop offset="0%" stop-color="#ffd9a8"/><stop offset="55%" stop-color="#ff943d"/><stop offset="100%" stop-color="#d95814"/></radialGradient><radialGradient id="right-eye-aura" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ff9d47" stop-opacity="0.42"/><stop offset="58%" stop-color="#e87424" stop-opacity="0.18"/><stop offset="100%" stop-color="#e87424" stop-opacity="0"/></radialGradient><radialGradient id="right-core" cx="45%" cy="45%" r="55%"><stop offset="0%" stop-color="#ffe0b3"/><stop offset="62%" stop-color="#ffac63"/><stop offset="100%" stop-color="#f28436"/></radialGradient><linearGradient id="cyan-arc-grad" x1="336" y1="180" x2="328" y2="380" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="{ACCENT_HI}" stop-opacity="0.95"/><stop offset="55%" stop-color="{ACCENT}" stop-opacity="0.95"/><stop offset="100%" stop-color="{ACCENT_LO}" stop-opacity="0.35"/></linearGradient><filter id="hud-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>"##;
+/// replaced with the mode's HUD palette (preserving `logo.svg`'s signature cyan in Idle), and `{EYE_*}`
+/// switch the cyber-eyes from warm amber to luminous electric blue while speaking.
+const SVG_DEFS: &str = r##"<defs><radialGradient id="halo"><stop offset="45%" stop-color="{GLOW}" stop-opacity="{HALO_OP}"/><stop offset="100%" stop-color="{GLOW}" stop-opacity="0"/></radialGradient><clipPath id="visor-clip"><rect x="94" y="124" width="300" height="278" rx="116"/></clipPath><linearGradient id="chassis-main" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#8da4b5"/><stop offset="48%" stop-color="#6e8494"/><stop offset="100%" stop-color="#4c6070"/></linearGradient><linearGradient id="chassis-dark" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#5d7282"/><stop offset="100%" stop-color="#3a4b59"/></linearGradient><linearGradient id="brow-plate" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#9cb3c4"/><stop offset="100%" stop-color="#667c8c"/></linearGradient><radialGradient id="visor-bg" cx="50%" cy="46%" r="62%"><stop offset="0%" stop-color="#1d2a35"/><stop offset="68%" stop-color="#121b23"/><stop offset="100%" stop-color="#0b1117"/></radialGradient><radialGradient id="eye-aura" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="{EYE_AURA_HI}" stop-opacity="{EYE_AURA_OP_HI}"/><stop offset="55%" stop-color="{EYE_AURA_LO}" stop-opacity="{EYE_AURA_OP_LO}"/><stop offset="100%" stop-color="{EYE_AURA_LO}" stop-opacity="0"/></radialGradient><radialGradient id="left-pupil" cx="42%" cy="40%" r="56%"><stop offset="0%" stop-color="{EYE_CORE_HI}"/><stop offset="48%" stop-color="{EYE_CORE_MID}"/><stop offset="100%" stop-color="{EYE_CORE_LO}"/></radialGradient><radialGradient id="right-core" cx="44%" cy="42%" r="56%"><stop offset="0%" stop-color="{EYE_CORE_HI}"/><stop offset="52%" stop-color="{EYE_CORE_MID}"/><stop offset="100%" stop-color="{EYE_CORE_LO}"/></radialGradient><linearGradient id="cyan-arc-grad" x1="340" y1="168" x2="326" y2="352" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="{ACCENT_HI}" stop-opacity="0.98"/><stop offset="58%" stop-color="{ACCENT}" stop-opacity="0.92"/><stop offset="100%" stop-color="{ACCENT_LO}" stop-opacity="0.25"/></linearGradient><filter id="hud-glow" x="-35%" y="-35%" width="170%" height="170%"><feGaussianBlur stdDeviation="4" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>"##;
 
-/// Armored helmet chassis, side cyber-receiver, and chin armor (static geometry from `relie.svg`).
-const SVG_CHASSIS: &str = r##"<g id="chassis"><path d="M 100 188 L 91 188 C 85 188 82 192 82 198 L 82 252 C 82 258 85 262 91 262 L 100 262 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round"/><g id="cyber-receiver"><path d="M 402 130 L 434 130 C 438 130 441 132 443 136 L 450 156 L 410 156 Z" fill="#536675" stroke="#0c1218" stroke-width="3" stroke-linejoin="round"/><path d="M 426 130 L 436 130 L 441 142 L 429 142 Z" fill="#758a99" stroke="#0c1218" stroke-width="2" stroke-linejoin="round"/><path d="M 412 266 L 452 266 L 452 288 C 452 296 446 301 438 301 L 414 301 Z" fill="#536675" stroke="#0c1218" stroke-width="3" stroke-linejoin="round"/><path d="M 466 172 L 473 172 C 477 172 480 175 480 180 L 480 242 C 480 247 477 250 473 250 L 466 250 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round"/><path d="M 408 156 L 458 156 C 464 156 468 160 468 166 L 468 258 C 468 264 464 268 458 268 L 412 268 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round"/><rect x="424" y="168" width="34" height="42" rx="4" fill="#536675" stroke="#0c1218" stroke-width="2.2"/><rect x="424" y="220" width="34" height="34" rx="4" fill="#536675" stroke="#0c1218" stroke-width="2.2"/><rect x="445" y="241" width="8" height="8" rx="1.5" fill="#425361" stroke="#0c1218" stroke-width="1.6"/></g><rect x="98" y="28" width="316" height="436" rx="158" fill="#758a99" stroke="#0c1218" stroke-width="3.2"/><path d="M 158 64 L 164 72 C 170 74 176 72 182 68 C 228 42 284 42 330 68 C 336 72 342 74 348 72 L 354 64" fill="none" stroke="#0c1218" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M 98 280 C 86 282 81 288 81 300 C 84 406 160 482 256 482 C 352 482 428 406 431 300 C 431 288 426 282 414 280 C 414 386 346 462 256 462 C 166 462 98 386 98 280 Z" fill="#566978" stroke="#0c1218" stroke-width="3.2" stroke-linejoin="round"/><rect x="112" y="60" width="288" height="386" rx="144" fill="#566978" stroke="#0c1218" stroke-width="2.6"/><g id="chin-armor"><path d="M 192 404 L 192 422 C 232 436 280 436 320 422 L 320 404" fill="none" stroke="#0c1218" stroke-width="2.6" stroke-linejoin="round"/><path d="M 200 404 L 200 416 C 236 427 276 427 312 416 L 312 404 Z" fill="#24303a" stroke="#0c1218" stroke-width="2.2" stroke-linejoin="round"/><line x1="208" y1="414" x2="216" y2="416" stroke="#62788a" stroke-width="2.2" stroke-linecap="round"/><line x1="296" y1="416" x2="304" y2="414" stroke="#62788a" stroke-width="2.2" stroke-linecap="round"/><path d="M 166 431 L 166 410 C 166 408 168 407 170 407 L 179 407 C 181 407 182 408 182 410 L 182 438" fill="#445563" stroke="#0c1218" stroke-width="2.4" stroke-linejoin="round"/><path d="M 346 431 L 346 410 C 346 408 344 407 342 407 L 333 407 C 331 407 330 408 330 410 L 330 438" fill="#445563" stroke="#0c1218" stroke-width="2.4" stroke-linejoin="round"/></g></g>"##;
+/// Compact armored helmet chassis, sculpted brow plate, side cyber-receiver, and chin armor.
+const SVG_CHASSIS: &str = r##"<g id="chassis"><path d="M 68 200 L 50 200 C 42 200 38 205 38 213 L 38 273 C 38 281 42 286 50 286 L 68 286 Z" fill="url(#chassis-main)" stroke="#0c1218" stroke-width="5.5" stroke-linejoin="round"/><g id="cyber-receiver"><path d="M 414 152 L 444 152 C 449 152 453 155 455 160 L 461 178 L 418 178 Z" fill="url(#chassis-dark)" stroke="#0c1218" stroke-width="5" stroke-linejoin="round"/><path d="M 418 286 L 458 286 L 458 308 C 458 317 451 323 442 323 L 416 323 Z" fill="url(#chassis-dark)" stroke="#0c1218" stroke-width="5" stroke-linejoin="round"/><path d="M 464 196 L 472 196 C 477 196 480 200 480 205 L 480 263 C 480 268 477 272 472 272 L 464 272 Z" fill="url(#chassis-main)" stroke="#0c1218" stroke-width="5" stroke-linejoin="round"/><path d="M 416 176 L 458 176 C 464 176 468 181 468 187 L 468 277 C 468 283 464 288 458 288 L 416 288 Z" fill="url(#chassis-main)" stroke="#0c1218" stroke-width="5.5" stroke-linejoin="round"/><rect x="428" y="191" width="28" height="36" rx="5" fill="#465969" stroke="#0c1218" stroke-width="3.5"/><rect x="428" y="238" width="28" height="34" rx="5" fill="#465969" stroke="#0c1218" stroke-width="3.5"/><circle cx="442" cy="255" r="4" fill="{ACCENT}"/></g><rect x="64" y="64" width="360" height="380" rx="154" fill="url(#chassis-main)" stroke="#0c1218" stroke-width="6"/><path d="M 64 272 C 51 275 46 283 47 296 C 53 392 135 456 244 456 C 353 456 435 392 441 296 C 442 283 437 275 424 272 C 420 366 348 432 244 432 C 140 432 68 366 64 272 Z" fill="url(#chassis-dark)" stroke="#0c1218" stroke-width="5.5" stroke-linejoin="round"/><rect x="82" y="108" width="324" height="308" rx="128" fill="#445666" stroke="#0c1218" stroke-width="5"/><path d="M 134 94 C 166 72 204 66 244 66 C 284 66 322 72 354 94 L 344 126 C 314 114 280 110 244 110 C 208 110 174 114 144 126 Z" fill="url(#brow-plate)" stroke="#0c1218" stroke-width="4.5" stroke-linejoin="round"/><path d="M 192 94 L 296 94" stroke="#b8d0e0" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.65"/><g id="chin-armor"><path d="M 184 398 L 184 416 C 222 429 266 429 304 416 L 304 398 Z" fill="#1e2a34" stroke="#0c1218" stroke-width="4" stroke-linejoin="round"/><line x1="208" y1="412" x2="280" y2="412" stroke="#62788a" stroke-width="3.5" stroke-linecap="round"/></g></g>"##;
 
-/// Visor background fill and HUD grid lines (drawn inside `visor-clip`).
-const SVG_VISOR_BG: &str = r##"<rect x="122" y="72" width="268" height="364" fill="url(#visor-bg)"/><g id="visor-hud" fill="none"><line x1="256" y1="112" x2="256" y2="336" stroke="#4f6678" stroke-width="1" stroke-opacity="0.45"/><path d="M 148 206 A 110 110 0 0 1 364 206" stroke="#5c768a" stroke-width="1" stroke-opacity="0.4"/><path d="M 192 180 A 72 72 0 0 1 320 180" stroke="#5c768a" stroke-width="0.9" stroke-opacity="0.32"/><path d="M 176 146 A 98 98 0 0 1 200 130" stroke="#6d8ba1" stroke-width="3.5" stroke-opacity="0.32"/><path d="M 326 138 A 98 98 0 0 1 344 156" stroke="#6d8ba1" stroke-width="2" stroke-opacity="0.3"/><line x1="162" y1="112" x2="350" y2="112" stroke="#4f6678" stroke-width="0.8" stroke-opacity="0.25"/><path d="M 144 300 A 120 120 0 0 0 368 300" stroke="#5c768a" stroke-width="1.1" stroke-opacity="0.35"/></g>"##;
+/// Visor background fill, subtle glass sheen, and minimal HUD centerline (drawn inside `visor-clip`).
+const SVG_VISOR_BG: &str = r##"<rect x="94" y="124" width="300" height="278" fill="url(#visor-bg)"/><path d="M 134 156 A 140 72 0 0 1 354 156" fill="none" stroke="#8fb4cc" stroke-width="3" stroke-opacity="0.18" stroke-linecap="round"/><g id="visor-hud" fill="none"><line x1="244" y1="146" x2="244" y2="294" stroke="#4f6678" stroke-width="1.8" stroke-opacity="0.35"/><path d="M 122 284 A 132 108 0 0 0 366 284" stroke="#5c768a" stroke-width="1.8" stroke-opacity="0.28"/></g>"##;
 
-/// Static reticle rings & crosshairs of the left eye (centered at `(0, 0)` inside `translate(185, 258)`).
-const SVG_LEFT_RETICLE: &str = r##"<circle r="54" fill="url(#left-eye-aura)"/><circle r="54" fill="none" stroke="#8fa8bd" stroke-width="1.8" stroke-dasharray="1.5 5.2" stroke-opacity="0.8"/><circle r="47" fill="none" stroke="#6c8499" stroke-width="3" stroke-dasharray="1.2 2.4" stroke-opacity="0.65"/><circle r="47" fill="none" stroke="#9bb5c9" stroke-width="1.2" stroke-dasharray="32 41.8" stroke-dashoffset="16" stroke-opacity="0.85"/><circle r="41" fill="none" stroke="#96b0c4" stroke-width="1.5" stroke-opacity="0.9"/><circle r="35" fill="none" stroke="#0d141a" stroke-width="6.5"/><circle r="37.5" fill="none" stroke="#d9823b" stroke-width="0.9" stroke-opacity="0.65"/><circle r="27" fill="none" stroke="#8fa8bd" stroke-width="2.4" stroke-dasharray="1 2.2" stroke-opacity="0.85"/><circle r="23.5" fill="none" stroke="#627b8f" stroke-width="1" stroke-opacity="0.8"/><circle r="19" fill="none" stroke="#eb8938" stroke-width="1.6" stroke-opacity="0.9"/><g stroke="#b2cadc" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.85"><line x1="0" y1="-63" x2="0" y2="-52"/><line x1="0" y1="52" x2="0" y2="63"/><line x1="-63" y1="0" x2="-52" y2="0"/><line x1="52" y1="0" x2="63" y2="0"/><line x1="-35" y1="-35" x2="-30" y2="-30"/><line x1="35" y1="-35" x2="30" y2="-30"/><line x1="-35" y1="35" x2="-30" y2="30"/><line x1="35" y1="35" x2="30" y2="30"/></g>"##;
+/// Static reticle rings & crosshairs of the left eye (centered at `(0, 0)` inside `translate(174, 238)`).
+const SVG_LEFT_RETICLE: &str = r##"<circle r="46" fill="none" stroke="#8fb0c7" stroke-width="3.5" stroke-dasharray="22 10 8 10" stroke-opacity="0.88"/><g stroke="#b8d4e6" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.9"><line x1="0" y1="-55" x2="0" y2="-42"/><line x1="0" y1="42" x2="0" y2="55"/><line x1="-55" y1="0" x2="-42" y2="0"/><line x1="42" y1="0" x2="55" y2="0"/></g><circle r="34" fill="#0c141c" stroke="#1e2d3a" stroke-width="2.5"/><circle r="30" fill="none" stroke="{EYE_RING}" stroke-width="5" stroke-opacity="0.95"/>"##;
 
-/// Base voice-wave equalizer bars from `relie.svg`: `(x, base_half_height, stroke_width)`.
-const WAVE_BARS: [(i32, f32, f32); 23] = [
-    (-68, 2.0, 2.0),
-    (-62, 3.5, 2.0),
-    (-56, 5.5, 2.0),
-    (-50, 8.0, 2.0),
-    (-44, 12.0, 2.2),
-    (-38, 16.0, 2.2),
-    (-32, 11.0, 2.2),
-    (-26, 7.0, 2.2),
-    (-20, 13.0, 2.2),
-    (-14, 19.0, 2.2),
-    (-8, 27.0, 2.4),
-    (-2, 35.0, 2.5),
-    (4, 25.0, 2.4),
-    (10, 17.0, 2.2),
-    (16, 11.0, 2.2),
-    (22, 7.0, 2.2),
-    (28, 10.0, 2.2),
-    (34, 16.0, 2.2),
-    (40, 12.0, 2.2),
-    (46, 8.0, 2.0),
-    (52, 5.5, 2.0),
-    (58, 3.5, 2.0),
-    (64, 2.0, 2.0),
+/// Bold pill voice-wave equalizer bars from `logo.svg`: `(x, base_half_height, stroke_width)`.
+const WAVE_BARS: [(i32, f32, f32); 9] = [
+    (-64, 7.0, 8.5),
+    (-48, 13.0, 8.5),
+    (-32, 20.0, 8.5),
+    (-16, 15.0, 8.5),
+    (0, 27.0, 9.5),
+    (16, 16.0, 8.5),
+    (32, 21.0, 8.5),
+    (48, 12.0, 8.5),
+    (64, 7.0, 8.5),
 ];
 
 /// The character split into independently cached layers, back to front:
@@ -405,53 +399,123 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     let float_y = float_y * (VIEWBOX_SIZE / 256.0);
     let tilt = if anim.reduced_motion { 0.0 } else { p.gaze_x * 2.5 };
     let happy = mode == FaceMode::Happy;
+    let speaking = mode == FaceMode::Speaking;
     let glow_c = format!("#{glow:06X}");
     let (accent_c, accent_hi_c, accent_lo_c) = if mode == FaceMode::Idle {
         ("#63cde0".to_string(), "#7ce3f5".to_string(), "#4bb3c9".to_string())
     } else {
         (glow_c.clone(), format!("#{eye:06X}"), format!("#{core:06X}"))
     };
+    let (
+        halo_op,
+        eye_aura_hi,
+        eye_aura_lo,
+        eye_aura_op_hi,
+        eye_aura_op_lo,
+        eye_core_hi,
+        eye_core_mid,
+        eye_core_lo,
+        eye_ring,
+        eye_hex,
+        eye_inner_ring,
+        eye_core_stroke,
+        spec_fill,
+    ) = if speaking {
+        (
+            "0.52",
+            "#38BDF8",
+            "#0284C7",
+            "0.78",
+            "0.30",
+            "#F0F9FF",
+            "#38BDF8",
+            "#0284C7",
+            "#38BDF8",
+            "#60A5FA",
+            "#7DD3FC",
+            "#E0F2FE",
+            "#F0F9FF",
+        )
+    } else {
+        (
+            "0.34",
+            "#ff943d",
+            "#e86a17",
+            "0.48",
+            "0.16",
+            "#fff4d6",
+            "#ff9c47",
+            "#d9530f",
+            "#f28c38",
+            "#f59442",
+            "#ffad66",
+            "#ffe8c4",
+            "#fff7e6",
+        )
+    };
     let defs = SVG_DEFS
         .replace("{GLOW}", &glow_c)
+        .replace("{HALO_OP}", halo_op)
         .replace("{ACCENT}", &accent_c)
         .replace("{ACCENT_HI}", &accent_hi_c)
-        .replace("{ACCENT_LO}", &accent_lo_c);
+        .replace("{ACCENT_LO}", &accent_lo_c)
+        .replace("{EYE_AURA_HI}", eye_aura_hi)
+        .replace("{EYE_AURA_LO}", eye_aura_lo)
+        .replace("{EYE_AURA_OP_HI}", eye_aura_op_hi)
+        .replace("{EYE_AURA_OP_LO}", eye_aura_op_lo)
+        .replace("{EYE_CORE_HI}", eye_core_hi)
+        .replace("{EYE_CORE_MID}", eye_core_mid)
+        .replace("{EYE_CORE_LO}", eye_core_lo);
 
     let head_xform = format!("translate(256 256) rotate({tilt:.2}) scale({breathe:.4}) translate(-256 -256)");
     let dynamic_xform = format!("translate(256 256) rotate({tilt:.2}) translate(-256 -256)");
     let open_y = p.eye_open.clamp(0.06, 1.15);
     let gx = p.gaze_x * 9.0;
     let gy = p.gaze_y * 7.5;
+    let aura_op = if speaking {
+        (((0.62 + p.glow * 0.38).min(1.0)) / 0.125).round() * 0.125
+    } else {
+        ((0.75 + p.glow * 0.25).min(1.0) / 0.125).round() * 0.125
+    };
 
-    // Layer 0: Ambient halo behind the helmet.
+    // Layer 0: Ambient halo behind the helmet (pulses brighter while speaking).
+    let halo_glow_q = if speaking { (p.glow / 0.125).round() * 0.125 } else { p.glow };
     let halo = format!(
         r#"<circle cx="256" cy="256" r="{:.2}" fill="url(#halo)" opacity="{:.3}"/>"#,
-        220.0 + p.glow * 16.0,
-        0.10 + p.glow * 0.24
+        220.0 + halo_glow_q * if speaking { 24.0 } else { 16.0 },
+        if speaking { 0.22 + halo_glow_q * 0.36 } else { 0.10 + halo_glow_q * 0.24 }
     );
 
     // Layer 1: Helmet chassis + clipped visor background, HUD grid, and left targeting-reticle eye.
-    let mut base = String::with_capacity(5200);
-    let _ = write!(base, r#"<g transform="{head_xform}">{SVG_CHASSIS}<g clip-path="url(#visor-clip)">{SVG_VISOR_BG}"#);
-    let _ = write!(base, r#"<g id="eye-left" transform="translate(185, 258)">{SVG_LEFT_RETICLE}"#);
+    let chassis = SVG_CHASSIS.replace("{ACCENT}", &accent_c);
+    let left_reticle = SVG_LEFT_RETICLE.replace("{EYE_RING}", eye_ring);
+    let mut base = String::with_capacity(4400);
+    let _ = write!(base, r#"<g transform="{head_xform}">{chassis}<g clip-path="url(#visor-clip)">{SVG_VISOR_BG}"#);
+    let _ = write!(
+        base,
+        r##"<g id="eye-left" transform="translate(174, 238)"><circle r="{:.1}" fill="url(#eye-aura)" opacity="{aura_op:.3}"/>{left_reticle}"##,
+        if speaking { 62.0 } else { 56.0 }
+    );
     if happy {
         base.push_str(
-            r##"<path d="M -18 4 Q 0 -16 18 4" stroke="#ffd9a8" stroke-width="5.5" stroke-linecap="round" fill="none" filter="url(#hud-glow)"/>"##,
+            r##"<path d="M -18 5 Q 0 -17 18 5" stroke="#fff4d6" stroke-width="6.5" stroke-linecap="round" fill="none" filter="url(#hud-glow)"/>"##,
         );
     } else {
-        let pupil_r = (14.0 * p.pupil).clamp(9.0, 18.0);
-        let inner_r = (pupil_r * 0.43).clamp(4.0, 8.0);
+        let raw_pupil_r = (18.0 * p.pupil).clamp(12.0, 23.0);
+        let pupil_r = if speaking { (raw_pupil_r / 2.0).round() * 2.0 } else { raw_pupil_r };
+        let spec_r = (pupil_r * 0.30).clamp(3.8, 7.0);
+        let spec_off = -pupil_r * 0.28;
         let _ = write!(
             base,
-            r##"<g transform="scale(1 {open_y:.4}) translate({gx:.2} {gy:.2})"><circle r="{pupil_r:.2}" fill="url(#left-pupil)" filter="url(#hud-glow)"/><circle r="{inner_r:.2}" fill="#ffcf96" fill-opacity="0.85"/></g>"##
+            r##"<g transform="scale(1 {open_y:.4}) translate({gx:.2} {gy:.2})"><circle r="{pupil_r:.2}" fill="url(#left-pupil)" filter="url(#hud-glow)"/><circle cx="{spec_off:.1}" cy="{spec_off:.1}" r="{spec_r:.2}" fill="{spec_fill}" fill-opacity="0.92"/></g>"##
         );
         if p.brow < -0.1 {
             let drop = (-p.brow) * 18.0;
             let _ = write!(
                 base,
-                r##"<path d="M -56 -56 L 56 -56 L 56 {:.2} L -56 {:.2} Z" fill="#111920" opacity="0.85"/>"##,
-                -30.0 + drop,
-                -42.0 + drop
+                r##"<path d="M -56 -56 L 56 -56 L 56 {:.2} L -56 {:.2} Z" fill="#101820" opacity="0.88"/>"##,
+                -26.0 + drop,
+                -38.0 + drop
             );
         }
     }
@@ -459,52 +523,59 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
 
     // Layer 2: Right rotating hexagonal-core eye + cyan orbital arc (clipped to visor).
     let (hex_rot, ring_rot) = right_eye_rotation(mode, anim.t, anim.reduced_motion);
-    let core_scale = (0.92 + p.pupil * 0.08 + if mode == FaceMode::Alert { p.glow * 0.08 } else { 0.0 }).clamp(0.85, 1.18);
-    let core_scale_q = (core_scale / 0.05).round() * 0.05;
-    let aura_op = ((0.75 + p.glow * 0.25).min(1.0) / 0.125).round() * 0.125;
+    let core_scale = (0.92
+        + p.pupil * 0.08
+        + if mode == FaceMode::Alert { p.glow * 0.08 } else if speaking { p.glow * 0.14 } else { 0.0 })
+    .clamp(0.85, 1.24);
+    let core_scale_q = if speaking {
+        (core_scale / 0.10).round() * 0.10
+    } else {
+        (core_scale / 0.05).round() * 0.05
+    };
     let rgx = gx * 0.45;
     let rgy = gy * 0.45;
 
-    let mut right_eye = String::with_capacity(2200);
+    let mut right_eye = String::with_capacity(2000);
     let _ = write!(
         right_eye,
-        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="eye-right" transform="translate(328, 258)"><circle r="68" fill="url(#right-eye-aura)" opacity="{aura_op:.3}"/><circle r="66" fill="none" stroke="{accent_c}" stroke-width="1.8" stroke-opacity="0.9"/>"##
+        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="eye-right" transform="translate(314, 238)"><circle r="{:.1}" fill="url(#eye-aura)" opacity="{aura_op:.3}"/><circle r="54" fill="none" stroke="{accent_c}" stroke-width="3.5" stroke-opacity="0.9"/>"##,
+        if speaking { 66.0 } else { 60.0 }
     );
-    // Outer rotating hexagonal assembly + tick marks
+    // Outer rotating bold hexagon
     let _ = write!(
         right_eye,
-        r##"<g transform="rotate({hex_rot:.1})"><polygon points="-28,-54 28,-54 58,0 28,54 -28,54 -58,0" fill="none" stroke="#f29446" stroke-width="1.8" stroke-linejoin="round" stroke-opacity="0.9"/><polygon points="-25,-48 25,-48 52,0 25,48 -25,48 -52,0" fill="none" stroke="#ffba7a" stroke-width="1.1" stroke-dasharray="28 6 12 6" stroke-linejoin="round" stroke-opacity="0.8"/><g stroke="#ffad66" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.85"><line x1="-4.5" y1="-61" x2="-4.5" y2="-57"/><line x1="-1.5" y1="-61" x2="-1.5" y2="-57"/><line x1="1.5" y1="-61" x2="1.5" y2="-57"/><line x1="4.5" y1="-61" x2="4.5" y2="-57"/><line x1="-4.5" y1="57" x2="-4.5" y2="61"/><line x1="-1.5" y1="57" x2="-1.5" y2="61"/><line x1="1.5" y1="57" x2="1.5" y2="61"/><line x1="4.5" y1="57" x2="4.5" y2="61"/></g></g>"##
+        r##"<g transform="rotate({hex_rot:.1})"><polygon points="-23,-40 23,-40 46,0 23,40 -23,40 -46,0" fill="none" stroke="{eye_hex}" stroke-width="4" stroke-linejoin="round" stroke-opacity="0.95"/></g>"##
     );
-    // Counter-rotating inner mechanical rings
+    // Counter-rotating inner mechanical ring
     let _ = write!(
         right_eye,
-        r##"<g transform="rotate({ring_rot:.1})"><circle r="39" fill="none" stroke="#e88738" stroke-width="5.5" stroke-dasharray="18 4 6 3 14 5" stroke-opacity="0.8"/><circle r="34" fill="none" stroke="#ffba7a" stroke-width="2" stroke-dasharray="1.4 2.6" stroke-opacity="0.85"/><circle r="30.5" fill="none" stroke="#f79b4d" stroke-width="1.6" stroke-opacity="0.95"/></g>"##
+        r##"<g transform="rotate({ring_rot:.1})"><circle r="31" fill="none" stroke="{eye_inner_ring}" stroke-width="5" stroke-dasharray="16 7" stroke-opacity="0.9"/></g>"##
     );
     // Octagonal glowing core (blinks with open_y, subtle gaze shift & core pulse)
     if happy {
         right_eye.push_str(
-            r##"<path d="M -22 6 Q 0 -18 22 6" stroke="#ffe0b3" stroke-width="6" stroke-linecap="round" fill="none" filter="url(#hud-glow)"/>"##,
+            r##"<path d="M -20 5 Q 0 -17 20 5" stroke="#fff4d6" stroke-width="6.5" stroke-linecap="round" fill="none" filter="url(#hud-glow)"/>"##,
         );
     } else {
         let _ = write!(
             right_eye,
-            r##"<g transform="scale(1 {open_y:.4}) translate({rgx:.2} {rgy:.2}) scale({core_scale_q:.2})"><polygon points="-10,-23 10,-23 23,-10 23,10 10,23 -10,23 -23,10 -23,-10" fill="url(#right-core)" stroke="#ffe2ba" stroke-width="1.2" filter="url(#hud-glow)"/></g>"##
+            r##"<g transform="scale(1 {open_y:.4}) translate({rgx:.2} {rgy:.2}) scale({core_scale_q:.2})"><polygon points="-9,-20 9,-20 20,-9 20,9 9,20 -9,20 -20,9 -20,-9" fill="url(#right-core)" stroke="{eye_core_stroke}" stroke-width="2" filter="url(#hud-glow)"/><circle cx="-4" cy="-4" r="5.5" fill="{spec_fill}" fill-opacity="0.92"/></g>"##
         );
         if p.brow < -0.1 {
-            let drop = (-p.brow) * 20.0;
+            let drop = (-p.brow) * 18.0;
             let _ = write!(
                 right_eye,
-                r##"<path d="M -68 -68 L 68 -68 L 68 {:.2} L -68 {:.2} Z" fill="#111920" opacity="0.85"/>"##,
-                -44.0 + drop,
-                -30.0 + drop
+                r##"<path d="M -60 -60 L 60 -60 L 60 {:.2} L -60 {:.2} Z" fill="#101820" opacity="0.88"/>"##,
+                -38.0 + drop,
+                -26.0 + drop
             );
         }
     }
     right_eye.push_str(
-        r##"</g><path id="orbital-arc" d="M 338 184 C 392 224 388 308 326 382" fill="none" stroke="url(#cyan-arc-grad)" stroke-width="2.2" stroke-linecap="round" filter="url(#hud-glow)"/></g></g>"##,
+        r##"</g><path id="orbital-arc" d="M 332 168 C 384 206 382 288 326 350" fill="none" stroke="url(#cyan-arc-grad)" stroke-width="4" stroke-linecap="round" filter="url(#hud-glow)"/></g></g>"##,
     );
 
-    // Layer 3: Animated voice-wave mouth (clipped to visor).
+    // Layer 3: Animated bold pill voice-wave mouth (clipped to visor).
     let mouth_q = (p.mouth / WAVE_AMP_STEP).round() * WAVE_AMP_STEP;
     let phase_idx: u32 = if anim.reduced_motion {
         0
@@ -519,96 +590,82 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     };
     let phase_rad = (phase_idx as f32 / WAVE_PHASES as f32) * std::f32::consts::TAU;
 
-    let mut wave = String::with_capacity(2800);
+    let mut wave = String::with_capacity(1800);
     let _ = write!(
         wave,
-        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="voice-wave" transform="translate(256, 354)" stroke-linecap="round">"##
-    );
-    // Outer dots
-    let _ = write!(
-        wave,
-        r##"<circle cx="-92" cy="0" r="1.2" fill="{accent_c}"/><circle cx="-86" cy="0" r="1.2" fill="#f59b4c"/><circle cx="-80" cy="0" r="1.3" fill="#f59b4c"/><circle cx="-74" cy="0" r="1.4" fill="#f59b4c"/>"##
+        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="voice-wave" transform="translate(244, 342)" stroke-linecap="round"><circle cx="-82" cy="0" r="4.5" fill="{accent_c}"/>"##
     );
 
     // Compute per-bar half-heights based on mode, quantized mouth amplitude, and quantized wave phase.
-    let mut heights = [0.0f32; 23];
+    let mut heights = [0.0f32; 9];
     for (idx, &(_x, base_h, _w)) in WAVE_BARS.iter().enumerate() {
         let h = match mode {
-            FaceMode::Idle => base_h,
-            FaceMode::Happy => (base_h * 0.92).clamp(1.5, 36.0),
-            FaceMode::Worried => (base_h * 0.35).clamp(1.5, 16.0),
+            // Calm, compact resting equalizer in Idle so active speech stands out unmistakably.
+            FaceMode::Idle => (base_h * 0.45).clamp(3.5, 13.0),
+            FaceMode::Happy => (base_h * 0.72).clamp(4.0, 22.0),
+            FaceMode::Worried => (base_h * 0.35).clamp(3.0, 11.0),
             FaceMode::Thinking => {
-                // Smooth sonar scan sweeping across the bars.
-                let pos = (idx as f32 / 22.0) * std::f32::consts::TAU;
-                let scan = 0.42 + 0.52 * (0.5 + 0.5 * (pos - phase_rad).cos()).powi(2);
-                (base_h * scan).clamp(1.8, 34.0)
+                let pos = (idx as f32 / 8.0) * std::f32::consts::TAU;
+                let scan = 0.45 + 0.55 * (0.5 + 0.5 * (pos - phase_rad).cos()).powi(2);
+                (base_h * scan).clamp(4.0, 28.0)
             }
             FaceMode::Listening => {
-                let env = 0.48 + mouth_q * 0.85;
-                let ripple = 0.72 + 0.28 * (phase_rad + idx as f32 * 0.55).sin();
-                (base_h * env * ripple).clamp(1.8, 38.0)
+                let env = 0.52 + mouth_q * 0.78;
+                let ripple = 0.72 + 0.28 * (phase_rad + idx as f32 * 0.85).sin();
+                (base_h * env * ripple).clamp(4.0, 32.0)
             }
             FaceMode::Speaking => {
-                let env = 0.30 + mouth_q * 1.05;
-                let m1 = (phase_rad + idx as f32 * 0.72).sin();
-                let m2 = (phase_rad * 2.0 - idx as f32 * 0.45).cos();
-                let mod_factor = (0.62 + 0.38 * (0.65 * m1 + 0.35 * m2)).clamp(0.2, 1.15);
-                (base_h * env * mod_factor).clamp(2.0, 40.0)
+                // Energetic traveling multi-harmonic equalizer wave sweeping across all 9 bars.
+                let env = 0.48 + mouth_q * 0.88;
+                let norm = (idx as f32 - 4.0) / 4.0;
+                let window = 1.0 - 0.35 * norm * norm;
+                let w1 = 0.5 + 0.5 * (phase_rad + idx as f32 * 1.15).sin();
+                let w2 = 0.5 + 0.5 * (phase_rad * 2.0 - idx as f32 * 0.9).cos();
+                let peak = 6.0 + 28.0 * window * (0.62 * w1 + 0.38 * w2);
+                (peak * env).clamp(4.0, 36.0)
             }
             FaceMode::Alert => {
-                let pulse = 0.75 + 0.35 * (phase_rad + idx as f32 * 0.35).sin().abs();
-                (base_h * pulse).clamp(2.0, 38.0)
+                let pulse = 0.75 + 0.32 * (phase_rad + idx as f32 * 0.65).sin().abs();
+                (base_h * pulse).clamp(4.0, 32.0)
             }
         };
-        // Snap half-height to 0.5 SVG units for clean SVG output.
         heights[idx] = (h * 2.0).round() * 0.5;
     }
 
-    // Draw non-glowing bars (indices 0..10 and 13..23) + their cyan accent tips.
+    let (bar_edge, bar_mid, bar_inner, bar_center_side, bar_center) = if speaking {
+        ("#0284C7", "#0EA5E9", "#38BDF8", "#7DD3FC", "#E0F2FE")
+    } else {
+        ("#f28c38", "#f59b4c", "#ffa857", "#ffad66", "#ffd299")
+    };
+
+    // Outer bars (indices 0..3 and 6..9)
     for (idx, &(x, _base_h, w)) in WAVE_BARS.iter().enumerate() {
-        if (10..=12).contains(&idx) {
+        if (3..=5).contains(&idx) {
             continue;
         }
         let h = heights[idx];
-        let _ = write!(wave, r##"<line x1="{x}" y1="-{h:.1}" x2="{x}" y2="{h:.1}" stroke="#f59b4c" stroke-width="{w}"/>"##);
-        if x == -38 {
-            let tip_start = (h - 1.0).max(1.0);
-            let tip_end = h + 6.0;
-            let _ = write!(
-                wave,
-                r##"<line x1="-38" y1="{tip_start:.1}" x2="-38" y2="{tip_end:.1}" stroke="{accent_c}" stroke-width="2.2"/>"##
-            );
-        } else if x == -32 {
-            let tip_start = h + 1.0;
-            let tip_end = h + 5.0;
-            let _ = write!(
-                wave,
-                r##"<line x1="-32" y1="-{tip_end:.1}" x2="-32" y2="-{tip_start:.1}" stroke="{accent_c}" stroke-width="2.2"/>"##
-            );
-        } else if x == 34 {
-            let tip_end = h + 5.0;
-            let _ = write!(
-                wave,
-                r##"<line x1="34" y1="-{tip_end:.1}" x2="34" y2="-{h:.1}" stroke="{accent_c}" stroke-width="2.2"/><line x1="34" y1="{h:.1}" x2="34" y2="{tip_end:.1}" stroke="{accent_c}" stroke-width="2.2"/>"##
-            );
-        }
+        let color = if idx == 0 || idx == 8 {
+            bar_edge
+        } else if idx == 2 || idx == 6 {
+            bar_inner
+        } else {
+            bar_mid
+        };
+        let _ = write!(wave, r##"<line x1="{x}" y1="-{h:.1}" x2="{x}" y2="{h:.1}" stroke="{color}" stroke-width="{w}"/>"##);
     }
 
-    // Draw the 3 central peak bars (x = -8, -2, 4) inside a single glowing <g> so resvg's objectBoundingBox
+    // Draw the 3 central bars (x = -16, 0, 16) inside a single glowing <g> so resvg's objectBoundingBox
     // filter has non-zero width and never clips vertical lines.
     wave.push_str(r#"<g filter="url(#hud-glow)">"#);
-    for (idx, color) in [(10usize, "#ffad66"), (11, "#ffbe80"), (12, "#ffad66")] {
+    for (idx, color) in [(3usize, bar_center_side), (4, bar_center), (5, bar_center_side)] {
         let (x, _base_h, w) = WAVE_BARS[idx];
         let h = heights[idx];
         let _ = write!(wave, r##"<line x1="{x}" y1="-{h:.1}" x2="{x}" y2="{h:.1}" stroke="{color}" stroke-width="{w}"/>"##);
     }
     wave.push_str("</g>");
 
-    // Right outer dots
-    let _ = write!(
-        wave,
-        r##"<circle cx="70" cy="0" r="1.4" fill="#f59b4c"/><circle cx="76" cy="0" r="1.3" fill="#f59b4c"/><circle cx="82" cy="0" r="1.2" fill="#f59b4c"/><circle cx="88" cy="0" r="1.2" fill="{accent_c}"/></g></g></g>"##
-    );
+    // Right outer cyan dot
+    let _ = write!(wave, r##"<circle cx="82" cy="0" r="4.5" fill="{accent_c}"/></g></g></g>"##);
 
     FaceLayers { defs, parts: [halo, base, right_eye, wave], offsets: [0.0, float_y, float_y, float_y] }
 }
@@ -827,6 +884,26 @@ mod tests {
     }
 
     #[test]
+    fn speaking_uses_blue_pulsing_eyes_and_distinct_wave_from_idle() {
+        let t0 = Instant::now();
+        let mut idle_anim = FaceAnim::new(t0);
+        idle_anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0 + Duration::from_millis(100));
+        let idle_svg = robot_svg(&idle_anim, FaceMode::Idle);
+
+        let mut speak_anim = FaceAnim::new(t0);
+        speak_anim.step(FaceMode::Speaking, 0.8, (0.0, 0.0), t0 + Duration::from_millis(100));
+        let speak_svg = robot_svg(&speak_anim, FaceMode::Speaking);
+
+        assert!(idle_svg.contains("#ff9c47") && !idle_svg.contains("#0284C7"), "idle eyes should stay warm amber");
+        assert!(speak_svg.contains("#38BDF8") && speak_svg.contains("#0284C7"), "speaking eyes and wave should glow blue");
+        assert_ne!(
+            face_layers(&idle_anim, FaceMode::Idle).doc(3),
+            face_layers(&speak_anim, FaceMode::Speaking).doc(3),
+            "speaking voice wave should differ clearly from idle"
+        );
+    }
+
+    #[test]
     fn every_mode_rasterizes_with_eyes_wave_and_chassis() {
         let t0 = Instant::now();
         for mode in FaceMode::ALL {
@@ -840,10 +917,10 @@ mod tests {
                 let i = ((y * w + x) * 4) as usize;
                 (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
             };
-            // Left eye region (~185,258 in 512 -> ~46,64 at 128px) and right eye region (~328,258 -> ~82,64).
-            let left_eye = (40..54).flat_map(|x| (58..72).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
-            let right_eye = (74..90).flat_map(|x| (58..72).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
-            let wave_mouth = (56..72).flat_map(|x| (84..94).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
+            // Left eye region (~174,238 in 512 -> ~43,59 at 128px) and right eye region (~314,238 -> ~78,59).
+            let left_eye = (36..50).flat_map(|x| (52..66).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
+            let right_eye = (72..86).flat_map(|x| (52..66).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
+            let wave_mouth = (52..70).flat_map(|x| (80..92).map(move |y| (x, y))).any(|(x, y)| px(x, y).3 > 200);
             assert!(left_eye, "{mode:?}: left eye assembly missing");
             assert!(right_eye, "{mode:?}: right eye assembly missing");
             assert!(wave_mouth, "{mode:?}: voice-wave mouth missing");

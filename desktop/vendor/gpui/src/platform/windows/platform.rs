@@ -999,18 +999,22 @@ fn file_save_dialog(
 
 fn load_icon() -> Result<HICON> {
     let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
-    let handle = unsafe {
-        LoadImageW(
-            Some(module.into()),
-            windows::core::PCWSTR(1 as _),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-        .context("unable to load icon file")?
-    };
-    Ok(HICON(handle.0))
+    // Try resource ID 1 (default GPUI/Zed) first, then fall back to 32512 (IDI_APPLICATION, used by tauri-build).
+    for id in [1usize, 32512usize] {
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(module.into()),
+                windows::core::PCWSTR(id as _),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+        } {
+            return Ok(HICON(handle.0));
+        }
+    }
+    anyhow::bail!("unable to load icon file")
 }
 
 #[inline]

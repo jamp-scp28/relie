@@ -273,7 +273,7 @@ pub enum InspectorMode {
     Detail,
 }
 
-/// Smart filter for the bodies of a focused sector (`A` running, `W` waiting on the user).
+/// Smart filter for the bodies of a focused sector (`A` running, `W` waiting, `I` idle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SectorFilter {
@@ -283,6 +283,8 @@ pub enum SectorFilter {
     Running,
     /// Goals waiting on the user: `Now` ring, waiting/blocked status, gates, proposals or approvals.
     Waiting,
+    /// Idle goals (neither running nor waiting on the user).
+    Idle,
 }
 
 impl SectorFilter {
@@ -291,6 +293,7 @@ impl SectorFilter {
             SectorFilter::All => true,
             SectorFilter::Running => is_running_body(b),
             SectorFilter::Waiting => is_waiting_body(b),
+            SectorFilter::Idle => is_idle_body(b),
         }
     }
 }
@@ -311,12 +314,32 @@ pub fn is_waiting_body(b: &CosmicBody) -> bool {
         || !b.approval_requests.is_empty()
 }
 
+/// True when the goal is idle (neither running nor waiting on the user).
+pub fn is_idle_body(b: &CosmicBody) -> bool {
+    !is_running_body(b) && !is_waiting_body(b)
+}
+
+/// Returns the most relevant session id for `body` (the body itself if it is a session,
+/// otherwise its finished-unread, running, or most recent moon).
+pub fn preferred_session_id(body: &CosmicBody) -> Option<&str> {
+    if body.kind == "session" {
+        return Some(body.id.as_str());
+    }
+    body.moons
+        .iter()
+        .find(|m| m.unseen && !m.running)
+        .or_else(|| body.moons.iter().find(|m| m.running))
+        .or_else(|| body.moons.first())
+        .map(|m| m.id.as_str())
+}
+
 /// Per-filter body counts for the focused sector's filter buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SectorFilterCounts {
     pub all: usize,
     pub running: usize,
     pub waiting: usize,
+    pub idle: usize,
 }
 
 impl SectorFilterCounts {
@@ -325,6 +348,7 @@ impl SectorFilterCounts {
             SectorFilter::All => self.all,
             SectorFilter::Running => self.running,
             SectorFilter::Waiting => self.waiting,
+            SectorFilter::Idle => self.idle,
         }
     }
 }
@@ -998,10 +1022,12 @@ pub enum OpsCommand {
     PrevNeedsYou,
     /// Set the focused sector's smart filter.
     SetFilter(SectorFilter),
-    /// `A` / `W`: toggle a filter on (or back to `All` when it is already active).
+    /// `A` / `W` / `I`: toggle a filter on (or back to `All` when it is already active).
     ToggleFilter(SectorFilter),
-    /// `Enter`: open the selected body (session console, or goal console).
+    /// `V` / `Enter`: open the selected body (session console, or goal console).
     OpenSelected,
+    /// `S`: open the most recent/relevant session for the selected goal (or the selected session).
+    OpenLastSession,
     /// `N`: quick chat with the selected goal's most relevant session (or the goal itself).
     QuickChat,
     /// `1`..`4`: jump to the sector in that dock slot (1-based).
@@ -1372,6 +1398,18 @@ impl OpsModel {
                     None => Vec::new(),
                 }
             }
+            OpsCommand::OpenLastSession => {
+                if self.parked {
+                    return Vec::new();
+                }
+                match self.selected_body() {
+                    Some(b) => match preferred_session_id(b) {
+                        Some(sid) => vec![OpsEvent::OpenSession(sid.to_string())],
+                        None => vec![OpsEvent::SelectGoal(b.id.clone())],
+                    },
+                    None => Vec::new(),
+                }
+            }
             OpsCommand::QuickChat => {
                 if self.parked {
                     return Vec::new();
@@ -1475,16 +1513,11 @@ impl OpsModel {
     /// the goal body id (opens a new chat on it).
     pub fn quick_chat_target(&self) -> Option<String> {
         let body = self.selected_body()?;
-        if body.kind == "session" {
-            return Some(body.id.clone());
-        }
-        let moon = body
-            .moons
-            .iter()
-            .find(|m| m.unseen && !m.running)
-            .or_else(|| body.moons.iter().find(|m| m.running))
-            .or_else(|| body.moons.first());
-        Some(moon.map_or_else(|| body.id.clone(), |m| m.id.clone()))
+        Some(
+            preferred_session_id(body)
+                .map(str::to_string)
+                .unwrap_or_else(|| body.id.clone()),
+        )
     }
 
     pub fn selected_body(&self) -> Option<&CosmicBody> {
@@ -1549,6 +1582,7 @@ impl OpsModel {
             all: fz.bodies.len(),
             running: fz.bodies.iter().filter(|b| is_running_body(b)).count(),
             waiting: fz.bodies.iter().filter(|b| is_waiting_body(b)).count(),
+            idle: fz.bodies.iter().filter(|b| is_idle_body(b)).count(),
         }
     }
 
@@ -2880,7 +2914,8 @@ mod tests {
             SectorFilterCounts {
                 all: 5,
                 running: 2,
-                waiting: 3
+                waiting: 3,
+                idle: 0,
             }
         );
         assert_eq!(c.get(SectorFilter::Running), 2);

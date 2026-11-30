@@ -290,12 +290,17 @@ pub enum ConsoleBridgeEvent {
     LoadModels,
     RefreshModels,
 
-    // Dictation & pasted image attachments
+    // Dictation & pasted image / large-text attachments
     UploadAttachment {
         target_kind: String,
         target_id: String,
         mime: String,
         bytes: Vec<u8>,
+    },
+    UploadTextAttachment {
+        target_kind: String,
+        target_id: String,
+        text: String,
     },
     DictationToggle,
     DictationStop,
@@ -349,6 +354,13 @@ pub enum ConsoleBridgeCommand {
         target_kind: String,
         target_id: String,
         path: String,
+    },
+    TextAttachmentUploaded {
+        target_kind: String,
+        target_id: String,
+        path: String,
+        chars: usize,
+        lines: usize,
     },
     Dictation(DictationPhase),
     DictationText(String),
@@ -2220,6 +2232,35 @@ fn send_err(tx: &Sender<ConsoleBridgeCommand>, e: String) {
     let _ = tx.try_send(ConsoleBridgeCommand::Error(short_err(&e)));
 }
 
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn spawn_console_attachment_upload(
+    c: ConsoleClient,
+    tx: Sender<ConsoleBridgeCommand>,
+    name: String,
+    bytes: Vec<u8>,
+    make_cmd: impl FnOnce(String) -> ConsoleBridgeCommand + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        match c.upload_attachment(&name, bytes).await {
+            Ok(v) => {
+                let path = v.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                if path.is_empty() {
+                    send_err(&tx, "Attachment upload returned no path".to_string());
+                } else {
+                    let _ = tx.try_send(make_cmd(path));
+                }
+            }
+            Err(e) => send_err(&tx, e),
+        }
+    });
+}
+
 fn image_ext_for_mime(mime: &str) -> &'static str {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -3477,26 +3518,22 @@ fn handle_event(
             });
         }
         ConsoleBridgeEvent::UploadAttachment { target_kind, target_id, mime, bytes } => {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let name = format!("pasted-{stamp}.{}", image_ext_for_mime(&mime));
-            tauri::async_runtime::spawn(async move {
-                match c.upload_attachment(&name, bytes).await {
-                    Ok(v) => {
-                        let path = v.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
-                        if path.is_empty() {
-                            send_err(&tx, "Attachment upload returned no path".to_string());
-                        } else {
-                            let _ = tx.try_send(ConsoleBridgeCommand::AttachmentUploaded {
-                                target_kind,
-                                target_id,
-                                path,
-                            });
-                        }
-                    }
-                    Err(e) => send_err(&tx, e),
+            let name = format!("pasted-{}.{}", unix_millis(), image_ext_for_mime(&mime));
+            spawn_console_attachment_upload(c, tx, name, bytes, move |path| {
+                ConsoleBridgeCommand::AttachmentUploaded { target_kind, target_id, path }
+            });
+        }
+        ConsoleBridgeEvent::UploadTextAttachment { target_kind, target_id, text } => {
+            let chars = text.chars().count();
+            let lines = text.lines().count().max(1);
+            let name = format!("pasted-{}.md", unix_millis());
+            spawn_console_attachment_upload(c, tx, name, text.into_bytes(), move |path| {
+                ConsoleBridgeCommand::TextAttachmentUploaded {
+                    target_kind,
+                    target_id,
+                    path,
+                    chars,
+                    lines,
                 }
             });
         }

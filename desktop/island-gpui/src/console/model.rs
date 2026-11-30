@@ -1831,11 +1831,15 @@ pub enum ConsoleEvent {
         variant: Option<String>,
     },
 
-    // Dictation & image paste
+    // Dictation & image / large-text paste
     PasteImage {
         target: PasteTarget,
         mime: &'static str,
         bytes: Vec<u8>,
+    },
+    PasteText {
+        target: PasteTarget,
+        text: String,
     },
     DictationToggle,
     DictationStop,
@@ -2545,6 +2549,20 @@ impl ConsoleModel {
     }
 }
 
+/// Matches the server's `INLINE_PROMPT_LIMIT` so large pastes offload client-side instead of
+/// lagging the text box or hitting Axum's 2 MB JSON body limit.
+pub const OFFLOAD_PASTE_CHARS: usize = 30_000;
+pub const OFFLOAD_PASTE_BYTES: usize = 100_000;
+
+/// Returns true when pasting `text` into a prompt buffer that already holds `current_chars`
+/// should offload to `/api/attachments` rather than inserting inline.
+pub fn should_offload_paste(current_chars: usize, text: &str) -> bool {
+    let pasted_chars = text.chars().count();
+    pasted_chars > OFFLOAD_PASTE_CHARS
+        || text.len() > OFFLOAD_PASTE_BYTES
+        || (pasted_chars > 1_000 && current_chars.saturating_add(pasted_chars) > OFFLOAD_PASTE_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2822,6 +2840,15 @@ mod tests {
             m.session.as_ref().unwrap().composer.as_str(),
             "check logs [image: downloads/attachments/b.png] "
         );
+    }
+
+    #[test]
+    fn should_offload_paste_triggers_above_limits() {
+        assert!(!should_offload_paste(0, "short paste"));
+        assert!(!should_offload_paste(0, &"a".repeat(OFFLOAD_PASTE_CHARS)));
+        assert!(should_offload_paste(0, &"a".repeat(OFFLOAD_PASTE_CHARS + 1)));
+        assert!(should_offload_paste(29_500, &"a".repeat(1_001)));
+        assert!(!should_offload_paste(29_500, &"a".repeat(400)));
     }
 
     #[test]

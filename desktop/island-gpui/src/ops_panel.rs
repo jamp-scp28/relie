@@ -935,11 +935,13 @@ pub enum OpsFocusFilter {
     Active,
     /// `W`: goals waiting on the user (needs-you, proposal or approval pending).
     Waiting,
+    /// `I`: idle goals (neither running nor waiting on the user).
+    Idle,
 }
 
 impl OpsFocusFilter {
     /// All filters in filter-bar order.
-    pub const ALL: [OpsFocusFilter; 3] = [Self::All, Self::Active, Self::Waiting];
+    pub const ALL: [OpsFocusFilter; 4] = [Self::All, Self::Active, Self::Waiting, Self::Idle];
 
     /// Short key shown on the filter chip.
     pub fn key(self) -> &'static str {
@@ -947,6 +949,7 @@ impl OpsFocusFilter {
             Self::All => "ALL",
             Self::Active => "A",
             Self::Waiting => "W",
+            Self::Idle => "I",
         }
     }
 
@@ -956,6 +959,7 @@ impl OpsFocusFilter {
             Self::All => "All",
             Self::Active => "Running",
             Self::Waiting => "Waiting",
+            Self::Idle => "Idle",
         }
     }
 
@@ -965,6 +969,7 @@ impl OpsFocusFilter {
             Self::All => 0x7DD3FC,
             Self::Active => RUN_BLUE,
             Self::Waiting => NEED_AMBER,
+            Self::Idle => 0x94A3B8,
         }
     }
 
@@ -974,6 +979,7 @@ impl OpsFocusFilter {
             Self::All => true,
             Self::Active => goal.is_active(),
             Self::Waiting => goal.is_waiting(),
+            Self::Idle => goal.is_idle(),
         }
     }
 
@@ -1108,6 +1114,11 @@ impl OpsFocusGoal {
             || self.proposal.is_some()
             || self.approval.is_some()
             || self.triage.is_some_and(Triage::needs_you)
+    }
+
+    /// Goal is idle (neither running nor waiting on the user).
+    pub fn is_idle(&self) -> bool {
+        !self.is_active() && !self.is_waiting()
     }
 
     /// Accent color for the goal.
@@ -1295,10 +1306,27 @@ pub struct OpsFocusHint {
     pub active: bool,
 }
 
-/// Returns the `F` / `D` / `V` / `N` hints of the focus card footer (`A` / `W` live in the
-/// filter bar right under the header). While a sector is focused, `F` steps forward (`NextBody`)
+/// Returns the `F` / `D` / `V` / `S` / `N` hints of the focus card footer (`A` / `W` / `I` live in
+/// the filter bar right under the header). While a sector is focused, `F` steps forward (`NextBody`)
 /// and `D` steps back (`PrevBody`), matching `ops_command_for_key`.
-pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 4] {
+pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 5] {
+    let current = props.current();
+    let goal_action = current
+        .map(|g| OpsFocusAction::OpenGoal(g.id.clone()))
+        .unwrap_or(OpsFocusAction::ToggleView);
+    let session_action = current
+        .map(|g| {
+            g.sessions
+                .iter()
+                .find(|s| s.unseen && !s.running)
+                .or_else(|| g.sessions.iter().find(|s| s.running))
+                .or_else(|| g.sessions.first())
+                .map_or_else(
+                    || OpsFocusAction::OpenGoal(g.id.clone()),
+                    |s| OpsFocusAction::OpenSession(s.id.clone()),
+                )
+        })
+        .unwrap_or(OpsFocusAction::ToggleView);
     [
         OpsFocusHint {
             key: "F",
@@ -1314,16 +1342,21 @@ pub fn ops_focus_hints(props: &OpsFocusCardProps) -> [OpsFocusHint; 4] {
         },
         OpsFocusHint {
             key: "V",
-            label: "View",
-            action: OpsFocusAction::ToggleView,
+            label: "Goal",
+            action: goal_action,
+            active: false,
+        },
+        OpsFocusHint {
+            key: "S",
+            label: "Session",
+            action: session_action,
             active: false,
         },
         OpsFocusHint {
             key: "N",
             label: "Chat",
             action: OpsFocusAction::QuickChat(
-                props
-                    .current()
+                current
                     .map(OpsFocusGoal::quick_chat_target)
                     .unwrap_or_default(),
             ),
@@ -1389,6 +1422,7 @@ pub fn render_ops_focus_card(props: &OpsFocusCardProps) -> AnyElement {
                     OpsFocusFilter::All => "NO GOALS IN SECTOR",
                     OpsFocusFilter::Active => "NOTHING RUNNING",
                     OpsFocusFilter::Waiting => "NOTHING WAITING ON YOU",
+                    OpsFocusFilter::Idle => "NOTHING IDLE",
                 }),
         ),
     };
@@ -2616,6 +2650,7 @@ impl OpsQueueRow {
             OpsFocusFilter::All => true,
             OpsFocusFilter::Active => self.is_running,
             OpsFocusFilter::Waiting => self.is_waiting,
+            OpsFocusFilter::Idle => !self.is_running && !self.is_waiting,
         }
     }
 
@@ -2897,6 +2932,7 @@ pub fn render_ops_queue(props: &OpsQueueProps) -> AnyElement {
                     OpsFocusFilter::All => "NO GOALS IN SECTOR",
                     OpsFocusFilter::Active => "NOTHING RUNNING",
                     OpsFocusFilter::Waiting => "NOTHING WAITING ON YOU",
+                    OpsFocusFilter::Idle => "NOTHING IDLE",
                 }),
         );
     } else {
@@ -3791,9 +3827,15 @@ mod tests {
             .map(|g| g.id.as_str())
             .collect();
         assert_eq!(waiting, ["g2", "g3", "g4"]);
+        let idle: Vec<&str> = props
+            .filtered_by(OpsFocusFilter::Idle)
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        assert_eq!(idle, ["g5"]);
         assert_eq!(
             OpsFocusFilter::ALL.map(|f| f.key()),
-            ["ALL", "A", "W"]
+            ["ALL", "A", "W", "I"]
         );
     }
 
@@ -3828,20 +3870,27 @@ mod tests {
     }
 
     #[test]
-    fn focus_hints_expose_fdvn_with_quick_chat() {
+    fn focus_hints_expose_fdvsn_with_quick_chat() {
         let mut props = OpsFocusCardProps::new("Engineering", focus_goals());
         let hints = ops_focus_hints(&props);
-        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "N"]);
-        assert_eq!(hints.each_ref().map(|h| h.label), ["Next", "Back", "View", "Chat"]);
+        assert_eq!(hints.each_ref().map(|h| h.key), ["F", "D", "V", "S", "N"]);
+        assert_eq!(
+            hints.each_ref().map(|h| h.label),
+            ["Next", "Back", "Goal", "Session", "Chat"]
+        );
+        let current = props.current().cloned().unwrap();
         assert_eq!(hints[0].action, OpsFocusAction::Step(1));
         assert_eq!(hints[1].action, OpsFocusAction::Step(-1));
-        assert_eq!(hints[2].action, OpsFocusAction::ToggleView);
-        let current = props.current().cloned().unwrap();
-        assert_eq!(hints[3].action, OpsFocusAction::QuickChat(current.quick_chat_target()));
+        assert_eq!(hints[2].action, OpsFocusAction::OpenGoal(current.id.clone()));
+        assert_eq!(
+            hints[3].action,
+            OpsFocusAction::OpenSession(current.quick_chat_target())
+        );
+        assert_eq!(hints[4].action, OpsFocusAction::QuickChat(current.quick_chat_target()));
         assert!(hints.iter().all(|h| !h.active));
 
         props.chat_target = Some(current.quick_chat_target());
-        assert!(ops_focus_hints(&props)[3].active);
+        assert!(ops_focus_hints(&props)[4].active);
     }
 
     #[test]

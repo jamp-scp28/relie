@@ -1677,7 +1677,7 @@ fn ops_command_for_key(key: &str, mods_active: bool, sector_focused: bool) -> Op
         "-" | "_" => Some(OpsCommand::ZoomOut),
         "0" => Some(OpsCommand::Overview),
         "up" | "k" => Some(OpsCommand::PrevBody),
-        "down" | "s" | "j" => Some(OpsCommand::NextBody),
+        "down" | "j" => Some(OpsCommand::NextBody),
         "f" => Some(if sector_focused {
             OpsCommand::NextBody
         } else {
@@ -1685,9 +1685,11 @@ fn ops_command_for_key(key: &str, mods_active: bool, sector_focused: bool) -> Op
         }),
         "d" => Some(OpsCommand::PrevBody),
         "v" | "enter" => Some(OpsCommand::OpenSelected),
+        "s" => Some(OpsCommand::OpenLastSession),
         "n" if sector_focused => Some(OpsCommand::QuickChat),
         "a" => Some(OpsCommand::ToggleFilter(SectorFilter::Running)),
         "w" => Some(OpsCommand::ToggleFilter(SectorFilter::Waiting)),
+        "i" => Some(OpsCommand::ToggleFilter(SectorFilter::Idle)),
         "1" | "2" | "3" | "4" => key.parse().ok().map(OpsCommand::JumpDock),
         "`" => Some(OpsCommand::JumpBack),
         _ => None,
@@ -1699,6 +1701,7 @@ fn focus_filter_from_sector(f: SectorFilter) -> OpsFocusFilter {
         SectorFilter::All => OpsFocusFilter::All,
         SectorFilter::Running => OpsFocusFilter::Active,
         SectorFilter::Waiting => OpsFocusFilter::Waiting,
+        SectorFilter::Idle => OpsFocusFilter::Idle,
     }
 }
 
@@ -1707,6 +1710,7 @@ fn sector_filter_from_focus(f: OpsFocusFilter) -> SectorFilter {
         OpsFocusFilter::All => SectorFilter::All,
         OpsFocusFilter::Active => SectorFilter::Running,
         OpsFocusFilter::Waiting => SectorFilter::Waiting,
+        OpsFocusFilter::Idle => SectorFilter::Idle,
     }
 }
 
@@ -2482,6 +2486,14 @@ mod tests {
             Some(OpsCommand::ToggleFilter(SectorFilter::Waiting))
         ));
         assert!(matches!(
+            ops_command_for_key("i", false, true),
+            Some(OpsCommand::ToggleFilter(SectorFilter::Idle))
+        ));
+        assert!(matches!(
+            ops_command_for_key("I", false, false),
+            Some(OpsCommand::ToggleFilter(SectorFilter::Idle))
+        ));
+        assert!(matches!(
             ops_command_for_key("0", false, true),
             Some(OpsCommand::Overview)
         ));
@@ -2511,7 +2523,11 @@ mod tests {
         ));
         assert!(matches!(
             ops_command_for_key("s", false, true),
-            Some(OpsCommand::NextBody)
+            Some(OpsCommand::OpenLastSession)
+        ));
+        assert!(matches!(
+            ops_command_for_key("S", false, true),
+            Some(OpsCommand::OpenLastSession)
         ));
         assert!(matches!(
             ops_command_for_key("enter", false, true),
@@ -2714,6 +2730,24 @@ mod tests {
             vec![OpsEvent::QuickChat("sess-a".into())]
         );
         assert!(apply_focus_action(&mut model, OpsFocusAction::QuickChat(String::new())).is_empty());
+    }
+
+    #[test]
+    fn s_key_opens_last_session_or_falls_back_to_goal() {
+        let mut model = quick_chat_model();
+        apply_focus_action(&mut model, OpsFocusAction::FocusSector("Relie".into()));
+        assert_eq!(model.selected_body_id(), Some("goal-1"));
+        // Goal with sessions opens the preferred/last session directly.
+        assert_eq!(
+            model.apply(OpsCommand::OpenLastSession),
+            vec![OpsEvent::OpenSession("sess-b".into())]
+        );
+        // Goal without sessions falls back to opening the goal itself.
+        apply_focus_action(&mut model, OpsFocusAction::Step(1));
+        assert_eq!(
+            model.apply(OpsCommand::OpenLastSession),
+            vec![OpsEvent::SelectGoal("goal-2".into())]
+        );
     }
 
     #[test]

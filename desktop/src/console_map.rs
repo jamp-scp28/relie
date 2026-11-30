@@ -735,18 +735,14 @@ pub fn bridge_event_to_console(cmd: ConsoleBridgeCommand) -> Vec<ConsoleCommand>
         B::Note(text) => vec![toast(ToastKind::Info, text)],
         B::Error(text) => vec![toast(ToastKind::Error, text)],
         B::AttachmentUploaded { target_kind, target_id, path } => {
-            let target = match target_kind.as_str() {
-                "goal" => target_id.parse::<i64>().ok().map(PasteTarget::GoalChat),
-                "session" => Some(PasteTarget::Session(target_id)),
-                _ => None,
-            };
-            match target {
-                Some(t) => vec![ConsoleCommand::InsertImageRef {
-                    target: t,
-                    reference: format!("[image: {path}]"),
-                }],
-                None => Vec::new(),
-            }
+            insert_attachment_ref(&target_kind, target_id, format!("[image: {path}]"))
+        }
+        B::TextAttachmentUploaded { target_kind, target_id, path, chars, lines } => {
+            insert_attachment_ref(
+                &target_kind,
+                target_id,
+                format!("[pasted text ({chars} chars, {lines} lines): {path}]"),
+            )
         }
         B::Dictation(phase) => vec![ConsoleCommand::SetDictation(match phase {
             DictationPhase::Idle => ConsoleDictation::Off,
@@ -996,18 +992,38 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
             variant,
         },
 
-        // Dictation & image paste
+        // Dictation & image / large-text paste
         E::PasteImage { target, mime, bytes } => {
-            let (target_kind, target_id) = match target {
-                PasteTarget::Session(id) => ("session".to_string(), id),
-                PasteTarget::GoalChat(gid) => ("goal".to_string(), gid.to_string()),
-            };
+            let (target_kind, target_id) = paste_target_parts(target);
             B::UploadAttachment { target_kind, target_id, mime: mime.to_string(), bytes }
+        }
+        E::PasteText { target, text } => {
+            let (target_kind, target_id) = paste_target_parts(target);
+            B::UploadTextAttachment { target_kind, target_id, text }
         }
         E::DictationToggle => B::DictationToggle,
         E::DictationStop => B::DictationStop,
         E::DictationCancel => B::DictationCancel,
     })
+}
+
+fn paste_target_parts(target: PasteTarget) -> (String, String) {
+    match target {
+        PasteTarget::Session(id) => ("session".to_string(), id),
+        PasteTarget::GoalChat(gid) => ("goal".to_string(), gid.to_string()),
+    }
+}
+
+fn insert_attachment_ref(target_kind: &str, target_id: String, reference: String) -> Vec<ConsoleCommand> {
+    let target = match target_kind {
+        "goal" => target_id.parse::<i64>().ok().map(PasteTarget::GoalChat),
+        "session" => Some(PasteTarget::Session(target_id)),
+        _ => None,
+    };
+    match target {
+        Some(t) => vec![ConsoleCommand::InsertImageRef { target: t, reference }],
+        None => Vec::new(),
+    }
 }
 
 /// Convenience: `HashMap<HubId, usize>` badge counts keyed by Console tab.
@@ -1628,6 +1644,30 @@ mod tests {
         assert_eq!(
             console_command_to_bridge(ConsoleEvent::DictationToggle),
             Some(ConsoleBridgeEvent::DictationToggle)
+        );
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::PasteText {
+                target: PasteTarget::Session("s1".into()),
+                text: "huge log".into(),
+            }),
+            Some(ConsoleBridgeEvent::UploadTextAttachment {
+                target_kind: "session".into(),
+                target_id: "s1".into(),
+                text: "huge log".into(),
+            })
+        );
+        assert_eq!(
+            one(ConsoleBridgeCommand::TextAttachmentUploaded {
+                target_kind: "session".into(),
+                target_id: "s1".into(),
+                path: "downloads/attachments/pasted-1.md".into(),
+                chars: 40000,
+                lines: 500,
+            }),
+            ConsoleCommand::InsertImageRef {
+                target: PasteTarget::Session("s1".into()),
+                reference: "[pasted text (40000 chars, 500 lines): downloads/attachments/pasted-1.md]".into(),
+            }
         );
         assert_eq!(
             one(ConsoleBridgeCommand::Dictation(DictationPhase::Listening)),

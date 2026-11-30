@@ -52,6 +52,8 @@ pub enum OmnibarEvent {
     SetModel { engine: String, model: String },
     /// Pasted image bytes to upload to `/api/attachments`.
     UploadImage { mime: String, bytes: Vec<u8> },
+    /// Large pasted text to offload to `/api/attachments`.
+    UploadText { text: String },
     /// `Ctrl+D` tap / mic button.
     DictationToggle,
     /// Hold-to-speak press.
@@ -497,6 +499,35 @@ impl OmnibarClient {
     }
 }
 
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn spawn_attachment_upload(
+    c: OmnibarClient,
+    tx: Sender<OmnibarCommand>,
+    name: String,
+    bytes: Vec<u8>,
+    format_piece: impl FnOnce(String) -> String + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        match c.upload_attachment(&name, bytes).await {
+            Ok(path) if !path.is_empty() => {
+                let _ = tx.try_send(OmnibarCommand::InsertPiece(format_piece(path)));
+            }
+            Ok(_) => {
+                let _ = tx.try_send(OmnibarCommand::Error("Attachment upload returned no path".into()));
+            }
+            Err(e) => {
+                let _ = tx.try_send(OmnibarCommand::Error(short_err(&e)));
+            }
+        }
+    });
+}
+
 fn image_ext_for_mime(mime: &str) -> &'static str {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -714,23 +745,15 @@ fn handle_event(
             });
         }
         OmnibarEvent::UploadImage { mime, bytes } => {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let name = format!("pasted-{stamp}.{}", image_ext_for_mime(&mime));
-            tauri::async_runtime::spawn(async move {
-                match c.upload_attachment(&name, bytes).await {
-                    Ok(path) if !path.is_empty() => {
-                        let _ = tx.try_send(OmnibarCommand::InsertPiece(format!("[image: {path}]")));
-                    }
-                    Ok(_) => {
-                        let _ = tx.try_send(OmnibarCommand::Error("Attachment upload returned no path".into()));
-                    }
-                    Err(e) => {
-                        let _ = tx.try_send(OmnibarCommand::Error(short_err(&e)));
-                    }
-                }
+            let name = format!("pasted-{}.{}", unix_millis(), image_ext_for_mime(&mime));
+            spawn_attachment_upload(c, tx, name, bytes, |path| format!("[image: {path}]"));
+        }
+        OmnibarEvent::UploadText { text } => {
+            let chars = text.chars().count();
+            let lines = text.lines().count().max(1);
+            let name = format!("pasted-{}.md", unix_millis());
+            spawn_attachment_upload(c, tx, name, text.into_bytes(), move |path| {
+                format!("[pasted text ({chars} chars, {lines} lines): {path}]")
             });
         }
         OmnibarEvent::DictationToggle => dictation.run(|rec, tts| rec.toggle(tts)),

@@ -660,6 +660,9 @@ fn start_omnibar(app: AppHandle, port: u16, token: String, handle: island_gpui::
                 OmnibarEvent::ImagePasted { mime, bytes } => {
                     Some(bridge::OmnibarEvent::UploadImage { mime: mime.to_string(), bytes })
                 }
+                OmnibarEvent::TextPasted { text } => {
+                    Some(bridge::OmnibarEvent::UploadText { text })
+                }
                 OmnibarEvent::Submit { text, project, engine, .. } => {
                     // parse_reminder accepts any text (no date means today), so only an explicit /remind is a
                     // reminder; everything else starts an agent.

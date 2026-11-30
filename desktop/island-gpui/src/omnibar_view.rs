@@ -198,6 +198,8 @@ pub enum OmnibarEvent {
     NeedLinkFiles(String),
     /// `Ctrl+V` with an image on the clipboard: upload it and answer with [`OmnibarCommand::InsertPiece`].
     ImagePasted { mime: &'static str, bytes: Vec<u8> },
+    /// `Ctrl+V` with text exceeding [`MAX_TEXT`]: offload it to `/api/attachments` and answer with [`OmnibarCommand::InsertPiece`].
+    TextPasted { text: String },
     /// Ctrl+D pressed (auto-repeat swallowed) or Mic clicked: start, or stop a tap-started recording.
     DictationToggle,
     /// D released after holding Ctrl+D ≥ [`DICTATION_HOLD`].
@@ -575,10 +577,8 @@ impl OmnibarModel {
         }
     }
 
-    /// Inserts text at the caret (replacing the selection); `multiline` keeps newlines (paste), otherwise they become spaces.
-    pub fn insert_str(&mut self, text: &str, multiline: bool) -> bool {
-        let clean: String = text
-            .replace("\r\n", "\n")
+    fn normalize_paste_text(text: &str, multiline: bool) -> String {
+        text.replace("\r\n", "\n")
             .chars()
             .map(|c| match c {
                 '\n' if multiline => '\n',
@@ -586,7 +586,24 @@ impl OmnibarModel {
                 c => c,
             })
             .filter(|c| *c == '\n' || !c.is_control())
-            .collect();
+            .collect()
+    }
+
+    /// Returns true when inserting `text` (replacing any active selection) would exceed [`MAX_TEXT`].
+    pub fn paste_exceeds_limit(&self, text: &str, multiline: bool) -> bool {
+        let clean = Self::normalize_paste_text(text, multiline);
+        if clean.is_empty() {
+            return false;
+        }
+        let sel_len = self.selection().map(|(a, b)| b - a).unwrap_or(0);
+        let remaining = self.len().saturating_sub(sel_len);
+        let avail = MAX_TEXT.saturating_sub(remaining);
+        clean.chars().count() > avail
+    }
+
+    /// Inserts text at the caret (replacing the selection); `multiline` keeps newlines (paste), otherwise they become spaces.
+    pub fn insert_str(&mut self, text: &str, multiline: bool) -> bool {
+        let clean = Self::normalize_paste_text(text, multiline);
         if clean.is_empty() {
             return false;
         }
@@ -1325,7 +1342,12 @@ impl OmnibarView {
             return;
         }
         if let Some(text) = item.and_then(|i| i.text()) {
-            if self.model.insert_str(&text, true) {
+            if self.model.paste_exceeds_limit(&text, true) {
+                self.model.delete_selection();
+                self.model.uploading += 1;
+                self.emit(OmnibarEvent::TextPasted { text });
+                self.model.toast(ToastKind::Info, "Attaching pasted text…".to_string(), Instant::now());
+            } else if self.model.insert_str(&text, true) {
                 self.after_edit();
             }
         }
@@ -2048,6 +2070,18 @@ mod tests {
         assert_eq!(m.text, "hello world ");
         m.insert_piece("downloads/attachments/x.png");
         assert_eq!(m.text, "hello world downloads/attachments/x.png ");
+    }
+
+    #[test]
+    fn paste_exceeds_limit_detects_overflow_respecting_selection() {
+        let mut m = model(&"a".repeat(MAX_TEXT - 10));
+        assert!(!m.paste_exceeds_limit("1234567890", true));
+        assert!(m.paste_exceeds_limit("12345678901", true));
+        // Selecting 5 chars frees 5 chars of space.
+        m.anchor = Some(0);
+        m.cursor = 5;
+        assert!(!m.paste_exceeds_limit(&"b".repeat(15), true));
+        assert!(m.paste_exceeds_limit(&"b".repeat(16), true));
     }
 
     #[test]

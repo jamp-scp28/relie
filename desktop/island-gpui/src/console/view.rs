@@ -975,6 +975,31 @@ impl ConsoleView {
 
     // ── keyboard ──
 
+    fn handle_prompt_clipboard_paste(
+        &mut self,
+        target: PasteTarget,
+        current_chars: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let item = cx.read_from_clipboard();
+        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
+            self.host.emit(ConsoleEvent::PasteImage {
+                target,
+                mime: img.mime,
+                bytes: img.bytes,
+            });
+            self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
+            return None;
+        }
+        let text = item.and_then(|i| i.text())?;
+        if super::model::should_offload_paste(current_chars, &text) {
+            self.host.emit(ConsoleEvent::PasteText { target, text });
+            self.push_toast(ToastKind::Info, "Attaching pasted text…".to_string(), cx);
+            return None;
+        }
+        Some(text)
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         if ev.is_held && is_dictation_key(ks) {
@@ -1094,19 +1119,12 @@ impl ConsoleView {
                         return;
                     }
                     ComposerKey::Paste => {
-                        let item = cx.read_from_clipboard();
-                        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
-                            self.host.emit(ConsoleEvent::PasteImage {
-                                target: PasteTarget::Session(id),
-                                mime: img.mime,
-                                bytes: img.bytes,
-                            });
-                            self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(text) = item.and_then(|i| i.text()) {
+                        let current_chars = detail.composer.as_str().chars().count();
+                        if let Some(text) = self.handle_prompt_clipboard_paste(
+                            PasteTarget::Session(id.clone()),
+                            current_chars,
+                            cx,
+                        ) {
                             if let Some(detail) =
                                 self.model.session.as_mut().filter(|d| d.session_id == id)
                             {
@@ -1114,11 +1132,11 @@ impl ConsoleView {
                                     &text,
                                     crate::text_input::TextKeyConfig::chat(),
                                 );
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
                             }
                         }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
                     }
                     ComposerKey::Submit => {
                         cx.stop_propagation();
@@ -1187,19 +1205,12 @@ impl ConsoleView {
                         return;
                     }
                     GoalChatKey::Paste => {
-                        let item = cx.read_from_clipboard();
-                        if let Some(img) = crate::extract_clipboard_image(item.as_ref()) {
-                            self.host.emit(ConsoleEvent::PasteImage {
-                                target: PasteTarget::GoalChat(gid),
-                                mime: img.mime,
-                                bytes: img.bytes,
-                            });
-                            self.push_toast(ToastKind::Info, "Attaching image…".to_string(), cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(text) = item.and_then(|i| i.text()) {
+                        let current_chars = draft.text.as_str().chars().count();
+                        if let Some(text) = self.handle_prompt_clipboard_paste(
+                            PasteTarget::GoalChat(gid),
+                            current_chars,
+                            cx,
+                        ) {
                             if let Some(draft) = self
                                 .model
                                 .goal
@@ -1211,11 +1222,11 @@ impl ConsoleView {
                                     &text,
                                     crate::text_input::TextKeyConfig::chat(),
                                 );
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
                             }
                         }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
                     }
                     GoalChatKey::Cancel => {
                         cx.stop_propagation();

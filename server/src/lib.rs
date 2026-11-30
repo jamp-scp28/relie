@@ -69,6 +69,7 @@ pub async fn start() -> (u16, String, impl Future<Output = ()>) {
         mcp: Default::default(),
         port,
         token: token.clone().into(),
+        agent_token: infra::secrets::random_token().into(),
         settings: Arc::new(std::sync::RwLock::new(settings)),
         approvals: Default::default(),
         queues: Default::default(),

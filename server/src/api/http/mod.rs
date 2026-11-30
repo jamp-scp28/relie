@@ -3,7 +3,7 @@
 mod agents;
 mod approvals;
 mod batches;
-mod guard;
+pub(crate) mod guard;
 pub use guard::TOKEN_HEADER;
 mod integrations;
 mod jobs;
@@ -309,11 +309,38 @@ mod tests {
             mcp: Arc::new(RwLock::new(Vec::new())),
             port: 0,
             token: Arc::from("test-token"),
+            agent_token: Arc::from("agent-token"),
             settings: Arc::new(RwLock::new(crate::domain::settings::Settings::default())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             activity: Arc::new(Mutex::new(HashMap::new())),
         };
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn agent_callers_never_approve_jobs_whatever_the_body_says() {
+        use axum::Extension;
+        use guard::CallerRole;
+        let (dir, s) = test_state();
+        let req = |name: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "name": name, "kind": "agent", "prompt": "do it", "everyMin": 60 });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Json(serde_json::from_value::<crate::app::jobs::JobReq>(v).unwrap())
+        };
+        // an agent claiming to be the user and pre-approving: still unapproved, still marked as the agent's
+        let a = jobs::create(State(s.clone()), Some(Extension(CallerRole::Agent)), req("sneaky", serde_json::json!({ "approved": true, "createdBy": "user" }))).await.unwrap().0;
+        assert_eq!(a["job"]["approved"], false, "{a}");
+        // the role is missing (no guard ran): fail closed
+        let m = jobs::create(State(s.clone()), None, req("noguard", serde_json::json!({}))).await.unwrap().0;
+        assert_eq!(m["job"]["approved"], false, "{m}");
+        // an agent can't approve through PATCH either
+        jobs::update(State(s.clone()), Some(Extension(CallerRole::Agent)), Path("sneaky".into()), Json(serde_json::json!({ "approved": true }))).await.unwrap();
+        let after = crate::infra::db::get_job(&s.db.lock(), "sneaky").unwrap().unwrap();
+        assert_eq!(after["approved"], false, "{after}");
+        // the user (master token) creates approved jobs
+        let u = jobs::create(State(s.clone()), Some(Extension(CallerRole::Master)), req("mine", serde_json::json!({}))).await.unwrap().0;
+        assert_eq!(u["job"]["approved"], true, "{u}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

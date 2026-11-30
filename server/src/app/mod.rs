@@ -71,6 +71,9 @@ pub struct AppState {
     /// The API's port and launch token (random per start; api/http/guard.rs).
     pub port: u16,
     pub token: Arc<str>,
+    /// Token handed to agents and the tools they run (RELIE_TOKEN, relie-backend MCP header). Random per start and
+    /// never written to disk; guard.rs limits it to /api/mcp/* and the non-privileged routes plugins call.
+    pub agent_token: Arc<str>,
     /// workspace/settings.json, kept in memory (app::settings saves changes).
     pub settings: Arc<RwLock<crate::domain::settings::Settings>>,
     /// Agents' open questions (permission prompts, AskUserQuestion), waiting for the user (app::approvals).

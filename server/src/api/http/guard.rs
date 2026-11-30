@@ -6,10 +6,14 @@
 //!   tools send it as x-relie-token; a browser gets it as a cookie by opening /api/auth?t=<token> once (start.ps1
 //!   and the desktop app open that link). Other users' processes can't read the file, so they don't have it.
 //!   Outside /api (the UI's files, the Google sign-in callback, the Telegram setup page) there is no token.
+//! - Two tokens, two roles ([`CallerRole`]): the master token (api.json, the UI's cookie) may call everything; the
+//!   agent token (handed to agent CLIs and the plugin tools they run as RELIE_TOKEN, never written to disk) only
+//!   reaches /api/mcp/* and the non-privileged routes plugins call ([`agent_may`]). A prompt-injected agent can't
+//!   change settings, install plugins, approve its own jobs or proposals, or open sessions with wider grants.
 use crate::app::AppState;
 use axum::{
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -31,34 +35,93 @@ fn local(host: &str) -> bool {
     matches!(name, "127.0.0.1" | "localhost")
 }
 
-/// Why a request is refused, or None.
-pub fn refusal(path: &str, host: Option<&str>, origin: Option<&str>, token: Option<&str>, port: u16, expected: &str) -> Option<&'static str> {
+/// Who is calling: the user (UI, Telegram, tools run by hand with api.json) or an agent and its tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRole {
+    Master,
+    Agent,
+}
+
+/// The routes the agent token may reach: the relie-backend MCP endpoints and what the bundled plugins call
+/// (brief, convert, drive, jira → tasks, jobs, projects, codemap). Jobs an agent creates or edits stay unapproved
+/// (api/http/jobs.rs), so `/jobs` here doesn't let an agent run anything the user hasn't approved.
+pub fn agent_may(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/") else { return false };
+    let seg: Vec<&str> = rest.split('/').collect();
+    let (get, post) = (method == Method::GET, method == Method::POST);
+    match seg.as_slice() {
+        ["mcp", s] => !s.is_empty(),
+        ["brief"] | ["library"] | ["links"] | ["sessions"] | ["projects"] | ["drive", "status"] => get,
+        ["convert"] | ["tasks"] | ["projects", "tag"] | ["drive", "upload"] | ["drive", "login"] => post,
+        ["links", _, "map"] => get || post,
+        ["jobs"] => get || post,
+        ["jobs", _] => method == Method::PATCH || method == Method::DELETE,
+        ["jobs", _, "run"] => post,
+        _ => false,
+    }
+}
+
+/// Byte compare that doesn't stop at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Who may make this request, or why it is refused. Paths outside /api (and /api/auth) need no token and count as
+/// Master: no handler there looks at the role.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize(
+    method: &Method,
+    path: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+    token: Option<&str>,
+    port: u16,
+    master: &str,
+    agent: &str,
+) -> Result<CallerRole, &'static str> {
     let ours = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     if !host.is_some_and(|h| ours.iter().any(|o| o == h)) {
-        return Some("Wrong Host: Relie only answers requests addressed to itself");
+        return Err("Wrong Host: Relie only answers requests addressed to itself");
     }
     if let Some(o) = origin {
         let host = o.strip_prefix("http://").unwrap_or("");
         if !local(host) {
-            return Some("Requests from other websites are refused");
+            return Err("Requests from other websites are refused");
         }
     }
-    if path.starts_with("/api/") && path != "/api/auth" && token != Some(expected) {
-        return Some("Missing or wrong x-relie-token (see workspace/secrets/api.json)");
+    if !path.starts_with("/api/") || path == "/api/auth" {
+        return Ok(CallerRole::Master);
     }
-    None
+    match token {
+        Some(t) if !master.is_empty() && same(t, master) => Ok(CallerRole::Master),
+        Some(t) if !agent.is_empty() && same(t, agent) => {
+            if agent_may(method, path) {
+                Ok(CallerRole::Agent)
+            } else {
+                Err("The agent token can't call this route (agents reach /api/mcp/* and plugin routes only)")
+            }
+        }
+        _ => Err("Missing or wrong x-relie-token (see workspace/secrets/api.json)"),
+    }
 }
 
-pub async fn check(State(s): State<AppState>, req: Request, next: Next) -> Response {
+/// Why a request is refused, or None (the master-token-only view of [`authorize`]).
+#[cfg(test)]
+pub fn refusal(path: &str, host: Option<&str>, origin: Option<&str>, token: Option<&str>, port: u16, expected: &str) -> Option<&'static str> {
+    authorize(&Method::GET, path, host, origin, token, port, expected, "").err()
+}
+
+pub async fn check(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    let why = {
+    let who = {
         let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let token = h(TOKEN_HEADER).or_else(|| h(header::COOKIE.as_str()).and_then(|c| cookie_token(c, s.port)));
-        refusal(&path, h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token)
+        authorize(req.method(), &path, h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token, &s.agent_token)
     };
-    match why {
-        Some(why) => (StatusCode::FORBIDDEN, why).into_response(),
-        None => {
+    match who {
+        Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
+        Ok(role) => {
+            req.extensions_mut().insert(role);
             let mut res = next.run(req).await;
             if !path.starts_with("/_next/static/") && !res.headers().contains_key(header::CACHE_CONTROL) {
                 res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
@@ -77,7 +140,7 @@ pub struct AuthQuery {
 /// GET /api/auth?t=<token>: the token becomes an HttpOnly cookie, then on to the UI. A redirect to "/" stays on the
 /// page's own origin, so it also works through the dev UI's /api rewrite.
 pub async fn auth(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<AuthQuery>) -> Response {
-    if q.t != *s.token {
+    if !same(&q.t, &s.token) {
         return (StatusCode::FORBIDDEN, "Wrong token: open the link start.ps1 or the app gives you").into_response();
     }
     let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(s.port), q.t);
@@ -113,6 +176,40 @@ mod tests {
         assert_eq!(r("/", Some("127.0.0.1:7777"), None, None), None);
         assert_eq!(r("/api/auth", Some("127.0.0.1:7777"), None, None), None);
         assert!(r("/api/telegram/status", Some("127.0.0.1:7777"), None, None).is_some());
+    }
+
+    #[test]
+    fn agent_token_reaches_mcp_and_plugin_routes_only() {
+        let a = |m: Method, path| authorize(&m, path, Some("127.0.0.1:7777"), None, Some("ag3nt"), 7777, "t0k", "ag3nt");
+        assert_eq!(a(Method::POST, "/api/mcp/relie"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::POST, "/api/mcp/sess-1"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::GET, "/api/brief"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::POST, "/api/convert"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::POST, "/api/jobs"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::PATCH, "/api/jobs/nightly"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::POST, "/api/jobs/nightly/run"), Ok(CallerRole::Agent));
+        assert_eq!(a(Method::POST, "/api/links/relie/map"), Ok(CallerRole::Agent));
+        // privileged: settings, plugins, approvals, proposals, sessions with new grants, secrets, arbitrary files
+        for (m, p) in [
+            (Method::PATCH, "/api/settings"),
+            (Method::POST, "/api/plugins/install"),
+            (Method::PATCH, "/api/plugins/x"),
+            (Method::POST, "/api/approvals/1"),
+            (Method::POST, "/api/proposals/1/approve"),
+            (Method::POST, "/api/sessions"),
+            (Method::POST, "/api/sessions/s/permissions"),
+            (Method::POST, "/api/mcps"),
+            (Method::POST, "/api/gates/1/commit"),
+            (Method::POST, "/api/settings/telegram/token"),
+            (Method::GET, "/api/file"),
+            (Method::POST, "/api/mcp/"),
+            (Method::POST, "/api/mcp/relie/extra"),
+        ] {
+            assert!(a(m.clone(), p).is_err(), "{m} {p} must be refused for the agent token");
+        }
+        // the master token reaches them; an empty agent token never matches
+        assert_eq!(authorize(&Method::PATCH, "/api/settings", Some("127.0.0.1:7777"), None, Some("t0k"), 7777, "t0k", "ag3nt"), Ok(CallerRole::Master));
+        assert!(authorize(&Method::GET, "/api/brief", Some("127.0.0.1:7777"), None, Some(""), 7777, "t0k", "").is_err());
     }
 
     #[test]

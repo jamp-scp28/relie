@@ -551,7 +551,7 @@ pub async fn ask_stream(s: &AppState, user_text: &str, tx: tokio::sync::mpsc::Un
                 prompt_text,
                 &seed,
                 s.port,
-                &s.token,
+                &s.agent_token,
                 &mut on_delta,
                 &mut actions,
             )
@@ -623,7 +623,7 @@ pub fn warm(s: &AppState) {
         resolve_talking_engine_and_model(s, &st)
     };
     if matches!(engine.as_str(), "agy" | "claude") {
-        tokio::spawn(infra_voice::warm_acp_talker(engine, model, talking_system_prompt(s), s.port, s.token.to_string()));
+        tokio::spawn(infra_voice::warm_acp_talker(engine, model, talking_system_prompt(s), s.port, s.agent_token.to_string()));
     }
 }
 
@@ -1436,7 +1436,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(),
+            token: "t".into(), agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
@@ -1501,7 +1501,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(),
+            token: "t".into(), agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
@@ -1566,7 +1566,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(),
+            token: "t".into(), agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

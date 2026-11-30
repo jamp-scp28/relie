@@ -102,8 +102,9 @@ pub fn create(s: &AppState, r: JobReq, from_agent: bool) -> Result<Value> {
         _ => return Err(Error::Bad("kind must be tool or agent".into())),
     };
     let now = chrono::Utc::now();
-    let approved = r.approved.unwrap_or(!from_agent);
-    let created_by = r.created_by.as_deref().unwrap_or(if from_agent { "agent" } else { "user" });
+    // An agent never approves its own job, and can't pass itself off as the user.
+    let approved = !from_agent && r.approved.unwrap_or(true);
+    let created_by = if from_agent { "agent" } else { r.created_by.as_deref().unwrap_or("user") };
     let id = {
         let c = s.db.lock();
         if db::get_job(&c, name).map_err(e500)?.is_some() {
@@ -278,7 +279,7 @@ async fn run_tool(s: &AppState, job: &Value) -> std::result::Result<(String, Opt
         .current_dir(&s.ws)
         .env("RELIE_WORKSPACE", &s.ws)
         .env("RELIE_PORT", s.port.to_string())
-        .env("RELIE_TOKEN", &*s.token)
+        .env("RELIE_TOKEN", &*s.agent_token)
         .env("RELIE_LINKS", "{}")
         .env("RELIE_JOB", name)
         .env("RELIE_JOB_OUT", &out_abs)

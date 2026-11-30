@@ -187,6 +187,32 @@ async fn ensure_unlocked(
     }
 }
 
+/// A workspace plugin runs only while its folder (and map) still match the SHA-256 pinned at install/approve
+/// (`verify_workspace_hash`). Changed or never pinned: the user re-approves it with one tap, which re-pins the
+/// current content; denied, it doesn't run. Unlike a `[locked]` unlock this is never remembered per session:
+/// every later change asks again.
+async fn ensure_trusted(s: &AppState, session_id: Option<&str>, plugin: &str, target: &str) -> Result<(), String> {
+    if crate::app::plugins::plugin_trusted(&s.ws, plugin) {
+        return Ok(());
+    }
+    let decision = approvals::ask(
+        s,
+        session_id.unwrap_or("talk"),
+        &format!("Re-approve plugin {plugin}"),
+        json!({
+            "target": target,
+            "action": format!("Plugin '{plugin}' changed on disk since it was installed or last approved (its SHA-256 pin no longer matches). Review workspace/plugins/{plugin} and allow to trust and run it."),
+        }),
+    )
+    .await;
+    if decision["behavior"].as_str() != Some("allow") {
+        let msg = decision["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or("The user did not re-approve it.");
+        return Err(format!("Plugin '{plugin}' changed since it was approved and won't run: {msg}"));
+    }
+    infra_plugins::pin_plugin(&s.ws, plugin).map_err(|e| format!("Could not re-pin plugin '{plugin}': {e}"))?;
+    Ok(())
+}
+
 fn all_plugins(ws: &Path) -> Vec<Plugin> {
     let mut list = infra_plugins::scan(ws);
     if let Some(learned) = learned_skills::learned_plugin(ws) {
@@ -224,12 +250,15 @@ fn claude_user_skills() -> Vec<(String, String, PathBuf)> {
 struct PluginEntry {
     short: String,
     plugin_name: String,
+    /// A workspace plugin (workspace/plugins/<name>): runs only while its pinned SHA-256 still matches.
+    workspace: bool,
     mention: Option<String>,
     locked: bool,
     tool: Tool,
 }
 
-fn collect_plugin_entries(plugins: &[Plugin], grants: &[String]) -> Vec<PluginEntry> {
+fn collect_plugin_entries(ws: &Path, plugins: &[Plugin], grants: &[String]) -> Vec<PluginEntry> {
+    let plugins_dir = &ws.join("plugins");
     let mut out = Vec::new();
     for p in plugins {
         let locked = !open_for(p, grants);
@@ -239,6 +268,7 @@ fn collect_plugin_entries(plugins: &[Plugin], grants: &[String]) -> Vec<PluginEn
             out.push(PluginEntry {
                 short,
                 plugin_name: p.name.clone(),
+                workspace: p.private && p.dir.starts_with(plugins_dir),
                 mention: p.mention.clone(),
                 locked,
                 tool: t.clone(),
@@ -393,7 +423,7 @@ pub async fn search(
     }
 
     if want("plugin") {
-        for pb in collect_plugin_entries(&plugins, &grants) {
+        for pb in collect_plugin_entries(&s.ws, &plugins, &grants) {
             let id = format!("plugin:{}", pb.short);
             if matches_q(&[&id, &pb.short, &pb.plugin_name, &pb.tool.description]) {
                 if compact {
@@ -540,7 +570,7 @@ async fn materialize(
 
     // 2. Plugin tool
     if prefix.is_none() || prefix.as_deref() == Some("plugin") {
-        let entries = collect_plugin_entries(plugins, grants);
+        let entries = collect_plugin_entries(&s.ws, plugins, grants);
         if let Some(pb) = find_plugin_entry(&entries, key) {
             let usage = tool_file(&pb.tool.command)
                 .and_then(|f| std::fs::read_to_string(f).ok())
@@ -566,7 +596,7 @@ async fn materialize(
             return Ok(out);
         }
         if prefix.as_deref() == Some("plugin") {
-            let avail: Vec<_> = collect_plugin_entries(plugins, grants).into_iter().map(|p| p.short).collect();
+            let avail: Vec<_> = collect_plugin_entries(&s.ws, plugins, grants).into_iter().map(|p| p.short).collect();
             return Err(format!("Unknown plugin '{key}'. Available: {}", avail.join(", ")));
         }
     }
@@ -775,7 +805,7 @@ async fn execute_one(
     if prefix.is_none() || prefix.as_deref() == Some("plugin") {
         let plugins = all_plugins(&s.ws);
         let grants = session_grants(s, session_id);
-        let entries = collect_plugin_entries(&plugins, &grants);
+        let entries = collect_plugin_entries(&s.ws, &plugins, &grants);
         if let Some(pb) = find_plugin_entry(&entries, key) {
             let target_id = format!("plugin:{}", pb.short);
             if pb.locked {
@@ -788,13 +818,16 @@ async fn execute_one(
                     ensure_unlocked(s, session_id, m, &target_id, &desc).await?;
                 }
             }
+            if pb.workspace {
+                ensure_trusted(s, session_id, &pb.plugin_name, &target_id).await?;
+            }
             let port_str = s.port.to_string();
             let session_project = session_id
                 .and_then(|sid| db::session_meta(&s.db.lock(), sid).ok())
                 .and_then(|meta| meta.project);
             let mut env_vars: Vec<(&str, &str)> = vec![
                 ("RELIE_PORT", &port_str),
-                ("RELIE_TOKEN", &s.token),
+                ("RELIE_TOKEN", &s.agent_token),
             ];
             if let Some(sid) = session_id {
                 env_vars.push(("RELIE_SESSION", sid));
@@ -1037,7 +1070,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(),
+            token: "t".into(), agent_token: "agent-t".into(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),
@@ -1207,6 +1240,8 @@ mod tests {
             "# Alias test\nparam([switch]$Fail)\nif ($Fail) { [Console]::Error.WriteLine('boom'); exit 2 }\nWrite-Output \"proj=$($env:RELIE_PROJECT) port=$($env:RELIE_PORT)\"\n",
         )
         .unwrap();
+        // installed workspace plugins are SHA-256 pinned; only pinned ones run without asking
+        infra_plugins::pin_plugin(&s.ws, "test-alias-plug").unwrap();
 
         // Seed session with project "Engineering"
         {
@@ -1247,6 +1282,34 @@ mod tests {
         let parsed: Value = serde_json::from_str(&err).expect("structured error JSON");
         assert_eq!(parsed["exitCode"], 2);
         assert!(parsed["stderr"].as_str().unwrap().contains("boom"), "{err}");
+
+        // The plugin changes on disk: its pin no longer matches, so it needs the user's re-approval to run.
+        std::fs::write(tdir.join("alias_tool.ps1"), "Write-Output 'changed'\n").unwrap();
+        assert!(!crate::app::plugins::plugin_trusted(&s.ws, "test-alias-plug"));
+        let run = |s: AppState| tokio::spawn(async move { execute(&s, Audience::Agent, Some("sess-eng"), &json!({ "target": "plugin:test-alias-plug" })).await });
+        let denied = run(s.clone());
+        while s.approvals.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(approvals::list(&s)[0]["tool"], "Re-approve plugin test-alias-plug");
+        let id = approvals::list(&s)[0]["id"].as_str().unwrap().to_string();
+        approvals::answer(&s, &id, false, None, Some("Looks odd".into())).unwrap();
+        let err = denied.await.unwrap().unwrap_err();
+        assert!(err.contains("won't run") && err.contains("Looks odd"), "{err}");
+        assert!(!crate::app::plugins::plugin_trusted(&s.ws, "test-alias-plug"), "a denial doesn't re-pin");
+
+        let allowed = run(s.clone());
+        while s.approvals.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = approvals::list(&s)[0]["id"].as_str().unwrap().to_string();
+        approvals::answer(&s, &id, true, None, None).unwrap();
+        let ok = allowed.await.unwrap().unwrap();
+        assert!(ok["stdout"].as_str().unwrap().contains("changed"), "{ok}");
+        assert!(crate::app::plugins::plugin_trusted(&s.ws, "test-alias-plug"), "approval re-pins the new content");
+        // trusted again: runs without asking
+        execute(&s, Audience::Agent, Some("sess-eng"), &json!({ "target": "plugin:test-alias-plug" })).await.unwrap();
+        assert!(s.approvals.lock().is_empty());
 
         let _ = std::fs::remove_dir_all(&s.ws);
     }

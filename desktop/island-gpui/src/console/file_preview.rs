@@ -815,6 +815,7 @@ pub fn render_file_preview_modal(
             .id("file-preview-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(alpha(BG_BACKDROP, 0.74))
             .flex()
             .items_center()
@@ -824,9 +825,13 @@ pub fn render_file_preview_modal(
                 cx.stop_propagation();
                 backdrop_cb(FilePreviewAction::Close, window, cx);
             })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .id("file-preview-dialog")
+                    .occlude()
                     .w_full()
                     .max_w(px(860.0))
                     .h_full()
@@ -839,6 +844,9 @@ pub fn render_file_preview_modal(
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(

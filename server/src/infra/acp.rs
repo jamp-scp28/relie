@@ -881,8 +881,7 @@ pub async fn run_turn_with_cmd(
     let mut tracked_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut logged_tools: HashSet<String> = HashSet::new();
     let mut reply = String::new();
-    let auto_approve = matches!(cfg.permission_mode, "auto" | "bypassPermissions")
-        || (cfg.engine == "agy" && cfg.permission_mode != "default");
+    let auto_approve = matches!(cfg.permission_mode, "auto" | "bypassPermissions");
     let mut rpc_seq: i64 = 0;
     let mut next_id = || {
         rpc_seq += 1;

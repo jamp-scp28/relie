@@ -80,8 +80,9 @@ pub fn acp_command(engine: &str, dirs: &[String], permission_mode: Option<&str>)
     match engine {
         "agy" => {
             let mut args = vec!["acp".to_string()];
-            // agy has no --allowedTools list or auto-classifier mode, so it runs unrestricted unless explicitly set to "default" (manual).
-            if permission_mode != Some("default") {
+            // agy has no --allowedTools list or auto-classifier mode, so only an explicit bypass skips its prompts;
+            // every other mode routes permission requests through ACP to Relie's approval cards.
+            if permission_mode == Some("bypassPermissions") {
                 args.push("--dangerously-skip-permissions".into());
             }
             for d in dirs {
@@ -123,8 +124,10 @@ mod tests {
         assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(agy_args.windows(2).any(|w| w == ["--add-dir", "C:/repo"]));
 
-        let (_, agy_accept) = acp_command("agy", &[], Some("acceptEdits")).unwrap();
-        assert!(agy_accept.contains(&"--dangerously-skip-permissions".to_string()));
+        for mode in [Some("acceptEdits"), Some("auto"), Some("plan"), None] {
+            let (_, agy_args) = acp_command("agy", &[], mode).unwrap();
+            assert!(!agy_args.contains(&"--dangerously-skip-permissions".to_string()), "{mode:?}");
+        }
 
         let (_, agy_manual) = acp_command("agy", &[], Some("default")).unwrap();
         assert_eq!(agy_manual, vec!["acp".to_string()]);

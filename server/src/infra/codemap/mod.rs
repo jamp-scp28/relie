@@ -15,9 +15,13 @@ use parking_lot::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
+pub mod impact;
+#[allow(unused_imports)]
+pub use impact::{compute_impact_delta, CochangeGap, ModifiedSymbol, RawImpactDelta, TestGap, UntouchedCaller};
+
 pub const MAP_FILE: &str = "CODEMAP.md";
 pub const DEFAULT_TOKENS: usize = 4096;
-const CACHE_FILE: &str = "tags.json";
+pub(super) const CACHE_FILE: &str = "tags.json";
 /// Bump when extraction changes, so old caches are parsed again instead of trusted.
 const CACHE_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -47,7 +51,7 @@ pub fn last_tokens(dir: &Path) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Lang {
+pub(super) enum Lang {
     Rust,
     Python,
     JavaScript,
@@ -59,7 +63,7 @@ enum Lang {
 }
 
 impl Lang {
-    fn of(path: &str) -> Option<Lang> {
+    pub(super) fn of(path: &str) -> Option<Lang> {
         let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
         if name.ends_with(".min.js") {
             return None;
@@ -154,28 +158,28 @@ fn top_level_forms(src: &str) -> Vec<&str> {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
-struct FileTags {
-    mtime: u64,
-    size: u64,
-    defs: Vec<Def>,
-    refs: Vec<String>,
+pub(super) struct FileTags {
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+    pub(super) defs: Vec<Def>,
+    pub(super) refs: Vec<String>,
     /// Text of every line the map can show for this file (definitions and their enclosing scopes), by 0-based row.
-    lines: BTreeMap<u32, String>,
+    pub(super) lines: BTreeMap<u32, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Def {
-    name: String,
-    line: u32,
+pub(super) struct Def {
+    pub(super) name: String,
+    pub(super) line: u32,
     /// Rows of the enclosing impl / class / trait / module lines, outermost first.
-    scopes: Vec<u32>,
+    pub(super) scopes: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct Cache {
-    version: u32,
-    tokens: usize,
-    files: BTreeMap<String, FileTags>,
+pub(super) struct Cache {
+    pub(super) version: u32,
+    pub(super) tokens: usize,
+    pub(super) files: BTreeMap<String, FileTags>,
 }
 
 /// Is this ancestor worth showing above a nested definition (`impl Foo {`, `class Bar:`)? Bodies and lists start at

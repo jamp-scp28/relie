@@ -13,7 +13,7 @@ Stages modified changes, commits with your message, and builds the UI and deskto
 ```
 
 ### Path 2: Full Release Pipeline
-Bumps the semantic version across all crates and Tauri configs, commits the bump, compiles UI + desktop installer, pushes git tags, and creates a GitHub release with the installer attached:
+Bumps the semantic version across all crates and Tauri configs, commits and pushes the bump, then creates and pushes the `v<version>` tag. The tag push triggers CI (`.github/workflows/build.yml`), which builds, signs and publishes the GitHub release. Nothing is built or uploaded locally:
 ```powershell
 # Bump patch version (e.g. 0.3.20 -> 0.3.21)
 .\scripts\build-release.ps1 -Release -Bump patch -Message "cockpit radar UX improvements"
@@ -23,6 +23,19 @@ Bumps the semantic version across all crates and Tauri configs, commits the bump
 
 # Explicit version
 .\scripts\build-release.ps1 -Release -Bump 0.3.21 -Message "critical bugfixes"
+```
+
+Legacy local flow: `-LocalUpload` builds the installer on this machine and uploads it with `gh`. Local builds are normally **unsigned** (SmartScreen "Unknown publisher", antivirus flags); the script prints a warning and runs `verify-signature.ps1` before uploading:
+```powershell
+.\scripts\build-release.ps1 -Release -Bump patch -LocalUpload
+```
+
+### Verifying signatures
+`verify-signature.ps1` runs `signtool verify /pa /v` (signtool from PATH or the Windows 10/11 SDK), falling back to `Get-AuthenticodeSignature` when signtool is missing (or with `-NoSigntool`). Exit code `0` = all valid, `1` = unsigned/invalid, `2` = no files found.
+```powershell
+# Defaults to target\release\bundle\nsis
+.\scripts\verify-signature.ps1
+.\scripts\verify-signature.ps1 -Path .\Relie_0.3.56_x64-setup.exe
 ```
 
 ---

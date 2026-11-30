@@ -252,38 +252,6 @@ fn compact_snapshot(s: &AppState) -> String {
     lines.join("\n")
 }
 
-async fn run_talking_turn(
-    s: &AppState,
-    engine: &str,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-) -> std::result::Result<infra_voice::CliReply, String> {
-    match engine {
-        "gemini" => {
-            let (key, _) = infra_voice::resolve_api_key(&s.ws, "gemini")
-                .ok_or_else(|| "Gemini API key not configured for Talking Agent".to_string())?;
-            infra_voice::talk_gemini(&key, model, system_prompt, user_prompt).await
-        }
-        "groq" => {
-            let (key, _) = infra_voice::resolve_api_key(&s.ws, "groq")
-                .ok_or_else(|| "Groq API key not configured for Talking Agent".to_string())?;
-            infra_voice::talk_openai_compat(infra_voice::GROQ_CHAT_URL, "Groq", &key, model, system_prompt, user_prompt).await
-        }
-        "openai" => {
-            let (key, _) = infra_voice::resolve_api_key(&s.ws, "openai")
-                .ok_or_else(|| "OpenAI API key not configured for Talking Agent".to_string())?;
-            infra_voice::talk_openai_compat(infra_voice::OPENAI_CHAT_URL, "OpenAI", &key, model, system_prompt, user_prompt).await
-        }
-        "anthropic" => {
-            let (key, _) = infra_voice::resolve_api_key(&s.ws, "anthropic")
-                .ok_or_else(|| "Anthropic API key not configured for Talking Agent".to_string())?;
-            infra_voice::talk_anthropic(&key, model, system_prompt, user_prompt).await
-        }
-        _ => infra_voice::talk_cli(engine, model, system_prompt, user_prompt, s.port, &s.token).await,
-    }
-}
-
 /// Interactive turn with the talking agent, answered in one piece (HTTP callers): the streaming turn, collected.
 pub async fn ask(s: &AppState, user_text: &str) -> Result<Value> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -659,18 +627,6 @@ pub fn warm(s: &AppState) {
     }
 }
 
-const SYS_EVENT: &str = "You are Relie's background voice narrator. Turn one workspace event into short, natural spoken \
-sentences (plain text, no markdown, symbols or IDs) so the user knows what happened without looking at the screen. \
-For a finished task: in one or two sentences (under 45 words) say what was actually done and name the top next step if \
-one is listed. For a question waiting on the user: say which project asks, read the question, then each option as \
-its letter and label (\"A, Postgres. B, SQLite.\"), briefly. For a permission request: say which project wants to do \
-what, in plain words. Anything else: 1-2 sentences under 30 words.";
-
-const SYS_DIGEST: &str = "You are Relie's background voice narrator. The user turned off do-not-disturb; these are the \
-events they missed, oldest first. Give a spoken digest in 2-4 short sentences (under 60 words, plain text, no markdown): \
-lead with what still needs them (questions or permissions waiting, errors), then group what finished. Don't list \
-every event one by one.";
-
 /// How long after a narration the next push-to-talk turn is treated as a possible reply to it.
 const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// The agent's final reply the narrator sees (it used to get the last 240 characters only).
@@ -691,6 +647,27 @@ struct Narrated {
 }
 
 static LAST_NARRATED: Mutex<Option<Narrated>> = Mutex::new(None);
+
+static SESSION_SPOKEN: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn session_spoken_map() -> &'static Mutex<HashMap<String, String>> {
+    SESSION_SPOKEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stores a session's `<spoken>` summary stripped at turn end so the background narrator can use it.
+pub fn set_session_spoken(session_id: &str, spoken: String) {
+    let trimmed = spoken.trim();
+    if trimmed.is_empty() {
+        session_spoken_map().lock().remove(session_id);
+    } else {
+        session_spoken_map().lock().insert(session_id.to_string(), trimmed.to_string());
+    }
+}
+
+/// Takes and clears the stored `<spoken>` summary for `session_id`, if any.
+pub fn take_session_spoken(session_id: &str) -> Option<String> {
+    session_spoken_map().lock().remove(session_id)
+}
 
 /// One narration held back while do-not-disturb was on.
 #[derive(Clone, Debug)]
@@ -896,13 +873,8 @@ fn maybe_schedule_flush(s: &AppState) {
                     approval_id: it.narrated.as_ref().and_then(|n| n.approval_id.clone()),
                 })
                 .collect();
-            let fallback = digest_fallback(&missed);
-            let list: Vec<String> = missed
-                .iter()
-                .map(|m| format!("- [{}] {}", m.at.get(11..16).unwrap_or(""), m.summary.chars().take(500).collect::<String>()))
-                .collect();
-            let prompt = format!("While you were talking:\n{}", list.join("\n"));
-            if !speak_locked(&s2, SYS_DIGEST, &prompt, fallback, "normal", None, None, true).await {
+            let spoken = digest_fallback(&missed);
+            if !speak_locked(&s2, spoken, "normal", None, None, true).await {
                 let mut d = DEFERRED.lock();
                 for item in items {
                     d.push_back(item);
@@ -951,46 +923,21 @@ pub fn set_dnd(s: &AppState, on: bool) -> Value {
     json!({ "dnd": on, "missed": missed_count() })
 }
 
-/// The digest's zero-token version: "While you were away: 2 tasks finished and 1 question is waiting on you."
+/// The digest's zero-token version: "While you were away, 2 tasks finished and 1 agent is waiting on you."
 fn digest_fallback(missed: &[Missed]) -> String {
     let n = |k: MissedKind| missed.iter().filter(|m| m.kind == k).count();
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut parts = Vec::new();
-    let waiting = n(MissedKind::Waiting);
-    if waiting > 0 {
-        parts.push(format!("{} waiting on you", plural(waiting, "agent is", "agents are")));
-    }
-    let errors = n(MissedKind::Error);
-    if errors > 0 {
-        parts.push(format!("{} an error", plural(errors, "task hit", "tasks hit")));
-    }
-    let finished = n(MissedKind::Finished);
-    if finished > 0 {
-        parts.push(format!("{} finished", plural(finished, "task", "tasks")));
-    }
-    let other = n(MissedKind::Other);
-    if other > 0 {
-        parts.push(plural(other, "other update", "other updates"));
-    }
-    match parts.len() {
-        0 => "Nothing happened while you were away.".into(),
-        1 => format!("While you were away, {}.", parts[0]),
-        _ => {
-            let last = parts.pop().unwrap();
-            format!("While you were away, {} and {last}.", parts.join(", "))
-        }
-    }
+    super::narration::format_digest(
+        n(MissedKind::Waiting),
+        n(MissedKind::Error),
+        n(MissedKind::Finished),
+        n(MissedKind::Other),
+    )
 }
 
 async fn speak_digest(s: &AppState, missed: Vec<Missed>) {
     let _guard = SPEAK_LOCK.lock().await;
-    let fallback = digest_fallback(&missed);
-    let list: Vec<String> = missed
-        .iter()
-        .map(|m| format!("- [{}] {}", m.at.get(11..16).unwrap_or(""), m.summary.chars().take(500).collect::<String>()))
-        .collect();
-    let prompt = format!("Missed events:\n{}", list.join("\n"));
-    let _ = speak_locked(s, SYS_DIGEST, &prompt, fallback, "normal", None, None, false).await;
+    let spoken = digest_fallback(&missed);
+    let _ = speak_locked(s, spoken, "normal", None, None, false).await;
 }
 
 /// The ask-turn context for a reply to the last narration, if it was recent. Taken once: one reply per narration.
@@ -1133,8 +1080,6 @@ async fn deliver_narration(s: &AppState, pending: PendingNarration) {
     }
     let ok = speak_locked(
         s,
-        SYS_EVENT,
-        &pending.raw_summary,
         pending.fallback_text.clone(),
         &pending.priority,
         pending.session_id.clone(),
@@ -1147,29 +1092,16 @@ async fn deliver_narration(s: &AppState, pending: PendingNarration) {
     }
 }
 
-/// One narration (caller holds `SPEAK_LOCK`): the talking model words it (the template if that fails),
-/// then the UI speaks it. Returns `false` if deferred because the user started talking mid-turn.
+/// One narration (caller holds `SPEAK_LOCK`): emits the zero-token template/spoken text
+/// for the UI to speak. Returns `false` if deferred because the user started talking.
 async fn speak_locked(
     s: &AppState,
-    system: &str,
-    raw_summary: &str,
-    fallback_text: String,
+    spoken: String,
     priority: &str,
     session_id: Option<String>,
     narrated: Option<Narrated>,
     defer_if_busy: bool,
 ) -> bool {
-    let (engine, model) = {
-        let st = s.settings.read().unwrap();
-        resolve_talking_engine_and_model(s, &st)
-    };
-    let (spoken, cost_usd, used_cli) = match run_talking_turn(s, &engine, &model, system, raw_summary).await {
-        Ok(r) if !r.text.trim().is_empty() => {
-            let cost = estimate_cost(&r);
-            (r.text.trim().to_string(), cost, Some(r))
-        }
-        _ => (fallback_text, 0.0, None),
-    };
     if defer_if_busy && is_user_voice_busy() {
         return false;
     }
@@ -1184,13 +1116,13 @@ async fn speak_locked(
         source: "event".into(),
         text: spoken.clone(),
         priority: priority.into(),
-        engine: if used_cli.is_some() { engine.clone() } else { "template".into() },
-        model: if used_cli.is_some() { model.clone() } else { "0-token".into() },
-        cost_usd,
+        engine: "template".into(),
+        model: "0-token".into(),
+        cost_usd: 0.0,
         action_taken: None,
         session_id: session_id.clone(),
     };
-    record_usage(entry.clone(), used_cli.as_ref());
+    record_usage(entry.clone(), None);
     emit(
         s,
         json!({
@@ -1202,7 +1134,7 @@ async fn speak_locked(
             "sessionId": session_id,
             "engine": entry.engine,
             "model": entry.model,
-            "costUsd": cost_usd,
+            "costUsd": 0.0,
         }),
     );
     true
@@ -1254,12 +1186,20 @@ pub fn start(s: AppState) {
                         let title = sess["title"].as_str().unwrap_or("agent").to_string();
                         let reply = sess["last"].as_str().unwrap_or("").to_string();
                         let failed = status == "error";
-                        let fallback = if failed { format!("{proj} hit an error on {title}.") } else { format!("{proj} finished {title}.") };
+                        let spoken_override = take_session_spoken(id);
                         let s2 = s.clone();
                         let sid = id.to_string();
                         tokio::spawn(async move {
                             let steps = if failed { Vec::new() } else { session_steps(&s2, &sid) };
                             let summary = finished_summary(&proj, &title, failed, &reply, &steps);
+                            let spoken = super::narration::format_session_event(
+                                &proj,
+                                &title,
+                                failed,
+                                spoken_override.as_deref(),
+                                &reply,
+                                &steps,
+                            );
                             let narrated = Narrated {
                                 at: std::time::Instant::now(),
                                 session_id: sid.clone(),
@@ -1269,7 +1209,7 @@ pub fn start(s: AppState) {
                                 next_steps: steps,
                             };
                             let (prio, kind) = if failed { ("high", MissedKind::Error) } else { ("normal", MissedKind::Finished) };
-                            narrate_event(&s2, &summary, fallback, prio, Some(sid), kind, Some(narrated)).await;
+                            narrate_event(&s2, &summary, spoken, prio, Some(sid), kind, Some(narrated)).await;
                         });
                     }
                 }
@@ -1291,8 +1231,8 @@ pub fn start(s: AppState) {
                                     })
                                 })
                                 .unwrap_or_else(|| "General".to_string());
-                            let (what, spoken) = describe_approval(&tool, &ap["input"]);
-                            let fallback = if tool == "AskUserQuestion" { format!("{proj} asks: {spoken}") } else { format!("{proj} {spoken}") };
+                            let (what, _) = describe_approval(&tool, &ap["input"]);
+                            let spoken = super::narration::format_approval(&proj, &tool, &ap["input"]);
                             let s2 = s.clone();
                             let apid = id.to_string();
                             tokio::spawn(async move {
@@ -1308,7 +1248,7 @@ pub fn start(s: AppState) {
                                     what,
                                     next_steps: Vec::new(),
                                 });
-                                narrate_event(&s2, &summary, fallback, "high", sid, MissedKind::Waiting, narrated).await;
+                                narrate_event(&s2, &summary, spoken, "high", sid, MissedKind::Waiting, narrated).await;
                             });
                         }
                     }
@@ -1317,25 +1257,21 @@ pub fn start(s: AppState) {
                 "clock" => {
                     let ev = msg["event"].as_str().unwrap_or("");
                     if ev == "pause_due" || ev == "pause_over" {
-                        let fallback = if ev == "pause_due" {
-                            "Time for a short pause. Step away and stretch.".to_string()
-                        } else {
-                            "Pause is over. Ready to get back to work.".to_string()
-                        };
+                        let spoken = super::narration::format_clock(ev);
                         let s2 = s.clone();
                         let summary = format!("Event: work clock {ev}.");
                         tokio::spawn(async move {
-                            narrate_event(&s2, &summary, fallback, "normal", None, MissedKind::Other, None).await;
+                            narrate_event(&s2, &summary, spoken, "normal", None, MissedKind::Other, None).await;
                         });
                     }
                 }
                 "reminder" => {
                     let title = msg["task"]["title"].as_str().unwrap_or("reminder");
                     let summary = format!("Event: task reminder due: {title}.");
-                    let fallback = format!("Reminder: {title}.");
+                    let spoken = super::narration::format_reminder(title);
                     let s2 = s.clone();
                     tokio::spawn(async move {
-                        narrate_event(&s2, &summary, fallback, "high", None, MissedKind::Other, None).await;
+                        narrate_event(&s2, &summary, spoken, "high", None, MissedKind::Other, None).await;
                     });
                 }
                 _ => {}
@@ -1601,6 +1537,51 @@ mod tests {
         assert!(!is_user_voice_busy());
 
         DEFERRED.lock().clear();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_spoken_roundtrip_stores_trims_and_takes_once() {
+        set_session_spoken("sess-sp-1", "  Fixed the leak.  ".into());
+        assert_eq!(take_session_spoken("sess-sp-1").as_deref(), Some("Fixed the leak."));
+        assert_eq!(take_session_spoken("sess-sp-1"), None);
+
+        set_session_spoken("sess-sp-2", "First".into());
+        set_session_spoken("sess-sp-2", "   ".into());
+        assert_eq!(take_session_spoken("sess-sp-2"), None);
+    }
+
+    #[tokio::test]
+    async fn speak_locked_emits_zero_token_template_without_llm() {
+        let ws = std::env::temp_dir().join(format!("relie-talk-speak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = crate::infra::db::open(&ws).unwrap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let s = AppState {
+            ws: ws.clone(),
+            db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
+            procs: Default::default(),
+            events: tx,
+            sse: Default::default(),
+            mcp: Default::default(),
+            port: 0,
+            token: "t".into(),
+            settings: Default::default(),
+            approvals: Default::default(),
+            queues: Default::default(),
+            activity: Default::default(),
+        };
+
+        let ok = speak_locked(&s, "Relie finished fix.".into(), "normal", Some("sess-1".into()), None, false).await;
+        assert!(ok);
+        let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg["type"], "speak");
+        assert_eq!(msg["text"], "Relie finished fix.");
+        assert_eq!(msg["engine"], "template");
+        assert_eq!(msg["model"], "0-token");
+        assert_eq!(msg["costUsd"], 0.0);
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

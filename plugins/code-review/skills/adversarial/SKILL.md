@@ -16,7 +16,7 @@ Act as an adversarial reviewer trying to break the diff before it merges. Assume
    - Any path that bypasses approval gates, permission checks, scope boundaries, or secret-path validation.
    - Stale state, race conditions, lock ordering, non-atomic file/DB updates, or resource/handle leaks on error paths.
 3. **Blast-radius regressions:**
-   - Inspect `flowmap_delta` hazards/secondary blast radius and callers of modified functions to find broken assumptions.
+   - Inspect `impact_delta` (`untouched_callers`, `cochange_gaps`, `test_gaps`), `security_findings`, and callers of modified functions to find broken assumptions.
 4. **Outcome check:** Verify planned outcomes against the diff and record them in `outcomes`.
 
 ## Evidence-Ceiling Guidelines

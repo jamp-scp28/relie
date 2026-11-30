@@ -98,6 +98,7 @@ pub enum ConsoleTab {
     Learn,
     Routines,
     Memories,
+    Notes,
     Settings,
     CoreBrain,
 }
@@ -116,6 +117,7 @@ impl ConsoleTab {
         ConsoleTab::Learn,
         ConsoleTab::Routines,
         ConsoleTab::Memories,
+        ConsoleTab::Notes,
         ConsoleTab::Settings,
         ConsoleTab::CoreBrain,
     ];
@@ -134,6 +136,7 @@ impl ConsoleTab {
             Self::Learn => "learn",
             Self::Routines => "routines",
             Self::Memories => "memories",
+            Self::Notes => "notes",
             Self::Settings => "settings",
             Self::CoreBrain => "core-brain",
         }
@@ -153,6 +156,7 @@ impl ConsoleTab {
             Self::Learn => "Learn",
             Self::Routines => "Routines",
             Self::Memories => "Memories",
+            Self::Notes => "Notes",
             Self::Settings => "Settings",
             Self::CoreBrain => "Core Info",
         }
@@ -171,7 +175,8 @@ impl ConsoleTab {
             | Self::History
             | Self::Learn
             | Self::Routines
-            | Self::Memories => HubGroup::Work,
+            | Self::Memories
+            | Self::Notes => HubGroup::Work,
         }
     }
 
@@ -189,6 +194,7 @@ impl ConsoleTab {
             "learn" | "study" => Some(Self::Learn),
             "routines" => Some(Self::Routines),
             "memories" | "memory" => Some(Self::Memories),
+            "notes" | "note" | "notepad" => Some(Self::Notes),
             "settings" => Some(Self::Settings),
             "core-brain" | "core_brain" | "core" => Some(Self::CoreBrain),
             _ => None,
@@ -989,6 +995,21 @@ pub struct ShortcutRow {
     pub value: String,
 }
 
+/// One quick note from `GET /api/notes` (plain text; the first line reads as its title).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NoteRow {
+    pub id: i64,
+    pub text: String,
+    pub updated_at: String,
+}
+
+/// Notes hub (the quick notepad, newest edit first).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NotesHubState {
+    pub notes: Vec<NoteRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchpadHubState {
     pub shortcuts: Vec<ShortcutRow>,
@@ -1139,6 +1160,7 @@ pub struct WorkHubsState {
     pub learn: LearnHubState,
     pub routines: RoutinesHubState,
     pub memories: MemoriesHubState,
+    pub notes: NotesHubState,
 }
 
 // ───────────────────────────── system hubs state ─────────────────────────────
@@ -1543,6 +1565,7 @@ pub enum ConsoleCommand {
     },
     SetJobs(Vec<JobRow>),
     SetLaunchpad(Vec<ShortcutRow>),
+    SetNotes(Vec<NoteRow>),
     SetLibrary {
         documents: Vec<LibraryDocRow>,
         folders: Vec<String>,
@@ -1740,6 +1763,16 @@ pub enum ConsoleEvent {
     },
     DeleteShortcut {
         shortcut_id: i64,
+    },
+    AddNote {
+        text: String,
+    },
+    UpdateNote {
+        note_id: i64,
+        text: String,
+    },
+    DeleteNote {
+        note_id: i64,
     },
     SearchLibrary {
         query: String,
@@ -2172,7 +2205,11 @@ impl ConsoleModel {
             }
             C::Quit => ConsoleEffect::Quit,
 
-            C::SetHubCounts(counts) => {
+            C::SetHubCounts(mut counts) => {
+                // The bridge's count sweep doesn't cover Notes; keep the count SetNotes recorded.
+                if let Some(n) = self.hub_counts.get(&ConsoleTab::Notes).copied() {
+                    counts.entry(ConsoleTab::Notes).or_insert(n);
+                }
                 self.hub_counts = counts;
                 ConsoleEffect::None
             }
@@ -2379,6 +2416,11 @@ impl ConsoleModel {
                 self.work.jobs.jobs = jobs;
                 ConsoleEffect::None
             }
+            C::SetNotes(notes) => {
+                self.hub_counts.insert(ConsoleTab::Notes, notes.len() as u32);
+                self.work.notes.notes = notes;
+                ConsoleEffect::None
+            }
             C::SetLaunchpad(shortcuts) => {
                 self.hub_counts
                     .insert(ConsoleTab::Launchpad, shortcuts.len() as u32);
@@ -2580,10 +2622,13 @@ mod tests {
 
     #[test]
     fn console_tab_ordering_shortcuts_and_parsing() {
-        assert_eq!(ConsoleTab::ALL.len(), 13);
+        assert_eq!(ConsoleTab::ALL.len(), 14);
         assert_eq!(ConsoleTab::ALL[0], ConsoleTab::Projects);
         assert_eq!(ConsoleTab::ALL[9], ConsoleTab::Routines);
-        assert_eq!(ConsoleTab::ALL[12], ConsoleTab::CoreBrain);
+        assert_eq!(ConsoleTab::ALL[11], ConsoleTab::Notes);
+        assert_eq!(ConsoleTab::ALL[13], ConsoleTab::CoreBrain);
+        assert_eq!(ConsoleTab::parse("notepad"), Some(ConsoleTab::Notes));
+        assert_eq!(ConsoleTab::Notes.group(), HubGroup::Work);
 
         assert_eq!(ConsoleTab::from_shortcut('1'), Some(ConsoleTab::Projects));
         assert_eq!(ConsoleTab::from_shortcut('9'), Some(ConsoleTab::Learn));

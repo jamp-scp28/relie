@@ -6,7 +6,7 @@
 //! - **Core state & actions**: `/api/sessions/*`, `/api/approvals/*`, `/api/goals/*`,
 //!   `/api/proposals/*`, `/api/gates/*`, `/api/batches*`, `/api/parked/*`, `/api/autopilot/tick`,
 //!   `/api/limits*`, `/api/skills`, `/api/services`, `/api/open`, `/api/file`, `/api/attachments`.
-//! - **All 12 hub APIs** (`HubId::ALL`): `projects`, `jobs`, `launchpad` (`/api/shortcuts*`),
+//! - **All 13 hub APIs** (`HubId::ALL`): `projects`, `jobs`, `launchpad` (`/api/shortcuts*`),
 //!   `plugins`, `mcps`, `library` (`/api/library*`, `/api/search`, `/api/stats`), `links`,
 //!   `history` (`/api/sessions?status=closed`), `learn` (`/api/learn*`, `/api/study*`), `routines`,
 //!   `memories`, and `settings` (`/api/settings*`, `/api/models*`, `/api/drive/*`, `/api/voice/*`).
@@ -45,11 +45,12 @@ pub enum HubId {
     Learn,
     Routines,
     Memories,
+    Notes,
     Settings,
 }
 
 impl HubId {
-    pub const ALL: [HubId; 12] = [
+    pub const ALL: [HubId; 13] = [
         HubId::Projects,
         HubId::Jobs,
         HubId::Launchpad,
@@ -61,6 +62,7 @@ impl HubId {
         HubId::Learn,
         HubId::Routines,
         HubId::Memories,
+        HubId::Notes,
         HubId::Settings,
     ];
 
@@ -77,6 +79,7 @@ impl HubId {
             HubId::Learn => "learn",
             HubId::Routines => "routines",
             HubId::Memories => "memories",
+            HubId::Notes => "notes",
             HubId::Settings => "settings",
         }
     }
@@ -94,6 +97,7 @@ impl HubId {
             "learn" => Some(HubId::Learn),
             "routines" => Some(HubId::Routines),
             "memories" => Some(HubId::Memories),
+            "notes" => Some(HubId::Notes),
             "settings" | "setup" => Some(HubId::Settings),
             _ => None,
         }
@@ -205,6 +209,10 @@ pub enum ConsoleBridgeEvent {
     // Hub 3: Launchpad (/api/shortcuts*)
     AddShortcut { label: String, kind: String, value: String },
     DeleteShortcut { id: i64 },
+    // Notes (/api/notes*)
+    AddNote { text: String },
+    UpdateNote { id: i64, text: String },
+    DeleteNote { id: i64 },
     OpenShortcut { id: i64, values: HashMap<String, String> },
 
     // Hub 4: Plugins (/api/plugins*)
@@ -1510,6 +1518,23 @@ impl ConsoleClient {
             .await
     }
 
+    // ---- Notes (/api/notes*) ----
+    pub async fn notes(&self) -> ClientResult<Value> {
+        self.get("/notes").await
+    }
+
+    pub async fn add_note(&self, text: &str) -> ClientResult<Value> {
+        self.post("/notes", json!({ "text": text })).await
+    }
+
+    pub async fn update_note(&self, id: i64, text: &str) -> ClientResult<Value> {
+        self.patch(&format!("/notes/{id}"), json!({ "text": text })).await
+    }
+
+    pub async fn delete_note(&self, id: i64) -> ClientResult<()> {
+        self.delete(&format!("/notes/{id}")).await.map(|_| ())
+    }
+
     pub async fn delete_shortcut(&self, id: i64) -> ClientResult<()> {
         self.delete(&format!("/shortcuts/{id}")).await.map(|_| ())
     }
@@ -1889,7 +1914,7 @@ impl ConsoleClient {
 
     // ---- Hub convenience loaders ----
 
-    /// Loads the primary payload for one of the 12 hubs.
+    /// Loads the primary payload for one of the 13 hubs.
     pub async fn load_hub(&self, hub: HubId) -> ClientResult<Value> {
         match hub {
             HubId::Projects => self.projects().await,
@@ -1921,6 +1946,7 @@ impl ConsoleClient {
             HubId::Learn => self.learn().await,
             HubId::Routines => self.routines().await,
             HubId::Memories => self.memories(None, None).await,
+            HubId::Notes => self.notes().await,
             HubId::Settings => self.get("/settings").await,
         }
     }
@@ -2136,6 +2162,7 @@ async fn handle_sse_value(
         }
         ConsoleSseEvent::LinksChanged => refresh_hub_if_selected(HubId::Links, client, out, focus).await,
         ConsoleSseEvent::ShortcutsChanged => refresh_hub_if_selected(HubId::Launchpad, client, out, focus).await,
+        ConsoleSseEvent::NotesChanged => refresh_hub_if_selected(HubId::Notes, client, out, focus).await,
         ConsoleSseEvent::MemoriesChanged => refresh_hub_if_selected(HubId::Memories, client, out, focus).await,
         ConsoleSseEvent::SettingsChanged => {
             if let Ok(st) = client.settings().await {
@@ -2169,7 +2196,6 @@ async fn handle_sse_value(
         ConsoleSseEvent::SessionLog { .. }
         | ConsoleSseEvent::SessionActivity { .. }
         | ConsoleSseEvent::TasksChanged
-        | ConsoleSseEvent::NotesChanged
         | ConsoleSseEvent::LimitsChanged
         | ConsoleSseEvent::ClockChanged(_)
         | ConsoleSseEvent::A2ui { .. }
@@ -2985,6 +3011,31 @@ fn handle_event(
                 }
             });
         }
+        // ---- Notes ----
+        ConsoleBridgeEvent::AddNote { text } => {
+            tauri::async_runtime::spawn(async move {
+                match c.add_note(&text).await {
+                    Ok(_) => refresh_hub_if_selected(HubId::Notes, &c, &tx, &f).await,
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::UpdateNote { id, text } => {
+            tauri::async_runtime::spawn(async move {
+                match c.update_note(id, &text).await {
+                    Ok(_) => refresh_hub_if_selected(HubId::Notes, &c, &tx, &f).await,
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::DeleteNote { id } => {
+            tauri::async_runtime::spawn(async move {
+                match c.delete_note(id).await {
+                    Ok(()) => refresh_hub_if_selected(HubId::Notes, &c, &tx, &f).await,
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
         ConsoleBridgeEvent::OpenShortcut { id, values } => {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = c.open_shortcut(id, &values).await {
@@ -3623,8 +3674,8 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn hub_id_roundtrips_all_twelve_hubs() {
-        assert_eq!(HubId::ALL.len(), 12);
+    fn hub_id_roundtrips_all_hubs() {
+        assert_eq!(HubId::ALL.len(), 13);
         for hub in HubId::ALL {
             assert_eq!(HubId::parse(hub.as_str()), Some(hub));
         }
@@ -3967,9 +4018,9 @@ mod tests {
     }
 
     #[test]
-    fn client_covers_all_twelve_hubs_settings_and_models() {
-        // load_hub across all 12 hubs hits 14 GETs (Library hits 2, Links hits 2), plus 14 mutations/settings/models = 28.
-        let (base, server) = fake_http_server(28);
+    fn client_covers_all_hubs_settings_and_models() {
+        // load_hub across all 13 hubs hits 15 GETs (Library hits 2, Links hits 2), plus 17 mutations/settings/models = 32.
+        let (base, server) = fake_http_server(32);
         let c = ConsoleClient::with_base(base, "hub-tok");
         tauri::async_runtime::block_on(async {
             for hub in HubId::ALL {
@@ -3987,6 +4038,9 @@ mod tests {
             c.create_learn_subject("Rust").await.unwrap();
             c.run_routine("standup").await.unwrap();
             c.update_memory(1, None, Some("updated"), None, Some(None)).await.unwrap();
+            c.add_note("Buy milk").await.unwrap();
+            c.update_note(3, "Buy oat milk").await.unwrap();
+            c.delete_note(3).await.unwrap();
             assert_eq!(c.update_settings(json!({ "engine": "claude" })).await.unwrap().engine, "claude");
             c.settings_checks().await.unwrap();
             assert_eq!(c.models().await.unwrap().claude[0].id, "sonnet");
@@ -3994,7 +4048,7 @@ mod tests {
         });
 
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 28);
+        assert_eq!(seen.len(), 32);
         assert!(seen.iter().all(|r| r.token == "hub-tok"));
         let paths: Vec<String> = seen.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
         for expected in [
@@ -4011,7 +4065,11 @@ mod tests {
             "GET /api/learn",
             "GET /api/routines",
             "GET /api/memories",
+            "GET /api/notes",
             "GET /api/settings",
+            "POST /api/notes",
+            "PATCH /api/notes/3",
+            "DELETE /api/notes/3",
             "POST /api/projects/Old/rename",
             "POST /api/jobs/jira-sync/run",
             "POST /api/shortcuts",

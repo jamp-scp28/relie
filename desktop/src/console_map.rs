@@ -29,7 +29,7 @@ use island_gpui::console::model::{
     LocalVoiceModel, McpServerRow,
     MemoryRow, ModelChoice, ParkedIdea, PasteTarget, PermissionMode, PluginRow, ProgramCheckRow,
     ProjectContextRow, ProjectItemRow, ProjectMetaRow, ProposalKind, RoutineRow, SessionApproval,
-    SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
+    NoteRow, SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
     TurnRole, VoiceKeyStatus,
 };
 use island_gpui::console::{ConsoleCommand, ConsoleEvent, ConsoleTab, ConsoleTarget};
@@ -63,6 +63,7 @@ pub fn hub_to_tab(hub: HubId) -> ConsoleTab {
         HubId::Learn => ConsoleTab::Learn,
         HubId::Routines => ConsoleTab::Routines,
         HubId::Memories => ConsoleTab::Memories,
+        HubId::Notes => ConsoleTab::Notes,
         HubId::Settings => ConsoleTab::Settings,
     }
 }
@@ -81,6 +82,7 @@ pub fn tab_to_hub(tab: ConsoleTab) -> Option<HubId> {
         ConsoleTab::Learn => HubId::Learn,
         ConsoleTab::Routines => HubId::Routines,
         ConsoleTab::Memories => HubId::Memories,
+        ConsoleTab::Notes => HubId::Notes,
         ConsoleTab::Settings => HubId::Settings,
         ConsoleTab::CoreBrain => return None,
     })
@@ -417,6 +419,11 @@ pub fn parse_jobs(v: &Value) -> Vec<JobRow> {
     rows(v, "jobs")
 }
 
+/// `GET /api/notes`: `{ notes: [{ id, text, updatedAt }] }` (newest edit first).
+pub fn parse_notes(v: &Value) -> Vec<NoteRow> {
+    rows(v, "notes")
+}
+
 /// `GET /api/shortcuts`: `{ shortcuts: [...] }`.
 pub fn parse_shortcuts(v: &Value) -> Vec<ShortcutRow> {
     rows(v, "shortcuts")
@@ -589,6 +596,7 @@ pub fn hub_data_to_console(hub: HubId, data: &Value) -> Vec<ConsoleCommand> {
         HubId::Learn => vec![parse_learn_hub(data)],
         HubId::Routines => vec![ConsoleCommand::SetRoutines(parse_routines(data))],
         HubId::Memories => vec![ConsoleCommand::SetMemories(parse_memories(data))],
+        HubId::Notes => vec![ConsoleCommand::SetNotes(parse_notes(data))],
         HubId::Settings => vec![settings_command(&parse_settings(data))],
     }
 }
@@ -924,6 +932,9 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
             B::AddShortcut { label, kind, value }
         }
         E::DeleteShortcut { shortcut_id } => B::DeleteShortcut { id: shortcut_id },
+        E::AddNote { text } => B::AddNote { text },
+        E::UpdateNote { note_id, text } => B::UpdateNote { id: note_id, text },
+        E::DeleteNote { note_id } => B::DeleteNote { id: note_id },
         E::SearchLibrary { query } => B::SearchLibrary { query },
         E::RevealLibraryPath { path } => B::RevealLibraryPath { path },
         E::TrashLibraryDoc { path } => B::TrashLibraryDoc { path },
@@ -1751,5 +1762,40 @@ mod tests {
             console_command_to_bridge(ConsoleEvent::SessionUi(SessionUiAction::ToggleLogs)),
             None
         );
+    }
+
+    #[test]
+    fn notes_hub_parses_and_maps_events() {
+        let data = json!({ "notes": [
+            { "id": 2, "text": "Call dentist
+Tuesday", "updatedAt": "2026-11-29T10:00:00+00:00" },
+            { "id": 1, "text": "Buy milk", "updatedAt": "2026-11-28T09:00:00+00:00" }
+        ] });
+        match hub_data_to_console(HubId::Notes, &data).as_slice() {
+            [ConsoleCommand::SetNotes(notes)] => {
+                assert_eq!(notes.len(), 2);
+                assert_eq!(notes[0].id, 2);
+                assert_eq!(notes[0].updated_at, "2026-11-29T10:00:00+00:00");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(hub_to_tab(HubId::Notes), ConsoleTab::Notes);
+        assert_eq!(tab_to_hub(ConsoleTab::Notes), Some(HubId::Notes));
+        assert!(matches!(
+            console_command_to_bridge(ConsoleEvent::AddNote { text: "hi".into() }),
+            Some(ConsoleBridgeEvent::AddNote { text }) if text == "hi"
+        ));
+        assert!(matches!(
+            console_command_to_bridge(ConsoleEvent::UpdateNote { note_id: 2, text: "x".into() }),
+            Some(ConsoleBridgeEvent::UpdateNote { id: 2, .. })
+        ));
+        assert!(matches!(
+            console_command_to_bridge(ConsoleEvent::DeleteNote { note_id: 2 }),
+            Some(ConsoleBridgeEvent::DeleteNote { id: 2 })
+        ));
+        assert!(matches!(
+            crate::console_bridge::parse_sse_event(&json!({ "type": "notes" })),
+            Some(crate::console_bridge::ConsoleSseEvent::NotesChanged)
+        ));
     }
 }

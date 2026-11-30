@@ -1218,6 +1218,17 @@ impl OpsView {
                 return;
             }
         }
+        // Ctrl+N: open the Console on Notes with the new-note box focused.
+        if crate::console::view::is_notes_key(
+            &ev.keystroke.key,
+            ev.keystroke.modifiers.control,
+            ev.keystroke.modifiers.alt,
+            ev.keystroke.modifiers.shift,
+        ) {
+            self.emit(OpsEvent::OpenNotes);
+            cx.stop_propagation();
+            return;
+        }
         if (ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
             && ev.keystroke.key.eq_ignore_ascii_case("b"))

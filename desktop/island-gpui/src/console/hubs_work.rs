@@ -69,7 +69,7 @@ pub const PROJECT_CATEGORIES: &[&str] = &[
 pub const MEMORIES_MAX_CHARS: usize = 2400;
 
 #[inline]
-fn alpha(hex: u32, a: f32) -> Rgba {
+pub(crate) fn alpha(hex: u32, a: f32) -> Rgba {
     Rgba {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
         g: ((hex >> 8) & 0xFF) as f32 / 255.0,
@@ -1051,13 +1051,14 @@ pub fn render_work_hub_with_preview(
         ConsoleTab::Jobs => render_jobs_hub(model, sink),
         ConsoleTab::Routines => render_routines_hub(model, sink, &ui),
         ConsoleTab::Memories => render_memories_hub(model, sink, &ui),
+        ConsoleTab::Notes => super::notes::render(model, sink),
         other => render_fallback_hub(other, model, sink),
     }
 }
 
 // ───────────────────────────── shared UI primitives ─────────────────────────────
 
-fn hub_shell(
+pub(crate) fn hub_shell(
     tab: ConsoleTab,
     subtitle: impl Into<SharedString>,
     count_label: impl Into<SharedString>,
@@ -1163,7 +1164,7 @@ fn pill_badge(label: impl Into<SharedString>, color: u32) -> AnyElement {
         .into_any_element()
 }
 
-fn action_btn(
+pub(crate) fn action_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     accent: u32,
@@ -1203,7 +1204,7 @@ fn action_btn(
         .into_any_element()
 }
 
-fn small_chip_btn(
+pub(crate) fn small_chip_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     color: u32,
@@ -1307,7 +1308,7 @@ fn field_preview_row(
         .into_any_element()
 }
 
-fn card_box() -> gpui::Div {
+pub(crate) fn card_box() -> gpui::Div {
     div()
         .w_full()
         .p(px(12.0))
@@ -1320,7 +1321,7 @@ fn card_box() -> gpui::Div {
         .gap(px(8.0))
 }
 
-fn empty_state_card(message: impl Into<SharedString>) -> AnyElement {
+pub(crate) fn empty_state_card(message: impl Into<SharedString>) -> AnyElement {
     div()
         .w_full()
         .p(px(20.0))

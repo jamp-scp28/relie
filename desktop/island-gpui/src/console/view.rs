@@ -21,6 +21,7 @@
 
 use crate::console::file_preview::{self, FilePreviewState};
 use crate::console::hubs_system::{self, render_system_hub};
+use crate::console::notes;
 use crate::console::hubs_work::{render_work_hub_with_preview, FilePreviewHandler};
 use crate::console::model::{
     ConsoleCommand, ConsoleDictation, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink,
@@ -103,6 +104,7 @@ fn tab_glyph(tab: ConsoleTab) -> &'static str {
         ConsoleTab::Learn => "✎",
         ConsoleTab::Routines => "↻",
         ConsoleTab::Memories => "◈",
+        ConsoleTab::Notes => "✐",
         ConsoleTab::Settings => "⚙",
         ConsoleTab::CoreBrain => "◉",
     }
@@ -118,6 +120,11 @@ enum ShellKey {
     Refresh,
     /// Close the whole Console (drawer or sessions, whatever back stack) and return to the ring.
     Home,
+}
+
+/// `Ctrl+N` opens the Notes hub (new note).
+pub fn is_notes_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+    ctrl && !alt && !shift && key.eq_ignore_ascii_case("n")
 }
 
 fn resolve_shell_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<ShellKey> {
@@ -684,6 +691,10 @@ impl ConsoleView {
             }
             ConsoleEffect::Show => {
                 self.show_seq = self.show_seq.wrapping_add(1);
+                // Opened on Notes (Ctrl+N from the Ops view): land in the draft box, ready to type.
+                if self.model.target == ConsoleTarget::Hub(ConsoleTab::Notes) {
+                    notes::focus_draft();
+                }
                 self.focus_active_target(window);
                 window.refresh();
                 self.host.emit(ConsoleEvent::VisibilityChanged(true));
@@ -795,6 +806,17 @@ impl ConsoleView {
     // ── navigation ──
 
     /// Navigates locally and tells the host so it can load data for the new target.
+    /// Shows the Notes hub with the draft box focused (the quick chat grows into the full Console).
+    fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.compact {
+            self.expand(window, cx);
+        }
+        notes::focus_draft();
+        self.go_to(ConsoleTarget::Hub(ConsoleTab::Notes), window, cx);
+        window.refresh();
+        cx.notify();
+    }
+
     fn go_to(&mut self, target: ConsoleTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.target == target {
             if let ConsoleTarget::Goal(gid) = target {
@@ -1079,6 +1101,13 @@ impl ConsoleView {
             return;
         }
 
+        // Ctrl+N: jump to the Notes hub with the new-note box focused, from anywhere in the Console.
+        if is_notes_key(&key, m.control, m.alt, m.shift) {
+            self.open_notes(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // The session composer gets first pick of typing keys; shell chords fall through.
         if let ConsoleTarget::Session(id) = &self.model.target {
             let id = id.clone();
@@ -1265,6 +1294,32 @@ impl ConsoleView {
                     &self.sink,
                 ) {
                     if let Some(clip) = settings::take_clipboard() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                    }
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
+            }
+            ConsoleTarget::Hub(ConsoleTab::Notes) => {
+                if m.control && !m.alt && !m.shift && key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        if notes::paste_text(&text) {
+                            cx.stop_propagation();
+                            window.refresh();
+                            return;
+                        }
+                    }
+                }
+                if notes::handle_key(
+                    &ks.key,
+                    ks.key_char.as_deref(),
+                    m.control,
+                    m.alt,
+                    m.shift,
+                    &self.sink,
+                ) {
+                    if let Some(clip) = notes::take_clipboard() {
                         cx.write_to_clipboard(ClipboardItem::new_string(clip));
                     }
                     cx.stop_propagation();

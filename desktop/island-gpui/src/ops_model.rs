@@ -1060,6 +1060,8 @@ pub enum OpsEvent {
     /// Open the compact quick chat beside the focus card on a session id or goal body id.
     QuickChat(String),
     OpenDrawer,
+    /// Open the Console on the Notes hub (`Ctrl+N`).
+    OpenNotes,
     ClickIntake,
     /// Approve an open proposal on a goal.
     ApproveProposal { body_id: String, proposal_id: i64 },

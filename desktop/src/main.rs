@@ -800,6 +800,9 @@ fn start_ops(app: AppHandle, port: u16, token: String, handle: island_gpui::OpsH
                 OpsEvent::OpenDrawer => {
                     open_console(&app, ConsoleTarget::default());
                 }
+                OpsEvent::OpenNotes => {
+                    open_console(&app, ConsoleTarget::Hub(island_gpui::console::ConsoleTab::Notes));
+                }
                 OpsEvent::ApproveProposal { body_id: _, proposal_id } => {
                     if bridge_ev_tx
                         .send(bridge::OpsEvent::ApproveProposal { id: proposal_id })

@@ -15,9 +15,13 @@ use parking_lot::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
+pub mod impact;
+#[allow(unused_imports)]
+pub use impact::{compute_impact_delta, CochangeGap, ModifiedSymbol, RawImpactDelta, TestGap, UntouchedCaller};
+
 pub const MAP_FILE: &str = "CODEMAP.md";
 pub const DEFAULT_TOKENS: usize = 4096;
-const CACHE_FILE: &str = "tags.json";
+pub(super) const CACHE_FILE: &str = "tags.json";
 /// Bump when extraction changes, so old caches are parsed again instead of trusted.
 const CACHE_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -47,7 +51,7 @@ pub fn last_tokens(dir: &Path) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Lang {
+pub(super) enum Lang {
     Rust,
     Python,
     JavaScript,
@@ -59,7 +63,7 @@ enum Lang {
 }
 
 impl Lang {
-    fn of(path: &str) -> Option<Lang> {
+    pub(super) fn of(path: &str) -> Option<Lang> {
         let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
         if name.ends_with(".min.js") {
             return None;
@@ -154,28 +158,28 @@ fn top_level_forms(src: &str) -> Vec<&str> {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
-struct FileTags {
-    mtime: u64,
-    size: u64,
-    defs: Vec<Def>,
-    refs: Vec<String>,
+pub(super) struct FileTags {
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+    pub(super) defs: Vec<Def>,
+    pub(super) refs: Vec<String>,
     /// Text of every line the map can show for this file (definitions and their enclosing scopes), by 0-based row.
-    lines: BTreeMap<u32, String>,
+    pub(super) lines: BTreeMap<u32, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Def {
-    name: String,
-    line: u32,
+pub(super) struct Def {
+    pub(super) name: String,
+    pub(super) line: u32,
     /// Rows of the enclosing impl / class / trait / module lines, outermost first.
-    scopes: Vec<u32>,
+    pub(super) scopes: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct Cache {
-    version: u32,
-    tokens: usize,
-    files: BTreeMap<String, FileTags>,
+pub(super) struct Cache {
+    pub(super) version: u32,
+    pub(super) tokens: usize,
+    pub(super) files: BTreeMap<String, FileTags>,
 }
 
 /// Is this ancestor worth showing above a nested definition (`impl Foo {`, `class Bar:`)? Bodies and lists start at
@@ -239,7 +243,7 @@ fn extract(parser: &mut Parser, query: &Query, src: &str) -> FileTags {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), src.as_bytes());
     while let Some(m) = matches.next() {
-        for c in m.captures {
+        for c in m.captures() {
             let tag = names[c.index as usize];
             let Ok(text) = c.node.utf8_text(src.as_bytes()) else { continue };
             if text.is_empty() || text.len() > 80 || text.contains('\n') {
@@ -450,6 +454,67 @@ pub fn build(repo: &Path, title: &str, out_dir: &Path, tokens: usize, force: boo
         changed: true,
         ms: started.elapsed().as_millis(),
     })
+}
+
+/// Extracts `FileTags` in memory for the given repo-relative `files` without touching any on-disk cache.
+pub(super) fn extract_files_in_memory(repo: &Path, files: &[String]) -> Vec<(String, FileTags)> {
+    let work: Vec<(&str, Lang, (u64, u64))> = files
+        .iter()
+        .filter_map(|rel| {
+            let lang = Lang::of(rel)?;
+            let st = stat(&repo.join(rel))?;
+            Some((rel.as_str(), lang, st))
+        })
+        .collect();
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(work.len());
+    let chunk = work.len().div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = work
+            .chunks(chunk)
+            .map(|slice| {
+                sc.spawn(move || {
+                    let mut parser = Parser::new();
+                    let mut queries: HashMap<Lang, Option<Query>> = HashMap::new();
+                    let mut out = Vec::with_capacity(slice.len());
+                    for &(rel, lang, (mtime, size)) in slice {
+                        let mut tags = FileTags { mtime, size, ..Default::default() };
+                        let query = queries
+                            .entry(lang)
+                            .or_insert_with(|| compile(&lang.language(), &lang.query_src()));
+                        if let Some(query) = query {
+                            if size <= MAX_FILE_BYTES && parser.set_language(&lang.language()).is_ok() {
+                                if let Ok(bytes) = std::fs::read(repo.join(rel)) {
+                                    let src = String::from_utf8_lossy(&bytes);
+                                    tags = FileTags { mtime, size, ..extract(&mut parser, query, &src) };
+                                }
+                            }
+                        }
+                        out.push((rel.to_string(), tags));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+/// Builds a full `Cache` for `repo` completely in memory without writing `CODEMAP.md` or `tags.json`.
+pub(super) fn build_cache_in_memory(repo: &Path) -> Cache {
+    let files = list_files(repo);
+    let parsed = extract_files_in_memory(repo, &files);
+    Cache {
+        version: CACHE_VERSION,
+        tokens: DEFAULT_TOKENS,
+        files: parsed.into_iter().collect(),
+    }
 }
 
 fn lang_name(l: Lang) -> &'static str {

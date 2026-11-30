@@ -1,4 +1,6 @@
-//! Batch/PR preflight checks: git diff summary, optional verification command, and optional FlowMap delta.
+//! Batch/PR preflight checks: git diff summary, optional verification command, `codemap::impact`, and `security_scan`.
+use crate::infra::codemap::{compute_impact_delta, RawImpactDelta};
+use crate::infra::security_scan::{run_security_scan, RawSecurityFinding, SecurityScanOptions};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
@@ -7,8 +9,6 @@ use tokio::process::Command;
 
 /// Default timeout for `verify_cmd` (2 minutes).
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
-/// Default timeout for `flowmap delta` (60 seconds).
-pub const DEFAULT_FLOWMAP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum number of trailing lines kept from `verify_cmd` output.
 pub const DEFAULT_TAIL_LINES: usize = 80;
 /// Maximum character budget for `verify_cmd` output tail.
@@ -33,28 +33,18 @@ pub struct VerifyResult {
     pub output_tail: String,
 }
 
-/// A single hazard parsed from FlowMap's `PR_DELTA.md`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlowmapHazard {
-    pub severity: String,
-    pub flow_id: String,
-    pub description: String,
-    pub recommendation: String,
-}
-
-/// Outcome of running `flowmap delta --against <base> --pr`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlowmapResult {
-    pub available: bool,
-    pub succeeded: bool,
-    pub pr_delta_path: Option<String>,
-    pub pr_delta_md: Option<String>,
-    pub hazards: Vec<FlowmapHazard>,
-    pub error: Option<String>,
+/// Optional preflight analyzers enabled for a batch.
+#[derive(Debug, Clone, Default)]
+pub struct PreflightOptions<'a> {
+    pub verify_cmd: Option<&'a str>,
+    pub impact_analysis: bool,
+    pub impact_map_dir: Option<&'a Path>,
+    pub security_scan: bool,
+    pub opengrep: bool,
 }
 
 /// Raw preflight data collected before a review/merge gate.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawPreflight {
     pub changed_files: Vec<String>,
     pub numstat: Vec<FileNumstat>,
@@ -62,34 +52,38 @@ pub struct RawPreflight {
     pub deletions: u64,
     pub git_error: Option<String>,
     pub verify: Option<VerifyResult>,
-    pub flowmap: Option<FlowmapResult>,
+    pub impact: Option<RawImpactDelta>,
+    pub impact_error: Option<String>,
+    pub security_findings: Vec<RawSecurityFinding>,
+    pub security_error: Option<String>,
 }
 
 /// Collects git diff (`--name-only` and `--numstat`), runs optional `verify_cmd` with timeout + tail,
-/// and runs optional `flowmap delta --against <base_branch> --pr` (gracefully degrading if unavailable).
+/// and runs optional `codemap::impact` + `security_scan` (gracefully recording errors without failing preflight).
 pub async fn run_preflight(
     repo_root: &Path,
     worktree: &Path,
     base_branch: &str,
     integration_branch: &str,
-    verify_cmd: Option<&str>,
-    run_flowmap: bool,
+    opts: &PreflightOptions<'_>,
 ) -> RawPreflight {
     let git_dir = if !repo_root.as_os_str().is_empty() && repo_root.exists() {
         repo_root
     } else {
         worktree
     };
-    let effective_dir = if !worktree.as_os_str().is_empty() && worktree.exists() {
-        worktree
-    } else {
-        git_dir
+    let has_worktree = !worktree.as_os_str().is_empty() && worktree.exists();
+    let effective_dir = if has_worktree { worktree } else { git_dir };
+    let diff_range = match (base_branch.trim(), integration_branch.trim()) {
+        (b, i) if !b.is_empty() && !i.is_empty() => Some(format!("{b}..{i}")),
+        (b, _) if !b.is_empty() => Some(b.to_string()),
+        _ => None,
     };
 
     let (changed_files, numstat, insertions, deletions, git_error) =
         collect_git_diff(git_dir, base_branch, integration_branch).await;
 
-    let verify = match verify_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+    let verify = match opts.verify_cmd.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cmd) => Some(
             run_verify_cmd(
                 effective_dir,
@@ -103,10 +97,52 @@ pub async fn run_preflight(
         None => None,
     };
 
-    let flowmap = if run_flowmap {
-        Some(run_flowmap_delta(effective_dir, base_branch, DEFAULT_FLOWMAP_TIMEOUT).await)
+    let (impact, impact_error) = if opts.impact_analysis {
+        if !has_worktree {
+            (
+                None,
+                Some("worktree directory is missing; skipping impact analysis".to_string()),
+            )
+        } else if let Some(map_dir) = opts.impact_map_dir {
+            let dir_buf = worktree.to_path_buf();
+            let map_buf = map_dir.to_path_buf();
+            let range_opt = diff_range.clone();
+            match tokio::task::spawn_blocking(move || {
+                compute_impact_delta(&dir_buf, &map_buf, range_opt.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(delta)) => (Some(delta), None),
+                Ok(Err(e)) => (None, Some(e)),
+                Err(e) => (None, Some(format!("impact task failed: {e}"))),
+            }
+        } else {
+            (None, Some("impact_map_dir not provided".to_string()))
+        }
     } else {
-        None
+        (None, None)
+    };
+
+    let (security_findings, security_error) = if opts.security_scan {
+        if !has_worktree {
+            (
+                Vec::new(),
+                Some("worktree directory is missing; skipping security scan".to_string()),
+            )
+        } else {
+            let scan_opts = SecurityScanOptions {
+                base_ref: diff_range,
+                changed_files: Some(changed_files.clone()),
+                enable_opengrep: opts.opengrep,
+                min_entropy: None,
+            };
+            match run_security_scan(worktree, &scan_opts).await {
+                Ok(findings) => (findings, None),
+                Err(e) => (Vec::new(), Some(e)),
+            }
+        }
+    } else {
+        (Vec::new(), None)
     };
 
     RawPreflight {
@@ -116,7 +152,10 @@ pub async fn run_preflight(
         deletions,
         git_error,
         verify,
-        flowmap,
+        impact,
+        impact_error,
+        security_findings,
+        security_error,
     }
 }
 
@@ -304,165 +343,6 @@ pub fn tail_output(text: &str, max_lines: usize, max_chars: usize) -> String {
     joined
 }
 
-async fn run_flowmap_delta(dir: &Path, base_branch: &str, timeout: Duration) -> FlowmapResult {
-    if base_branch.trim().is_empty() {
-        return FlowmapResult {
-            available: true,
-            succeeded: false,
-            error: Some("base_branch is empty".to_string()),
-            ..Default::default()
-        };
-    }
-
-    let mut cmd = Command::new("flowmap");
-    cmd.args(["delta", "--against", base_branch, "--pr"])
-        .current_dir(dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(crate::infra::os::NO_WINDOW);
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return FlowmapResult {
-                available: false,
-                succeeded: false,
-                error: Some("flowmap binary not found in PATH".to_string()),
-                ..Default::default()
-            };
-        }
-        Err(e) => {
-            return FlowmapResult {
-                available: false,
-                succeeded: false,
-                error: Some(format!("failed to spawn flowmap: {e}")),
-                ..Default::default()
-            };
-        }
-    };
-
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
-            return FlowmapResult {
-                available: true,
-                succeeded: false,
-                error: Some(format!("failed waiting for flowmap: {e}")),
-                ..Default::default()
-            };
-        }
-        Err(_) => {
-            return FlowmapResult {
-                available: true,
-                succeeded: false,
-                error: Some(format!("flowmap delta timed out after {}s", timeout.as_secs())),
-                ..Default::default()
-            };
-        }
-    };
-
-    let pr_delta_file = dir.join("flows").join("PR_DELTA.md");
-    let (pr_delta_path, pr_delta_md, hazards) = if pr_delta_file.exists() {
-        match std::fs::read_to_string(&pr_delta_file) {
-            Ok(md) => {
-                let hazards = parse_pr_delta_hazards(&md);
-                (
-                    Some(pr_delta_file.display().to_string()),
-                    Some(md),
-                    hazards,
-                )
-            }
-            Err(_) => (Some(pr_delta_file.display().to_string()), None, Vec::new()),
-        }
-    } else {
-        (None, None, Vec::new())
-    };
-
-    let error = if output.status.success() {
-        None
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Some(if stderr.is_empty() { stdout } else { stderr })
-    };
-
-    FlowmapResult {
-        available: true,
-        succeeded: output.status.success(),
-        pr_delta_path,
-        pr_delta_md,
-        hazards,
-        error,
-    }
-}
-
-/// Parses the `Architectural & Security Hazards` markdown table from FlowMap's `PR_DELTA.md`.
-pub fn parse_pr_delta_hazards(md: &str) -> Vec<FlowmapHazard> {
-    let mut hazards = Vec::new();
-    let mut in_hazards_section = false;
-    let mut saw_separator = false;
-
-    for raw_line in md.lines() {
-        let line = raw_line.trim();
-        if line.starts_with("### ") {
-            if in_hazards_section {
-                break;
-            }
-            if line.to_ascii_lowercase().contains("hazards") {
-                in_hazards_section = true;
-                saw_separator = false;
-            }
-            continue;
-        }
-        if !in_hazards_section {
-            continue;
-        }
-        if line.is_empty() {
-            if saw_separator && !hazards.is_empty() {
-                break;
-            }
-            continue;
-        }
-        if !line.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<&str> = line
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect();
-        if cells.len() < 4 {
-            continue;
-        }
-        if !saw_separator {
-            if cells.iter().all(|c| c.starts_with(':').then_some(true).unwrap_or(false) || c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')) {
-                saw_separator = true;
-            }
-            continue;
-        }
-        hazards.push(FlowmapHazard {
-            severity: clean_severity(cells[0]),
-            flow_id: cells[1].trim_matches('`').trim().to_string(),
-            description: cells[2].to_string(),
-            recommendation: cells[3].to_string(),
-        });
-    }
-
-    hazards
-}
-
-fn clean_severity(raw: &str) -> String {
-    let stripped = raw.replace("**", "");
-    let token = stripped
-        .split_whitespace()
-        .find(|w| w.chars().any(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or("")
-        .trim();
-    token.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,42 +422,6 @@ mod tests {
         assert_eq!(tail_output("", 5, 100), "");
     }
 
-    #[test]
-    fn parse_pr_delta_hazards_extracts_rows() {
-        let md = "\
-# 🌊 FlowMap Behavioral Delta & Blast Radius Report
-
-### 📊 Executive Summary
-
-| Metric | Count |
-| :--- | :--- |
-| **Architectural / Security Hazards** | `2` |
-
-### 🚨 Architectural & Security Hazards
-
-| Severity | Flow | Issue | Recommendation |
-| :--- | :--- | :--- | :--- |
-| 🔴 **CRITICAL** | `post-orders` | Dropped auth guard | Restore `require_auth` |
-| 🟠 **HIGH** | `delete-user` | Unconsumed event `UserDeleted` | Add consumer or remove emit |
-
-### ➕ Newly Introduced Flows
-- `+` `get-health`
-";
-        let hazards = parse_pr_delta_hazards(md);
-        assert_eq!(hazards.len(), 2);
-        assert_eq!(
-            hazards[0],
-            FlowmapHazard {
-                severity: "CRITICAL".to_string(),
-                flow_id: "post-orders".to_string(),
-                description: "Dropped auth guard".to_string(),
-                recommendation: "Restore `require_auth`".to_string(),
-            }
-        );
-        assert_eq!(hazards[1].severity, "HIGH");
-        assert_eq!(hazards[1].flow_id, "delete-user");
-    }
-
     #[tokio::test]
     async fn run_preflight_collects_git_diff_and_verify() {
         let tmp = TempDir::new("relie-preflight-test");
@@ -597,7 +441,11 @@ mod tests {
         git_sync(repo, &["add", "."]);
         git_sync(repo, &["commit", "-m", "feat"]);
 
-        let res = run_preflight(repo, repo, "main", "feat", Some("echo preflight-ok"), false).await;
+        let opts = PreflightOptions {
+            verify_cmd: Some("echo preflight-ok"),
+            ..Default::default()
+        };
+        let res = run_preflight(repo, repo, "main", "feat", &opts).await;
         assert_eq!(res.git_error, None);
         assert_eq!(res.changed_files, vec!["a.txt", "b.txt"]);
         assert_eq!(res.insertions, 3);
@@ -607,26 +455,54 @@ mod tests {
         assert!(verify.passed);
         assert!(!verify.timed_out);
         assert!(verify.output_tail.contains("preflight-ok"));
-        assert!(res.flowmap.is_none());
+        assert!(res.impact.is_none());
+        assert!(res.security_findings.is_empty());
     }
 
     #[tokio::test]
-    async fn run_preflight_handles_failing_verify_and_missing_flowmap() {
-        let tmp = TempDir::new("relie-preflight-fail");
-        let repo = &tmp.0;
+    async fn run_preflight_handles_failing_verify_and_runs_impact_and_security_scan() {
+        let tmp = TempDir::new("relie-preflight-full");
+        let repo = tmp.0.join("repo");
+        let map_dir = tmp.0.join("maps");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&map_dir).unwrap();
 
-        let res = run_preflight(repo, repo, "main", "feat", Some("exit 3"), true).await;
-        assert!(res.git_error.is_some());
+        git_sync(&repo, &["init", "-b", "main"]);
+        git_sync(&repo, &["config", "user.email", "test@example.com"]);
+        git_sync(&repo, &["config", "user.name", "Test User"]);
+
+        std::fs::write(repo.join("lib.rs"), "pub fn greet() -> &'static str { \"hi\" }\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+
+        git_sync(&repo, &["checkout", "-b", "feat"]);
+        std::fs::write(
+            repo.join("lib.rs"),
+            "pub fn greet() -> &'static str {\n    let _k = \"AKIAIOSFODNN7EXAMPLE\";\n    \"hello\"\n}\n",
+        )
+        .unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "feat"]);
+
+        let opts = PreflightOptions {
+            verify_cmd: Some("exit 3"),
+            impact_analysis: true,
+            impact_map_dir: Some(&map_dir),
+            security_scan: true,
+            opengrep: false,
+        };
+        let res = run_preflight(&repo, &repo, "main", "feat", &opts).await;
+        assert_eq!(res.git_error, None);
         let verify = res.verify.expect("verify result expected");
         assert!(!verify.passed);
         assert_eq!(verify.exit_code, Some(3));
-        assert!(!verify.timed_out);
 
-        let fm = res.flowmap.expect("flowmap result expected");
-        if !fm.available {
-            assert!(!fm.succeeded);
-            assert!(fm.error.is_some());
-        }
+        let imp = res.impact.expect("impact delta expected");
+        assert_eq!(res.impact_error, None);
+        assert!(imp.modified_symbols.iter().any(|s| s.name == "greet"));
+
+        assert_eq!(res.security_error, None);
+        assert!(!res.security_findings.is_empty());
     }
 
     #[tokio::test]
@@ -641,5 +517,49 @@ mod tests {
         assert!(!res.passed);
         assert!(res.timed_out);
         assert_eq!(res.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn run_preflight_records_errors_when_worktree_missing_instead_of_diffing_repo_root() {
+        let tmp = TempDir::new("relie-preflight-no-wt");
+        let repo = tmp.0.join("repo");
+        let map_dir = tmp.0.join("maps");
+        let missing_wt = tmp.0.join("missing-worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&map_dir).unwrap();
+
+        git_sync(&repo, &["init", "-b", "main"]);
+        git_sync(&repo, &["config", "user.email", "test@example.com"]);
+        git_sync(&repo, &["config", "user.name", "Test User"]);
+
+        std::fs::write(repo.join("lib.rs"), "pub fn greet() -> &'static str { \"hi\" }\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+
+        git_sync(&repo, &["checkout", "-b", "feat"]);
+        std::fs::write(
+            repo.join("lib.rs"),
+            "pub fn greet() -> &'static str {\n    let _k = \"AKIAIOSFODNN7EXAMPLE\";\n    \"hello\"\n}\n",
+        )
+        .unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "feat"]);
+        // Switch repo_root back to main so working tree doesn't match feat.
+        git_sync(&repo, &["checkout", "main"]);
+
+        let opts = PreflightOptions {
+            verify_cmd: None,
+            impact_analysis: true,
+            impact_map_dir: Some(&map_dir),
+            security_scan: true,
+            opengrep: false,
+        };
+        let res = run_preflight(&repo, &missing_wt, "main", "feat", &opts).await;
+        assert_eq!(res.git_error, None);
+        assert_eq!(res.changed_files, vec!["lib.rs"]);
+        assert!(res.impact.is_none());
+        assert!(res.impact_error.as_deref().is_some_and(|e| e.contains("worktree")));
+        assert!(res.security_findings.is_empty());
+        assert!(res.security_error.as_deref().is_some_and(|e| e.contains("worktree")));
     }
 }

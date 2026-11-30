@@ -1,0 +1,21 @@
+id: csharp.process-start-shell
+language: CSharp
+severity: warning
+message: "Invoking a shell via Process.Start risks command injection"
+metadata:
+  cwe: CWE-78
+rule:
+  any:
+    - pattern: Process.Start("cmd", $$$ARGS)
+    - pattern: Process.Start("cmd.exe", $$$ARGS)
+    - pattern: Process.Start("powershell", $$$ARGS)
+---
+id: csharp.insecure-random
+language: CSharp
+severity: info
+message: "System.Random is not cryptographically secure"
+note: "Use System.Security.Cryptography.RandomNumberGenerator for security-sensitive values."
+metadata:
+  cwe: CWE-338
+rule:
+  pattern: new Random()

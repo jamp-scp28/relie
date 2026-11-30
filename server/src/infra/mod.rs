@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod pandoc;
 pub mod preflight;
 pub mod secrets;
+pub mod security_scan;
 pub mod settings;
 pub mod sse_ring;
 pub mod telegram_bot;

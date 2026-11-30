@@ -656,7 +656,9 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
 
     let mut temp_preflight_wt: Option<std::path::PathBuf> = None;
     let preflight_pkt = if new_status == "completed" && has_int_commits {
-        let needs_wt = repo_cfg.review.verify_cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) || repo_cfg.review.flowmap;
+        let needs_wt = repo_cfg.review.verify_cmd.as_deref().is_some_and(|c| !c.trim().is_empty())
+            || repo_cfg.review.impact_analysis
+            || repo_cfg.review.security_scan;
         let effective_wt = if !batch.integration_worktree.is_empty() && Path::new(&batch.integration_worktree).exists() {
             std::path::PathBuf::from(&batch.integration_worktree)
         } else if needs_wt {

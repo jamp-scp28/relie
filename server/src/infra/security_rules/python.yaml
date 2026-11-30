@@ -1,0 +1,52 @@
+id: python.eval-exec
+language: Python
+severity: error
+message: "Dynamic code execution via eval()/exec() risks arbitrary code execution"
+note: "Use ast.literal_eval() for data parsing or avoid dynamic evaluation."
+metadata:
+  cwe: CWE-95
+rule:
+  any:
+    - pattern: eval($$$ARGS)
+    - pattern: exec($$$ARGS)
+---
+id: python.subprocess-shell
+language: Python
+severity: error
+message: "Subprocess invocation with shell=True or os.system() risks command injection"
+note: "Pass an argument list with shell=False."
+metadata:
+  cwe: CWE-78
+rule:
+  any:
+    - pattern: subprocess.run($$$A, shell=True, $$$B)
+    - pattern: subprocess.Popen($$$A, shell=True, $$$B)
+    - pattern: subprocess.call($$$A, shell=True, $$$B)
+    - pattern: os.system($$$ARGS)
+---
+id: python.unsafe-deserialization
+language: Python
+severity: warning
+message: "Unsafe deserialization via pickle or unconfigured yaml.load()"
+note: "Use json or yaml.safe_load() for untrusted input."
+metadata:
+  cwe: CWE-502
+rule:
+  any:
+    - pattern: pickle.loads($$$ARGS)
+    - pattern: pickle.load($$$ARGS)
+    - pattern: yaml.load($DATA)
+---
+id: python.tls-verify-disabled
+language: Python
+severity: warning
+message: "TLS certificate verification disabled (verify=False)"
+note: "Remove verify=False or pass a valid CA bundle path."
+metadata:
+  cwe: CWE-295
+rule:
+  any:
+    - pattern: requests.get($$$A, verify=False, $$$B)
+    - pattern: requests.post($$$A, verify=False, $$$B)
+    - pattern: requests.put($$$A, verify=False, $$$B)
+    - pattern: requests.request($$$A, verify=False, $$$B)

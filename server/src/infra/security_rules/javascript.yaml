@@ -1,0 +1,81 @@
+id: js.eval-function
+language: JavaScript
+severity: error
+message: "Dynamic code execution via eval() or new Function() risks XSS/RCE"
+metadata:
+  cwe: CWE-95
+rule:
+  any:
+    - pattern: eval($$$ARGS)
+    - pattern: new Function($$$ARGS)
+---
+id: js.dom-xss
+language: JavaScript
+severity: warning
+message: "Direct DOM HTML injection via innerHTML/outerHTML/document.write risks XSS"
+metadata:
+  cwe: CWE-79
+rule:
+  any:
+    - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: document.write($$$ARGS)
+---
+id: js.child-process-exec
+language: JavaScript
+severity: warning
+message: "Shell command execution via child_process exec/execSync risks command injection"
+metadata:
+  cwe: CWE-78
+rule:
+  any:
+    - pattern: exec($$$ARGS)
+    - pattern: execSync($$$ARGS)
+    - pattern: child_process.exec($$$ARGS)
+    - pattern: child_process.execSync($$$ARGS)
+---
+id: ts.eval-function
+language: TypeScript
+severity: error
+message: "Dynamic code execution via eval() or new Function() risks XSS/RCE"
+metadata:
+  cwe: CWE-95
+rule:
+  any:
+    - pattern: eval($$$ARGS)
+    - pattern: new Function($$$ARGS)
+---
+id: ts.dom-xss
+language: TypeScript
+severity: warning
+message: "Direct DOM HTML injection via innerHTML/outerHTML/document.write risks XSS"
+metadata:
+  cwe: CWE-79
+rule:
+  any:
+    - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: document.write($$$ARGS)
+---
+id: tsx.eval-function
+language: Tsx
+severity: error
+message: "Dynamic code execution via eval() or new Function() risks XSS/RCE"
+metadata:
+  cwe: CWE-95
+rule:
+  any:
+    - pattern: eval($$$ARGS)
+    - pattern: new Function($$$ARGS)
+---
+id: tsx.dom-xss
+language: Tsx
+severity: warning
+message: "Direct DOM HTML injection via innerHTML/outerHTML/dangerouslySetInnerHTML risks XSS"
+metadata:
+  cwe: CWE-79
+rule:
+  any:
+    - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: "dangerouslySetInnerHTML={{ __html: $VAL }}"

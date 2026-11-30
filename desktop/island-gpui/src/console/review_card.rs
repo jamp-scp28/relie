@@ -1,12 +1,12 @@
 //! Compact Decision Packet card rendered inside a batch card (`session.rs`).
 //!
 //! Displays deterministic preflight signals (risk tier badge, scope drift, verify status,
-//! FlowMap delta), the latest independent review round, clickable finding checkboxes, and
+//! Impact delta), the latest independent review round, clickable finding checkboxes, and
 //! **Spin Reviewer** / **Fix Selected** actions.
 
 use crate::console::model::{
-    BatchReviewRow, BatchRow, ConsoleEvent, ConsoleSink, FlowmapDelta, GoalUiAction,
-    PreflightPacket, ReviewFinding, RiskTier,
+    BatchReviewRow, BatchRow, ConsoleEvent, ConsoleSink, GoalUiAction, ImpactDelta,
+    PreflightPacket, ReviewFinding, RiskTier, SecurityFinding, SecuritySeverity,
 };
 use gpui::{div, prelude::*, px, rgb, ClickEvent, FontWeight, Hsla, MouseButton, SharedString};
 use std::collections::BTreeSet;
@@ -218,34 +218,97 @@ fn render_preflight_strip(pf: &PreflightPacket) -> gpui::Div {
         ));
     }
 
-    if let Some(fm) = &pf.flowmap_delta {
-        strip = strip.child(render_flowmap_pill(fm));
+    if let Some(imp) = &pf.impact_delta {
+        strip = strip.child(render_impact_pill(imp));
+    }
+
+    if !pf.security_findings.is_empty() {
+        strip = strip.child(render_security_pill(&pf.security_findings));
     }
 
     strip
 }
 
-fn render_flowmap_pill(fm: &FlowmapDelta) -> gpui::Div {
-    let color = if !fm.hazards.is_empty() {
+fn impact_pill_spec(imp: &ImpactDelta) -> (String, u32) {
+    let color = if !imp.hazards.is_empty() || !imp.breaking_changes.is_empty() {
         ACCENT_ROSE
-    } else if !fm.secondary_blast_radius.is_empty() {
+    } else if !imp.impacted_callers.is_empty() || !imp.impacted_files.is_empty() {
         ACCENT_AMBER
     } else {
         ACCENT_SKY
     };
-    pill(
-        format!(
-            "FlowMap: +{} ~{} -{} · {} blast · {} hazards",
-            fm.added_flows.len(),
-            fm.modified_flows.len(),
-            fm.removed_flows.len(),
-            fm.secondary_blast_radius.len(),
-            fm.hazards.len()
-        ),
-        color,
-        color,
-        color,
-    )
+    let label = format!(
+        "Impact: {} syms · {} callers · {} files · {} break · {} hazards",
+        imp.changed_symbols.len(),
+        imp.impacted_callers.len(),
+        imp.impacted_files.len(),
+        imp.breaking_changes.len(),
+        imp.hazards.len()
+    );
+    (label, color)
+}
+
+fn render_impact_pill(imp: &ImpactDelta) -> gpui::Div {
+    let (label, color) = impact_pill_spec(imp);
+    pill(label, color, color, color)
+}
+
+fn security_pill_spec(findings: &[SecurityFinding]) -> (String, u32) {
+    let high_plus = findings
+        .iter()
+        .filter(|f| matches!(f.severity, SecuritySeverity::Critical | SecuritySeverity::High))
+        .count();
+    let medium = findings
+        .iter()
+        .filter(|f| matches!(f.severity, SecuritySeverity::Medium))
+        .count();
+    let color = if high_plus > 0 {
+        ACCENT_ROSE
+    } else if medium > 0 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_SKY
+    };
+    let label = if high_plus > 0 {
+        format!("Security: {} ({high_plus} high+)", findings.len())
+    } else {
+        format!("Security: {}", findings.len())
+    };
+    (label, color)
+}
+
+fn render_security_pill(findings: &[SecurityFinding]) -> gpui::Div {
+    let (label, color) = security_pill_spec(findings);
+    pill(label, color, color, color)
+}
+
+/// Formats high/critical security findings into concise one-line summaries for the preflight strip.
+fn high_severity_security_summaries(findings: &[SecurityFinding]) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|f| matches!(f.severity, SecuritySeverity::Critical | SecuritySeverity::High))
+        .map(|f| {
+            let sev = match f.severity {
+                SecuritySeverity::Critical => "CRITICAL",
+                SecuritySeverity::High => "HIGH",
+                SecuritySeverity::Medium => "MEDIUM",
+                SecuritySeverity::Low => "LOW",
+            };
+            let loc = match (f.file.trim(), f.line) {
+                ("", _) => String::new(),
+                (file, Some(line)) => format!(" {file}:{line}"),
+                (file, None) => format!(" {file}"),
+            };
+            let detail = if !f.summary.trim().is_empty() {
+                f.summary.trim()
+            } else if !f.rule.trim().is_empty() {
+                f.rule.trim()
+            } else {
+                "Security finding"
+            };
+            truncate_chars(&format!("[{sev}]{loc} — {detail}"), 160)
+        })
+        .collect()
 }
 
 fn render_finding_row(
@@ -485,6 +548,15 @@ pub fn render_decision_packet(
                 );
             }
         }
+        for line in high_severity_security_summaries(&pf.security_findings) {
+            card = card.child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(9.5))
+                    .text_color(rgb(ACCENT_ROSE))
+                    .child(line),
+            );
+        }
     }
 
     if let Some(rev) = latest_review {
@@ -580,5 +652,103 @@ mod tests {
             finding_id: "F1".into(),
         }));
         assert!(!m.goal.as_ref().unwrap().selected_findings[&42].contains("F1"));
+    }
+
+    #[test]
+    fn impact_and_security_pills_and_high_severity_summary() {
+        let (sink, _rx) = ConsoleSink::channel();
+        let impact = ImpactDelta {
+            changed_symbols: vec!["auth::verify".into(), "auth::issue".into()],
+            impacted_callers: vec!["api::login".into()],
+            impacted_files: vec!["src/api.rs".into()],
+            breaking_changes: vec!["removed old_verify".into()],
+            hazards: vec![],
+        };
+        let (imp_label, imp_color) = impact_pill_spec(&impact);
+        assert_eq!(
+            imp_label,
+            "Impact: 2 syms · 1 callers · 1 files · 1 break · 0 hazards"
+        );
+        assert_eq!(imp_color, ACCENT_ROSE);
+
+        let caller_only = ImpactDelta {
+            changed_symbols: vec!["f".into()],
+            impacted_callers: vec!["c".into()],
+            ..Default::default()
+        };
+        assert_eq!(impact_pill_spec(&caller_only).1, ACCENT_AMBER);
+
+        let findings = vec![
+            SecurityFinding {
+                id: "SEC-1".into(),
+                severity: SecuritySeverity::Low,
+                rule: "weak-hash".into(),
+                file: "src/hash.rs".into(),
+                line: Some(10),
+                summary: "Prefer SHA-256".into(),
+            },
+            SecurityFinding {
+                id: "SEC-2".into(),
+                severity: SecuritySeverity::Critical,
+                rule: "hardcoded-secret".into(),
+                file: "src/auth.rs".into(),
+                line: Some(42),
+                summary: "Hardcoded API key".into(),
+            },
+        ];
+        let (sec_label, sec_color) = security_pill_spec(&findings);
+        assert_eq!(sec_label, "Security: 2 (1 high+)");
+        assert_eq!(sec_color, ACCENT_ROSE);
+
+        let summaries = high_severity_security_summaries(&findings);
+        assert_eq!(
+            summaries,
+            vec!["[CRITICAL] src/auth.rs:42 — Hardcoded API key".to_string()]
+        );
+
+        let med_only = vec![SecurityFinding {
+            severity: SecuritySeverity::Medium,
+            ..Default::default()
+        }];
+        let (med_label, med_color) = security_pill_spec(&med_only);
+        assert_eq!(med_label, "Security: 1");
+        assert_eq!(med_color, ACCENT_AMBER);
+        assert!(high_severity_security_summaries(&med_only).is_empty());
+
+        let batch = BatchRow {
+            id: 77,
+            title: "Batch 77".into(),
+            status: "completed".into(),
+            risk_tier: Some(RiskTier::Critical),
+            preflight: Some(PreflightPacket {
+                changed_files: vec!["src/auth.rs".into()],
+                insertions: 5,
+                deletions: 1,
+                impact_delta: Some(impact),
+                security_findings: findings,
+                risk_tier: RiskTier::Critical,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(render_decision_packet(&batch, &BTreeSet::new(), &sink).is_some());
+
+        // Verify camelCase & snake_case wire compatibility with server PreflightPacket.
+        let json = r#"{
+            "changedFiles": ["a.rs"],
+            "impact_delta": { "changed_symbols": ["foo"], "impactedCallers": ["bar"] },
+            "security_findings": [{ "id": "S1", "severity": "High", "file": "a.rs", "line": 3, "summary": "SQLi" }]
+        }"#;
+        let parsed: PreflightPacket = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.impact_delta.as_ref().unwrap().changed_symbols,
+            vec!["foo"]
+        );
+        assert_eq!(
+            parsed.impact_delta.as_ref().unwrap().impacted_callers,
+            vec!["bar"]
+        );
+        assert_eq!(parsed.security_findings.len(), 1);
+        assert_eq!(parsed.security_findings[0].severity, SecuritySeverity::High);
     }
 }

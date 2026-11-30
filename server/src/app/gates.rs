@@ -32,7 +32,9 @@ pub struct RepoConfig {
 pub struct ReviewConfig {
     pub critical_paths: Vec<String>,
     pub verify_cmd: Option<String>,
-    pub flowmap: bool,
+    pub impact_analysis: bool,
+    pub security_scan: bool,
+    pub opengrep: bool,
     pub auto_review: Option<String>,
     pub default_profile: Option<String>,
     pub reviewer_engine: Option<String>,
@@ -78,7 +80,9 @@ pub fn parse_repo_toml(text: &str) -> RepoConfig {
             "review" => match key {
                 "critical_paths" => cfg.review.critical_paths = quoted(&value),
                 "verify_cmd" => cfg.review.verify_cmd = first_quoted(&value),
-                "flowmap" => cfg.review.flowmap = value.trim() == "true",
+                "impact_analysis" => cfg.review.impact_analysis = value.trim() == "true",
+                "security_scan" => cfg.review.security_scan = value.trim() == "true",
+                "opengrep" => cfg.review.opengrep = value.trim() == "true",
                 "auto_review" => cfg.review.auto_review = first_quoted(&value),
                 "default_profile" => cfg.review.default_profile = first_quoted(&value),
                 "reviewer_engine" => cfg.review.reviewer_engine = first_quoted(&value),
@@ -568,7 +572,9 @@ critical_paths = [
   "**/auth/**",
 ]
 verify_cmd = "cargo test -q -p relie-server" # run tests
-flowmap = true # auto-run `flowmap delta`
+impact_analysis = true # auto-run `codemap::impact`
+security_scan = true # auto-run embedded security scanner
+opengrep = true # also run `opengrep` if installed
 auto_review = "critical" # "off" | "critical" | "always"
 default_profile = "two-stage"
 reviewer_engine = "claude"
@@ -590,7 +596,9 @@ max_fix_rounds = 99
                     "**/auth/**".into(),
                 ],
                 verify_cmd: Some("cargo test -q -p relie-server".into()),
-                flowmap: true,
+                impact_analysis: true,
+                security_scan: true,
+                opengrep: true,
                 auto_review: Some("critical".into()),
                 default_profile: Some("two-stage".into()),
                 reviewer_engine: Some("claude".into()),
@@ -604,7 +612,9 @@ max_fix_rounds = 99
     fn repo_toml_review_section_handles_partial_and_empty_values() {
         let toml = r#"
 [review]
-flowmap = false
+impact_analysis = false
+security_scan = false
+opengrep = false
 verify_cmd = ""
 max_fix_rounds = not_a_number
 "#;

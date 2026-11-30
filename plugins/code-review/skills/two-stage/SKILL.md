@@ -14,7 +14,7 @@ Run an independent, two-stage pre-merge review of the branch diff against its pl
 
 ## Stage 2 — Code Quality & Risk Audit
 1. **Correctness & invariants:** Check boundary conditions, state transitions, error propagation, concurrency/locking, and resource cleanup.
-2. **Critical paths & blast radius:** Pay extra attention to `critical_paths_hit`, `flowmap_delta` hazards or secondary blast radius, and `verify_cmd` results.
+2. **Critical paths & blast radius:** Pay extra attention to `critical_paths_hit`, `impact_delta` (`untouched_callers`, `cochange_gaps`, `test_gaps`), `security_findings`, and `verify_cmd` results.
 3. **Maintainability:** Flag duplicated logic, leaky abstractions, or missing tests for new behavior. Avoid nitpicks that do not affect correctness, contracts, or maintainability.
 
 ## Evidence-Ceiling Guidelines

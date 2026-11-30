@@ -264,7 +264,12 @@ pub fn on_mouse_up(ev: &MouseUpEvent, window: &mut Window, cx: &mut App) -> bool
     };
 
     if let Some((url, cb)) = link_click {
-        cb(&url, window, cx);
+        // Defer link callback until after the current mouse-up listener returns so
+        // handlers that update the enclosing view entity never trigger a GPUI
+        // double-lease panic when `on_mouse_up` is called from `cx.listener(...)`.
+        window.defer(cx, move |window, cx| {
+            cb(&url, window, cx);
+        });
         return true;
     }
     false

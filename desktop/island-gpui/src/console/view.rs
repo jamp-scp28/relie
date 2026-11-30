@@ -2243,6 +2243,7 @@ impl Render for ConsoleView {
             ConsoleMode::Work => self.last_work = Some(self.model.target.clone()),
         }
 
+        let mouse_up_entity = cx.entity().downgrade();
         div()
             .id("console-root")
             .track_focus(&self.focus)
@@ -2265,11 +2266,11 @@ impl Render for ConsoleView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|_view, ev: &MouseUpEvent, window, cx| {
+                move |ev: &MouseUpEvent, window, cx| {
                     if selectable::on_mouse_up(ev, window, cx) {
-                        cx.notify();
+                        let _ = mouse_up_entity.update(cx, |_, cx| cx.notify());
                     }
-                }),
+                },
             )
             .on_mouse_down(
                 MouseButton::Right,

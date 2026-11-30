@@ -259,16 +259,44 @@ save: create or update `name` with `description` and `body`. delete: remove `nam
     },
 ];
 
-/// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
-pub fn list(s: &AppState, audience: Audience) -> Vec<Value> {
-    let mut out: Vec<Value> = BUILTINS
+/// Talk-audience quick-access tools kept flat on `tools/list` for zero extra round-trip latency.
+/// Add or remove built-in names here to tune which tools Talk can invoke in one hop vs. via `search` + `execute`.
+pub const TALK_QUICK_DRAW: &[&str] = &[
+    "session",
+    "clock_action",
+    "duck_audio",
+    "calculate",
+    "project",
+];
+
+/// Built-in catalog entries visible to `audience`: `(name, description, inputSchema)`.
+pub(crate) fn builtin_entries(audience: Audience) -> Vec<(&'static str, &'static str, Value)> {
+    BUILTINS
         .iter()
         .filter(|b| audience == Audience::Talk || !b.talk_only)
-        .map(|b| json!({ "name": b.name, "description": b.description, "inputSchema": (b.schema)(audience) }))
-        .collect();
-    if audience == Audience::Talk {
-        out.extend(plugins::mcp_tools(&s.ws));
-    }
+        .map(|b| (b.name, b.description, (b.schema)(audience)))
+        .collect()
+}
+
+/// True if `name` matches any built-in tool or legacy alias.
+pub(crate) fn is_known_builtin(name: &str) -> bool {
+    BUILTINS.iter().any(|b| b.name.eq_ignore_ascii_case(name))
+        || LEGACY.iter().any(|(old, _, _)| old.eq_ignore_ascii_case(name))
+}
+
+/// Tool definitions in MCP `tools/list` form: `{name, description, inputSchema}`.
+/// - `Agent`: pure 2-tool catalog surface (`search`, `execute`) — O(1) and KV-cache safe.
+/// - `Talk`: hybrid `TALK_QUICK_DRAW` flat tools + `search` / `execute`.
+pub fn list(_s: &AppState, audience: Audience) -> Vec<Value> {
+    let mut out: Vec<Value> = match audience {
+        Audience::Agent => Vec::new(),
+        Audience::Talk => BUILTINS
+            .iter()
+            .filter(|b| TALK_QUICK_DRAW.contains(&b.name))
+            .map(|b| json!({ "name": b.name, "description": b.description, "inputSchema": (b.schema)(audience) }))
+            .collect(),
+    };
+    out.extend(super::tool_catalog::tools());
     out
 }
 
@@ -320,7 +348,18 @@ pub fn canonical(name: &str, args: &Value) -> (String, Value) {
 
 /// Runs one tool and records it for voice routine capture. `Err` is a message for the model, not a crash.
 pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
-    let res = call_raw(s, audience, name, args).await;
+    call_with_session(s, audience, None, name, args).await
+}
+
+/// Session-aware variant of `call`: passes `session_id` to tool catalog `[locked]` approval gates.
+pub async fn call_with_session(
+    s: &AppState,
+    audience: Audience,
+    session_id: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let res = call_raw_with_session(s, audience, session_id, name, args).await;
     if res.is_ok() {
         let (tool, args) = canonical(name, args);
         routines::record_step(&tool, &args);
@@ -330,6 +369,33 @@ pub async fn call(s: &AppState, audience: Audience, name: &str, args: &Value) ->
 
 /// Runs one tool without recording it into the recent-steps macro buffer (used by routine replay and reflex).
 pub async fn call_raw(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
+    call_raw_with_session(s, audience, None, name, args).await
+}
+
+/// Session-aware variant of `call_raw`. Handles `search` / `execute` (tool catalog), built-ins, legacy aliases,
+/// and (for `Talk`) backward-compatible `plugin_*` calls.
+pub async fn call_raw_with_session(
+    s: &AppState,
+    audience: Audience,
+    session_id: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if name == "search" {
+        return super::tool_catalog::search(s, audience, session_id, args).await;
+    }
+    if name == "execute" {
+        return super::tool_catalog::execute(s, audience, session_id, args).await;
+    }
+    call_builtin_or_legacy(s, audience, name, args).await
+}
+
+/// Direct built-in dispatch (called by `tool_catalog::execute` and direct/legacy tool calls).
+pub(crate) async fn call_builtin_raw(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
+    call_builtin_or_legacy(s, audience, name, args).await
+}
+
+async fn call_builtin_or_legacy(s: &AppState, audience: Audience, name: &str, args: &Value) -> Result<Value, String> {
     let (tool, canon) = canonical(name, args);
     let args = &canon;
     let Some(b) = BUILTINS.iter().find(|b| b.name == tool) else {
@@ -597,9 +663,11 @@ mod tests {
         db::ensure_memories_table(&s.db.lock()).unwrap();
         let mut rx = s.events.subscribe();
         let names: Vec<_> = list(&s, Audience::Agent).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        for n in ["memory", "skill"] {
-            assert!(names.contains(&n.to_string()), "{n} must reach agents");
-        }
+        assert_eq!(names, ["search", "execute"], "Agent exposes pure 2-tool catalog surface");
+        let mat_mem = call(&s, Audience::Agent, "search", &json!({ "name": "builtin:memory" })).await.unwrap();
+        assert_eq!(mat_mem["target"], "builtin:memory");
+        let mat_skill = call(&s, Audience::Agent, "search", &json!({ "name": "builtin:skill" })).await.unwrap();
+        assert_eq!(mat_skill["target"], "builtin:skill");
         assert!(call(&s, Audience::Agent, "memory", &json!({ "action": "nope" })).await.unwrap_err().starts_with("Unsupported memory action"));
         let changed = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
             let v: Value = serde_json::from_str(&rx.try_recv().expect("an event")).unwrap();
@@ -645,9 +713,8 @@ mod tests {
         let s = state();
         let names = |a| list(&s, a).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let (agent, talk) = (names(Audience::Agent), names(Audience::Talk));
-        assert!(agent.iter().all(|n| !n.starts_with("plugin_")) && !agent.contains(&"project".to_string()));
-        assert!(talk.contains(&"plugin_discover".to_string()) && talk.contains(&"plugin_run".to_string()) && talk.contains(&"project".to_string()));
-        assert!(talk.iter().filter(|n| n.starts_with("plugin_")).count() == 2);
+        assert_eq!(agent, ["search", "execute"]);
+        assert_eq!(talk, ["session", "project", "clock_action", "duck_audio", "calculate", "search", "execute"]);
         for n in ["plugin_discover", "plugin_run", "plugin_music", "create_session", "focus_project", "project", "calculate"] {
             assert!(call(&s, Audience::Agent, n, &json!({})).await.unwrap_err().starts_with("Unknown tool"), "{n}");
         }
@@ -655,8 +722,10 @@ mod tests {
         assert!(denied.starts_with("Unsupported session action"), "{denied}");
         assert_eq!(call(&s, Audience::Talk, "create_session", &json!({})).await.unwrap_err(), "prompt is required");
         assert_eq!(call(&s, Audience::Talk, "session", &json!({ "action": "create" })).await.unwrap_err(), "prompt is required");
-        let out = call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap();
+        let out = call(&s, Audience::Talk, "execute", &json!({ "target": "plugin:music", "cli_args": ["status"] })).await.unwrap();
         assert!(out.to_string().contains("exit"), "{out}");
+        let legacy_run = call(&s, Audience::Talk, "plugin_run", &json!({ "name": "music", "args": ["status"] })).await.unwrap();
+        assert!(legacy_run.to_string().contains("exit"), "{legacy_run}");
         let legacy = call(&s, Audience::Talk, "plugin_music", &json!({ "args": ["status"] })).await.unwrap();
         assert!(legacy.to_string().contains("exit"), "{legacy}");
     }

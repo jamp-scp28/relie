@@ -1399,7 +1399,7 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
     if let Some(learned) = super::learned_skills::learned_plugin(&s.ws) {
         plugins.push(learned);
     }
-    let mut briefing_str = plugins::briefing(&plugins, &services, project.as_deref());
+    let mut briefing_str = super::tool_catalog::blueprint(s, &plugins, &services, project.as_deref());
     let mem_block = {
         let c = s.db.lock();
         db::list_memories(&c, project.as_deref())
@@ -1487,17 +1487,18 @@ async fn start_turn(s: AppState, id: String, prompt: String) -> Result<()> {
             read: read_dirs,
         };
         let mut turn_mcp = crate::app::mcp::get_acp_servers(&s, &services);
+        let relie_mcp_url = format!("http://127.0.0.1:{}/api/mcp/relie?session={id}", s.port);
         turn_mcp.acp.push(json!({
             "type": "http",
             "name": "relie-backend",
-            "url": format!("http://127.0.0.1:{}/api/mcp/relie", s.port),
+            "url": &relie_mcp_url,
             "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &*s.token }]
         }));
         turn_mcp.native.insert(
             "relie-backend".into(),
             json!({
                 "type": "http",
-                "url": format!("http://127.0.0.1:{}/api/mcp/relie", s.port),
+                "url": &relie_mcp_url,
                 "headers": { crate::api::http::TOKEN_HEADER: &*s.token }
             }),
         );

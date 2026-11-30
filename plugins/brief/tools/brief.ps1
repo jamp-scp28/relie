@@ -14,6 +14,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+if (-not $Project -and $env:RELIE_PROJECT) { $Project = $env:RELIE_PROJECT }
 $port = if ($env:RELIE_PORT) { $env:RELIE_PORT } else { 7777 }
 # Relie's launch token: agents' tools get RELIE_TOKEN; run by hand (from the workspace), it's in secrets/api.json.
 $token = if ($env:RELIE_TOKEN) { $env:RELIE_TOKEN } else { (Get-Content -Raw secrets/api.json | ConvertFrom-Json).token }

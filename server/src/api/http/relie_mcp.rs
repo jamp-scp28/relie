@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 pub async fn mcp(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>, Json(req): Json<Value>) -> Response {
     let audience = Audience::from_query(q.get("audience").map(String::as_str));
+    let session = q.get("session").map(String::as_str).filter(|id| !id.trim().is_empty());
     let id = req["id"].clone();
     let result = match req["method"].as_str() {
         Some("initialize") => json!({
@@ -24,7 +25,7 @@ pub async fn mcp(State(s): State<AppState>, Query(q): Query<HashMap<String, Stri
         Some("tools/list") => json!({ "tools": relie_tools::list(&s, audience) }),
         Some("tools/call") => {
             let name = req["params"]["name"].as_str().unwrap_or("");
-            let res = relie_tools::call(&s, audience, name, &req["params"]["arguments"]).await;
+            let res = relie_tools::call_with_session(&s, audience, session, name, &req["params"]["arguments"]).await;
             json!({ "isError": res.is_err(), "content": [{ "type": "text", "text": relie_tools::result_text(&res) }] })
         }
         _ if id.is_null() => return StatusCode::ACCEPTED.into_response(),

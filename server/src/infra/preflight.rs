@@ -72,10 +72,12 @@ pub async fn run_preflight(
     } else {
         worktree
     };
-    let effective_dir = if !worktree.as_os_str().is_empty() && worktree.exists() {
-        worktree
-    } else {
-        git_dir
+    let has_worktree = !worktree.as_os_str().is_empty() && worktree.exists();
+    let effective_dir = if has_worktree { worktree } else { git_dir };
+    let diff_range = match (base_branch.trim(), integration_branch.trim()) {
+        (b, i) if !b.is_empty() && !i.is_empty() => Some(format!("{b}..{i}")),
+        (b, _) if !b.is_empty() => Some(b.to_string()),
+        _ => None,
     };
 
     let (changed_files, numstat, insertions, deletions, git_error) =
@@ -96,12 +98,17 @@ pub async fn run_preflight(
     };
 
     let (impact, impact_error) = if opts.impact_analysis {
-        if let Some(map_dir) = opts.impact_map_dir {
-            let dir_buf = effective_dir.to_path_buf();
+        if !has_worktree {
+            (
+                None,
+                Some("worktree directory is missing; skipping impact analysis".to_string()),
+            )
+        } else if let Some(map_dir) = opts.impact_map_dir {
+            let dir_buf = worktree.to_path_buf();
             let map_buf = map_dir.to_path_buf();
-            let base_opt = (!base_branch.trim().is_empty()).then(|| base_branch.to_string());
+            let range_opt = diff_range.clone();
             match tokio::task::spawn_blocking(move || {
-                compute_impact_delta(&dir_buf, &map_buf, base_opt.as_deref())
+                compute_impact_delta(&dir_buf, &map_buf, range_opt.as_deref())
             })
             .await
             {
@@ -117,15 +124,22 @@ pub async fn run_preflight(
     };
 
     let (security_findings, security_error) = if opts.security_scan {
-        let scan_opts = SecurityScanOptions {
-            base_ref: (!base_branch.trim().is_empty()).then(|| base_branch.to_string()),
-            changed_files: Some(changed_files.clone()),
-            enable_opengrep: opts.opengrep,
-            min_entropy: None,
-        };
-        match run_security_scan(effective_dir, &scan_opts).await {
-            Ok(findings) => (findings, None),
-            Err(e) => (Vec::new(), Some(e)),
+        if !has_worktree {
+            (
+                Vec::new(),
+                Some("worktree directory is missing; skipping security scan".to_string()),
+            )
+        } else {
+            let scan_opts = SecurityScanOptions {
+                base_ref: diff_range,
+                changed_files: Some(changed_files.clone()),
+                enable_opengrep: opts.opengrep,
+                min_entropy: None,
+            };
+            match run_security_scan(worktree, &scan_opts).await {
+                Ok(findings) => (findings, None),
+                Err(e) => (Vec::new(), Some(e)),
+            }
         }
     } else {
         (Vec::new(), None)
@@ -503,5 +517,49 @@ mod tests {
         assert!(!res.passed);
         assert!(res.timed_out);
         assert_eq!(res.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn run_preflight_records_errors_when_worktree_missing_instead_of_diffing_repo_root() {
+        let tmp = TempDir::new("relie-preflight-no-wt");
+        let repo = tmp.0.join("repo");
+        let map_dir = tmp.0.join("maps");
+        let missing_wt = tmp.0.join("missing-worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&map_dir).unwrap();
+
+        git_sync(&repo, &["init", "-b", "main"]);
+        git_sync(&repo, &["config", "user.email", "test@example.com"]);
+        git_sync(&repo, &["config", "user.name", "Test User"]);
+
+        std::fs::write(repo.join("lib.rs"), "pub fn greet() -> &'static str { \"hi\" }\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+
+        git_sync(&repo, &["checkout", "-b", "feat"]);
+        std::fs::write(
+            repo.join("lib.rs"),
+            "pub fn greet() -> &'static str {\n    let _k = \"AKIAIOSFODNN7EXAMPLE\";\n    \"hello\"\n}\n",
+        )
+        .unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "feat"]);
+        // Switch repo_root back to main so working tree doesn't match feat.
+        git_sync(&repo, &["checkout", "main"]);
+
+        let opts = PreflightOptions {
+            verify_cmd: None,
+            impact_analysis: true,
+            impact_map_dir: Some(&map_dir),
+            security_scan: true,
+            opengrep: false,
+        };
+        let res = run_preflight(&repo, &missing_wt, "main", "feat", &opts).await;
+        assert_eq!(res.git_error, None);
+        assert_eq!(res.changed_files, vec!["lib.rs"]);
+        assert!(res.impact.is_none());
+        assert!(res.impact_error.as_deref().is_some_and(|e| e.contains("worktree")));
+        assert!(res.security_findings.is_empty());
+        assert!(res.security_error.as_deref().is_some_and(|e| e.contains("worktree")));
     }
 }

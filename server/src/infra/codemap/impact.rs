@@ -2,7 +2,7 @@
 //! `git log -n 200`. Computes modified symbols, 1-2 hop untouched callers, historical co-change gaps, and test gaps
 //! in-process without external graph tools.
 
-use super::{build, Cache, Def, Lang, CACHE_FILE, CACHE_VERSION, DEFAULT_TOKENS};
+use super::{build_cache_in_memory, extract_files_in_memory, Cache, Def, Lang, CACHE_FILE, CACHE_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -76,33 +76,44 @@ struct ParsedDiff {
 }
 
 /// Computes the blast-radius and gap delta for `repo` against `base_ref` (or `HEAD` / working tree when `None`),
-/// using `tags.json` in `map_dir` (building it first if absent) and `git log -n 200` for co-change coupling.
+/// using `tags.json` in `map_dir` read-only when present (refreshing changed files in memory) or building an
+/// in-memory tag cache when absent, plus `git log -n 200` for co-change coupling. Never mutates `map_dir`.
 pub fn compute_impact_delta(repo: &Path, map_dir: &Path, base_ref: Option<&str>) -> Result<RawImpactDelta, String> {
     if !repo.is_dir() {
         return Err(format!("{} isn't a folder", repo.display()));
     }
-    let cache = load_or_build_cache(repo, map_dir)?;
     let diff_text = run_git_diff(repo, base_ref)?;
+    let parsed = parse_unified_diff(&diff_text);
+    let cache = load_cache_read_only(repo, map_dir, &parsed.hunks);
     let commits = read_cochange_commits(repo, COCHANGE_LOG_LIMIT);
-    Ok(compute_impact_from_inputs(&cache, &diff_text, &commits, Some(repo)))
+    Ok(compute_impact_from_parsed(&cache, parsed, &commits, Some(repo)))
 }
 
-fn load_or_build_cache(repo: &Path, map_dir: &Path) -> Result<Cache, String> {
+fn load_cache_read_only(repo: &Path, map_dir: &Path, hunks: &Hunks) -> Cache {
     let cache_file = map_dir.join(CACHE_FILE);
-    if !cache_file.is_file() {
-        build(repo, "repo", map_dir, DEFAULT_TOKENS, false)?;
+    let existing = std::fs::read_to_string(&cache_file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Cache>(&text).ok())
+        .filter(|c| c.version == CACHE_VERSION);
+
+    match existing {
+        Some(mut cache) => {
+            // Re-extract FileTags in memory for all changed files present in `repo` so shifted
+            // line numbers and newly added files match the diff without mutating shared `map_dir`.
+            let to_refresh: Vec<String> = hunks
+                .keys()
+                .filter(|rel| Lang::of(rel).is_some() && repo.join(rel).is_file())
+                .cloned()
+                .collect();
+            if !to_refresh.is_empty() {
+                for (rel, tags) in extract_files_in_memory(repo, &to_refresh) {
+                    cache.files.insert(rel, tags);
+                }
+            }
+            cache
+        }
+        None => build_cache_in_memory(repo),
     }
-    let text = std::fs::read_to_string(&cache_file)
-        .map_err(|e| format!("Can't read {}: {e}", cache_file.display()))?;
-    let cache: Cache = serde_json::from_str(&text)
-        .map_err(|e| format!("Invalid {}: {e}", cache_file.display()))?;
-    if cache.version != CACHE_VERSION {
-        build(repo, "repo", map_dir, DEFAULT_TOKENS, true)?;
-        let refreshed = std::fs::read_to_string(&cache_file)
-            .map_err(|e| format!("Can't read {}: {e}", cache_file.display()))?;
-        return serde_json::from_str(&refreshed).map_err(|e| format!("Invalid {}: {e}", cache_file.display()));
-    }
-    Ok(cache)
 }
 
 fn git_cmd(repo: &Path) -> Command {
@@ -227,13 +238,22 @@ fn has_inline_test_marker(line: &str) -> bool {
         || t.starts_with("test(")
 }
 
+#[cfg(test)]
 fn compute_impact_from_inputs(
     cache: &Cache,
     diff_text: &str,
     commits: &[Vec<String>],
     repo: Option<&Path>,
 ) -> RawImpactDelta {
-    let parsed = parse_unified_diff(diff_text);
+    compute_impact_from_parsed(cache, parse_unified_diff(diff_text), commits, repo)
+}
+
+fn compute_impact_from_parsed(
+    cache: &Cache,
+    parsed: ParsedDiff,
+    commits: &[Vec<String>],
+    repo: Option<&Path>,
+) -> RawImpactDelta {
     let changed_files: Vec<String> = parsed.hunks.keys().cloned().collect();
     let changed_set: HashSet<&str> = changed_files.iter().map(String::as_str).collect();
 
@@ -567,7 +587,7 @@ pub fn is_test_file(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::FileTags;
+    use super::super::{build, FileTags, MAP_FILE};
 
     fn def(name: &str, line: u32) -> Def {
         Def { name: name.into(), line, scopes: vec![] }
@@ -765,6 +785,93 @@ mod tests {
         assert!(delta.untouched_callers.iter().any(|c| c.file == "src/outer.rs" && c.hop == 2));
         assert!(delta.cochange_gaps.iter().any(|g| g.missing_file == "src/partner.rs"));
         assert!(delta.test_gaps.iter().any(|t| t.changed_file == "src/engine.rs"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_cache_reextracts_changed_and_new_files_without_mutating_map_dir() {
+        let base = std::env::temp_dir().join(format!("relie-impact-stale-{}", std::process::id()));
+        let repo = base.join("repo");
+        let map_dir = base.join("map");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        // Initial file on main: alpha at line 1, beta at line 4.
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn alpha() -> i32 {\n    1\n}\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Build shared map from main.
+        build(&repo, "main-title", &map_dir, 1024, false).unwrap();
+        let orig_map = std::fs::read_to_string(map_dir.join(MAP_FILE)).unwrap();
+        let orig_tags = std::fs::read_to_string(map_dir.join(CACHE_FILE)).unwrap();
+
+        // Branch shifts alpha down past old beta's line and adds a brand-new file.
+        git(&["checkout", "-b", "feat"]);
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "// pad1\n// pad2\n// pad3\n// pad4\n// pad5\npub fn alpha() -> i32 {\n    99\n}\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src/added.rs"), "pub fn brand_new_fn() -> bool {\n    true\n}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat"]);
+
+        let delta = compute_impact_delta(&repo, &map_dir, Some("main..feat")).unwrap();
+        let names: Vec<&str> = delta.modified_symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"alpha"), "expected alpha at shifted line, got {names:?}");
+        assert!(!names.contains(&"beta"), "beta was not modified, got {names:?}");
+        assert!(names.contains(&"brand_new_fn"), "expected new-file symbol, got {names:?}");
+
+        // Shared map_dir must remain completely untouched.
+        assert_eq!(std::fs::read_to_string(map_dir.join(MAP_FILE)).unwrap(), orig_map);
+        assert_eq!(std::fs::read_to_string(map_dir.join(CACHE_FILE)).unwrap(), orig_tags);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_cache_builds_in_memory_without_writing_map_dir() {
+        let base = std::env::temp_dir().join(format!("relie-impact-nocache-{}", std::process::id()));
+        let repo = base.join("repo");
+        let map_dir = base.join("map-does-not-exist");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        std::fs::write(repo.join("src/core.rs"), "pub fn calc() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/use_core.rs"), "pub fn run() -> i32 { calc() }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        std::fs::write(repo.join("src/core.rs"), "pub fn calc() -> i32 { 2 }\n").unwrap();
+
+        let delta = compute_impact_delta(&repo, &map_dir, Some("HEAD")).unwrap();
+        assert!(delta.modified_symbols.iter().any(|s| s.name == "calc"));
+        assert!(delta.untouched_callers.iter().any(|c| c.file == "src/use_core.rs" && c.hop == 1));
+        assert!(!map_dir.exists(), "compute_impact_delta must not create or write map_dir");
 
         let _ = std::fs::remove_dir_all(&base);
     }

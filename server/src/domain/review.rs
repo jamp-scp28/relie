@@ -13,8 +13,14 @@ pub struct ReviewConfig {
     /// Command to run on the integrated branch before merging.
     #[serde(alias = "verify_cmd")]
     pub verify_cmd: Option<String>,
-    /// Whether to run `flowmap delta` on Rust/C# repositories.
-    pub flowmap: bool,
+    /// Whether to run `codemap::impact` blast-radius analysis.
+    #[serde(alias = "impact_analysis")]
+    pub impact_analysis: bool,
+    /// Whether to run the embedded security scanner (`ast-grep` + diff secrets).
+    #[serde(alias = "security_scan")]
+    pub security_scan: bool,
+    /// Whether to also invoke `opengrep` during security scanning when available.
+    pub opengrep: bool,
     /// Auto-review trigger policy: `"off"`, `"critical"`, or `"always"`.
     #[serde(alias = "auto_review")]
     pub auto_review: String,
@@ -37,7 +43,9 @@ impl Default for ReviewConfig {
         Self {
             critical_paths: Vec::new(),
             verify_cmd: None,
-            flowmap: false,
+            impact_analysis: false,
+            security_scan: false,
+            opengrep: false,
             auto_review: "off".into(),
             default_profile: "two-stage".into(),
             reviewer_engine: None,
@@ -73,17 +81,6 @@ impl ScopeDrift {
     pub fn has_drift(&self) -> bool {
         !self.unexpected_files.is_empty() || !self.untouched_files.is_empty()
     }
-}
-
-/// Behavioral blast-radius summary produced by `flowmap delta`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(default, rename_all = "camelCase")]
-pub struct FlowmapDelta {
-    pub added_flows: Vec<String>,
-    pub modified_flows: Vec<String>,
-    pub removed_flows: Vec<String>,
-    pub secondary_blast_radius: Vec<String>,
-    pub hazards: Vec<String>,
 }
 
 /// Structural and behavioral impact summary computed across changed files/symbols.
@@ -142,7 +139,6 @@ pub struct PreflightPacket {
     pub verify_cmd: Option<String>,
     pub verify_passed: Option<bool>,
     pub verify_summary: Option<String>,
-    pub flowmap_delta: Option<FlowmapDelta>,
     #[serde(alias = "impact_delta")]
     pub impact_delta: Option<ImpactDelta>,
     #[serde(alias = "security_findings")]
@@ -164,7 +160,6 @@ impl Default for PreflightPacket {
             verify_cmd: None,
             verify_passed: None,
             verify_summary: None,
-            flowmap_delta: None,
             impact_delta: None,
             security_findings: Vec::new(),
             risk_tier: RiskTier::Low,
@@ -272,28 +267,6 @@ pub fn compute_scope_drift(planned: &[String], changed: &[String]) -> ScopeDrift
     ScopeDrift { in_scope_files, unexpected_files, untouched_files }
 }
 
-/// Computes a deterministic `RiskTier` from preflight signals.
-pub fn compute_risk_tier(
-    critical_paths_hit: &[String],
-    scope_drift: &ScopeDrift,
-    flowmap_delta: Option<&FlowmapDelta>,
-    files_changed: usize,
-    lines_changed: usize,
-    verify_passed: Option<bool>,
-) -> RiskTier {
-    let has_hazards = flowmap_delta.is_some_and(|d| !d.hazards.is_empty());
-    if !critical_paths_hit.is_empty() || verify_passed == Some(false) || has_hazards || lines_changed >= 800 || files_changed >= 20 {
-        return RiskTier::Critical;
-    }
-
-    let has_secondary_blast = flowmap_delta.is_some_and(|d| !d.secondary_blast_radius.is_empty() || !d.removed_flows.is_empty());
-    if scope_drift.has_drift() || has_secondary_blast || lines_changed >= 200 || files_changed >= 6 {
-        return RiskTier::Medium;
-    }
-
-    RiskTier::Low
-}
-
 /// Computes a deterministic `RiskTier` from preflight, impact-delta, and security-finding signals.
 pub fn compute_impact_risk_tier(
     critical_paths_hit: &[String],
@@ -371,12 +344,16 @@ mod tests {
         assert_eq!(cfg.auto_review, "off");
         assert_eq!(cfg.default_profile, "two-stage");
         assert_eq!(cfg.max_fix_rounds, 2);
-        assert!(!cfg.flowmap);
+        assert!(!cfg.impact_analysis);
+        assert!(!cfg.security_scan);
+        assert!(!cfg.opengrep);
 
         let snake_json = r#"{
             "critical_paths": ["server/src/infra/db/**"],
             "verify_cmd": "cargo test -q",
-            "flowmap": true,
+            "impact_analysis": true,
+            "security_scan": true,
+            "opengrep": true,
             "auto_review": "critical",
             "default_profile": "adversarial",
             "reviewer_engine": "claude",
@@ -386,7 +363,9 @@ mod tests {
         let parsed: ReviewConfig = serde_json::from_str(snake_json).unwrap();
         assert_eq!(parsed.critical_paths, vec!["server/src/infra/db/**"]);
         assert_eq!(parsed.verify_cmd.as_deref(), Some("cargo test -q"));
-        assert!(parsed.flowmap);
+        assert!(parsed.impact_analysis);
+        assert!(parsed.security_scan);
+        assert!(parsed.opengrep);
         assert_eq!(parsed.auto_review, "critical");
         assert_eq!(parsed.default_profile, "adversarial");
         assert_eq!(parsed.reviewer_engine.as_deref(), Some("claude"));
@@ -407,27 +386,6 @@ mod tests {
 
         let clean = compute_scope_drift(&["a.rs".into()], &["./a.rs".into()]);
         assert!(!clean.has_drift());
-    }
-
-    #[test]
-    fn risk_tier_classification() {
-        let clean = ScopeDrift { in_scope_files: vec!["a.rs".into()], ..Default::default() };
-        assert_eq!(compute_risk_tier(&[], &clean, None, 1, 40, Some(true)), RiskTier::Low);
-
-        let drifted = ScopeDrift { unexpected_files: vec!["b.rs".into()], ..Default::default() };
-        assert_eq!(compute_risk_tier(&[], &drifted, None, 2, 50, Some(true)), RiskTier::Medium);
-        assert_eq!(compute_risk_tier(&[], &clean, None, 7, 100, Some(true)), RiskTier::Medium);
-        assert_eq!(compute_risk_tier(&[], &clean, None, 2, 250, None), RiskTier::Medium);
-
-        let blast = FlowmapDelta { secondary_blast_radius: vec!["flow_b".into()], ..Default::default() };
-        assert_eq!(compute_risk_tier(&[], &clean, Some(&blast), 1, 20, Some(true)), RiskTier::Medium);
-
-        assert_eq!(compute_risk_tier(&["server/src/app/gates.rs".into()], &clean, None, 1, 10, Some(true)), RiskTier::Critical);
-        assert_eq!(compute_risk_tier(&[], &clean, None, 1, 10, Some(false)), RiskTier::Critical);
-        let hazard = FlowmapDelta { hazards: vec!["dropped auth guard".into()], ..Default::default() };
-        assert_eq!(compute_risk_tier(&[], &clean, Some(&hazard), 1, 10, Some(true)), RiskTier::Critical);
-        assert_eq!(compute_risk_tier(&[], &clean, None, 25, 100, Some(true)), RiskTier::Critical);
-        assert_eq!(compute_risk_tier(&[], &clean, None, 3, 900, Some(true)), RiskTier::Critical);
     }
 
     #[test]

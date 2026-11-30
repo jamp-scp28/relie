@@ -1,11 +1,11 @@
 //! Compact Decision Packet card rendered inside a batch card (`session.rs`).
 //!
 //! Displays deterministic preflight signals (risk tier badge, scope drift, verify status,
-//! FlowMap delta), the latest independent review round, clickable finding checkboxes, and
+//! Impact delta), the latest independent review round, clickable finding checkboxes, and
 //! **Spin Reviewer** / **Fix Selected** actions.
 
 use crate::console::model::{
-    BatchReviewRow, BatchRow, ConsoleEvent, ConsoleSink, FlowmapDelta, GoalUiAction, ImpactDelta,
+    BatchReviewRow, BatchRow, ConsoleEvent, ConsoleSink, GoalUiAction, ImpactDelta,
     PreflightPacket, ReviewFinding, RiskTier, SecurityFinding, SecuritySeverity,
 };
 use gpui::{div, prelude::*, px, rgb, ClickEvent, FontWeight, Hsla, MouseButton, SharedString};
@@ -218,10 +218,6 @@ fn render_preflight_strip(pf: &PreflightPacket) -> gpui::Div {
         ));
     }
 
-    if let Some(fm) = &pf.flowmap_delta {
-        strip = strip.child(render_flowmap_pill(fm));
-    }
-
     if let Some(imp) = &pf.impact_delta {
         strip = strip.child(render_impact_pill(imp));
     }
@@ -231,29 +227,6 @@ fn render_preflight_strip(pf: &PreflightPacket) -> gpui::Div {
     }
 
     strip
-}
-
-fn render_flowmap_pill(fm: &FlowmapDelta) -> gpui::Div {
-    let color = if !fm.hazards.is_empty() {
-        ACCENT_ROSE
-    } else if !fm.secondary_blast_radius.is_empty() {
-        ACCENT_AMBER
-    } else {
-        ACCENT_SKY
-    };
-    pill(
-        format!(
-            "FlowMap: +{} ~{} -{} · {} blast · {} hazards",
-            fm.added_flows.len(),
-            fm.modified_flows.len(),
-            fm.removed_flows.len(),
-            fm.secondary_blast_radius.len(),
-            fm.hazards.len()
-        ),
-        color,
-        color,
-        color,
-    )
 }
 
 fn impact_pill_spec(imp: &ImpactDelta) -> (String, u32) {

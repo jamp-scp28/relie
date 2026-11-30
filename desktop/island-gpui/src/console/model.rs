@@ -738,17 +738,6 @@ impl ScopeDrift {
     }
 }
 
-/// Behavioral blast-radius summary produced by `flowmap delta`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct FlowmapDelta {
-    pub added_flows: Vec<String>,
-    pub modified_flows: Vec<String>,
-    pub removed_flows: Vec<String>,
-    pub secondary_blast_radius: Vec<String>,
-    pub hazards: Vec<String>,
-}
-
 /// Structural and behavioral impact summary computed across changed files/symbols.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -805,7 +794,6 @@ pub struct PreflightPacket {
     pub verify_cmd: Option<String>,
     pub verify_passed: Option<bool>,
     pub verify_summary: Option<String>,
-    pub flowmap_delta: Option<FlowmapDelta>,
     #[serde(alias = "impact_delta")]
     pub impact_delta: Option<ImpactDelta>,
     #[serde(alias = "security_findings")]

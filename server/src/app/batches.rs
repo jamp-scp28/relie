@@ -716,6 +716,11 @@ async fn finalize_batch(s: &AppState, batch_id: i64) {
                 "[Gate] Merge {} into {} (batch #{})",
                 batch.integration_branch, batch.base_branch, batch_id
             );
+            let pattern = format!("[Gate] Merge %(batch #{batch_id})%");
+            let _ = c.execute(
+                "DELETE FROM proposals WHERE kind = 'gate' AND text LIKE ?1",
+                [&pattern],
+            );
             let _ = c.execute(
                 "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'gate')",
                 rusqlite::params![&batch.source_session_id, &gate_text, &now, batch.goal_id],

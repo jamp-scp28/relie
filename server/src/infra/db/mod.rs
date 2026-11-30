@@ -191,6 +191,15 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "sessions", "model", "TEXT")?; // model override for this session (NULL = the engine's default in settings)
     add_column(&c, "proposals", "goal_id", "INTEGER")?;
     add_column(&c, "proposals", "kind", "TEXT NOT NULL DEFAULT 'step'")?; // step | done (goal met?) | review (depth cap)
+    // Deduplicate identical gate proposals (e.g. repeated batch finalizations across fix waves), keeping the latest.
+    c.execute(
+        "DELETE FROM proposals
+         WHERE kind = 'gate'
+           AND id NOT IN (
+             SELECT MAX(id) FROM proposals WHERE kind = 'gate' GROUP BY COALESCE(goal_id, -1), text
+           )",
+        [],
+    )?;
     add_column(&c, "tasks", "due_time", "TEXT")?; // HH:MM; with `due` it's when the reminder fires
 
     add_column(&c, "tasks", "reminded_at", "TEXT")?; // set once the reminder went out
@@ -523,6 +532,52 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "s-typo");
 
+        drop(c);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_deduplicates_duplicate_gate_proposals() {
+        let ws = std::env::temp_dir().join(format!("relie-dedupe-gates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        {
+            let c = open(&ws).unwrap();
+            create_session(&c, "s1", "Goal sess", "claude", None, "t1").unwrap();
+            c.execute(
+                "INSERT INTO goals (title, created_at) VALUES ('Test goal', 't1')",
+                [],
+            )
+            .unwrap();
+            let g = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s1', '[Gate] Merge b into main (batch #29)', 't1', ?1, 'gate')",
+                [g],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s1', '[Gate] Merge b into main (batch #29)', 't2', ?1, 'gate')",
+                [g],
+            ).unwrap();
+            c.execute(
+                "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s1', '[Gate] Push relie', 't3', ?1, 'gate')",
+                [g],
+            ).unwrap();
+        }
+        let c = open(&ws).unwrap();
+        let gates: Vec<(String, String)> = c
+            .prepare("SELECT text, created_at FROM proposals WHERE kind = 'gate' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            gates,
+            vec![
+                ("[Gate] Merge b into main (batch #29)".to_string(), "t2".to_string()),
+                ("[Gate] Push relie".to_string(), "t3".to_string()),
+            ]
+        );
         drop(c);
         let _ = std::fs::remove_dir_all(&ws);
     }

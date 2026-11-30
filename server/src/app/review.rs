@@ -762,11 +762,21 @@ pub async fn on_review_session_done(s: &AppState, session_id: &str, ok: bool, er
 
     match parsed.verdict {
         ReviewVerdict::Approve | ReviewVerdict::ApproveWithNotes => {
-            let c = s.db.lock();
-            let _ = db::update_batch_status(&c, batch.id, "completed", &now);
-            drop(c);
+            let removed = {
+                let c = s.db.lock();
+                let _ = db::update_batch_status(&c, batch.id, "completed", &now);
+                let block_pattern = format!("[Gate] Review BLOCKED batch #{} (%", batch.id);
+                c.execute(
+                    "DELETE FROM proposals WHERE kind = 'gate' AND text LIKE ?1",
+                    [&block_pattern],
+                )
+                .unwrap_or(0)
+            };
             emit(s, json!({ "type": "batches" }));
             emit(s, json!({ "type": "batch_review", "batchId": batch.id, "reviewId": review.id }));
+            if removed > 0 {
+                emit(s, json!({ "type": "proposals" }));
+            }
             emit(s, json!({ "type": "goals" }));
         }
         ReviewVerdict::Block => {
@@ -775,6 +785,11 @@ pub async fn on_review_session_done(s: &AppState, session_id: &str, ok: bool, er
             let gate_text = format!(
                 "[Gate] Review BLOCKED batch #{} ({}) — {}",
                 batch.id, batch.title, summary
+            );
+            let block_pattern = format!("[Gate] Review BLOCKED batch #{} (%", batch.id);
+            let _ = c.execute(
+                "DELETE FROM proposals WHERE kind = 'gate' AND text LIKE ?1",
+                [&block_pattern],
             );
             let _ = c.execute(
                 "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'gate')",

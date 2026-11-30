@@ -950,11 +950,22 @@ pub struct GoalProposalBuckets<'a> {
 }
 
 /// Splits goal proposals into commit/release gates, completion/review notices, and step proposals.
+/// Deduplicates identical gate entries (keeping the first/newest occurrence).
 pub fn partition_proposals(proposals: &[GoalProposal]) -> GoalProposalBuckets<'_> {
     let mut buckets = GoalProposalBuckets::default();
+    let mut seen_gates = std::collections::BTreeSet::new();
     for p in proposals {
         match p.kind {
-            ProposalKind::Gate => buckets.gates.push(p),
+            ProposalKind::Gate => {
+                let key = if !p.text.trim().is_empty() {
+                    p.text.trim()
+                } else {
+                    p.title.trim()
+                };
+                if key.is_empty() || seen_gates.insert(key) {
+                    buckets.gates.push(p);
+                }
+            }
             ProposalKind::Done | ProposalKind::Review => buckets.done_and_review.push(p),
             ProposalKind::Step => buckets.steps.push(p),
         }
@@ -5800,6 +5811,35 @@ mod tests {
         assert_eq!(draft.active_count(), 2);
         assert_eq!(draft.tasks[0].proposal_id, 1);
         assert_eq!(draft.tasks[1].proposal_id, 5);
+    }
+
+    #[test]
+    fn partition_proposals_deduplicates_identical_gates() {
+        let proposals = vec![
+            GoalProposal {
+                id: 10,
+                kind: ProposalKind::Gate,
+                text: "[Gate] Merge relie/goal-90-b29 into main (batch #29)".into(),
+                ..Default::default()
+            },
+            GoalProposal {
+                id: 11,
+                kind: ProposalKind::Gate,
+                text: "[Gate] Merge relie/goal-90-b29 into main (batch #29)".into(),
+                ..Default::default()
+            },
+            GoalProposal {
+                id: 12,
+                kind: ProposalKind::Gate,
+                text: "[Gate] Push relie: 1 commit(s) ahead of origin/main.".into(),
+                ..Default::default()
+            },
+        ];
+
+        let buckets = partition_proposals(&proposals);
+        assert_eq!(buckets.gates.len(), 2);
+        assert_eq!(buckets.gates[0].id, 10);
+        assert_eq!(buckets.gates[1].id, 12);
     }
 
     #[test]

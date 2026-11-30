@@ -882,6 +882,41 @@ pub struct BatchRow {
     pub reviews: Vec<BatchReviewRow>,
 }
 
+impl BatchRow {
+    /// True while a batch worker or fix wave is queued, running, or merging.
+    pub fn is_active(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("running")
+            || self.tasks.iter().any(|t| {
+                matches!(
+                    t.status.trim().to_ascii_lowercase().as_str(),
+                    "queued" | "running" | "merging"
+                )
+            })
+    }
+
+    /// True while an independent review round is running for this batch.
+    pub fn is_review_running(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("reviewing")
+            || self
+                .reviews
+                .iter()
+                .any(|r| r.status.trim().eq_ignore_ascii_case("running"))
+    }
+
+    /// True when the batch is in a terminal state (merged or cancelled).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "merged" | "cancelled"
+        )
+    }
+
+    /// True when review finding selection and review/fix triggers should be locked.
+    pub fn is_review_actions_locked(&self) -> bool {
+        self.is_active() || self.is_review_running() || self.is_terminal()
+    }
+}
+
 /// Editable task entry inside the native Batch Review draft.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -2187,12 +2222,26 @@ impl ConsoleModel {
                 t.wave = wave.clamp(1, 9);
             }
             A::ToggleReviewFinding { batch_id, finding_id } => {
+                if detail
+                    .batches
+                    .iter()
+                    .any(|b| b.id == batch_id && b.is_review_actions_locked())
+                {
+                    return false;
+                }
                 let set = detail.selected_findings.entry(batch_id).or_default();
                 if !set.remove(&finding_id) {
                     set.insert(finding_id);
                 }
             }
             A::SelectAllReviewFindings { batch_id, finding_ids } => {
+                if detail
+                    .batches
+                    .iter()
+                    .any(|b| b.id == batch_id && b.is_review_actions_locked())
+                {
+                    return false;
+                }
                 let set = detail.selected_findings.entry(batch_id).or_default();
                 set.extend(finding_ids);
             }
@@ -2573,6 +2622,11 @@ impl ConsoleModel {
                     detail.parked = parked;
                     detail.sessions = sessions;
                     detail.batches = batches;
+                    for b in &detail.batches {
+                        if b.is_review_actions_locked() {
+                            detail.selected_findings.remove(&b.id);
+                        }
+                    }
                     detail.loading = false;
                     detail.error = None;
                 }
@@ -2582,6 +2636,11 @@ impl ConsoleModel {
                 if let Some(detail) = &mut self.goal {
                     if detail.goal_id == goal_id {
                         detail.batches = batches;
+                        for b in &detail.batches {
+                            if b.is_review_actions_locked() {
+                                detail.selected_findings.remove(&b.id);
+                            }
+                        }
                     }
                 }
                 ConsoleEffect::None

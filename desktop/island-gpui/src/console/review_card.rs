@@ -316,6 +316,7 @@ fn render_finding_row(
     idx: usize,
     finding: &ReviewFinding,
     checked: bool,
+    interactive: bool,
     sink: &ConsoleSink,
 ) -> gpui::Stateful<gpui::Div> {
     let key = finding_key(idx, finding);
@@ -324,89 +325,141 @@ fn render_finding_row(
     let toggle_id = key.clone();
     let row_id = (batch_id.max(0) as usize).wrapping_mul(1024).wrapping_add(idx);
 
-    div()
+    let mut row = div()
         .id(("review-finding", row_id))
         .w_full()
         .min_w(px(0.0))
         .px(px(7.0))
         .py(px(5.0))
         .rounded(px(7.0))
-        .bg(alpha(BG_WELL, if checked { 0.85 } else { 0.55 }))
+        .bg(alpha(
+            BG_WELL,
+            if !interactive {
+                0.42
+            } else if checked {
+                0.85
+            } else {
+                0.55
+            },
+        ))
         .border_1()
-        .border_color(if checked {
+        .border_color(if interactive && checked {
             alpha(ACCENT_SKY, 0.55)
         } else {
-            alpha(0xFFFFFF, 0.08)
-        })
-        .cursor_pointer()
-        .hover(|st| st.border_color(alpha(ACCENT_SKY, 0.45)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_: &ClickEvent, _window, _cx| {
-            s.emit(ConsoleEvent::GoalUi(GoalUiAction::ToggleReviewFinding {
-                batch_id,
-                finding_id: toggle_id.clone(),
-            }));
+            alpha(0xFFFFFF, if interactive { 0.08 } else { 0.05 })
         })
         .flex()
         .items_start()
-        .gap(px(7.0))
-        .child(
-            div()
-                .flex_none()
-                .mt(px(1.0))
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(if checked {
-                    alpha(ACCENT_SKY, 1.0)
-                } else {
-                    alpha(TEXT_MUTED, 0.50)
-                })
-                .bg(if checked {
-                    alpha(ACCENT_SKY, 0.25)
-                } else {
-                    alpha(0xFFFFFF, 0.03)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(mono_font())
-                .text_size(px(9.5))
-                .text_color(rgb(ACCENT_SKY))
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(pill(sev_label, sev_color, sev_color, sev_color))
-                        .when(!finding.location.trim().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .font_family(mono_font())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child(truncate_chars(finding.location.trim(), 56)),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(truncate_chars(finding.summary.trim(), 160)),
-                ),
-        )
+        .gap(px(7.0));
+
+    if interactive {
+        row = row
+            .cursor_pointer()
+            .hover(|st| st.border_color(alpha(ACCENT_SKY, 0.45)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_: &ClickEvent, _window, _cx| {
+                s.emit(ConsoleEvent::GoalUi(GoalUiAction::ToggleReviewFinding {
+                    batch_id,
+                    finding_id: toggle_id.clone(),
+                }));
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .mt(px(1.0))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if checked {
+                        alpha(ACCENT_SKY, 1.0)
+                    } else {
+                        alpha(TEXT_MUTED, 0.50)
+                    })
+                    .bg(if checked {
+                        alpha(ACCENT_SKY, 0.25)
+                    } else {
+                        alpha(0xFFFFFF, 0.03)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(mono_font())
+                    .text_size(px(9.5))
+                    .text_color(rgb(ACCENT_SKY))
+                    .child(if checked { "✓" } else { "" }),
+            );
+    }
+
+    row.child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(pill(sev_label, sev_color, sev_color, sev_color))
+                    .when(!finding.location.trim().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(9.5))
+                                .text_color(rgb(TEXT_FAINT))
+                                .child(truncate_chars(finding.location.trim(), 56)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if interactive {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .child(truncate_chars(finding.summary.trim(), 160)),
+            ),
+    )
+}
+
+/// Computed interactive state for the Decision Packet card's buttons and finding checkboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionPacketControls {
+    pub review_running: bool,
+    pub batch_running: bool,
+    pub fix_running: bool,
+    pub terminal: bool,
+    pub actions_locked: bool,
+    pub findings_interactive: bool,
+}
+
+pub fn decision_packet_controls(batch: &BatchRow) -> DecisionPacketControls {
+    let review_running = batch.is_review_running();
+    let batch_running = batch.is_active();
+    let has_active_fix_task = batch.tasks.iter().any(|t| {
+        t.title.starts_with("[Fix R")
+            && matches!(
+                t.status.trim().to_ascii_lowercase().as_str(),
+                "queued" | "running" | "merging"
+            )
+    });
+    let fix_running = batch_running && (has_active_fix_task || !batch.reviews.is_empty());
+    let terminal = batch.is_terminal();
+    let actions_locked = review_running || batch_running || terminal;
+    DecisionPacketControls {
+        review_running,
+        batch_running,
+        fix_running,
+        terminal,
+        actions_locked,
+        findings_interactive: !actions_locked,
+    }
 }
 
 /// Renders the compact Decision Packet card for a batch, or `None` when not applicable.
@@ -430,22 +483,23 @@ pub fn render_decision_packet(
         .or_else(|| batch.preflight.as_ref().map(|p| p.risk_tier));
     let (risk_label, risk_color) = risk_badge_style(tier);
     let latest_review = batch.reviews.last();
-    let review_running = batch
-        .reviews
-        .iter()
-        .any(|r| r.status.eq_ignore_ascii_case("running"));
+    let ctrls = decision_packet_controls(batch);
 
     let parsed_result = latest_review.and_then(BatchReviewRow::parsed_result);
     let findings = parsed_result
         .map(|r| r.findings.as_slice())
         .unwrap_or(&[]);
 
-    let selected_ids: Vec<String> = findings
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| finding_key(idx, f))
-        .filter(|id| selected_findings.contains(id))
-        .collect();
+    let selected_ids: Vec<String> = if ctrls.findings_interactive {
+        findings
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| finding_key(idx, f))
+            .filter(|id| selected_findings.contains(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let selected_count = selected_ids.len();
     let bid = batch.id;
 
@@ -487,6 +541,14 @@ pub fn render_decision_packet(
                         .when_some(latest_review, |d, rev| {
                             let (v_label, v_color) = verdict_badge_style(rev);
                             d.child(pill(v_label, v_color, v_color, v_color))
+                        })
+                        .when(ctrls.fix_running, |d| {
+                            d.child(pill(
+                                "FIXING…",
+                                ACCENT_EMERALD,
+                                ACCENT_EMERALD,
+                                ACCENT_EMERALD,
+                            ))
                         }),
                 )
                 .child(
@@ -499,14 +561,14 @@ pub fn render_decision_packet(
                             let s = sink.clone();
                             action_btn(
                                 ("batch-spin-review", bid as usize),
-                                if review_running {
+                                if ctrls.review_running {
                                     "Reviewing…"
                                 } else {
                                     "↻ Spin Reviewer"
                                 },
                                 Some(ACCENT_VIOLET),
                                 false,
-                                review_running,
+                                ctrls.actions_locked,
                                 move || {
                                     s.emit(ConsoleEvent::ReviewBatch {
                                         batch_id: bid,
@@ -518,13 +580,22 @@ pub fn render_decision_packet(
                         .when(!findings.is_empty(), |d| {
                             let s = sink.clone();
                             let ids = selected_ids.clone();
+                            let label = if ctrls.fix_running {
+                                "⚒ Fixing…".to_string()
+                            } else {
+                                format!("⚒ Fix Selected ({selected_count})")
+                            };
+                            let disabled = ctrls.actions_locked || selected_count == 0;
                             d.child(action_btn(
                                 ("batch-fix-selected", bid as usize),
-                                format!("⚒ Fix Selected ({selected_count})"),
+                                label,
                                 Some(ACCENT_EMERALD),
-                                selected_count > 0,
-                                selected_count == 0,
+                                !disabled,
+                                disabled,
                                 move || {
+                                    s.emit(ConsoleEvent::GoalUi(
+                                        GoalUiAction::ClearReviewFindings { batch_id: bid },
+                                    ));
                                     s.emit(ConsoleEvent::FixBatchFindings {
                                         batch_id: bid,
                                         finding_ids: ids.clone(),
@@ -582,8 +653,8 @@ pub fn render_decision_packet(
                 .gap(px(4.0))
                 .children(findings.iter().enumerate().map(|(idx, f)| {
                     let key = finding_key(idx, f);
-                    let checked = selected_findings.contains(&key);
-                    render_finding_row(bid, idx, f, checked, sink)
+                    let checked = ctrls.findings_interactive && selected_findings.contains(&key);
+                    render_finding_row(bid, idx, f, checked, ctrls.findings_interactive, sink)
                 })),
         );
     }
@@ -750,5 +821,118 @@ mod tests {
         );
         assert_eq!(parsed.security_findings.len(), 1);
         assert_eq!(parsed.security_findings[0].severity, SecuritySeverity::High);
+    }
+
+    #[test]
+    fn decision_packet_locks_findings_and_buttons_while_fix_wave_running() {
+        use crate::console::model::{BatchTaskRow, ConsoleCommand};
+
+        let review = BatchReviewRow {
+            id: 1,
+            batch_id: 29,
+            round: 1,
+            status: "completed".into(),
+            verdict: Some("CHANGES_REQUESTED".into()),
+            summary: "Fix findings".into(),
+            result: Some(ReviewResult {
+                verdict: "CHANGES_REQUESTED".into(),
+                summary: "Fix findings".into(),
+                findings: vec![ReviewFinding {
+                    id: "F1".into(),
+                    severity: "important".into(),
+                    location: "a.rs:10".into(),
+                    summary: "Handle error".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 1. Completed batch with review findings is interactive.
+        let completed_batch = BatchRow {
+            id: 29,
+            status: "completed".into(),
+            reviews: vec![review.clone()],
+            ..Default::default()
+        };
+        let c1 = decision_packet_controls(&completed_batch);
+        assert!(!c1.fix_running);
+        assert!(!c1.review_running);
+        assert!(!c1.actions_locked);
+        assert!(c1.findings_interactive);
+
+        // 2. While fix wave is running (e.g. after switching tabs and returning), controls & findings lock.
+        let fixing_batch = BatchRow {
+            id: 29,
+            status: "running".into(),
+            tasks: vec![BatchTaskRow {
+                id: 10,
+                batch_id: 29,
+                wave: 2,
+                title: "[Fix R1] Address review findings".into(),
+                status: "running".into(),
+                ..Default::default()
+            }],
+            reviews: vec![review.clone()],
+            ..Default::default()
+        };
+        let c2 = decision_packet_controls(&fixing_batch);
+        assert!(c2.fix_running);
+        assert!(c2.batch_running);
+        assert!(c2.actions_locked);
+        assert!(!c2.findings_interactive);
+
+        // 3. While reviewer is running or batch is merged, controls & findings lock.
+        let reviewing_batch = BatchRow {
+            id: 29,
+            status: "reviewing".into(),
+            reviews: vec![BatchReviewRow {
+                id: 2,
+                batch_id: 29,
+                round: 2,
+                status: "running".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let c3 = decision_packet_controls(&reviewing_batch);
+        assert!(c3.review_running);
+        assert!(c3.actions_locked);
+        assert!(!c3.findings_interactive);
+
+        let merged_batch = BatchRow {
+            id: 29,
+            status: "merged".into(),
+            reviews: vec![review],
+            ..Default::default()
+        };
+        let c4 = decision_packet_controls(&merged_batch);
+        assert!(c4.terminal);
+        assert!(c4.actions_locked);
+        assert!(!c4.findings_interactive);
+
+        // 4. Model rejects ToggleReviewFinding while locked and clears stale selection when batch becomes running.
+        let mut m = ConsoleModel::new(true);
+        m.goal = Some(crate::console::model::GoalDetailState::for_goal(90, None));
+        m.apply(ConsoleCommand::SetGoalBatches {
+            goal_id: 90,
+            batches: vec![completed_batch],
+        });
+        assert!(m.apply_goal_ui(GoalUiAction::ToggleReviewFinding {
+            batch_id: 29,
+            finding_id: "F1".into(),
+        }));
+        assert!(m.goal.as_ref().unwrap().selected_findings[&29].contains("F1"));
+
+        m.apply(ConsoleCommand::SetGoalBatches {
+            goal_id: 90,
+            batches: vec![fixing_batch],
+        });
+        assert!(!m.goal.as_ref().unwrap().selected_findings.contains_key(&29));
+        assert!(!m.apply_goal_ui(GoalUiAction::ToggleReviewFinding {
+            batch_id: 29,
+            finding_id: "F1".into(),
+        }));
     }
 }

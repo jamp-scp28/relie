@@ -45,6 +45,18 @@ jobs:
             echo "Signing disabled (needs a v* tag and the SIGNPATH_API_TOKEN secret)"
           fi
 
+      - name: Tag matches app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          # CODE_SIGNING_POLICY.md promises signed metadata matches the tag and desktop/tauri.conf.json.
+          $conf = (Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($tag -ne $conf -and -not $tag.StartsWith("$conf-")) {
+            throw "Tag $env:GITHUB_REF_NAME does not match desktop/tauri.conf.json version $conf"
+          }
+          Write-Host "Tag $env:GITHUB_REF_NAME matches app version $conf"
+
       - name: Server tests
         run: cargo test -p relie-server --lib
 

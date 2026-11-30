@@ -736,7 +736,14 @@ fn normalize_angle(a: f64) -> f64 {
 
 /// Places up to the latest 3 session nodes per goal for a focused sector on the outer perimeter around
 /// the sector ring, near the side of their parent goal, with curved Bezier control points for dotted links.
-pub fn place_sessions(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> Vec<PlacedSession> {
+/// `ring_angle` is the focused ring's current rotation: a goal parked at the sector centre has no
+/// angle of its own, so its session fan rotates with the ring instead of staying fixed while the
+/// other goals' sessions sweep through it (which reordered the fan and made nodes jump on F/D).
+pub fn place_sessions(
+    zone: &Zone,
+    body_pos: &HashMap<String, [f64; 3]>,
+    ring_angle: f64,
+) -> Vec<PlacedSession> {
     struct Raw<'a> {
         moon: CosmicMoon,
         body: &'a CosmicBody,
@@ -757,7 +764,7 @@ pub fn place_sessions(zone: &Zone, body_pos: &HashMap<String, [f64; 3]>) -> Vec<
         let [gx, _, gz] = body_pos.get(&body.id).copied().unwrap_or([zone.cx, 0.02, zone.cz]);
         let dx = gx - zone.cx;
         let dz = gz - zone.cz;
-        let base_angle = if dx.hypot(dz) < 0.02 { -PI / 6.0 } else { dz.atan2(dx) };
+        let base_angle = if dx.hypot(dz) < 0.02 { -PI / 6.0 + ring_angle } else { dz.atan2(dx) };
         let n = moons.len();
         for (idx, moon) in moons.iter().enumerate() {
             let spread = (idx as f64 - (n as f64 - 1.0) / 2.0) * 0.24;
@@ -2248,7 +2255,7 @@ impl OpsModel {
                     }
                 }
             }
-            self.focused_sessions = place_sessions(&fz, &self.body_pos);
+            self.focused_sessions = place_sessions(&fz, &self.body_pos, self.ring_angle);
             self.side_hub = split_side_hub_goals(&fz, &self.body_pos);
         } else {
             self.focused_sessions.clear();
@@ -2416,7 +2423,7 @@ mod tests {
             ..Default::default()
         };
         let pos = place_bodies(&z);
-        let placed = place_sessions(&z, &pos);
+        let placed = place_sessions(&z, &pos, 0.0);
         assert_eq!(placed.len(), MAX_SESSIONS_PER_GOAL);
         for i in 1..placed.len() {
             assert!(placed[i].angle - placed[i - 1].angle >= 0.239);
@@ -2444,7 +2451,7 @@ mod tests {
             let t2 = theta + 2.0;
             pos.insert("g".to_string(), [0.6 * t2.cos(), 0.02, 0.6 * t2.sin()]);
             let mut out: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
-            for p in place_sessions(&z, &pos) {
+            for p in place_sessions(&z, &pos, 0.0) {
                 out.insert(p.moon.id.clone(), (p.x, p.z, p.cx, p.cz));
             }
             out
@@ -3518,5 +3525,59 @@ mod tests {
             title: "Renamed".into(),
         };
         assert!(matches!(rename, OpsEvent::RenameTitle { .. }));
+    }
+
+    /// F/D stepping spins the ring; every session node must glide continuously with it, including
+    /// the sessions of a lone Now goal parked at the sector centre (which has no angle of its own).
+    #[test]
+    fn stepping_bodies_moves_sessions_continuously() {
+        let mut now = body("n1", "Relie", CosmicRing::Now);
+        now.moons = (0..2).map(|i| moon(&format!("n{i}"), true, false, false, false)).collect();
+        let mut bodies = vec![now];
+        for (id, ring) in [
+            ("r1", CosmicRing::Run),
+            ("r2", CosmicRing::Run),
+            ("i1", CosmicRing::Idle),
+            ("i2", CosmicRing::Idle),
+            ("i3", CosmicRing::Idle),
+        ] {
+            let mut b = body(id, "Relie", ring);
+            b.moons = (0..2).map(|i| moon(&format!("{id}m{i}"), false, false, false, false)).collect();
+            bodies.push(b);
+        }
+        let mut m = OpsModel::default();
+        m.apply(OpsCommand::SetData {
+            bodies,
+            sectors: vec!["Relie".into()],
+            unsorted_count: 0,
+            any_running: true,
+        });
+        m.apply(OpsCommand::Resize { width: 1200.0, height: 800.0 });
+        m.apply(OpsCommand::SetFocusSector(Some("Relie".into())));
+        let snap = |m: &OpsModel| -> HashMap<String, (f64, f64)> {
+            m.focused_sessions().iter().map(|p| (p.moon.id.clone(), (p.x, p.z))).collect()
+        };
+        for step in 0..14 {
+            m.apply(if step < 8 { OpsCommand::NextBody } else { OpsCommand::PrevBody });
+            let mut prev = snap(&m);
+            let mut prev_angle = m.ring_angle();
+            for _ in 0..600 {
+                let gliding = m.tick_glide(0.004);
+                let cur = snap(&m);
+                // A node riding the ring moves at most the ring's own arc this frame.
+                let turned = normalize_angle(m.ring_angle() - prev_angle).abs();
+                let allowed = turned * (SCOPE_R_IDLE + 0.72) + 0.005;
+                for (id, &(x, z)) in &cur {
+                    let (px0, pz0) = prev[id];
+                    let d = (x - px0).hypot(z - pz0);
+                    assert!(d <= allowed, "session {id} jumped {d:.3} (ring arc {allowed:.3}) on step {step}");
+                }
+                prev = cur;
+                prev_angle = m.ring_angle();
+                if !gliding {
+                    break;
+                }
+            }
+        }
     }
 }

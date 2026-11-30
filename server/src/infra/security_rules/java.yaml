@@ -1,0 +1,17 @@
+id: java.runtime-exec
+language: Java
+severity: warning
+message: "Runtime.getRuntime().exec() risks command injection"
+metadata:
+  cwe: CWE-78
+rule:
+  pattern: Runtime.getRuntime().exec($$$ARGS)
+---
+id: java.object-input-stream
+language: Java
+severity: warning
+message: "ObjectInputStream deserializes untrusted data and risks RCE"
+metadata:
+  cwe: CWE-502
+rule:
+  pattern: new ObjectInputStream($$$ARGS)

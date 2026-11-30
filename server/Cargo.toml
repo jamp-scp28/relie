@@ -24,7 +24,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 ring = "0.17"
 base64 = "0.22"
 # Code maps of linked repos (infra/codemap): tree-sitter parses each language; the grammars are C, compiled with MSVC.
-tree-sitter = "0.25"
+tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-javascript = "0.25"
@@ -32,3 +32,7 @@ tree-sitter-typescript = "0.23"
 tree-sitter-c-sharp = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
+# Embedded security scanner (infra/security_scan): AST pattern/rule engine + diff secret regexes.
+ast-grep-core = "0.51"
+ast-grep-config = "0.51"
+regex = "1"

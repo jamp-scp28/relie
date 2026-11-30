@@ -1,0 +1,31 @@
+id: go.exec-command-shell
+language: Go
+severity: warning
+message: "Invoking a shell via exec.Command risks command injection"
+metadata:
+  cwe: CWE-78
+rule:
+  any:
+    - pattern: exec.Command("sh", $$$ARGS)
+    - pattern: exec.Command("bash", $$$ARGS)
+    - pattern: exec.Command("cmd", $$$ARGS)
+---
+id: go.sql-sprintf
+language: Go
+severity: error
+message: "SQL query constructed with fmt.Sprintf risks SQL injection"
+metadata:
+  cwe: CWE-89
+rule:
+  any:
+    - pattern: $DB.Query(fmt.Sprintf($$$ARGS), $$$REST)
+    - pattern: $DB.Exec(fmt.Sprintf($$$ARGS), $$$REST)
+---
+id: go.tls-insecure
+language: Go
+severity: error
+message: "TLS certificate verification disabled via InsecureSkipVerify: true"
+metadata:
+  cwe: CWE-295
+rule:
+  pattern: "InsecureSkipVerify: true"

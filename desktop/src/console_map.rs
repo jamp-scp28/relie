@@ -23,13 +23,13 @@
 use std::collections::HashMap;
 
 use island_gpui::console::model::{
-    ApprovalQuestion, AvailableLink, AvailableService, BatchDraft, BatchRow, BatchTaskRow,
-    ConsoleDictation, ConsoleEngine, CoreInfoState, GoalEventRow, GoalKind, GoalProposal,
-    GoalStatus, GoalSummary, JobRow, LearnSubjectRow, LibraryDocRow, LinkRow, LocalModelStatus,
-    LocalVoiceModel, McpServerRow,
-    MemoryRow, ModelChoice, ParkedIdea, PasteTarget, PermissionMode, PluginRow, ProgramCheckRow,
-    ProjectContextRow, ProjectItemRow, ProjectMetaRow, ProposalKind, RoutineRow, SessionApproval,
-    NoteRow, SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
+    ApprovalQuestion, AvailableLink, AvailableService, BatchDraft, BatchReviewRow, BatchRow,
+    BatchTaskRow, ConsoleDictation, ConsoleEngine, CoreInfoState, GoalEventRow, GoalKind,
+    GoalProposal, GoalStatus, GoalSummary, JobRow, LearnSubjectRow, LibraryDocRow, LinkRow,
+    LocalModelStatus, LocalVoiceModel, McpServerRow, MemoryRow, ModelChoice, ParkedIdea,
+    PasteTarget, PermissionMode, PluginRow, PreflightPacket, ProgramCheckRow, ProjectContextRow,
+    ProjectItemRow, ProjectMetaRow, ProposalKind, RiskTier, RoutineRow, SessionApproval, NoteRow,
+    SessionPermissions, SessionSummary, SessionTurn, SettingsValues, ShortcutRow, ToastKind,
     TurnRole, VoiceKeyStatus,
 };
 use island_gpui::console::{ConsoleCommand, ConsoleEvent, ConsoleTab, ConsoleTarget};
@@ -335,6 +335,26 @@ pub fn batch_row(b: &ConsoleBatchRow) -> BatchRow {
     for t in &mut out.tasks {
         if t.batch_id == 0 {
             t.batch_id = b.id;
+        }
+    }
+    if out.preflight.is_none() {
+        out.preflight = b.preflight.as_ref().and_then(lenient::<PreflightPacket>);
+    }
+    if out.risk_tier.is_none() {
+        out.risk_tier = b
+            .risk_tier
+            .as_deref()
+            .and_then(|s| serde_json::from_value::<RiskTier>(Value::String(s.to_string())).ok())
+            .or_else(|| out.preflight.as_ref().map(|p| p.risk_tier));
+    }
+    if out.reviews.is_empty() && !b.reviews.is_empty() {
+        out.reviews = b.reviews.iter().filter_map(lenient::<BatchReviewRow>).collect();
+    }
+    for r in &mut out.reviews {
+        if r.result.is_none() {
+            if let Some(raw) = r.result_json.as_deref() {
+                r.result = serde_json::from_str(raw).ok();
+            }
         }
     }
     out
@@ -909,6 +929,10 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
         E::LaunchBatch(draft) => B::CreateBatch { payload: batch_payload(&draft) },
         E::CancelBatch { batch_id } => B::CancelBatch { id: batch_id },
         E::MergeBatch { batch_id } => B::MergeBatch { id: batch_id },
+        E::ReviewBatch { batch_id, profile } => B::ReviewBatch { id: batch_id, profile },
+        E::FixBatchFindings { batch_id, finding_ids } => {
+            B::FixBatchFindings { id: batch_id, finding_ids }
+        }
 
         // Work hubs
         E::CreateProject { name, category } => B::UpdateProject {
@@ -1195,6 +1219,53 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn batches_map_decision_packet_and_review_actions() {
+        let batches = parse_batches(&json!({ "batches": [{
+            "id": 99,
+            "goalId": 58,
+            "title": "B99",
+            "status": "completed",
+            "riskTier": "critical",
+            "preflightJson": r#"{"changedFiles":["a.rs"],"insertions":10,"deletions":2,"verifyPassed":false,"riskTier":"critical"}"#,
+            "reviews": [{
+                "id": 3,
+                "batchId": 99,
+                "round": 1,
+                "status": "completed",
+                "verdict": "CHANGES_REQUESTED",
+                "summary": "Fix null check",
+                "resultJson": r#"{"verdict":"CHANGES_REQUESTED","summary":"Fix null check","findings":[{"id":"F1","severity":"blocker","location":"a.rs:5","summary":"Handle None"}]}"#
+            }]
+        }] }));
+        let row = batch_row(&batches[0]);
+        assert_eq!(row.risk_tier, Some(RiskTier::Critical));
+        assert_eq!(row.preflight.as_ref().unwrap().verify_passed, Some(false));
+        assert_eq!(row.reviews.len(), 1);
+        assert_eq!(row.reviews[0].parsed_result().unwrap().findings[0].id, "F1");
+
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::ReviewBatch {
+                batch_id: 99,
+                profile: Some("two-stage".into()),
+            }),
+            Some(ConsoleBridgeEvent::ReviewBatch {
+                id: 99,
+                profile: Some("two-stage".into()),
+            })
+        );
+        assert_eq!(
+            console_command_to_bridge(ConsoleEvent::FixBatchFindings {
+                batch_id: 99,
+                finding_ids: vec!["F1".into()],
+            }),
+            Some(ConsoleBridgeEvent::FixBatchFindings {
+                id: 99,
+                finding_ids: vec!["F1".into()],
+            })
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use async_channel::{Receiver, Sender};
 use crate::text_input::TextBuffer;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Maximum streamed log lines kept per session (matches `StandaloneDrawerShell.tsx` / ring bound).
 pub const MAX_SESSION_LOGS: usize = 200;
@@ -700,6 +700,134 @@ pub struct BatchTaskRow {
     pub error: Option<String>,
 }
 
+/// Deterministic risk tier for a batch preflight / decision packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    #[default]
+    #[serde(alias = "LOW", alias = "Low")]
+    Low,
+    #[serde(alias = "MEDIUM", alias = "Medium")]
+    Medium,
+    #[serde(alias = "CRITICAL", alias = "Critical")]
+    Critical,
+}
+
+impl RiskTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::Critical => "CRITICAL",
+        }
+    }
+}
+
+/// Comparison between planned `owned_files` and actual changed files on the integration branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScopeDrift {
+    pub in_scope_files: Vec<String>,
+    pub unexpected_files: Vec<String>,
+    pub untouched_files: Vec<String>,
+}
+
+impl ScopeDrift {
+    pub fn has_drift(&self) -> bool {
+        !self.unexpected_files.is_empty() || !self.untouched_files.is_empty()
+    }
+}
+
+/// Behavioral blast-radius summary produced by `flowmap delta`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FlowmapDelta {
+    pub added_flows: Vec<String>,
+    pub modified_flows: Vec<String>,
+    pub removed_flows: Vec<String>,
+    pub secondary_blast_radius: Vec<String>,
+    pub hazards: Vec<String>,
+}
+
+/// Zero-LLM deterministic preflight summary attached to an integration branch before merge.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PreflightPacket {
+    pub base_branch: String,
+    pub integration_branch: String,
+    pub changed_files: Vec<String>,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub scope_drift: ScopeDrift,
+    pub critical_paths_hit: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub verify_passed: Option<bool>,
+    pub verify_summary: Option<String>,
+    pub flowmap_delta: Option<FlowmapDelta>,
+    pub risk_tier: RiskTier,
+    pub risk_reasons: Vec<String>,
+}
+
+/// One planned outcome compared against the actual diff.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OutcomeCheck {
+    #[serde(alias = "outcome")]
+    pub expected: String,
+    pub status: String,
+    #[serde(alias = "notes", alias = "actual")]
+    pub evidence: String,
+}
+
+/// Actionable finding reported by an independent reviewer agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReviewFinding {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
+    pub location: String,
+    pub summary: String,
+    #[serde(alias = "suggested_fix")]
+    pub suggested_fix: String,
+}
+
+/// Parsed contents of a `<review-result>` JSON block.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReviewResult {
+    pub verdict: String,
+    pub summary: String,
+    #[serde(alias = "outcome_checks")]
+    pub outcomes: Vec<OutcomeCheck>,
+    pub findings: Vec<ReviewFinding>,
+}
+
+/// Persisted or in-flight pre-merge review run (`batch_reviews`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BatchReviewRow {
+    pub id: i64,
+    pub batch_id: i64,
+    pub round: i64,
+    pub profile: String,
+    pub session_id: Option<String>,
+    pub status: String,
+    pub verdict: Option<String>,
+    pub summary: String,
+    pub result_json: Option<String>,
+    pub result: Option<ReviewResult>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl BatchReviewRow {
+    /// Returns the parsed `ReviewResult` if populated by the bridge mapper.
+    pub fn parsed_result(&self) -> Option<&ReviewResult> {
+        self.result.as_ref()
+    }
+}
+
 /// Active or completed parallel batch run (`Batch` in `BatchPanel.tsx`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -715,6 +843,9 @@ pub struct BatchRow {
     pub status: String,
     pub max_concurrency: u32,
     pub tasks: Vec<BatchTaskRow>,
+    pub risk_tier: Option<RiskTier>,
+    pub preflight: Option<PreflightPacket>,
+    pub reviews: Vec<BatchReviewRow>,
 }
 
 /// Editable task entry inside the native Batch Review draft.
@@ -820,6 +951,9 @@ pub enum GoalUiAction {
     SetAllEngine(ConsoleEngine),
     SetAllModel(String),
     SetConcurrency(u32),
+    ToggleReviewFinding { batch_id: i64, finding_id: String },
+    SelectAllReviewFindings { batch_id: i64, finding_ids: Vec<String> },
+    ClearReviewFindings { batch_id: i64 },
 }
 
 /// Full state for an open Goal view (`console/session.rs`).
@@ -835,6 +969,8 @@ pub struct GoalDetailState {
     pub batch_draft: Option<BatchDraft>,
     pub new_chat: Option<GoalChatDraft>,
     pub open_model_dropdown: Option<usize>,
+    /// Selected finding IDs per `batch_id` in the Decision Packet card.
+    pub selected_findings: BTreeMap<i64, BTreeSet<String>>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -1721,6 +1857,14 @@ pub enum ConsoleEvent {
     MergeBatch {
         batch_id: i64,
     },
+    ReviewBatch {
+        batch_id: i64,
+        profile: Option<String>,
+    },
+    FixBatchFindings {
+        batch_id: i64,
+        finding_ids: Vec<String>,
+    },
 
     // Work hubs actions
     CreateProject {
@@ -2007,6 +2151,19 @@ impl ConsoleModel {
             A::SetTaskWave { index, wave } => {
                 let Some(t) = detail.batch_draft.as_mut().and_then(|d| d.tasks.get_mut(index)) else { return false };
                 t.wave = wave.clamp(1, 9);
+            }
+            A::ToggleReviewFinding { batch_id, finding_id } => {
+                let set = detail.selected_findings.entry(batch_id).or_default();
+                if !set.remove(&finding_id) {
+                    set.insert(finding_id);
+                }
+            }
+            A::SelectAllReviewFindings { batch_id, finding_ids } => {
+                let set = detail.selected_findings.entry(batch_id).or_default();
+                set.extend(finding_ids);
+            }
+            A::ClearReviewFindings { batch_id } => {
+                detail.selected_findings.remove(&batch_id);
             }
         }
         true

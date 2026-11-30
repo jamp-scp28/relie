@@ -3,13 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn git(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = crate::infra::gitstatus::safe_git(Some(repo));
+    cmd.args(args);
     cmd.output()
 }
 

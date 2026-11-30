@@ -4,6 +4,67 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(windows)]
+const NULL_HOOKS: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const NULL_HOOKS: &str = "core.hooksPath=/dev/null";
+
+/// `git` hardened against a hostile repo or machine config: no system gitconfig, no credential/terminal prompts, no
+/// hooks, fsmonitor, pager, `ext::` transport or symlink checkout. With `repo`, runs as `git -C repo …`. No console
+/// window on Windows. Append the subcommand and its args.
+///
+/// External diff drivers aren't blocked here: `-c diff.external=` makes git try to spawn an empty command and fail
+/// every patch diff. Callers that produce patches pass `--no-ext-diff --no-textconv`, which also covers per-driver
+/// `diff.<name>.command` set through `.gitattributes`.
+pub fn safe_git(repo: Option<&Path>) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(repo) = repo {
+        cmd.arg("-C").arg(repo);
+    }
+    for kv in [
+        NULL_HOOKS,
+        "core.fsmonitor=false",
+        "core.pager=cat",
+        "protocol.ext.allow=never",
+        "core.symlinks=false",
+    ] {
+        cmd.arg("-c").arg(kv);
+    }
+    // Git for Windows keeps `core.autocrlf` in the system config that GIT_CONFIG_NOSYSTEM skips; without it a commit
+    // of a CRLF checkout would store CRLF. Forward just that one value.
+    if let Some(v) = system_autocrlf() {
+        cmd.arg("-c").arg(format!("core.autocrlf={v}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::infra::os::NO_WINDOW);
+    }
+    cmd
+}
+
+/// The system gitconfig's `core.autocrlf` (true/false/input), read once.
+fn system_autocrlf() -> Option<&'static str> {
+    static V: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0").args(["config", "--system", "--get", "core.autocrlf"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::infra::os::NO_WINDOW);
+        }
+        let out = cmd.output().ok().filter(|o| o.status.success())?;
+        match String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase().as_str() {
+            "true" => Some("true"),
+            "false" => Some("false"),
+            "input" => Some("input"),
+            _ => None,
+        }
+    })
+}
+
 /// The git repo a folder belongs to: the folder itself or the nearest parent holding `.git` (a dir, or a file for
 /// worktrees). A session's folder may be a repo's subfolder, so claims are keyed by the root, where `git status`
 /// paths are relative to. None outside a repo.
@@ -26,13 +87,8 @@ pub fn repo_roots(dirs: &[String]) -> Vec<String> {
 
 /// Uncommitted paths (modified, staged, untracked, deleted; repo-relative, forward slashes). None outside a git repo.
 pub fn dirty(repo: &Path) -> Option<Vec<String>> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(repo).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = safe_git(Some(repo));
+    cmd.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
     Some(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -70,13 +126,8 @@ pub fn touched(repo: &Path, before: &HashSet<String>, now: &[String], started: S
 }
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = safe_git(Some(repo));
+    cmd.args(args);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -140,6 +191,49 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_git_hardens_config_and_env() {
+        let cmd = safe_git(Some(Path::new("some/repo")));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[..2], ["-C", "some/repo"]);
+        for kv in [
+            NULL_HOOKS,
+            "core.fsmonitor=false",
+            "core.pager=cat",
+            "protocol.ext.allow=never",
+            "core.symlinks=false",
+        ] {
+            let i = args.iter().position(|a| a == kv).unwrap_or_else(|| panic!("missing {kv}: {args:?}"));
+            assert_eq!(args[i - 1], "-c");
+        }
+        let env: Vec<(String, String)> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(env.contains(&("GIT_CONFIG_NOSYSTEM".into(), "1".into())));
+        assert!(env.contains(&("GIT_TERMINAL_PROMPT".into(), "0".into())));
+        assert!(!safe_git(None).get_args().any(|a| a == "-C"));
+    }
+
+    #[test]
+    fn safe_git_runs_and_skips_repo_hooks() {
+        let dir = std::env::temp_dir().join(format!("relie-safegit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| safe_git(Some(&dir)).args(args).output().unwrap();
+        assert!(run(&["init", "-q"]).status.success());
+        // A planted pre-commit hook that would fail the commit if it ran.
+        let hooks = dir.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        assert!(run(&["add", "a.txt"]).status.success());
+        let out = run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(head(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn repo_root_walks_up_to_the_git_folder() {

@@ -117,14 +117,7 @@ fn load_cache_read_only(repo: &Path, map_dir: &Path, hunks: &Hunks) -> Cache {
 }
 
 fn git_cmd(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
-    cmd
+    crate::infra::gitstatus::safe_git(Some(repo))
 }
 
 fn run_git_diff(repo: &Path, base_ref: Option<&str>) -> Result<String, String> {
@@ -140,7 +133,7 @@ fn run_git_diff(repo: &Path, base_ref: Option<&str>) -> Result<String, String> {
         }
     };
     let mut cmd = git_cmd(repo);
-    cmd.args(["diff", "-U0"]);
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv", "-U0"]);
     if let Some(ref r) = target {
         cmd.arg(r);
     }

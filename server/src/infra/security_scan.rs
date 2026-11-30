@@ -639,13 +639,8 @@ fn normalize_paths(paths: &[String]) -> Vec<String> {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = crate::infra::gitstatus::safe_git(Some(repo));
+    cmd.args(args);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -664,7 +659,7 @@ fn discover_changed_files(repo: &Path, base_ref: Option<&str>) -> Vec<String> {
 
 fn collect_diff_for_secrets(repo: &Path, base_ref: Option<&str>, files: &[String]) -> String {
     let base = base_ref.unwrap_or("HEAD");
-    let mut combined = run_git(repo, &["diff", "-U0", base]).unwrap_or_default();
+    let mut combined = run_git(repo, &["diff", "--no-ext-diff", "--no-textconv", "-U0", base]).unwrap_or_default();
 
     // Also include untracked files as synthetic `+` diff hunks so newly created files are secret-scanned.
     let untracked: HashSet<String> = run_git(repo, &["ls-files", "--others", "--exclude-standard"])

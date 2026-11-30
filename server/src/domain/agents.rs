@@ -138,7 +138,7 @@ When you end this turn, you may close your reply with an optional <next-steps> b
 - [Next] Implement session restore handler in engine
 - [Optional] Add log telemetry for failed restores
 </next-steps>
-Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Questions you need answered to finish go to AskUserQuestion while working, not here.";
+Relie shows them as \"Next up\"; an approved one starts a new agent with your reply and the brief. Follow-ups you'd offer in prose (\"Want me to commit?\") go in the block instead. Questions you need answered to finish go to AskUserQuestion while working, not here.\nOptional: end with `<spoken>1-2 plain sentences of what you did</spoken>` (under 240 chars, no markdown) for voice readout.";
 
 /// A reply's `<next-steps>` block (what the agent could do next on its own, for the user to approve as Decisions):
 /// (reply without the block, the steps). The last block counts; at most 10 steps of 2000 chars (a step is a self-contained prompt for the agent that runs it, so it is kept whole).
@@ -235,6 +235,12 @@ pub fn split_lesson(reply: &str) -> (String, Option<String>) {
     (clean, inner.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()).filter(|l: &String| !l.is_empty()))
 }
 
+/// `<spoken>...</spoken>`: optional short spoken summary for voice narration (stripped from reply, capped at 240 chars).
+pub fn split_spoken(reply: &str) -> (String, Option<String>) {
+    let (clean, inner) = split_tag(reply, "spoken");
+    (clean, inner.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()).filter(|s: &String| !s.is_empty()))
+}
+
 /// `[Done] <evidence>` among the steps: the agent says the goal's done-when is met.
 pub fn done_step(steps: &[String]) -> Option<String> {
     steps.iter().find_map(|s| {
@@ -327,7 +333,8 @@ pub fn goal_rule_with_cap(title: &str, done_when: &str, non_goals: &str, depth: 
             Status: only if it applies, add one line `<goal-status>blocked: <reason></goal-status>` (you can't go on without \
             the user or something outside your reach) or `<goal-status>reopen: <reason></goal-status>` (a bug in work this goal \
             already finished). Relie sets every other status itself.\n\
-            Questions you need answered to finish go to AskUserQuestion while working, not here.";
+            Questions you need answered to finish go to AskUserQuestion while working, not here.\n\
+            Optional: end with `<spoken>1-2 plain sentences of what you did</spoken>` (under 240 chars, no markdown) for voice readout.";
     out
 }
 
@@ -998,6 +1005,19 @@ mod skill_tests {
         assert_eq!(split_goal_status("no tag").1, None);
         let (clean, l) = split_lesson("x <lesson> zd tickets need\n the customer </lesson>");
         assert_eq!((clean.as_str(), l.as_deref()), ("x", Some("zd tickets need the customer")));
+    }
+
+    #[test]
+    fn spoken_tag_strips_and_caps_at_240_chars() {
+        assert_eq!(split_spoken("Plain reply."), ("Plain reply.".into(), None));
+        let (clean, sp) = split_spoken("Done.\n<spoken>Fixed\n  the   leak.</spoken>");
+        assert_eq!((clean.as_str(), sp.as_deref()), ("Done.", Some("Fixed the leak.")));
+        assert_eq!(split_spoken("Done.\n<spoken>   </spoken>"), ("Done.".into(), None));
+        let long = "a".repeat(300);
+        let (_, sp) = split_spoken(&format!("<spoken>{long}</spoken>"));
+        assert_eq!(sp.as_deref().map(|s| s.chars().count()), Some(240));
+        assert!(NEXT_STEPS_RULE.contains("<spoken>"));
+        assert!(goal_rule("G", "d", "n", 0, 4, 2).contains("<spoken>"));
     }
 
     #[test]

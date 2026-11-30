@@ -19,6 +19,7 @@ pub mod limits;
 pub mod links;
 pub mod mcp;
 pub mod models;
+pub mod narration;
 pub mod tool_catalog;
 pub mod notes;
 pub mod plugins;

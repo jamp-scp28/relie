@@ -589,19 +589,21 @@ impl TurnActivity {
                 self.in_code_fence = !self.in_code_fence;
                 continue;
             }
-            if t.contains("<next-steps>")
+            let opens = t.contains("<next-steps>")
                 || t.contains("<parked>")
                 || t.contains("<goal-status>")
                 || t.contains("<lesson>")
-            {
-                self.in_control_tag = true;
-                continue;
-            }
-            if t.contains("</next-steps>")
+                || t.contains("<spoken>");
+            let closes = t.contains("</next-steps>")
                 || t.contains("</parked>")
                 || t.contains("</goal-status>")
                 || t.contains("</lesson>")
-            {
+                || t.contains("</spoken>");
+            if opens {
+                self.in_control_tag = !closes;
+                continue;
+            }
+            if closes {
                 self.in_control_tag = false;
                 continue;
             }
@@ -868,11 +870,17 @@ mod tests {
         act.on_message_chunk("Checking how session updates flow to the console.\n");
         act.on_message_chunk("```rust\nlet ignored_code = true;\n```\n");
         act.on_message_chunk("<next-steps>\n- [Verify] Do not leak tags\n</next-steps>\n");
-
-        let bullets = act.bullets();
+        act.on_message_chunk("<spoken>Single line spoken summary.</spoken>\n");
+        act.on_message_chunk("<spoken>\nMulti-line spoken summary.\n</spoken>\n");
         assert_eq!(
-            bullets,
+            act.bullets(),
             vec!["Checking how session updates flow to the console.".to_string()]
+        );
+
+        act.on_message_chunk("Follow-up prose after spoken tags.\n");
+        assert_eq!(
+            act.bullets(),
+            vec!["Follow-up prose after spoken tags.".to_string()]
         );
     }
 

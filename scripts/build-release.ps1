@@ -5,7 +5,10 @@
 .DESCRIPTION
     Supports two main paths:
       Path 1: Commit and Build (Local / Dev)
-      Path 2: Version Update, Commit, Build, and GitHub Publish (Full Release)
+      Path 2: Version Update, Commit, Push, and Tag Push (Full Release).
+              By default the pushed v* tag triggers CI (.github/workflows/build.yml), which
+              builds, signs and publishes the installer. Add -LocalUpload to build and
+              upload an (unsigned) installer from this machine instead.
 
     Also supports granular flags to run individual steps or custom combinations.
 
@@ -13,7 +16,14 @@
     Path 1 Shortcut: Stages changes, commits, builds the desktop NSIS installer.
 
 .PARAMETER Release
-    Path 2 Shortcut: Bumps version, commits, builds desktop, tags and publishes release via gh.
+    Path 2 Shortcut: Bumps version, commits, pushes, then creates and pushes the v<version> tag.
+    The tag push triggers CI, which builds, signs and publishes the GitHub release.
+    No local build or upload happens unless -LocalUpload is given.
+
+.PARAMETER LocalUpload
+    Only with -Release. Restores the legacy flow: build the installer locally and upload it
+    with `gh release create/upload`. Local builds are normally UNSIGNED and will trigger
+    SmartScreen / antivirus warnings; the script runs scripts\verify-signature.ps1 and warns.
 
 .PARAMETER Commit
     Stages files and creates a git commit. Alias: -c.
@@ -51,8 +61,12 @@
     .\scripts\build-release.ps1 -CommitAndBuild -Message "refactor cockpit radar"
 
 .EXAMPLE
-    # Path 2: Version bump (patch), Commit, Build, and Publish to GitHub
+    # Path 2: Version bump (patch), Commit, Push, Tag push -> CI builds, signs and publishes
     .\scripts\build-release.ps1 -Release -Bump patch -Message "cockpit radar UX improvements"
+
+.EXAMPLE
+    # Path 2 (legacy): build locally and upload an unsigned installer via gh
+    .\scripts\build-release.ps1 -Release -Bump patch -LocalUpload
 
 .EXAMPLE
     # Just build the application (desktop installer)
@@ -72,6 +86,9 @@ param(
     # --- Path 2: Version Update, Commit, Build & GH Publish ---
     [Parameter(ParameterSetName = 'Path2')]
     [switch]$Release,
+
+    [Parameter(ParameterSetName = 'Path2')]
+    [switch]$LocalUpload,
 
     # --- Granular Action Flags ---
     [Parameter(ParameterSetName = 'Custom')]
@@ -160,6 +177,7 @@ $doCommit  = $false
 $doBuild   = $false
 $doPublish = $false
 $doPush    = $Push.IsPresent
+$doTagOnly = $false
 
 if ($CommitAndBuild) {
     # Path 1
@@ -171,9 +189,16 @@ elseif ($Release) {
     $doBump    = $true
     if (-not $Bump) { $Bump = 'patch' }
     $doCommit  = $true
-    $doBuild   = $true
-    $doPublish = $true
     $doPush    = $true
+    if ($LocalUpload) {
+        # Legacy: local build + gh upload (installer is normally unsigned)
+        $doBuild   = $true
+        $doPublish = $true
+    }
+    else {
+        # Default: tag push only; CI builds, signs and publishes
+        $doTagOnly = $true
+    }
 }
 else {
     # Custom granular flags
@@ -184,7 +209,7 @@ else {
 }
 
 # If no action flag specified, display help / interactive menu
-if (-not $doBump -and -not $doCommit -and -not $doBuild -and -not $doPublish) {
+if (-not $doBump -and -not $doCommit -and -not $doBuild -and -not $doPublish -and -not $doTagOnly) {
     Write-Host @"
 Relie Build & Release Pipeline
 Repository: $RepoRoot
@@ -194,8 +219,9 @@ Please specify one of the two main paths or individual flags:
 Path 1: Commit and Build (Local / Dev)
   .\scripts\build-release.ps1 -CommitAndBuild -Message "commit message"
 
-Path 2: Version Update, Commit, Build, and GitHub Publish
+Path 2: Version Update, Commit, Push, Tag push (CI builds, signs, publishes)
   .\scripts\build-release.ps1 -Release -Bump patch -Message "release description"
+  Add -LocalUpload to build + upload an UNSIGNED installer from this machine instead.
 
 Granular Flags:
   -Build          Build Desktop NSIS installer
@@ -267,7 +293,6 @@ if ($doBump) {
         Write-Warn "  - $tauriConfigPath"
         Write-Warn "  - $serverCargoPath"
         Write-Warn "  - $desktopCargoPath"
-        Write-Warn "  - $uiPackagePath"
     }
     else {
         # Update desktop/tauri.conf.json
@@ -321,6 +346,7 @@ if ($doCommit) {
 
     if ($DryRun) {
         Write-Warn "[DryRun] Would stage and commit with message: '$commitMsg'"
+        if ($doPush) { Write-Warn "[DryRun] Would push commits: git push origin HEAD" }
     }
     else {
         # Stage files
@@ -434,10 +460,56 @@ if ($doBuild) {
 }
 
 # ==============================================================================
-# STEP 4: GITHUB PUBLISH
+# STEP 4a: TAG PUSH -> CI RELEASE (default for -Release)
+# ==============================================================================
+if ($doTagOnly) {
+    Write-Step "Step 4: Tag Push (CI builds, signs and publishes)"
+
+    $tagName = "v$targetVersion"
+
+    if ($DryRun) {
+        Write-Warn "[DryRun] Would create annotated tag '$tagName' and run: git push origin $tagName"
+        Write-Warn "[DryRun] CI (.github/workflows/build.yml) would then build, sign and publish release $tagName"
+        Write-Warn "[DryRun] No local build or gh upload (use -LocalUpload for the legacy unsigned flow)"
+    }
+    else {
+        if (Test-NativeCommand { git rev-parse -q --verify "refs/tags/$tagName" }) {
+            Write-Info "Git tag '$tagName' already exists locally."
+        }
+        else {
+            Write-Info "Creating git tag '$tagName'..."
+            git tag -a "$tagName" -m "Relie $tagName"
+            if ($LASTEXITCODE -ne 0) { throw "git tag failed with exit code $LASTEXITCODE" }
+            Write-Success "Tag $tagName created"
+        }
+
+        Write-Info "Pushing tag $tagName to origin..."
+        git push origin "$tagName"
+        if ($LASTEXITCODE -ne 0) { throw "git push of tag $tagName failed with exit code $LASTEXITCODE" }
+        Write-Success "Tag $tagName pushed; CI release workflow triggered"
+
+        $remoteUrl = ''
+        if (Test-NativeCommand { git remote get-url origin }) {
+            $remoteUrl = "$(git remote get-url origin)".Trim()
+        }
+        if ($remoteUrl -match 'github\.com[:/](?<repo>[^/]+/[^/]+?)(\.git)?$') {
+            Write-Host "`nTrack the build: https://github.com/$($Matches.repo)/actions" -ForegroundColor Green
+        }
+        if (Get-Command gh -ErrorAction SilentlyContinue) {
+            Write-Info "Or watch from here: gh run watch   (then: gh release view $tagName)"
+        }
+    }
+}
+
+# ==============================================================================
+# STEP 4b: LOCAL GITHUB PUBLISH (-Publish / -Release -LocalUpload)
 # ==============================================================================
 if ($doPublish) {
-    Write-Step "Step 4: GitHub Publish"
+    Write-Step "Step 4: GitHub Publish (local upload)"
+
+    Write-Warn "Uploading a LOCALLY built installer. Local builds are normally UNSIGNED:"
+    Write-Warn "  Windows SmartScreen will show 'Unknown publisher' and antivirus may flag or block it."
+    Write-Warn "  Prefer '-Release' without -LocalUpload so CI builds and signs the installer."
 
     $tagName = "v$targetVersion"
     $nsisDir = Join-Path $RepoRoot "target\release\bundle\nsis"
@@ -449,16 +521,29 @@ if ($doPublish) {
         if ($latest) {
             $installerPath = $latest.FullName
         }
+        elseif ($DryRun) {
+            Write-Warn "[DryRun] Installer not built yet; assuming $installerPath"
+        }
         else {
             throw "Installer executable not found in $nsisDir. Please run with -Build first."
         }
     }
 
     if ($DryRun) {
+        Write-Warn "[DryRun] Would run: scripts\verify-signature.ps1 '$installerPath' (warn if unsigned)"
         Write-Warn "[DryRun] Would create git tag '$tagName' and push to origin"
         Write-Warn "[DryRun] Would create GitHub release with installer: $installerPath"
     }
     else {
+        # Signature check: warn (not fail) so the legacy unsigned flow keeps working
+        $verifyScript = Join-Path $PSScriptRoot 'verify-signature.ps1'
+        if (Test-Path $verifyScript) {
+            & (Get-Process -Id $PID).Path -NoProfile -File $verifyScript -Path $installerPath
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warn "Installer is UNSIGNED or has an invalid signature; uploading anyway (-LocalUpload)."
+            }
+        }
+
         # Verify gh CLI is available
         $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
         if (-not $ghCmd) {

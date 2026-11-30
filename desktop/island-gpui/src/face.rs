@@ -169,16 +169,17 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
 
 /// Pose snap for drawing (see [`Targets::snapped`]).
 const POSE_STEP: f32 = 1.0 / 32.0;
-/// Quantization step for the voice-wave amplitude so speaking reuses cached layer frames.
-const WAVE_AMP_STEP: f32 = 1.0 / 8.0;
-/// Quantization step in degrees for the right-eye rotation. 3° (20 frames per 60° hexagon symmetry) moves the
-/// eye's edge by about a third of a device pixel per step at the island's size, so rotation reads as smooth;
-/// a layer raster costs well under a millisecond, so coarser steps (which stutter at 2-4 updates/s) buy nothing.
+/// Quantization step for the voice-wave amplitude so speaking/listening stay well within [`FRAME_CACHE`].
+const WAVE_AMP_STEP: f32 = 1.0 / 4.0;
+/// Quantization step in degrees for the right-eye rotation. 3° (20 frames per 60° symmetry) moves the
+/// eye's edge by about a third of a device pixel per step at the island's size, so rotation reads as smooth
+/// while keeping the rotating-rings layer to 20 cached frames per palette.
 const EYE_ROT_STEP_DEG: f32 = 3.0;
-/// Number of discrete traveling-wave phases for the voice-wave mouth (fine enough that the wave glides).
-const WAVE_PHASES: u32 = 24;
+/// Number of discrete traveling-wave phases for the voice-wave mouth (12 phases per cycle: smooth glide
+/// while keeping `WAVE_AMP_STEP` × `WAVE_PHASES` compact inside [`FRAME_CACHE`]).
+const WAVE_PHASES: u32 = 12;
 /// Rendered frames kept by [`FaceRaster`] (about 25 KB of atlas each at 80 x 80 device px).
-const FRAME_CACHE: usize = 192;
+const FRAME_CACHE: usize = 256;
 
 /// Below this the pose counts as settled and frames stop.
 const SETTLE_EPS: f32 = 0.004;
@@ -281,7 +282,11 @@ impl FaceAnim {
             wake = wake.min(d);
         }
         if !self.reduced_motion {
-            wake = wake.min(self.last.unwrap_or(now) + IDLE_FRAME);
+            let next_idle = self.last.map_or(now + IDLE_FRAME, |l| {
+                let due = l + IDLE_FRAME;
+                if due > now { due } else { now + IDLE_FRAME }
+            });
+            wake = wake.min(next_idle);
         }
         wake
     }
@@ -327,12 +332,12 @@ const WAVE_BARS: [(i32, f32, f32); 9] = [
 
 /// The character split into independently cached layers, back to front:
 /// 0. Ambient halo
-/// 1. Chassis + visor background/HUD + left reticle eye
-/// 2. Right rotating hexagonal-core eye + orbital HUD arc
+/// 1. Chassis + visor background/HUD + left reticle eye + right eye aura/core + orbital HUD arc
+/// 2. Right rotating hexagonal-core rings (outer hexagon + counter-rotating inner dashed ring, zero filters)
 /// 3. Animated voice-wave mouth
 ///
-/// Keeping the rotating right eye and the animated voice-wave mouth on separate layers prevents their
-/// frame-cache keys from multiplying during speech/thinking animations.
+/// Isolating the rotating rings (layer 2) from blink/gaze/glow/blur and keeping the voice wave (layer 3)
+/// separate prevents frame-cache keys from multiplying across modes, so every mode stays inside [`FRAME_CACHE`].
 pub struct FaceLayers {
     /// `<defs>` (gradients, clipPath, and filters) in the mode's palette; every layer document includes them.
     defs: String,
@@ -342,12 +347,18 @@ pub struct FaceLayers {
     pub offsets: [f32; 4],
 }
 
+const SVG_CLIP_DEFS: &str =
+    r##"<defs><clipPath id="visor-clip"><rect x="94" y="124" width="300" height="278" rx="116"/></clipPath></defs>"##;
+
 impl FaceLayers {
     /// Layer `i` as a standalone SVG document (viewBox 0 0 512 512).
     pub fn doc(&self, i: usize) -> String {
-        let mut s = String::with_capacity(self.defs.len() + self.parts[i].len() + 120);
+        // Layer 2 (rotating right-eye rings) only needs the static visor clipPath — omitting mode-specific
+        // gradients and filters lets all non-speaking modes share the same 20 cached ring frames.
+        let defs = if i == 2 { SVG_CLIP_DEFS } else { &self.defs };
+        let mut s = String::with_capacity(defs.len() + self.parts[i].len() + 120);
         s.push_str(SVG_OPEN);
-        s.push_str(&self.defs);
+        s.push_str(defs);
         s.push_str(&self.parts[i]);
         s.push_str("</svg>");
         s
@@ -369,23 +380,41 @@ const VIEWBOX_SIZE: f32 = 512.0;
 const SVG_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">"#;
 
 /// Quantized `(outer_hex_deg, inner_ring_deg)` rotation angles for the right-side eye.
+/// Both the 6-sided outer hexagon and the 6-dash inner ring (`stroke-dasharray="22.72 9.74"` on `r=31`)
+/// have exact 60° rotational symmetry, so wrapping at 60° is seamless and counter-rotating at `-a` keeps
+/// the entire rotation loop to 20 unique frames per palette.
 fn right_eye_rotation(mode: FaceMode, t: f32, reduced_motion: bool) -> (f32, f32) {
     if reduced_motion {
         return (0.0, 0.0);
     }
-    let quant = |deg: f32, period: f32| {
-        let wrapped = deg.rem_euclid(period);
-        ((wrapped / EYE_ROT_STEP_DEG).round() * EYE_ROT_STEP_DEG).rem_euclid(period)
+    let quant = |deg: f32| {
+        let wrapped = deg.rem_euclid(60.0);
+        ((wrapped / EYE_ROT_STEP_DEG).round() * EYE_ROT_STEP_DEG).rem_euclid(60.0)
     };
     match mode {
-        // Idle keeps a slow ambient drift so the avatar stays alive without any hotkey/mode change.
-        FaceMode::Idle => (quant(t * 6.0, 60.0), -quant(t * 9.0, 180.0)),
-        // Active modes rotate outer hexagons clockwise and inner mechanical rings counter-clockwise.
-        FaceMode::Listening => (quant(t * 30.0, 60.0), -quant(t * 45.0, 180.0)),
-        FaceMode::Thinking => (quant(t * 60.0, 60.0), -quant(t * 90.0, 180.0)),
-        FaceMode::Speaking => (quant(t * 36.0, 60.0), -quant(t * 36.0, 60.0)),
-        FaceMode::Alert => (quant(t * 75.0, 60.0), -quant(t * 75.0, 180.0)),
-        FaceMode::Happy => (quant(t * 18.0, 60.0), 0.0),
+        // Idle keeps a calm, even ambient drift (5 steps/s, one 60° sector every 4 s).
+        FaceMode::Idle => {
+            let a = quant(t * 15.0);
+            (a, -a)
+        }
+        // Active modes rotate the outer hexagon clockwise and counter-rotate the inner ring.
+        FaceMode::Listening => {
+            let a = quant(t * 30.0);
+            (a, -a)
+        }
+        FaceMode::Thinking => {
+            let a = quant(t * 60.0);
+            (a, -a)
+        }
+        FaceMode::Speaking => {
+            let a = quant(t * 36.0);
+            (a, -a)
+        }
+        FaceMode::Alert => {
+            let a = quant(t * 75.0);
+            (a, -a)
+        }
+        FaceMode::Happy => (quant(t * 18.0), 0.0),
         FaceMode::Worried => {
             let sway = ((t * 2.0).sin() * 15.0 / EYE_ROT_STEP_DEG).round() * EYE_ROT_STEP_DEG;
             (sway, -sway)
@@ -488,10 +517,23 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
         if speaking { 0.22 + halo_glow_q * 0.36 } else { 0.10 + halo_glow_q * 0.24 }
     );
 
-    // Layer 1: Helmet chassis + clipped visor background, HUD grid, and left targeting-reticle eye.
+    // Layer 1: Helmet chassis + clipped visor background, HUD grid, left reticle eye,
+    // right eye aura/static ring/blinking core, and orbital HUD arc.
     let chassis = SVG_CHASSIS.replace("{ACCENT}", &accent_c);
     let left_reticle = SVG_LEFT_RETICLE.replace("{EYE_RING}", eye_ring);
-    let mut base = String::with_capacity(4400);
+    let core_scale = (0.92
+        + p.pupil * 0.08
+        + if mode == FaceMode::Alert { p.glow * 0.08 } else if speaking { p.glow * 0.14 } else { 0.0 })
+    .clamp(0.85, 1.24);
+    let core_scale_q = if speaking {
+        (core_scale / 0.10).round() * 0.10
+    } else {
+        (core_scale / 0.05).round() * 0.05
+    };
+    let rgx = gx * 0.45;
+    let rgy = gy * 0.45;
+
+    let mut base = String::with_capacity(5600);
     let _ = write!(base, r#"<g transform="{head_xform}">{chassis}<g clip-path="url(#visor-clip)">{SVG_VISOR_BG}"#);
     let _ = write!(
         base,
@@ -521,60 +563,44 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
             );
         }
     }
-    base.push_str("</g></g></g>");
+    base.push_str("</g>");
 
-    // Layer 2: Right rotating hexagonal-core eye + cyan orbital arc (clipped to visor).
-    let (hex_rot, ring_rot) = right_eye_rotation(mode, anim.t, anim.reduced_motion);
-    let core_scale = (0.92
-        + p.pupil * 0.08
-        + if mode == FaceMode::Alert { p.glow * 0.08 } else if speaking { p.glow * 0.14 } else { 0.0 })
-    .clamp(0.85, 1.24);
-    let core_scale_q = if speaking {
-        (core_scale / 0.10).round() * 0.10
-    } else {
-        (core_scale / 0.05).round() * 0.05
-    };
-    let rgx = gx * 0.45;
-    let rgy = gy * 0.45;
-
-    let mut right_eye = String::with_capacity(2000);
+    // Right eye aura, static outer HUD ring, blinking octagonal core, and orbital arc.
     let _ = write!(
-        right_eye,
-        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="eye-right" transform="translate(314, 238)"><circle r="{:.1}" fill="url(#eye-aura)" opacity="{aura_op:.3}"/><circle r="54" fill="none" stroke="{accent_c}" stroke-width="3.5" stroke-opacity="0.9"/>"##,
+        base,
+        r##"<g id="eye-right-base" transform="translate(314, 238)"><circle r="{:.1}" fill="url(#eye-aura)" opacity="{aura_op:.3}"/><circle r="54" fill="none" stroke="{accent_c}" stroke-width="3.5" stroke-opacity="0.9"/>"##,
         if speaking { 66.0 } else { 60.0 }
     );
-    // Outer rotating bold hexagon
-    let _ = write!(
-        right_eye,
-        r##"<g transform="rotate({hex_rot:.1})"><polygon points="-23,-40 23,-40 46,0 23,40 -23,40 -46,0" fill="none" stroke="{eye_hex}" stroke-width="4" stroke-linejoin="round" stroke-opacity="0.95"/></g>"##
-    );
-    // Counter-rotating inner mechanical ring
-    let _ = write!(
-        right_eye,
-        r##"<g transform="rotate({ring_rot:.1})"><circle r="31" fill="none" stroke="{eye_inner_ring}" stroke-width="5" stroke-dasharray="16 7" stroke-opacity="0.9"/></g>"##
-    );
-    // Octagonal glowing core (blinks with open_y, subtle gaze shift & core pulse)
     if happy {
-        right_eye.push_str(
+        base.push_str(
             r##"<path d="M -20 5 Q 0 -17 20 5" stroke="#fff4d6" stroke-width="6.5" stroke-linecap="round" fill="none" filter="url(#hud-glow)"/>"##,
         );
     } else {
         let _ = write!(
-            right_eye,
+            base,
             r##"<g transform="scale(1 {open_y:.4}) translate({rgx:.2} {rgy:.2}) scale({core_scale_q:.2})"><polygon points="-9,-20 9,-20 20,-9 20,9 9,20 -9,20 -20,9 -20,-9" fill="url(#right-core)" stroke="{eye_core_stroke}" stroke-width="2" filter="url(#hud-glow)"/><circle cx="-4" cy="-4" r="5.5" fill="{spec_fill}" fill-opacity="0.92"/></g>"##
         );
         if p.brow < -0.1 {
             let drop = (-p.brow) * 18.0;
             let _ = write!(
-                right_eye,
+                base,
                 r##"<path d="M -60 -60 L 60 -60 L 60 {:.2} L -60 {:.2} Z" fill="#101820" opacity="0.88"/>"##,
                 -38.0 + drop,
                 -26.0 + drop
             );
         }
     }
-    right_eye.push_str(
+    base.push_str(
         r##"</g><path id="orbital-arc" d="M 332 168 C 384 206 382 288 326 350" fill="none" stroke="url(#cyan-arc-grad)" stroke-width="4" stroke-linecap="round" filter="url(#hud-glow)"/></g></g>"##,
+    );
+
+    // Layer 2: Right rotating hexagonal-core rings only (no filters, no blink/glow/gaze coupling).
+    // Circumference at r=31 is 2*pi*31 = 194.779; 6 dashes of (22.72 + 9.743) = 194.779 -> exact 60° symmetry.
+    let (hex_rot, ring_rot) = right_eye_rotation(mode, anim.t, anim.reduced_motion);
+    let mut right_eye = String::with_capacity(640);
+    let _ = write!(
+        right_eye,
+        r##"<g transform="{dynamic_xform}"><g clip-path="url(#visor-clip)"><g id="eye-right-rings" transform="translate(314, 238)"><g transform="rotate({hex_rot:.1})"><polygon points="-23,-40 23,-40 46,0 23,40 -23,40 -46,0" fill="none" stroke="{eye_hex}" stroke-width="4" stroke-linejoin="round" stroke-opacity="0.95"/></g><g transform="rotate({ring_rot:.1})"><circle r="31" fill="none" stroke="{eye_inner_ring}" stroke-width="5" stroke-dasharray="22.72 9.74" stroke-opacity="0.9"/></g></g></g></g>"##
     );
 
     // Layer 3: Animated bold pill voice-wave mouth (clipped to visor).
@@ -583,12 +609,12 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
         0
     } else {
         match mode {
-            // Phases per second; WAVE_PHASES phases make one full wave cycle.
-            FaceMode::Speaking => ((anim.t * 40.0) as u32) % WAVE_PHASES,
-            FaceMode::Listening => ((anim.t * 20.0) as u32) % WAVE_PHASES,
-            FaceMode::Thinking => ((anim.t * 24.0) as u32) % WAVE_PHASES,
-            FaceMode::Alert => ((anim.t * 32.0) as u32) % WAVE_PHASES,
-            // Slow ambient ripple (one cycle every 6 s idle, 4 s happy).
+            // Phases per second; WAVE_PHASES (12) phases make one full wave cycle.
+            FaceMode::Speaking => ((anim.t * 20.0) as u32) % WAVE_PHASES,
+            FaceMode::Listening => ((anim.t * 10.0) as u32) % WAVE_PHASES,
+            FaceMode::Thinking => ((anim.t * 12.0) as u32) % WAVE_PHASES,
+            FaceMode::Alert => ((anim.t * 16.0) as u32) % WAVE_PHASES,
+            // Slow ambient ripple (one cycle every 3 s idle, 2 s happy).
             FaceMode::Idle => ((anim.t * 4.0) as u32) % WAVE_PHASES,
             FaceMode::Happy => ((anim.t * 6.0) as u32) % WAVE_PHASES,
             FaceMode::Worried => 0,
@@ -997,8 +1023,8 @@ mod tests {
 
     #[test]
     fn speaking_rerasters_only_the_moving_layers() {
-        // 10 s of speaking at 30 fps: the halo and chassis layers come from a handful of cached frames; only the
-        // rotating eye and the voice wave produce new frames, and each stays within one cycle's worth of docs.
+        // 10 s of speaking at 30 fps: every layer stays compact and total distinct layer docs fit
+        // well inside FRAME_CACHE so the LRU never thrashes during speech.
         let t0 = Instant::now();
         let mut anim = FaceAnim::new(t0);
         let mut seen: [std::collections::HashSet<String>; 4] = Default::default();
@@ -1010,9 +1036,67 @@ mod tests {
             }
         }
         let counts = seen.each_ref().map(|s| s.len());
-        assert!(counts[0] + counts[1] <= 48, "static layers re-rastered: {counts:?}");
+        let total: usize = counts.iter().sum();
+        assert!(counts[0] + counts[1] <= 48, "static layers re-rastered too often: {counts:?}");
+        assert!(counts[2] <= 20, "rotating rings should stay within 20 frames (60 deg / 3 deg): {counts:?}");
         assert!(counts[2] >= 10 && counts[3] >= 10, "eye and wave should move smoothly: {counts:?}");
-        assert!(counts[2] + counts[3] <= 300 * 2, "{counts:?}");
+        assert!(
+            total <= FRAME_CACHE / 2,
+            "speaking needs {total} distinct layer frames ({counts:?}), risking LRU thrash (cache holds {FRAME_CACHE})"
+        );
+    }
+
+    #[test]
+    fn every_mode_fits_in_frame_cache_without_thrashing() {
+        let t0 = Instant::now();
+        for mode in FaceMode::ALL {
+            let mut anim = FaceAnim::new(t0);
+            let mut seen = std::collections::HashSet::new();
+            for i in 0..300u32 {
+                let level = if mode == FaceMode::Listening || mode == FaceMode::Speaking {
+                    ((i % 15) as f32) / 14.0
+                } else {
+                    0.0
+                };
+                anim.step(mode, level, (0.0, 0.0), t0 + Duration::from_millis(33) * i);
+                let layers = face_layers(&anim, mode);
+                // Layer 2 (rotating rings) must never carry software Gaussian blur filters.
+                assert!(!layers.doc(2).contains("feGaussianBlur"), "{mode:?}: layer 2 should not contain blur filters");
+                for d in 0..4 {
+                    seen.insert(layers.doc(d));
+                }
+            }
+            assert!(
+                seen.len() <= FRAME_CACHE,
+                "{mode:?} generated {} distinct layer frames (> FRAME_CACHE={FRAME_CACHE})",
+                seen.len()
+            );
+        }
+    }
+
+    #[test]
+    fn inner_ring_wraps_seamlessly_at_60_deg_and_next_wake_advances_past_stale_last() {
+        // 6 dashes of (22.72 + 9.74) around r=31 (circumference 2*pi*31 = 194.779) = exact 60° symmetry.
+        let circ = std::f32::consts::TAU * 31.0;
+        let six_periods = 6.0 * (22.72 + 9.74);
+        assert!((circ - six_periods).abs() < 0.05, "circumference {circ} vs 6 dashes {six_periods}");
+
+        // Rotation wraps cleanly inside [0, 60) and (-60, 0] with no 180° seam mismatch.
+        for mode in FaceMode::ALL {
+            for i in 0..200 {
+                let (h, r) = right_eye_rotation(mode, i as f32 * 0.05, false);
+                assert!(h > -60.0 && h < 60.0, "{mode:?}: hex_rot out of range: {h}");
+                assert!(r > -60.0 && r < 60.0, "{mode:?}: ring_rot out of range: {r}");
+            }
+        }
+
+        // If `last` is already older than IDLE_FRAME (e.g. an unchanged tick skipped render),
+        // `next_wake(now)` must return `now + IDLE_FRAME` rather than a past instant that causes a 16ms busy-spin.
+        let t0 = Instant::now();
+        let mut anim = FaceAnim::new(t0);
+        anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0);
+        let later = t0 + Duration::from_millis(100);
+        assert_eq!(anim.next_wake(later), later + IDLE_FRAME);
     }
 
     #[test]

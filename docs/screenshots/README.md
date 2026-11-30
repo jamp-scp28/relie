@@ -10,6 +10,6 @@ The main README uses these files. Take them on a **demo workspace** (sample proj
 | `next-steps.png` | A next-steps board with `[Immediate]` / `[Next]` / `[Verify]` cards and their Approve / Decline buttons |
 | `gates.png` | A commit or push gate waiting for approval |
 | `console-session.png` | The Console on a session transcript, with the hub sidebar visible |
-| `island.png` | The Island showing a pending approval or voice state (it is excluded from screen capture, so screenshot tools show it blank: photograph the screen, or turn the exclusion off in a local dev build) |
+| `island.png` | The Island showing a pending approval or voice state (excluded from screen capture by default; launch with `RELIE_ALLOW_CAPTURE=1` to capture the Island and Omnibar) |
 
 Keep each image under ~500 KB (crop and run it through an optimizer such as `oxipng`).

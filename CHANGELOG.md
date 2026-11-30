@@ -2,6 +2,15 @@
 
 All notable changes to Relie are documented in this file.
 
+## [0.3.56] - 2026-11-30
+
+### Added
+- **Windows Code Signing & Release Pipeline**: Added SignPath Foundation–compliant `CODE_SIGNING_POLICY.md`, `SECURITY.md`, `docs/code-signing.md`, `scripts/verify-signature.ps1`, Windows PE metadata and MSI bundle target in `desktop/tauri.conf.json` / `desktop/Cargo.toml`, CI-driven tag signing and `SHA256SUMS.txt` generation in `.github/workflows/build.yml`, and CI-driven `-Release` tag push in `scripts/build-release.ps1`.
+- **README Product Screenshots & Capture Opt-In**: Added product screenshots (`docs/screenshots/*`), updated `README.md` with the Code Signing & Verification section and visual walkthrough, and added `RELIE_ALLOW_CAPTURE` opt-in in `desktop/island-gpui/src/win32.rs`.
+
+### Fixed
+- **GPUI Face Animation Regressions**: Eliminated `FaceRaster` LRU cache thrashing and Layer 2 SVG Gaussian blur filters on the shared UI thread, fixed 60° inner-ring wrap symmetry so the mechanical ring rotates without snapping, and fixed `IslandView` ticker/frame scheduling (`desktop/island-gpui/src/face.rs`, `desktop/island-gpui/src/lib.rs`).
+
 ## [0.3.55] - 2026-11-30
 
 ### Added

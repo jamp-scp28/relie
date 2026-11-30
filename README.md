@@ -188,7 +188,7 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 ### Install
 1. Get the latest `Relie_x.x.x_x64-setup.exe` from [Releases](https://github.com/jamp-scp28/relie/releases).
 2. Run it. It's a per-user install and needs no admin rights.
-   > The installer isn't code-signed yet, so SmartScreen may warn you on first launch. Click **More info → Run anyway**.
+   > Until signed releases ship (see [Code signing & verification](#code-signing--verification)), SmartScreen may warn you on first launch. Click **More info → Run anyway**.
 3. On first launch Relie creates your workspace in `Documents\Relie`. You can move it later in **Settings → Workspace**.
 
 ### Run from source
@@ -247,6 +247,24 @@ relie/
 ```
 
 ---
+
+## Code signing & verification
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **What gets signed:** `relie-desktop.exe` and the NSIS/MSI installers that wrap it, built only by this repository's CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) from a `v*` release tag. Every signing request is approved by hand in SignPath.
+- **Policy:** who can approve a signature, what the signed software does and our privacy terms are in [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md). The setup steps are in [`docs/code-signing.md`](docs/code-signing.md).
+- **Status:** the SignPath Foundation application is in progress. Until it's approved, release installers are published unsigned and the release run says so.
+- **Check a download yourself:**
+
+  ```powershell
+  .\scripts\verify-signature.ps1 -Path .\Relie_x.x.x_x64-setup.exe   # from a clone; exit 0 = signed and valid
+  # no clone? Windows has this built in:
+  Get-AuthenticodeSignature .\Relie_x.x.x_x64-setup.exe | Format-List Status, SignerCertificate
+  ```
+
+  Each release also ships a `SHA256SUMS.txt`; compare it with `Get-FileHash .\Relie_x.x.x_x64-setup.exe`.
+- **Security issues:** please report them privately as described in [`SECURITY.md`](SECURITY.md), not as public issues.
 
 ## Contributing
 

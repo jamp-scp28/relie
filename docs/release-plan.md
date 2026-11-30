@@ -209,5 +209,8 @@ through DNS rebinding. It can start agents and move files, so:
   logged in.
 - **Google Drive and Telegram are optional packs**, set up by the user (own Google OAuth client, own Telegram bot).
   Nothing in the core depends on them.
-- **License:** none for now; private repository, all rights reserved (MIT dropped 2026-11-25).
+- **License:** GPL-3.0-or-later ([`LICENSE`](../LICENSE)); public repository. This replaces the earlier
+  "none for now; private repository, all rights reserved" note (MIT dropped 2026-11-25). An OSI-approved license and a
+  public repo are SignPath Foundation requirements for free code signing; see [`code-signing.md`](code-signing.md)
+  and [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
 - Still open: telemetry/crash reports (if ever, opt-in only).

@@ -1,0 +1,59 @@
+id: rust.unsafe-block
+language: Rust
+severity: warning
+message: "Unsafe block introduces manual memory-safety responsibility"
+note: "Ensure invariants are documented in a // SAFETY: comment or replace with safe abstraction."
+metadata:
+  cwe: CWE-119
+rule:
+  kind: unsafe_block
+---
+id: rust.command-shell
+language: Rust
+severity: warning
+message: "Spawning a shell interpreter via std::process::Command risks command injection"
+note: "Invoke the target executable directly with explicit arguments instead of a shell."
+metadata:
+  cwe: CWE-78
+rule:
+  any:
+    - pattern: Command::new("sh")
+    - pattern: Command::new("bash")
+    - pattern: Command::new("cmd")
+    - pattern: Command::new("cmd.exe")
+    - pattern: Command::new("powershell")
+    - pattern: Command::new("pwsh")
+    - pattern: std::process::Command::new("sh")
+    - pattern: std::process::Command::new("bash")
+    - pattern: std::process::Command::new("cmd")
+    - pattern: std::process::Command::new("cmd.exe")
+    - pattern: std::process::Command::new("powershell")
+    - pattern: std::process::Command::new("pwsh")
+---
+id: rust.sql-format
+language: Rust
+severity: error
+message: "SQL query constructed with format!() risks SQL injection"
+note: "Use parameterized queries / bind parameters instead of string formatting."
+metadata:
+  cwe: CWE-89
+rule:
+  any:
+    - pattern: sqlx::query(&format!($$$ARGS))
+    - pattern: sqlx::query_as(&format!($$$ARGS))
+    - pattern: $CONN.execute(&format!($$$ARGS), $$$REST)
+    - pattern: $CONN.query_row(&format!($$$ARGS), $$$REST)
+---
+id: rust.transmute
+language: Rust
+severity: error
+message: "mem::transmute bypasses type safety and can cause undefined behavior"
+note: "Prefer safe conversions (From/TryFrom, to_bits/from_bits, or bytemuck)."
+metadata:
+  cwe: CWE-704
+rule:
+  any:
+    - pattern: std::mem::transmute($$$ARGS)
+    - pattern: std::mem::transmute::<$$$T>($$$ARGS)
+    - pattern: mem::transmute($$$ARGS)
+    - pattern: mem::transmute::<$$$T>($$$ARGS)

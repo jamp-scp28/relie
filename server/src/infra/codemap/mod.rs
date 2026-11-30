@@ -239,7 +239,7 @@ fn extract(parser: &mut Parser, query: &Query, src: &str) -> FileTags {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), src.as_bytes());
     while let Some(m) = matches.next() {
-        for c in m.captures {
+        for c in m.captures() {
             let tag = names[c.index as usize];
             let Ok(text) = c.node.utf8_text(src.as_bytes()) else { continue };
             if text.is_empty() || text.len() > 80 || text.contains('\n') {

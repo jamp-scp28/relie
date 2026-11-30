@@ -152,6 +152,16 @@ pub fn image_meta_for_path(path: &std::path::Path) -> Option<(&'static str, &'st
     }
 }
 
+/// Opt-in escape hatch (`RELIE_ALLOW_CAPTURE=1`) so overlay windows (Island, Omnibar) can be
+/// included in screen captures (e.g. for documentation screenshots). Excluded by default.
+pub(crate) fn parse_allow_capture(val: Option<&str>) -> bool {
+    matches!(val.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "yes"))
+}
+
+pub(crate) fn allow_screen_capture() -> bool {
+    parse_allow_capture(std::env::var("RELIE_ALLOW_CAPTURE").ok().as_deref())
+}
+
 #[cfg(windows)]
 pub use imp::*;
 #[cfg(not(windows))]
@@ -266,7 +276,9 @@ mod imp {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
-            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            if !crate::win32::allow_screen_capture() {
+                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            }
             // Windows 11 draws a 1px frame and rounds corners on every top-level window; on a transparent
             // pill that shows up as a grey rectangle around the face. (Both fail harmlessly on Windows 10.)
             let none = DWMWA_COLOR_NONE;
@@ -773,5 +785,17 @@ mod tests {
         assert_eq!(image_meta_for_path(Path::new("photo.webp")), Some(("webp", "image/webp")));
         assert_eq!(image_meta_for_path(Path::new("raw.bmp")), Some(("bmp", "image/bmp")));
         assert_eq!(image_meta_for_path(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn allow_capture_env_parsing() {
+        assert!(!parse_allow_capture(None));
+        assert!(!parse_allow_capture(Some("")));
+        assert!(!parse_allow_capture(Some("0")));
+        assert!(!parse_allow_capture(Some("false")));
+        assert!(parse_allow_capture(Some("1")));
+        assert!(parse_allow_capture(Some("true")));
+        assert!(parse_allow_capture(Some("TRUE")));
+        assert!(parse_allow_capture(Some("yes")));
     }
 }

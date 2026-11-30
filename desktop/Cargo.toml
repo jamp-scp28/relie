@@ -28,3 +28,8 @@ cpal = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
+[package.metadata.tauri-winres]
+OriginalFilename = "relie-desktop.exe"
+InternalName = "relie-desktop"
+FileDescription = "Relie Desktop Assistant"

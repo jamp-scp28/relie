@@ -17,7 +17,7 @@ parking_lot = "0.12"
 # HTTP to Google and Telegram; DPAPI keeps their tokens encrypted for your Windows account.
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility"] }
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility"] }
 # Kokoro-82M local GPU TTS: dynamic ONNX Runtime (not bundled in exe) + pure-Rust G2P + zip for on-demand model/runtime download.
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "cuda", "directml", "api-20"] }
 voice-g2p = "0.2"

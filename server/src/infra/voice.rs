@@ -1106,189 +1106,144 @@ pub struct WindowsVoice {
     pub engine: String,
 }
 
-/// Lists installed Windows OneCore (WinRT) voices, falling back to SAPI5 desktop voices.
+/// Lists installed Windows OneCore (WinRT) voices natively via `Windows.Media.SpeechSynthesis`
+/// (no PowerShell child process or reflection).
 pub async fn list_windows_voices() -> Vec<WindowsVoice> {
-    let ps = "$ErrorActionPreference = 'Stop'; \
-        $out = @(); \
-        try { \
-            [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
-            foreach ($v in [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices) { \
-                $out += [pscustomobject]@{ id=$v.DisplayName; name=\"$($v.DisplayName) ($($v.Language))\"; lang=$v.Language; gender=\"$($v.Gender)\"; engine='winrt' } \
-            } \
-        } catch {}; \
-        if ($out.Count -eq 0) { \
-            Add-Type -AssemblyName System.Speech; \
-            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-            foreach ($v in $s.GetInstalledVoices()) { \
-                $i = $v.VoiceInfo; \
-                $out += [pscustomobject]@{ id=$i.Name; name=\"$($i.Name) ($($i.Culture.Name))\"; lang=$i.Culture.Name; gender=\"$($i.Gender)\"; engine='sapi' } \
-            }; \
-            $s.Dispose() \
-        }; \
-        ConvertTo-Json -InputObject @($out) -Compress";
-
-    let run = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .creation_flags(crate::infra::os::NO_WINDOW)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), run).await else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
-        return Vec::new();
-    };
-    let arr = match val {
-        Value::Array(a) => a,
-        obj @ Value::Object(_) => vec![obj],
-        _ => return Vec::new(),
-    };
-    arr.into_iter()
-        .filter_map(|v| {
-            let id = v["id"].as_str()?.trim().to_string();
-            let name = v["name"].as_str().unwrap_or(&id).trim().to_string();
-            Some(WindowsVoice {
-                id,
-                name,
-                lang: v["lang"].as_str().unwrap_or("").to_string(),
-                gender: v["gender"].as_str().unwrap_or("").to_string(),
-                engine: v["engine"].as_str().unwrap_or("winrt").to_string(),
-            })
-        })
-        .collect()
-}
-
-static WIN_TTS_WORKER: std::sync::OnceLock<tokio::sync::Mutex<Option<WinTtsWorker>>> =
-    std::sync::OnceLock::new();
-
-struct WinTtsWorker {
-    _child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
-}
-
-impl WinTtsWorker {
-    fn spawn() -> Result<Self, String> {
-        let ps = "$ErrorActionPreference = 'Stop'; \
-            $useWinRt = $false; \
-            $winrtSynth = $null; \
-            $allVoices = $null; \
-            $asTask = $null; \
-            $sapiSynth = $null; \
-            try { \
-                Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-                [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null; \
-                $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
-                function AwaitOp($op, $t) { $asTask.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }; \
-                $winrtSynth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; \
-                $allVoices = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices; \
-                $useWinRt = $true \
-            } catch {}; \
-            while ($null -ne ($line = [Console]::In.ReadLine())) { \
-                if ([string]::IsNullOrWhiteSpace($line)) { continue }; \
-                try { \
-                    $req = $line | ConvertFrom-Json; \
-                    $wanted = [string]$req.voice; \
-                    $lang = [string]$req.lang; \
-                    $done = $false; \
-                    if ($useWinRt) { \
-                        try { \
-                            $pick = $null; \
-                            if ($wanted) { $pick = $allVoices | Where-Object { $_.DisplayName -eq $wanted -or $_.Id -eq $wanted -or $_.DisplayName -like \"*$wanted*\" } | Select-Object -First 1 }; \
-                            if (-not $pick -and $lang -and $lang -ne 'auto') { $pick = $allVoices | Where-Object { $_.Language -like \"$lang*\" } | Select-Object -First 1 }; \
-                            if ($pick) { $winrtSynth.Voice = $pick }; \
-                            $winrtSynth.Options.SpeakingRate = [double]$req.winrtRate; \
-                            $stream = AwaitOp ($winrtSynth.SynthesizeTextToStreamAsync([string]$req.text)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]); \
-                            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0)); \
-                            $len = [uint32]$stream.Size; \
-                            $null = AwaitOp ($reader.LoadAsync($len)) ([uint32]); \
-                            $bytes = New-Object byte[] $len; \
-                            $reader.ReadBytes($bytes); \
-                            [System.IO.File]::WriteAllBytes([string]$req.out, $bytes); \
-                            $reader.Dispose(); $stream.Dispose(); \
-                            $done = $true \
-                        } catch { $done = $false } \
-                    }; \
-                    if (-not $done) { \
-                        if ($null -eq $sapiSynth) { \
-                            Add-Type -AssemblyName System.Speech; \
-                            $sapiSynth = New-Object System.Speech.Synthesis.SpeechSynthesizer \
-                        }; \
-                        if ($wanted) { try { $sapiSynth.SelectVoice($wanted) } catch {} }; \
-                        $sapiSynth.Rate = [int]$req.sapiRate; \
-                        $sapiSynth.SetOutputToWaveFile([string]$req.out); \
-                        $sapiSynth.Speak([string]$req.text); \
-                        $sapiSynth.SetOutputToNull() \
-                    }; \
-                    [Console]::Out.WriteLine('OK'); \
-                    [Console]::Out.Flush() \
-                } catch { \
-                    $msg = $_.Exception.Message -replace '[\\r\\n]+', ' '; \
-                    [Console]::Out.WriteLine(\"ERR:$msg\"); \
-                    [Console]::Out.Flush() \
-                } \
-            }";
-
-        let mut child = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .creation_flags(crate::infra::os::NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Windows TTS worker failed to spawn: {e}"))?;
-
-        let stdin = child.stdin.take().ok_or("Windows TTS worker missing stdin")?;
-        let stdout = child.stdout.take().ok_or("Windows TTS worker missing stdout")?;
-        Ok(Self {
-            _child: child,
-            stdin,
-            stdout: tokio::io::BufReader::new(stdout),
-        })
-    }
-
-    async fn synthesize(&mut self, payload: &str) -> Result<(), String> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        self.stdin
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| format!("Windows TTS write failed: {e}"))?;
-        self.stdin
-            .write_all(b"\n")
-            .await
-            .map_err(|e| format!("Windows TTS write newline failed: {e}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Windows TTS flush failed: {e}"))?;
-
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(20), self.stdout.read_line(&mut line))
-            .await
-            .map_err(|_| "Windows TTS timed out".to_string())?
-            .map_err(|e| format!("Windows TTS read failed: {e}"))?;
-        if n == 0 {
-            return Err("Windows TTS worker exited unexpectedly".into());
+    #[cfg(windows)]
+    {
+        let task = tokio::task::spawn_blocking(list_windows_voices_winrt);
+        match tokio::time::timeout(Duration::from_secs(8), task).await {
+            Ok(Ok(voices)) => voices,
+            _ => Vec::new(),
         }
-        let resp = line.trim();
-        if resp == "OK" {
-            Ok(())
-        } else if let Some(err) = resp.strip_prefix("ERR:") {
-            Err(format!("Windows TTS error: {err}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn list_windows_voices_winrt() -> Vec<WindowsVoice> {
+    use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceGender};
+
+    let Ok(all) = SpeechSynthesizer::AllVoices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in all {
+        let Ok(display) = v.DisplayName() else { continue };
+        let display = display.to_string_lossy();
+        let id = display.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let lang = v.Language().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let gender = match v.Gender() {
+            Ok(VoiceGender::Male) => "Male",
+            Ok(VoiceGender::Female) => "Female",
+            _ => "",
+        };
+        let name = if lang.is_empty() {
+            id.clone()
         } else {
-            Err(format!("Windows TTS unexpected response: {resp}"))
-        }
+            format!("{id} ({lang})")
+        };
+        out.push(WindowsVoice {
+            id,
+            name,
+            lang,
+            gender: gender.to_string(),
+            engine: "winrt".to_string(),
+        });
     }
+    out
 }
 
-/// Synthesizes speech into a WAV byte buffer using a persistent Windows WinRT OneCore worker (falling back to SAPI5).
+#[cfg(windows)]
+fn synthesize_windows_tts_winrt(
+    text: &str,
+    winrt_rate: f64,
+    voice_sel: &str,
+    lang_sel: &str,
+) -> Result<Vec<u8>, String> {
+    use windows::core::HSTRING;
+    use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+    use windows::Storage::Streams::DataReader;
+
+    let synth = SpeechSynthesizer::new()
+        .map_err(|e| format!("Windows SpeechSynthesizer init failed: {e}"))?;
+
+    if let Ok(all) = SpeechSynthesizer::AllVoices() {
+        let wanted_lc = voice_sel.to_ascii_lowercase();
+        let lang_lc = lang_sel.to_ascii_lowercase();
+        let mut chosen = None;
+        if !wanted_lc.is_empty() {
+            for v in &all {
+                let disp = v.DisplayName().map(|s| s.to_string_lossy()).unwrap_or_default();
+                let id = v.Id().map(|s| s.to_string_lossy()).unwrap_or_default();
+                if disp == voice_sel || id == voice_sel || disp.to_ascii_lowercase().contains(&wanted_lc) {
+                    chosen = Some(v);
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() && !lang_lc.is_empty() && lang_lc != "auto" {
+            for v in &all {
+                let lang = v.Language().map(|s| s.to_string_lossy()).unwrap_or_default();
+                if lang.to_ascii_lowercase().starts_with(&lang_lc) {
+                    chosen = Some(v);
+                    break;
+                }
+            }
+        }
+        if let Some(v) = chosen {
+            let _ = synth.SetVoice(&v);
+        }
+    }
+
+    if let Ok(opts) = synth.Options() {
+        let _ = opts.SetSpeakingRate(winrt_rate);
+    }
+
+    let op = synth
+        .SynthesizeTextToStreamAsync(&HSTRING::from(text))
+        .map_err(|e| format!("Windows TTS start failed: {e}"))?;
+    let stream = op
+        .join()
+        .map_err(|e| format!("Windows TTS synthesis failed: {e}"))?;
+
+    let size = stream
+        .Size()
+        .map_err(|e| format!("Windows TTS stream size failed: {e}"))?;
+    let len = u32::try_from(size)
+        .map_err(|_| format!("Windows TTS output too large ({size} bytes)"))?;
+    if len == 0 {
+        return Err("Windows TTS produced empty audio".into());
+    }
+
+    let input = stream
+        .GetInputStreamAt(0)
+        .map_err(|e| format!("Windows TTS input stream failed: {e}"))?;
+    let reader = DataReader::CreateDataReader(&input)
+        .map_err(|e| format!("Windows TTS reader init failed: {e}"))?;
+    let loaded = reader
+        .LoadAsync(len)
+        .map_err(|e| format!("Windows TTS load start failed: {e}"))?
+        .join()
+        .map_err(|e| format!("Windows TTS load failed: {e}"))?;
+    let mut bytes = vec![0u8; loaded as usize];
+    reader
+        .ReadBytes(&mut bytes)
+        .map_err(|e| format!("Windows TTS read failed: {e}"))?;
+    let _ = reader.Close();
+    let _ = stream.Close();
+    let _ = synth.Close();
+    Ok(bytes)
+}
+
+/// Synthesizes speech into a WAV byte buffer natively via Windows WinRT `SpeechSynthesizer`
+/// (in-memory, no PowerShell child process and no temp files).
 pub async fn synthesize_windows_tts(
     text: &str,
     rate: f32,
@@ -1299,38 +1254,26 @@ pub async fn synthesize_windows_tts(
     if trimmed.is_empty() {
         return Err("Nothing to speak".into());
     }
-    let tmp = TempDirGuard::new("relie-tts")?;
-    let wav_path = tmp.path().join("speech.wav");
-    let winrt_rate = rate.clamp(0.5, 2.0);
-    let sapi_rate = ((winrt_rate - 1.0) * 8.0).round().clamp(-10.0, 10.0) as i32;
-    let voice_sel = voice.unwrap_or("").trim();
-    let lang_sel = lang.unwrap_or("").trim();
+    #[cfg(windows)]
+    {
+        let text_owned = trimmed.to_string();
+        let winrt_rate = rate.clamp(0.5, 2.0) as f64;
+        let voice_sel = voice.unwrap_or("").trim().to_string();
+        let lang_sel = lang.unwrap_or("").trim().to_string();
 
-    let payload = serde_json::json!({
-        "text": trimmed,
-        "winrtRate": winrt_rate,
-        "sapiRate": sapi_rate,
-        "voice": voice_sel,
-        "lang": lang_sel,
-        "out": wav_path.to_string_lossy(),
-    })
-    .to_string();
-
-    let lock = WIN_TTS_WORKER.get_or_init(|| tokio::sync::Mutex::new(None));
-    let mut guard = lock.lock().await;
-    if guard.is_none() {
-        *guard = Some(WinTtsWorker::spawn()?);
+        let task = tokio::task::spawn_blocking(move || {
+            synthesize_windows_tts_winrt(&text_owned, winrt_rate, &voice_sel, &lang_sel)
+        });
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .map_err(|_| "Windows TTS timed out".to_string())?
+            .map_err(|e| format!("Windows TTS task failed: {e}"))?
     }
-
-    let res = guard.as_mut().unwrap().synthesize(&payload).await;
-    if let Err(err) = res {
-        // Drop the broken/timed-out worker so the next call respawns cleanly.
-        *guard = None;
-        return Err(err);
+    #[cfg(not(windows))]
+    {
+        let _ = (rate, voice, lang);
+        Err("Windows TTS is only available on Windows".into())
     }
-    drop(guard);
-
-    std::fs::read(&wav_path).map_err(|e| format!("read TTS wav: {e}"))
 }
 
 /// Synthesizes natural neural speech (MP3) via OpenAI `/v1/audio/speech`.
@@ -1706,5 +1649,21 @@ mod tests {
         assert_eq!(voice_keys_status(tmp.path())["groq"]["configured"], true);
         delete_api_key(tmp.path(), "groq").unwrap();
         assert_eq!(voice_keys_status(tmp.path())["groq"]["configured"], false);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn winrt_tts_lists_voices_and_synthesizes_wav() {
+        let voices = list_windows_voices().await;
+        // On headless CI runners with no installed speech voices this may be empty;
+        // when at least one voice is installed, verify native in-memory WAV synthesis.
+        if !voices.is_empty() {
+            assert!(voices.iter().all(|v| v.engine == "winrt" && !v.id.is_empty()));
+            let wav = synthesize_windows_tts("Hello from Relie", 1.0, None, Some("en"))
+                .await
+                .expect("native WinRT TTS synthesis should succeed");
+            assert!(wav.len() > 44, "expected WAV bytes, got {} bytes", wav.len());
+            assert_eq!(&wav[0..4], b"RIFF");
+        }
     }
 }

@@ -6,3 +6,7 @@ resolver = "2"
 
 [patch.crates-io]
 gpui = { path = "desktop/vendor/gpui" }
+
+# Strip debug info and local build paths from release binaries while keeping standard PE sections intact.
+[profile.release]
+strip = "debuginfo"

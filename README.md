@@ -195,7 +195,7 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 - Optional, detected in **Settings → System Checks**: `pandoc`, `typst`, `python` + `pymupdf`, `ffmpeg`
 
 ### Install
-1. Download the latest `Relie_x.x.x_x64-setup.exe` (NSIS per-user installer, no admin rights required) or `Relie_x.x.x_x64_en-US.msi` from [GitHub Releases](https://github.com/jamp-scp28/relie/releases).
+1. Download the latest `Relie_x.x.x_x64_en-US.msi` (**recommended** Windows Installer, installs per-machine to `C:\Program Files\Relie` via `msiexec.exe`) or `Relie_x.x.x_x64-setup.exe` (NSIS per-machine installer) from [GitHub Releases](https://github.com/jamp-scp28/relie/releases).
 2. Run the installer. Free code signing for official releases is provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (see [Code signing & verification](#code-signing--verification)).
    > Until signed releases ship, SmartScreen may warn you on first launch. Click **More info → Run anyway**, and optionally verify the download hash against `SHA256SUMS.txt`.
 3. On first launch Relie creates your workspace in `Documents\Relie`. You can move it later in **Settings → Workspace**.

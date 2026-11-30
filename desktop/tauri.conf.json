@@ -23,7 +23,8 @@
       "../workspace.example/": "workspace.example/"
     },
     "windows": {
-      "nsis": { "installMode": "currentUser" }
+      "nsis": { "installMode": "perMachine" },
+      "wix": { "language": "en-US" }
     }
   }
 }

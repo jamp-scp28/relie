@@ -105,7 +105,17 @@ Habits that help reputation build:
 - Always timestamp signatures.
 - Keep file names, product name and publisher stable across releases.
 - Do not ship unsigned builds through the Releases page.
-- Avoid behavior that antivirus heuristics dislike: no self-modifying executables, no packers (UPX), no hidden downloads of executables. Runtime downloads (speech models, ONNX Runtime) happen only when the user enables those features; keep it that way.
+- Avoid behavior that antivirus heuristics dislike: no self-modifying executables, no packers (UPX), no hidden downloads of executables, and no hidden inline PowerShell reflection scripts. Runtime downloads (speech models, ONNX Runtime) happen only when the user enables those features; keep it that way.
+
+## 4. EDR / Antivirus false-positive hardening
+
+In addition to code signing, Relie applies standard Windows binary & runtime hygiene to minimize Static AI and Behavioral AI false positives (e.g., SentinelOne, Microsoft Defender):
+
+- **Complete PE metadata & manifest:** `relie-desktop.exe` embeds full Windows version resources (`CompanyName`, `ProductName`, `FileDescription`, `LegalCopyright`, `OriginalFilename`, `InternalName`, `FileVersion`, `ProductVersion`) and an explicit application manifest (`desktop/app.manifest`) with `requestedExecutionLevel level="asInvoker"`, Windows 10/11 `<compatibility>`, and `<longPathAware>`.
+- **Clean release binaries:** `[profile.release]` strips debug info (`strip = "debuginfo"`) so local developer paths and raw debug sections aren't shipped in release executables.
+- **Per-machine install location:** Both the recommended `.msi` installer (`msiexec.exe`) and the NSIS `.exe` installer (`installMode: "perMachine"`) install to admin-protected `C:\Program Files\Relie` rather than user-writable `%LOCALAPPDATA%`.
+- **Native Windows APIs instead of inline PowerShell:** Windows TTS (`server/src/infra/voice.rs`) calls WinRT `Windows.Media.SpeechSynthesis.SpeechSynthesizer` directly in-process in Rust (no hidden `powershell.exe` + `Add-Type` / reflection child process, no temp WAV files).
+- **Managed endpoints (e.g., SentinelOne):** Before signing is live, allowlist by release **SHA-256 hash** (from `SHA256SUMS.txt`). Once signed, switch to a **Certificate / Signer** exclusion and submit the signed release to Microsoft WDSI and SentinelOne Labs (`report@sentinelone.com`) with the SHA-256, VirusTotal link, and GitHub Release URL.
 
 ## Done when
 

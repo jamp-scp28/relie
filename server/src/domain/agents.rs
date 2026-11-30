@@ -11,10 +11,10 @@ use std::path::Path;
 /// ("mcp__<server>"), claude rejects a global "mcp__*" wildcard. `tools`: plugin tool commands this session may run.
 /// `read`: folders outside the workspace the agent may read (built-in plugins' skills).
 pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<String> {
-    // Web research and claude's own file/skill tools. Claude in Chrome is only allowed when granted (it's in `mcp`).
+    // Web search and claude's own file/skill tools. No WebFetch: it can pull arbitrary URLs (exfiltration channel).
+    // Claude in Chrome is only allowed when granted (it's in `mcp`).
     let mut t: Vec<String> = [
         "WebSearch",
-        "WebFetch",
         "Glob",
         "Grep",
         "TodoWrite",
@@ -47,11 +47,12 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
             commands.push(format!("python -I {script}")); // isolated mode, same script
         }
     }
+    // No arbitrary-path file commands (cp/mv/cat/grep/ls/Get-Content/Copy-Item…): a "Bash(cat:*)" rule takes any
+    // path on disk, which would bypass the working-folder scoping above. Agents read, search and move files with
+    // the path-scoped built-in tools (Read/Glob/Grep/Edit/Write) instead.
     commands.extend(
         [
-            "mkdir", "mv", "cp",
-            // looking around folders and files (read-only)
-            "ls", "dir", "cat", "head", "tail", "wc", "grep", "find", "tree", "pwd",
+            "mkdir", "pwd",
             // reports: compiling .typ to PDF
             "typst compile", "typst query",
         ]
@@ -59,9 +60,6 @@ pub fn claude_tools(mcp: &[String], tools: &[String], read: &[String]) -> Vec<St
     );
     for c in commands {
         t.push(format!("Bash({c}:*)"));
-        t.push(format!("PowerShell({c}:*)"));
-    }
-    for c in ["New-Item", "Move-Item", "Copy-Item", "Get-ChildItem", "Get-Content", "Get-Item", "Select-String", "Test-Path", "Resolve-Path", "Measure-Object"] {
         t.push(format!("PowerShell({c}:*)"));
     }
     t
@@ -107,10 +105,10 @@ pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String
          keep the turn alive by checking manage_task status until it completes, inspect the exit code/output, and only write your \
          final response when the job is completely finished.\n\
          Output Discipline & Context Hygiene: keep the conversational context lean to avoid token runaway and rate limits. \
-         Never run `cat` or print entire source files to stdout; use targeted tools (Read with line ranges, grep, head, tail). \
+         Never run `cat` or print entire source files to stdout; use targeted tools (Read with line ranges, Grep, Glob). \
          Run test suites and builds quietly where possible (e.g. `cargo test -q`, `npm test --silent`). \
          If a command generates large output (e.g. build logs, full test runs, schema dumps), redirect stdout to a log file \
-         in your scratch folder (e.g. `cmd > {scratch}/run.log 2>&1`), then grep or tail errors/summary into context. Only bring the relevant \
+         in your scratch folder (e.g. `cmd > {scratch}/run.log 2>&1`), then Grep or Read (with an offset) the errors/summary into context. Only bring the relevant \
          error lines and status code into the conversation.\n\
          \n\
          User instruction:\n\
@@ -489,7 +487,7 @@ pub fn mentions(prompt: &str) -> Vec<String> {
 }
 
 /// Whether a prompt clearly asks for a real browser (so Claude in Chrome is worth its ~6k-token system-prompt block).
-/// Deliberately narrow: bare URLs don't count (PDF links, docs), since WebFetch/tools cover those.
+/// Deliberately narrow: bare URLs don't count (PDF links, docs), since WebSearch/tools cover those.
 pub fn browser_intent(prompt: &str) -> bool {
     const CUES: [&str; 14] = [
         "navegador",
@@ -745,6 +743,27 @@ mod tests {
         assert!(!claude_tools(&[], &[], &[]).iter().any(|t| t.contains("claude-in-chrome")));
         let granted = claude_tools(&["claude-in-chrome".into()], &[], &[]);
         assert!(granted.contains(&"mcp__claude-in-chrome".to_string()));
+    }
+
+    #[test]
+    fn claude_tools_omits_webfetch_and_unscoped_file_commands() {
+        let t = claude_tools(&[], &["python plugins/x/run.py".into()], &[]);
+        assert!(!t.iter().any(|x| x == "WebFetch"));
+        for c in [
+            "cp", "mv", "cat", "head", "tail", "grep", "find", "ls", "dir", "tree", "wc",
+            "Copy-Item", "Move-Item", "Get-Content", "Get-ChildItem", "Get-Item", "Select-String",
+            "New-Item", "Resolve-Path", "Test-Path", "Measure-Object",
+        ] {
+            for shell in ["Bash", "PowerShell"] {
+                let rule = format!("{shell}({c}:*)");
+                assert!(!t.contains(&rule), "{rule} must not be allowed");
+            }
+        }
+        // still allowed: plugin commands, mkdir, typst, built-in path-scoped tools
+        assert!(t.contains(&"Bash(python plugins/x/run.py:*)".to_string()));
+        assert!(t.contains(&"PowerShell(mkdir:*)".to_string()));
+        assert!(t.contains(&"Bash(typst compile:*)".to_string()));
+        assert!(t.contains(&"Grep".to_string()) && t.contains(&"Glob".to_string()));
     }
 
     #[test]

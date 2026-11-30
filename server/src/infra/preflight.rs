@@ -160,10 +160,10 @@ pub async fn run_preflight(
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(crate::infra::os::NO_WINDOW);
+    let mut std_cmd = crate::infra::gitstatus::safe_git(Some(dir));
+    std_cmd.args(args);
+    let mut cmd = Command::from(std_cmd);
+    cmd.kill_on_drop(true);
 
     let out = cmd
         .output()

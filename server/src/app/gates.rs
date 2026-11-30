@@ -391,13 +391,8 @@ fn target_files(ask: &RepoAsk) -> Result<Vec<String>, String> {
 
 /// `git -C repo args…` → (success, stdout, stderr). No console window on Windows.
 fn git_raw(repo: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(repo).args(["-c", "core.quotepath=off"]).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = gitstatus::safe_git(Some(repo));
+    cmd.args(["-c", "core.quotepath=off"]).args(args);
     let out = cmd.output().map_err(|e| format!("git: {e}"))?;
     Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).trim().to_string()))
 }
@@ -432,7 +427,7 @@ fn diff_of(root: &Path, files: &[String]) -> Result<(String, bool), String> {
                 break;
             }
             // --no-index exits 1 when the files differ, which they always do here: take stdout either way.
-            let (_, out, _) = git_raw(root, &["diff", "--no-color", "--no-index", "--", "/dev/null", f])?;
+            let (_, out, _) = git_raw(root, &["diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", f])?;
             if out.starts_with("diff ") {
                 text.push_str(&out);
             }

@@ -274,13 +274,8 @@ fn extract(parser: &mut Parser, query: &Query, src: &str) -> FileTags {
 /// Source files of the repo, relative with forward slashes: git's view (tracked + untracked, minus .gitignore'd);
 /// outside git, a walk that skips hidden folders and the usual build/dependency output.
 fn list_files(repo: &Path) -> Vec<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(repo).args(["ls-files", "-co", "--exclude-standard", "-z"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-    }
+    let mut cmd = crate::infra::gitstatus::safe_git(Some(repo));
+    cmd.args(["ls-files", "-co", "--exclude-standard", "-z"]);
     let mut files: Vec<String> = match cmd.output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .split('\0')

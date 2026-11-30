@@ -749,6 +749,48 @@ pub struct FlowmapDelta {
     pub hazards: Vec<String>,
 }
 
+/// Structural and behavioral impact summary computed across changed files/symbols.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImpactDelta {
+    #[serde(alias = "changed_symbols")]
+    pub changed_symbols: Vec<String>,
+    #[serde(alias = "impacted_callers")]
+    pub impacted_callers: Vec<String>,
+    #[serde(alias = "impacted_files")]
+    pub impacted_files: Vec<String>,
+    #[serde(alias = "breaking_changes")]
+    pub breaking_changes: Vec<String>,
+    pub hazards: Vec<String>,
+}
+
+/// Severity of a deterministic security or secret-scan finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecuritySeverity {
+    #[serde(alias = "CRITICAL", alias = "Critical")]
+    Critical,
+    #[serde(alias = "HIGH", alias = "High")]
+    High,
+    #[default]
+    #[serde(alias = "MEDIUM", alias = "Medium")]
+    Medium,
+    #[serde(alias = "LOW", alias = "Low")]
+    Low,
+}
+
+/// Deterministic security or secret-scan finding attached to a preflight packet.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecurityFinding {
+    pub id: String,
+    pub severity: SecuritySeverity,
+    pub rule: String,
+    pub file: String,
+    pub line: Option<usize>,
+    pub summary: String,
+}
+
 /// Zero-LLM deterministic preflight summary attached to an integration branch before merge.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -764,6 +806,10 @@ pub struct PreflightPacket {
     pub verify_passed: Option<bool>,
     pub verify_summary: Option<String>,
     pub flowmap_delta: Option<FlowmapDelta>,
+    #[serde(alias = "impact_delta")]
+    pub impact_delta: Option<ImpactDelta>,
+    #[serde(alias = "security_findings")]
+    pub security_findings: Vec<SecurityFinding>,
     pub risk_tier: RiskTier,
     pub risk_reasons: Vec<String>,
 }

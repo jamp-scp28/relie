@@ -2,6 +2,10 @@
 name = "relie-desktop"
 version = "0.3.55"
 edition = "2021"
+description = "Relie desktop app: Tauri shell for the Relie local assistant"
+license = "GPL-3.0"
+repository = "https://github.com/jamp-scp28/relie"
+homepage = "https://github.com/jamp-scp28/relie"
 
 [build-dependencies]
 tauri-build = { version = "2.7", features = [] }

@@ -171,12 +171,14 @@ pub fn targets_for(mode: FaceMode, level: f32, t: f32, cursor: (f32, f32)) -> Ta
 const POSE_STEP: f32 = 1.0 / 32.0;
 /// Quantization step for the voice-wave amplitude so speaking reuses cached layer frames.
 const WAVE_AMP_STEP: f32 = 1.0 / 8.0;
-/// Quantization step in degrees for the right-eye rotation (15° = 4 frames per 60° hexagon symmetry).
-const EYE_ROT_STEP_DEG: f32 = 15.0;
-/// Number of discrete traveling-wave phases for the voice-wave mouth.
-const WAVE_PHASES: u32 = 6;
+/// Quantization step in degrees for the right-eye rotation. 3° (20 frames per 60° hexagon symmetry) moves the
+/// eye's edge by about a third of a device pixel per step at the island's size, so rotation reads as smooth;
+/// a layer raster costs well under a millisecond, so coarser steps (which stutter at 2-4 updates/s) buy nothing.
+const EYE_ROT_STEP_DEG: f32 = 3.0;
+/// Number of discrete traveling-wave phases for the voice-wave mouth (fine enough that the wave glides).
+const WAVE_PHASES: u32 = 24;
 /// Rendered frames kept by [`FaceRaster`] (about 25 KB of atlas each at 80 x 80 device px).
-const FRAME_CACHE: usize = 96;
+const FRAME_CACHE: usize = 192;
 
 /// Below this the pose counts as settled and frames stop.
 const SETTLE_EPS: f32 = 0.004;
@@ -376,8 +378,8 @@ fn right_eye_rotation(mode: FaceMode, t: f32, reduced_motion: bool) -> (f32, f32
         ((wrapped / EYE_ROT_STEP_DEG).round() * EYE_ROT_STEP_DEG).rem_euclid(period)
     };
     match mode {
-        // Idle stays calm (gentle drift every few seconds) so settled idle rarely re-rasters.
-        FaceMode::Idle => (0.0, 0.0),
+        // Idle keeps a slow ambient drift so the avatar stays alive without any hotkey/mode change.
+        FaceMode::Idle => (quant(t * 6.0, 60.0), -quant(t * 9.0, 180.0)),
         // Active modes rotate outer hexagons clockwise and inner mechanical rings counter-clockwise.
         FaceMode::Listening => (quant(t * 30.0, 60.0), -quant(t * 45.0, 180.0)),
         FaceMode::Thinking => (quant(t * 60.0, 60.0), -quant(t * 90.0, 180.0)),
@@ -581,11 +583,15 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
         0
     } else {
         match mode {
-            FaceMode::Speaking => ((anim.t * 10.0) as u32) % WAVE_PHASES,
-            FaceMode::Listening => ((anim.t * 5.0) as u32) % WAVE_PHASES,
-            FaceMode::Thinking => ((anim.t * 6.0) as u32) % WAVE_PHASES,
-            FaceMode::Alert => ((anim.t * 8.0) as u32) % WAVE_PHASES,
-            FaceMode::Idle | FaceMode::Happy | FaceMode::Worried => 0,
+            // Phases per second; WAVE_PHASES phases make one full wave cycle.
+            FaceMode::Speaking => ((anim.t * 40.0) as u32) % WAVE_PHASES,
+            FaceMode::Listening => ((anim.t * 20.0) as u32) % WAVE_PHASES,
+            FaceMode::Thinking => ((anim.t * 24.0) as u32) % WAVE_PHASES,
+            FaceMode::Alert => ((anim.t * 32.0) as u32) % WAVE_PHASES,
+            // Slow ambient ripple (one cycle every 6 s idle, 4 s happy).
+            FaceMode::Idle => ((anim.t * 4.0) as u32) % WAVE_PHASES,
+            FaceMode::Happy => ((anim.t * 6.0) as u32) % WAVE_PHASES,
+            FaceMode::Worried => 0,
         }
     };
     let phase_rad = (phase_idx as f32 / WAVE_PHASES as f32) * std::f32::consts::TAU;
@@ -601,8 +607,14 @@ pub fn face_layers(anim: &FaceAnim, mode: FaceMode) -> FaceLayers {
     for (idx, &(_x, base_h, _w)) in WAVE_BARS.iter().enumerate() {
         let h = match mode {
             // Calm, compact resting equalizer in Idle so active speech stands out unmistakably.
-            FaceMode::Idle => (base_h * 0.45).clamp(3.5, 13.0),
-            FaceMode::Happy => (base_h * 0.72).clamp(4.0, 22.0),
+            FaceMode::Idle => {
+                let ripple = 0.8 + 0.2 * (phase_rad + idx as f32 * 0.7).sin();
+                (base_h * 0.45 * ripple).clamp(3.5, 13.0)
+            }
+            FaceMode::Happy => {
+                let ripple = 0.85 + 0.15 * (phase_rad + idx as f32 * 0.7).sin();
+                (base_h * 0.72 * ripple).clamp(4.0, 22.0)
+            }
             FaceMode::Worried => (base_h * 0.35).clamp(3.0, 11.0),
             FaceMode::Thinking => {
                 let pos = (idx as f32 / 8.0) * std::f32::consts::TAU;
@@ -866,10 +878,14 @@ mod tests {
     #[test]
     fn right_eye_rotates_in_active_modes_and_respects_reduced_motion() {
         let (h0, r0) = right_eye_rotation(FaceMode::Thinking, 0.0, false);
-        let (h1, r1) = right_eye_rotation(FaceMode::Thinking, 0.5, false);
+        let (h1, r1) = right_eye_rotation(FaceMode::Thinking, 0.1, false);
         assert_ne!(h0, h1, "thinking mode should rotate outer right-eye hexagon");
         assert_ne!(r0, r1, "thinking mode should counter-rotate inner right-eye rings");
         assert_eq!(right_eye_rotation(FaceMode::Thinking, 0.5, true), (0.0, 0.0));
+        // Thinking advances at least every 1/20 s (no multi-hundred-ms stalls between steps).
+        let steps = (0..30).map(|i| right_eye_rotation(FaceMode::Thinking, i as f32 / 30.0, false)).collect::<Vec<_>>();
+        assert!(steps.windows(2).filter(|w| w[0] != w[1]).count() >= 15, "{steps:?}");
+        assert_ne!(right_eye_rotation(FaceMode::Idle, 0.0, false), right_eye_rotation(FaceMode::Idle, 2.0, false));
     }
 
     #[test]
@@ -980,19 +996,23 @@ mod tests {
     }
 
     #[test]
-    fn speaking_reuses_a_small_set_of_frames() {
-        // 10 s of speaking at 30 fps: distinct layer documents (= rasters with an unbounded cache).
+    fn speaking_rerasters_only_the_moving_layers() {
+        // 10 s of speaking at 30 fps: the halo and chassis layers come from a handful of cached frames; only the
+        // rotating eye and the voice wave produce new frames, and each stays within one cycle's worth of docs.
         let t0 = Instant::now();
         let mut anim = FaceAnim::new(t0);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: [std::collections::HashSet<String>; 4] = Default::default();
         for i in 0..300u32 {
             anim.step(FaceMode::Speaking, 0.0, (0.0, 0.0), t0 + Duration::from_millis(33) * i);
             let layers = face_layers(&anim, FaceMode::Speaking);
-            for d in 0..4 {
-                seen.insert(layers.doc(d));
+            for (d, set) in seen.iter_mut().enumerate() {
+                set.insert(layers.doc(d));
             }
         }
-        assert!(seen.len() <= FRAME_CACHE, "speaking needs {} distinct layer frames (cache holds {FRAME_CACHE})", seen.len());
+        let counts = seen.each_ref().map(|s| s.len());
+        assert!(counts[0] + counts[1] <= 48, "static layers re-rastered: {counts:?}");
+        assert!(counts[2] >= 10 && counts[3] >= 10, "eye and wave should move smoothly: {counts:?}");
+        assert!(counts[2] + counts[3] <= 300 * 2, "{counts:?}");
     }
 
     #[test]
@@ -1006,8 +1026,9 @@ mod tests {
     }
 
     #[test]
-    fn idle_float_rarely_changes_the_svg() {
-        // 10 s of settled idle at the idle float tick: count distinct consecutive SVGs (= re-rasters).
+    fn idle_drifts_gently_without_hotkeys() {
+        // 10 s of settled idle at the idle tick: the face keeps an ambient drift (no mode change needed) but
+        // re-renders well below the tick rate, and the chassis layer is only re-rastered by the float.
         let t0 = Instant::now();
         let mut anim = FaceAnim::new(t0);
         anim.next_blink = t0 + Duration::from_secs(3600);
@@ -1015,16 +1036,22 @@ mod tests {
             anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0 + Duration::from_millis(16 * i));
         }
         let mut prev = String::new();
-        let mut rasters = 0;
-        for i in 0..100u64 {
+        let mut renders = 0;
+        let (mut eye, mut wave) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for i in 0..300u64 {
             anim.step(FaceMode::Idle, 0.0, (0.0, 0.0), t0 + Duration::from_secs(1) + IDLE_FRAME * i as u32);
+            let layers = face_layers(&anim, FaceMode::Idle);
+            eye.insert(layers.doc(2));
+            wave.insert(layers.doc(3));
             let svg = robot_svg(&anim, FaceMode::Idle);
             if svg != prev {
-                rasters += 1;
+                renders += 1;
                 prev = svg;
             }
         }
-        assert!(rasters <= 35, "idle face re-rastered {rasters} times in 10 s (every tick, 100, before snapping)");
+        assert!(eye.len() >= 10, "idle right eye should drift: {} frames", eye.len());
+        assert!(wave.len() >= 10, "idle voice wave should ripple: {} frames", wave.len());
+        assert!(renders <= 200, "idle face re-rendered {renders} of 300 ticks in 10 s");
     }
 
     #[test]

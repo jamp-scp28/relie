@@ -86,6 +86,48 @@ pub struct FlowmapDelta {
     pub hazards: Vec<String>,
 }
 
+/// Structural and behavioral impact summary computed across changed files/symbols.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImpactDelta {
+    #[serde(alias = "changed_symbols")]
+    pub changed_symbols: Vec<String>,
+    #[serde(alias = "impacted_callers")]
+    pub impacted_callers: Vec<String>,
+    #[serde(alias = "impacted_files")]
+    pub impacted_files: Vec<String>,
+    #[serde(alias = "breaking_changes")]
+    pub breaking_changes: Vec<String>,
+    pub hazards: Vec<String>,
+}
+
+/// Severity of a deterministic security or secret-scan finding.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SecuritySeverity {
+    #[serde(alias = "CRITICAL", alias = "Critical")]
+    Critical,
+    #[serde(alias = "HIGH", alias = "High")]
+    High,
+    #[default]
+    #[serde(alias = "MEDIUM", alias = "Medium")]
+    Medium,
+    #[serde(alias = "LOW", alias = "Low")]
+    Low,
+}
+
+/// Deterministic security or secret-scan finding attached to a preflight packet.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SecurityFinding {
+    pub id: String,
+    pub severity: SecuritySeverity,
+    pub rule: String,
+    pub file: String,
+    pub line: Option<usize>,
+    pub summary: String,
+}
+
 /// Zero-LLM deterministic preflight summary attached to an integration branch before merge.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
@@ -101,6 +143,10 @@ pub struct PreflightPacket {
     pub verify_passed: Option<bool>,
     pub verify_summary: Option<String>,
     pub flowmap_delta: Option<FlowmapDelta>,
+    #[serde(alias = "impact_delta")]
+    pub impact_delta: Option<ImpactDelta>,
+    #[serde(alias = "security_findings")]
+    pub security_findings: Vec<SecurityFinding>,
     pub risk_tier: RiskTier,
     pub risk_reasons: Vec<String>,
 }
@@ -119,6 +165,8 @@ impl Default for PreflightPacket {
             verify_passed: None,
             verify_summary: None,
             flowmap_delta: None,
+            impact_delta: None,
+            security_findings: Vec::new(),
             risk_tier: RiskTier::Low,
             risk_reasons: Vec::new(),
         }
@@ -240,6 +288,49 @@ pub fn compute_risk_tier(
 
     let has_secondary_blast = flowmap_delta.is_some_and(|d| !d.secondary_blast_radius.is_empty() || !d.removed_flows.is_empty());
     if scope_drift.has_drift() || has_secondary_blast || lines_changed >= 200 || files_changed >= 6 {
+        return RiskTier::Medium;
+    }
+
+    RiskTier::Low
+}
+
+/// Computes a deterministic `RiskTier` from preflight, impact-delta, and security-finding signals.
+pub fn compute_impact_risk_tier(
+    critical_paths_hit: &[String],
+    scope_drift: &ScopeDrift,
+    impact_delta: Option<&ImpactDelta>,
+    security_findings: &[SecurityFinding],
+    files_changed: usize,
+    lines_changed: usize,
+    verify_passed: Option<bool>,
+) -> RiskTier {
+    let has_critical_security = security_findings
+        .iter()
+        .any(|f| matches!(f.severity, SecuritySeverity::Critical | SecuritySeverity::High));
+    let has_impact_hazards =
+        impact_delta.is_some_and(|d| !d.hazards.is_empty() || !d.breaking_changes.is_empty());
+
+    if !critical_paths_hit.is_empty()
+        || verify_passed == Some(false)
+        || has_critical_security
+        || has_impact_hazards
+        || lines_changed >= 800
+        || files_changed >= 20
+    {
+        return RiskTier::Critical;
+    }
+
+    let has_medium_security =
+        security_findings.iter().any(|f| matches!(f.severity, SecuritySeverity::Medium));
+    let has_blast_radius = impact_delta
+        .is_some_and(|d| !d.impacted_callers.is_empty() || !d.impacted_files.is_empty());
+
+    if scope_drift.has_drift()
+        || has_medium_security
+        || has_blast_radius
+        || lines_changed >= 200
+        || files_changed >= 6
+    {
         return RiskTier::Medium;
     }
 
@@ -388,11 +479,160 @@ Looks mostly solid.
             changed_files: vec!["server/src/domain/review.rs".into()],
             insertions: 120,
             deletions: 5,
+            impact_delta: Some(ImpactDelta {
+                changed_symbols: vec!["compute_impact_risk_tier".into()],
+                impacted_callers: vec!["build_preflight".into()],
+                impacted_files: vec!["server/src/app/review.rs".into()],
+                breaking_changes: Vec::new(),
+                hazards: Vec::new(),
+            }),
+            security_findings: vec![SecurityFinding {
+                id: "SEC-1".into(),
+                severity: SecuritySeverity::High,
+                rule: "hardcoded-secret".into(),
+                file: "server/src/config.rs".into(),
+                line: Some(42),
+                summary: "Potential API token literal".into(),
+            }],
             risk_tier: RiskTier::Low,
             ..Default::default()
         };
         let json = serde_json::to_string(&pkt).unwrap();
         let back: PreflightPacket = serde_json::from_str(&json).unwrap();
         assert_eq!(pkt, back);
+    }
+
+    #[test]
+    fn impact_delta_and_security_finding_serde_aliases() {
+        let impact_json = r#"{
+            "changed_symbols": ["parse_token"],
+            "impacted_callers": ["auth_middleware"],
+            "impacted_files": ["server/src/auth.rs"],
+            "breaking_changes": ["removed legacy field"],
+            "hazards": ["auth bypass risk"]
+        }"#;
+        let impact: ImpactDelta = serde_json::from_str(impact_json).unwrap();
+        assert_eq!(impact.changed_symbols, vec!["parse_token"]);
+        assert_eq!(impact.impacted_callers, vec!["auth_middleware"]);
+        assert_eq!(impact.impacted_files, vec!["server/src/auth.rs"]);
+        assert_eq!(impact.breaking_changes, vec!["removed legacy field"]);
+        assert_eq!(impact.hazards, vec!["auth bypass risk"]);
+
+        let round_trip = serde_json::to_string(&impact).unwrap();
+        assert!(round_trip.contains("changedSymbols"));
+        assert_eq!(serde_json::from_str::<ImpactDelta>(&round_trip).unwrap(), impact);
+
+        let finding_json = r#"{
+            "id": "SEC-42",
+            "severity": "CRITICAL",
+            "rule": "sql-injection",
+            "file": "server/src/db.rs",
+            "line": 99,
+            "summary": "Unparameterized query"
+        }"#;
+        let finding: SecurityFinding = serde_json::from_str(finding_json).unwrap();
+        assert_eq!(finding.severity, SecuritySeverity::Critical);
+        assert_eq!(finding.line, Some(99));
+
+        let low_finding: SecurityFinding = serde_json::from_str(r#"{"severity":"Low"}"#).unwrap();
+        assert_eq!(low_finding.severity, SecuritySeverity::Low);
+        let default_finding: SecurityFinding = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(default_finding.severity, SecuritySeverity::Medium);
+    }
+
+    #[test]
+    fn impact_risk_tier_classification() {
+        let clean = ScopeDrift { in_scope_files: vec!["a.rs".into()], ..Default::default() };
+        let low_impact = ImpactDelta {
+            changed_symbols: vec!["helper".into()],
+            ..Default::default()
+        };
+        let low_sec = vec![SecurityFinding {
+            severity: SecuritySeverity::Low,
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, Some(&low_impact), &low_sec, 1, 40, Some(true)),
+            RiskTier::Low
+        );
+
+        let caller_impact = ImpactDelta {
+            impacted_callers: vec!["caller_fn".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, Some(&caller_impact), &[], 1, 20, Some(true)),
+            RiskTier::Medium
+        );
+        let med_sec = vec![SecurityFinding {
+            severity: SecuritySeverity::Medium,
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &med_sec, 1, 20, Some(true)),
+            RiskTier::Medium
+        );
+        let drifted = ScopeDrift { unexpected_files: vec!["b.rs".into()], ..Default::default() };
+        assert_eq!(
+            compute_impact_risk_tier(&[], &drifted, None, &[], 2, 50, Some(true)),
+            RiskTier::Medium
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &[], 7, 100, Some(true)),
+            RiskTier::Medium
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &[], 2, 250, None),
+            RiskTier::Medium
+        );
+
+        let breaking_impact = ImpactDelta {
+            breaking_changes: vec!["changed public signature".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, Some(&breaking_impact), &[], 1, 10, Some(true)),
+            RiskTier::Critical
+        );
+        let hazard_impact = ImpactDelta {
+            hazards: vec!["dropped auth guard".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, Some(&hazard_impact), &[], 1, 10, Some(true)),
+            RiskTier::Critical
+        );
+        let high_sec = vec![SecurityFinding {
+            severity: SecuritySeverity::High,
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &high_sec, 1, 10, Some(true)),
+            RiskTier::Critical
+        );
+        let crit_sec = vec![SecurityFinding {
+            severity: SecuritySeverity::Critical,
+            ..Default::default()
+        }];
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &crit_sec, 1, 10, Some(true)),
+            RiskTier::Critical
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&["server/src/app/gates.rs".into()], &clean, None, &[], 1, 10, Some(true)),
+            RiskTier::Critical
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &[], 1, 10, Some(false)),
+            RiskTier::Critical
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &[], 25, 100, Some(true)),
+            RiskTier::Critical
+        );
+        assert_eq!(
+            compute_impact_risk_tier(&[], &clean, None, &[], 3, 900, Some(true)),
+            RiskTier::Critical
+        );
     }
 }

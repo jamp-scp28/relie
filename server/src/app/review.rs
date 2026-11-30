@@ -283,6 +283,8 @@ pub fn build_preflight_packet(
         verify_passed,
         verify_summary,
         flowmap_delta,
+        impact_delta: None,
+        security_findings: Vec::new(),
         risk_tier,
         risk_reasons,
     }

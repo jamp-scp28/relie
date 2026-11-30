@@ -1,55 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="60 5 392 392" width="512" height="512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="metalLight" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#8b949e" />
-      <stop offset="50%" stop-color="#586069" />
-      <stop offset="100%" stop-color="#373e47" />
-    </linearGradient>
+    
+    <clipPath id="visor-clip">
+      <rect x="122" y="72" width="268" height="364" rx="134" />
+    </clipPath>
 
-    <linearGradient id="metalMid" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#6e7681" />
-      <stop offset="100%" stop-color="#30363d" />
-    </linearGradient>
-
-    <linearGradient id="metalDark" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#444c56" />
-      <stop offset="100%" stop-color="#22272e" />
-    </linearGradient>
-
-    <linearGradient id="chassisCore" x1="50%" y1="0%" x2="50%" y2="100%">
-      <stop offset="0%" stop-color="#484f58" />
-      <stop offset="60%" stop-color="#2d333b" />
-      <stop offset="100%" stop-color="#1c2128" />
-    </linearGradient>
-
-    <radialGradient id="eyeSocket" cx="50%" cy="50%" r="50%">
-      <stop offset="65%" stop-color="#0d1117" />
-      <stop offset="92%" stop-color="#161b22" />
-      <stop offset="100%" stop-color="#090c10" />
+    
+    <radialGradient id="visor-bg" cx="50%" cy="44%" r="60%">
+      <stop offset="0%" stop-color="#1e2a34" />
+      <stop offset="68%" stop-color="#141d24" />
+      <stop offset="100%" stop-color="#0e151b" />
     </radialGradient>
 
-    <radialGradient id="irisGlow" cx="45%" cy="42%" r="55%">
-      <stop offset="0%" stop-color="#a5f3fc" />
-      <stop offset="45%" stop-color="#38bdf8" />
-      <stop offset="82%" stop-color="#0284c7" />
-      <stop offset="100%" stop-color="#0369a1" />
+    
+    <radialGradient id="left-eye-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff8c38" stop-opacity="0.45" />
+      <stop offset="55%" stop-color="#e86a17" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#e86a17" stop-opacity="0" />
     </radialGradient>
 
-    <radialGradient id="pupilGrad" cx="40%" cy="35%" r="60%">
-      <stop offset="0%" stop-color="#1e3a5f" />
-      <stop offset="100%" stop-color="#08121e" />
+    <radialGradient id="left-pupil" cx="44%" cy="42%" r="54%">
+      <stop offset="0%" stop-color="#ffd9a8" />
+      <stop offset="55%" stop-color="#ff943d" />
+      <stop offset="100%" stop-color="#d95814" />
     </radialGradient>
 
-    <filter id="cyanGlow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="4" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
+    
+    <radialGradient id="right-eye-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff9d47" stop-opacity="0.42" />
+      <stop offset="58%" stop-color="#e87424" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#e87424" stop-opacity="0" />
+    </radialGradient>
 
-    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="6" result="blur" />
+    <radialGradient id="right-core" cx="45%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#ffe0b3" />
+      <stop offset="62%" stop-color="#ffac63" />
+      <stop offset="100%" stop-color="#f28436" />
+    </radialGradient>
+
+    
+    <linearGradient id="cyan-arc-grad" x1="336" y1="180" x2="328" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7ce3f5" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#5cc6db" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#4bb3c9" stop-opacity="0.35" />
+    </linearGradient>
+
+    
+    <filter id="hud-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="blur" />
       <feMerge>
         <feMergeNode in="blur" />
         <feMergeNode in="SourceGraphic" />
@@ -57,70 +55,222 @@
     </filter>
   </defs>
 
-  <g id="apex-head">
-    <path d="M 250 38 Q 256 30 262 38 L 304 106 Q 308 113 301 116 L 256 96 L 211 116 Q 204 113 208 106 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 256 33 Q 259 33 262 38 L 304 106 Q 308 113 301 116 L 256 96 Z" fill="url(#metalMid)" />
-    <path d="M 211 116 L 256 96 L 301 116 Q 298 120 292 120 L 220 120 Q 214 120 211 116 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.0" stroke-linejoin="round" />
-    <line x1="256" y1="35" x2="256" y2="96" stroke="#9ea7b3" stroke-width="1.2" opacity="0.5" />
+  
+  <g id="chassis">
+    
+    <path d="M 100 188 L 91 188 C 85 188 82 192 82 198 L 82 252 C 82 258 85 262 91 262 L 100 262 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round" />
 
-    <g id="beacon-dots" filter="url(#cyanGlow)">
-      <circle id="dot-top" cx="256" cy="64" r="5.5" fill="#7dd3fc" />
-      <circle id="dot-left" cx="240" cy="83" r="6" fill="#67e8f9" />
-      <circle id="dot-right" cx="272" cy="83" r="6" fill="#67e8f9" />
+    
+    <g id="cyber-receiver">
+      
+      <path d="M 402 130 L 434 130 C 438 130 441 132 443 136 L 450 156 L 410 156 Z" fill="#536675" stroke="#0c1218" stroke-width="3" stroke-linejoin="round" />
+      <path d="M 426 130 L 436 130 L 441 142 L 429 142 Z" fill="#758a99" stroke="#0c1218" stroke-width="2" stroke-linejoin="round" />
+
+      
+      <path d="M 412 266 L 452 266 L 452 288 C 452 296 446 301 438 301 L 414 301 Z" fill="#536675" stroke="#0c1218" stroke-width="3" stroke-linejoin="round" />
+
+      
+      <path d="M 466 172 L 473 172 C 477 172 480 175 480 180 L 480 242 C 480 247 477 250 473 250 L 466 250 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round" />
+
+      
+      <path d="M 408 156 L 458 156 C 464 156 468 160 468 166 L 468 258 C 468 264 464 268 458 268 L 412 268 Z" fill="#758a99" stroke="#0c1218" stroke-width="3" stroke-linejoin="round" />
+
+      
+      <rect x="424" y="168" width="34" height="42" rx="4" fill="#536675" stroke="#0c1218" stroke-width="2.2" />
+
+      
+      <rect x="424" y="220" width="34" height="34" rx="4" fill="#536675" stroke="#0c1218" stroke-width="2.2" />
+      <rect x="445" y="241" width="8" height="8" rx="1.5" fill="#425361" stroke="#0c1218" stroke-width="1.6" />
+    </g>
+
+    
+    <rect x="98" y="28" width="316" height="436" rx="158" fill="#758a99" stroke="#0c1218" stroke-width="3.2" />
+
+    
+    <path d="M 158 64 L 164 72 C 170 74 176 72 182 68 C 228 42 284 42 330 68 C 336 72 342 74 348 72 L 354 64" fill="none" stroke="#0c1218" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+
+    
+    <path d="M 98 280 C 86 282 81 288 81 300 C 84 406 160 482 256 482 C 352 482 428 406 431 300 C 431 288 426 282 414 280 C 414 386 346 462 256 462 C 166 462 98 386 98 280 Z" fill="#566978" stroke="#0c1218" stroke-width="3.2" stroke-linejoin="round" />
+
+    
+    <rect x="112" y="60" width="288" height="386" rx="144" fill="#566978" stroke="#0c1218" stroke-width="2.6" />
+
+    
+    <g id="chin-armor">
+      
+      <path d="M 192 404 L 192 422 C 232 436 280 436 320 422 L 320 404" fill="none" stroke="#0c1218" stroke-width="2.6" stroke-linejoin="round" />
+      
+      <path d="M 200 404 L 200 416 C 236 427 276 427 312 416 L 312 404 Z" fill="#24303a" stroke="#0c1218" stroke-width="2.2" stroke-linejoin="round" />
+      
+      <line x1="208" y1="414" x2="216" y2="416" stroke="#62788a" stroke-width="2.2" stroke-linecap="round" />
+      <line x1="296" y1="416" x2="304" y2="414" stroke="#62788a" stroke-width="2.2" stroke-linecap="round" />
+
+      
+      <path d="M 166 431 L 166 410 C 166 408 168 407 170 407 L 179 407 C 181 407 182 408 182 410 L 182 438" fill="#445563" stroke="#0c1218" stroke-width="2.4" stroke-linejoin="round" />
+      <path d="M 346 431 L 346 410 C 346 408 344 407 342 407 L 333 407 C 331 407 330 408 330 410 L 330 438" fill="#445563" stroke="#0c1218" stroke-width="2.4" stroke-linejoin="round" />
     </g>
   </g>
 
-  <g id="central-body">
-    <path d="M 214 138 L 298 138 Q 308 138 313 147 L 368 252 Q 373 262 367 272 L 318 356 Q 312 365 301 365 L 211 365 Q 200 365 194 356 L 145 272 Q 139 262 144 252 L 199 147 Q 204 138 214 138 Z" fill="url(#metalDark)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 220 152 L 292 152 Q 299 152 303 159 L 352 253 Q 356 261 351 269 L 308 343 Q 304 350 295 350 L 217 350 Q 208 350 204 343 L 161 269 Q 156 261 160 253 L 209 159 Q 213 152 220 152 Z" fill="url(#chassisCore)" stroke="#1b2028" stroke-width="2" />
-    <line x1="256" y1="153" x2="256" y2="349" stroke="#161b22" stroke-width="2.5" />
-    <line x1="257.5" y1="153" x2="257.5" y2="349" stroke="#6e7681" stroke-width="0.8" opacity="0.35" />
-    <path d="M 236 138 L 276 138 L 272 146 L 240 146 Z" fill="url(#metalLight)" stroke="#161b22" stroke-width="1.8" />
+  
+  <g clip-path="url(#visor-clip)">
+    
+    <rect x="122" y="72" width="268" height="364" fill="url(#visor-bg)" />
 
-    <g stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" opacity="0.85" filter="url(#cyanGlow)">
-      <polyline points="234,143 209,143 182,193 173,193" />
-      <line x1="186" y1="186" x2="180" y2="186" />
-      <polyline points="278,143 303,143 330,193 339,193" />
-      <line x1="326" y1="186" x2="332" y2="186" />
-      <line x1="234" y1="358" x2="278" y2="358" />
+    
+    <g id="visor-hud" fill="none">
+      
+      <line x1="256" y1="112" x2="256" y2="336" stroke="#4f6678" stroke-width="1" stroke-opacity="0.45" />
+
+      
+      <path d="M 148 206 A 110 110 0 0 1 364 206" stroke="#5c768a" stroke-width="1" stroke-opacity="0.4" />
+      <path d="M 192 180 A 72 72 0 0 1 320 180" stroke="#5c768a" stroke-width="0.9" stroke-opacity="0.32" />
+      <path d="M 176 146 A 98 98 0 0 1 200 130" stroke="#6d8ba1" stroke-width="3.5" stroke-opacity="0.32" />
+      <path d="M 326 138 A 98 98 0 0 1 344 156" stroke="#6d8ba1" stroke-width="2" stroke-opacity="0.3" />
+      <line x1="162" y1="112" x2="350" y2="112" stroke="#4f6678" stroke-width="0.8" stroke-opacity="0.25" />
+
+      
+      <path d="M 144 300 A 120 120 0 0 0 368 300" stroke="#5c768a" stroke-width="1.1" stroke-opacity="0.35" />
     </g>
-  </g>
 
-  <g id="wing-left">
-    <path d="M 152 172 Q 157 166 161 174 L 174 252 Q 175 260 169 266 L 106 322 Q 97 328 91 320 Q 87 314 91 306 L 146 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 157 184 L 166 248 L 114 296 L 104 291 L 148 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5" />
-    <line x1="154" y1="175" x2="96" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5" />
+    
+    <g id="eye-left" transform="translate(185, 258)">
+      
+      <circle r="54" fill="url(#left-eye-aura)" />
 
-    <path d="M 164 274 L 194 328 L 228 342 Q 234 345 234 353 L 234 365 Q 234 371 227 371 L 96 371 Q 86 371 84 361 Q 82 352 90 345 L 156 277 Q 160 272 164 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 163 292 L 188 335 L 226 351 L 226 365 L 94 365 Q 89 365 92 358 Z" fill="url(#metalDark)" opacity="0.85" />
-    <polyline points="103,355 158,300 165,305" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" filter="url(#cyanGlow)" />
-  </g>
+      
+      <circle r="54" fill="none" stroke="#8fa8bd" stroke-width="1.8" stroke-dasharray="1.5 5.2" stroke-opacity="0.8" />
 
-  <g id="wing-right">
-    <path d="M 360 172 Q 355 166 351 174 L 338 252 Q 337 260 343 266 L 406 322 Q 415 328 421 320 Q 425 314 421 306 L 366 180 Z" fill="url(#metalLight)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 355 184 L 346 248 L 398 296 L 408 291 L 364 192 Z" fill="url(#metalDark)" stroke="#1f242c" stroke-width="1.5" />
-    <line x1="358" y1="175" x2="416" y2="308" stroke="#adbac7" stroke-width="1.2" opacity="0.5" />
+      
+      <circle r="47" fill="none" stroke="#6c8499" stroke-width="3" stroke-dasharray="1.2 2.4" stroke-opacity="0.65" />
+      <circle r="47" fill="none" stroke="#9bb5c9" stroke-width="1.2" stroke-dasharray="32 41.8" stroke-dashoffset="16" stroke-opacity="0.85" />
 
-    <path d="M 348 274 L 318 328 L 284 342 Q 278 345 278 353 L 278 365 Q 278 371 285 371 L 416 371 Q 426 371 428 361 Q 430 352 422 345 L 356 277 Q 352 272 348 274 Z" fill="url(#metalMid)" stroke="#f8fafc" stroke-width="3.5" stroke-linejoin="round" />
-    <path d="M 349 292 L 324 335 L 286 351 L 286 365 L 418 365 Q 423 365 420 358 Z" fill="url(#metalDark)" opacity="0.85" />
-    <polyline points="409,355 354,300 347,305" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round" filter="url(#cyanGlow)" />
-  </g>
+      
+      <circle r="41" fill="none" stroke="#96b0c4" stroke-width="1.5" stroke-opacity="0.9" />
 
-  <g id="eye-assembly">
-    <circle cx="256" cy="256" r="76" fill="#1c2128" stroke="#11151b" stroke-width="3" />
-    <circle cx="256" cy="256" r="72" fill="url(#eyeSocket)" stroke="#444c56" stroke-width="1.5" />
-    <circle id="eye-halo" cx="256" cy="256" r="61" stroke="#67e8f9" stroke-width="3.5" fill="none" filter="url(#softGlow)" />
-    <circle cx="256" cy="256" r="61" stroke="#e0f2fe" stroke-width="1.2" fill="none" opacity="0.85" />
+      
+      <circle r="35" fill="none" stroke="#0d141a" stroke-width="6.5" />
+      <circle r="37.5" fill="none" stroke="#d9823b" stroke-width="0.9" stroke-opacity="0.65" />
 
-    <g id="eye-gaze">
-      <circle cx="256" cy="256" r="49" fill="url(#irisGlow)" />
-      <circle cx="256" cy="256" r="39" stroke="#bae6fd" stroke-width="1" fill="none" opacity="0.35" />
-      <circle id="eye-pupil" cx="256" cy="256" r="23" fill="url(#pupilGrad)" />
-      <circle cx="271" cy="241" r="9.5" fill="#ffffff" opacity="0.92" />
-      <circle cx="236" cy="233" r="4" fill="#e0f2fe" opacity="0.75" />
-      <circle cx="229" cy="241" r="2" fill="#e0f2fe" opacity="0.55" />
-      <circle cx="279" cy="274" r="3.2" fill="#bae6fd" opacity="0.65" />
-      <circle cx="273" cy="280" r="1.8" fill="#bae6fd" opacity="0.5" />
+      
+      <circle r="27" fill="none" stroke="#8fa8bd" stroke-width="2.4" stroke-dasharray="1 2.2" stroke-opacity="0.85" />
+      <circle r="23.5" fill="none" stroke="#627b8f" stroke-width="1" stroke-opacity="0.8" />
+
+      
+      <circle r="19" fill="none" stroke="#eb8938" stroke-width="1.6" stroke-opacity="0.9" />
+
+      
+      <g stroke="#b2cadc" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.85">
+        
+        <line x1="0" y1="-63" x2="0" y2="-52" />
+        <line x1="0" y1="52" x2="0" y2="63" />
+        <line x1="-63" y1="0" x2="-52" y2="0" />
+        <line x1="52" y1="0" x2="63" y2="0" />
+        
+        <line x1="-35" y1="-35" x2="-30" y2="-30" />
+        <line x1="35" y1="-35" x2="30" y2="-30" />
+        <line x1="-35" y1="35" x2="-30" y2="30" />
+        <line x1="35" y1="35" x2="30" y2="30" />
+      </g>
+
+      
+      <circle r="14" fill="url(#left-pupil)" filter="url(#hud-glow)" />
+      
+      <circle r="6" fill="#ffcf96" fill-opacity="0.85" />
+    </g>
+
+    
+    <g id="eye-right" transform="translate(328, 258)">
+      
+      <circle r="68" fill="url(#right-eye-aura)" />
+
+      
+      <circle r="66" fill="none" stroke="#63cde0" stroke-width="1.8" stroke-opacity="0.9" />
+
+      
+      <polygon points="-28,-54 28,-54 58,0 28,54 -28,54 -58,0" fill="none" stroke="#f29446" stroke-width="1.8" stroke-linejoin="round" stroke-opacity="0.9" />
+
+      
+      <polygon points="-25,-48 25,-48 52,0 25,48 -25,48 -52,0" fill="none" stroke="#ffba7a" stroke-width="1.1" stroke-dasharray="28 6 12 6" stroke-linejoin="round" stroke-opacity="0.8" />
+
+      
+      <g stroke="#ffad66" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.85">
+        <line x1="-4.5" y1="-61" x2="-4.5" y2="-57" />
+        <line x1="-1.5" y1="-61" x2="-1.5" y2="-57" />
+        <line x1="1.5" y1="-61" x2="1.5" y2="-57" />
+        <line x1="4.5" y1="-61" x2="4.5" y2="-57" />
+
+        <line x1="-4.5" y1="57" x2="-4.5" y2="61" />
+        <line x1="-1.5" y1="57" x2="-1.5" y2="61" />
+        <line x1="1.5" y1="57" x2="1.5" y2="61" />
+        <line x1="4.5" y1="57" x2="4.5" y2="61" />
+      </g>
+
+      
+      <circle r="39" fill="none" stroke="#e88738" stroke-width="5.5" stroke-dasharray="18 4 6 3 14 5" stroke-opacity="0.8" />
+      <circle r="34" fill="none" stroke="#ffba7a" stroke-width="2" stroke-dasharray="1.4 2.6" stroke-opacity="0.85" />
+
+      
+      <circle r="30.5" fill="none" stroke="#f79b4d" stroke-width="1.6" stroke-opacity="0.95" />
+
+      
+      <polygon points="-10,-23 10,-23 23,-10 23,10 10,23 -10,23 -23,10 -23,-10" fill="url(#right-core)" stroke="#ffe2ba" stroke-width="1.2" filter="url(#hud-glow)" />
+    </g>
+
+    
+    <path id="orbital-arc" d="M 338 184 C 392 224 388 308 326 382" fill="none" stroke="url(#cyan-arc-grad)" stroke-width="2.2" stroke-linecap="round" filter="url(#hud-glow)" />
+
+    
+    <g id="voice-wave" transform="translate(256, 354)" stroke-linecap="round">
+      
+      <circle cx="-92" cy="0" r="1.2" fill="#63cde0" />
+      <circle cx="-86" cy="0" r="1.2" fill="#f59b4c" />
+      <circle cx="-80" cy="0" r="1.3" fill="#f59b4c" />
+      <circle cx="-74" cy="0" r="1.4" fill="#f59b4c" />
+
+      <line x1="-68" y1="-2" x2="-68" y2="2" stroke="#f59b4c" stroke-width="2" />
+      <line x1="-62" y1="-3.5" x2="-62" y2="3.5" stroke="#f59b4c" stroke-width="2" />
+      <line x1="-56" y1="-5.5" x2="-56" y2="5.5" stroke="#f59b4c" stroke-width="2" />
+      <line x1="-50" y1="-8" x2="-50" y2="8" stroke="#f59b4c" stroke-width="2" />
+      <line x1="-44" y1="-12" x2="-44" y2="12" stroke="#f59b4c" stroke-width="2.2" />
+
+      
+      <line x1="-38" y1="-16" x2="-38" y2="16" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="-38" y1="15" x2="-38" y2="22" stroke="#63cde0" stroke-width="2.2" />
+
+      <line x1="-32" y1="-11" x2="-32" y2="11" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="-32" y1="-16" x2="-32" y2="-12" stroke="#63cde0" stroke-width="2.2" />
+
+      <line x1="-26" y1="-7" x2="-26" y2="7" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="-20" y1="-13" x2="-20" y2="13" stroke="#f59b4c" stroke-width="2.2" />
+
+      
+      <line x1="-14" y1="-19" x2="-14" y2="19" stroke="#f59b4c" stroke-width="2.2" />
+      <g filter="url(#hud-glow)">
+        <line x1="-8" y1="-27" x2="-8" y2="27" stroke="#ffad66" stroke-width="2.4" />
+        <line x1="-2" y1="-35" x2="-2" y2="35" stroke="#ffbe80" stroke-width="2.5" />
+        <line x1="4" y1="-25" x2="4" y2="25" stroke="#ffad66" stroke-width="2.4" />
+      </g>
+      <line x1="10" y1="-17" x2="10" y2="17" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="16" y1="-11" x2="16" y2="11" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="22" y1="-7" x2="22" y2="7" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="28" y1="-10" x2="28" y2="10" stroke="#f59b4c" stroke-width="2.2" />
+
+      
+      <line x1="34" y1="-16" x2="34" y2="16" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="34" y1="-21" x2="34" y2="-16" stroke="#63cde0" stroke-width="2.2" />
+      <line x1="34" y1="16" x2="34" y2="21" stroke="#63cde0" stroke-width="2.2" />
+
+      
+      <line x1="40" y1="-12" x2="40" y2="12" stroke="#f59b4c" stroke-width="2.2" />
+      <line x1="46" y1="-8" x2="46" y2="8" stroke="#f59b4c" stroke-width="2" />
+      <line x1="52" y1="-5.5" x2="52" y2="5.5" stroke="#f59b4c" stroke-width="2" />
+      <line x1="58" y1="-3.5" x2="58" y2="3.5" stroke="#f59b4c" stroke-width="2" />
+      <line x1="64" y1="-2" x2="64" y2="2" stroke="#f59b4c" stroke-width="2" />
+
+      <circle cx="70" cy="0" r="1.4" fill="#f59b4c" />
+      <circle cx="76" cy="0" r="1.3" fill="#f59b4c" />
+      <circle cx="82" cy="0" r="1.2" fill="#f59b4c" />
+      <circle cx="88" cy="0" r="1.2" fill="#63cde0" />
     </g>
   </g>
 </svg>

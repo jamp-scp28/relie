@@ -15,6 +15,7 @@ pub mod os;
 pub mod parakeet;
 pub mod plugins;
 pub mod pandoc;
+pub mod preflight;
 pub mod secrets;
 pub mod settings;
 pub mod sse_ring;

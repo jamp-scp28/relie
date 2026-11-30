@@ -4624,7 +4624,11 @@ fn render_batch_review(
                 .justify_between()
                 .gap(px(8.0))
                 .child(
+                    // Long goal titles shrink and end in "…" instead of running past the card edge.
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
                         .font_family(mono_font())
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
@@ -4637,6 +4641,7 @@ fn render_batch_review(
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.0))

@@ -1,10 +1,11 @@
 //! Pre-merge preflight, independent code review orchestration, and bounded fix waves.
 use super::{batches, e500, emit, gates, sessions, AppState, Error, Result};
 use crate::domain::review::{
-    compute_risk_tier, compute_scope_drift, parse_review_block, FindingSeverity, FlowmapDelta,
-    OutcomeStatus, PreflightPacket, ReviewResult, ReviewVerdict, RiskTier, ScopeDrift,
+    compute_impact_risk_tier, compute_scope_drift, parse_review_block, FindingSeverity,
+    ImpactDelta, OutcomeStatus, PreflightPacket, ReviewResult, ReviewVerdict, RiskTier,
+    ScopeDrift, SecurityFinding, SecuritySeverity,
 };
-use crate::infra::{cli, db, plugins, preflight, worktree};
+use crate::infra::{cli, codemap, db, plugins, preflight, security_scan, worktree};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -186,6 +187,80 @@ pub fn list_reviews(s: &AppState, batch_id: i64) -> Result<Value> {
     }))
 }
 
+fn to_impact_delta(raw: &codemap::RawImpactDelta) -> ImpactDelta {
+    let changed_symbols = raw
+        .modified_symbols
+        .iter()
+        .map(|s| format!("{}:{} {}", s.file, s.line, s.name))
+        .collect();
+    let impacted_callers = raw
+        .untouched_callers
+        .iter()
+        .map(|c| {
+            if c.via_symbols.is_empty() {
+                format!("{} (hop {})", c.file, c.hop)
+            } else {
+                format!("{} (hop {}, via {})", c.file, c.hop, c.via_symbols.join(", "))
+            }
+        })
+        .collect();
+    let mut impacted_files_set = BTreeSet::new();
+    for c in &raw.untouched_callers {
+        impacted_files_set.insert(c.file.clone());
+    }
+    for g in &raw.cochange_gaps {
+        impacted_files_set.insert(g.missing_file.clone());
+    }
+    let mut hazards = Vec::new();
+    for g in &raw.cochange_gaps {
+        hazards.push(format!(
+            "co-change gap: {} usually changes with {} ({}/{}, {:.0}%)",
+            g.changed_file,
+            g.missing_file,
+            g.cochange_count,
+            g.changed_file_commits,
+            g.confidence * 100.0
+        ));
+    }
+    for t in &raw.test_gaps {
+        hazards.push(format!("test gap: {} ({})", t.changed_file, t.reason));
+    }
+
+    ImpactDelta {
+        changed_symbols,
+        impacted_callers,
+        impacted_files: impacted_files_set.into_iter().collect(),
+        breaking_changes: Vec::new(),
+        hazards,
+    }
+}
+
+fn to_security_findings(raw: &[security_scan::RawSecurityFinding]) -> Vec<SecurityFinding> {
+    raw.iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let severity = match (f.source, f.severity) {
+                (security_scan::FindingSource::SecretScan, security_scan::FindingSeverity::Error) => {
+                    SecuritySeverity::Critical
+                }
+                (_, security_scan::FindingSeverity::Error) => SecuritySeverity::High,
+                (_, security_scan::FindingSeverity::Warning) => SecuritySeverity::Medium,
+                (_, security_scan::FindingSeverity::Info | security_scan::FindingSeverity::Hint) => {
+                    SecuritySeverity::Low
+                }
+            };
+            SecurityFinding {
+                id: format!("SEC-{}", idx + 1),
+                severity,
+                rule: f.rule_id.clone(),
+                file: f.file.clone(),
+                line: (f.line > 0).then_some(f.line),
+                summary: f.message.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Builds a deterministic `PreflightPacket` from raw preflight signals, planned tasks, and repo config.
 pub fn build_preflight_packet(
     batch: &db::BatchRow,
@@ -211,19 +286,8 @@ pub fn build_preflight_packet(
         .cloned()
         .collect();
 
-    let flowmap_delta = raw.flowmap.as_ref().and_then(|fm| {
-        if !fm.succeeded && fm.hazards.is_empty() {
-            return None;
-        }
-        Some(FlowmapDelta {
-            hazards: fm
-                .hazards
-                .iter()
-                .map(|h| format!("[{}] {}: {}", h.severity, h.flow_id, h.description))
-                .collect(),
-            ..Default::default()
-        })
-    });
+    let impact_delta = raw.impact.as_ref().map(to_impact_delta);
+    let security_findings = to_security_findings(&raw.security_findings);
 
     let verify_passed = raw.verify.as_ref().map(|v| v.passed);
     let verify_summary = raw.verify.as_ref().map(|v| {
@@ -237,10 +301,11 @@ pub fn build_preflight_packet(
 
     let lines_changed = (raw.insertions + raw.deletions) as usize;
     let files_changed = raw.changed_files.len();
-    let risk_tier = compute_risk_tier(
+    let risk_tier = compute_impact_risk_tier(
         &critical_paths_hit,
         &scope_drift,
-        flowmap_delta.as_ref(),
+        impact_delta.as_ref(),
+        &security_findings,
         files_changed,
         lines_changed,
         verify_passed,
@@ -253,9 +318,32 @@ pub fn build_preflight_packet(
     if verify_passed == Some(false) {
         risk_reasons.push("Verification command failed".into());
     }
-    if let Some(ref fm) = flowmap_delta {
-        if !fm.hazards.is_empty() {
-            risk_reasons.push(format!("FlowMap hazards detected: {}", fm.hazards.len()));
+    let high_sec_count = security_findings
+        .iter()
+        .filter(|f| matches!(f.severity, SecuritySeverity::Critical | SecuritySeverity::High))
+        .count();
+    let med_sec_count = security_findings
+        .iter()
+        .filter(|f| matches!(f.severity, SecuritySeverity::Medium))
+        .count();
+    if high_sec_count > 0 {
+        risk_reasons.push(format!("High/critical security findings: {high_sec_count}"));
+    } else if med_sec_count > 0 {
+        risk_reasons.push(format!("Medium security findings: {med_sec_count}"));
+    }
+    if let Some(ref imp) = impact_delta {
+        if !imp.hazards.is_empty() || !imp.breaking_changes.is_empty() {
+            risk_reasons.push(format!(
+                "Impact hazards/breaking changes: {} hazards, {} breaking",
+                imp.hazards.len(),
+                imp.breaking_changes.len()
+            ));
+        } else if !imp.impacted_callers.is_empty() || !imp.impacted_files.is_empty() {
+            risk_reasons.push(format!(
+                "Blast radius: {} callers, {} impacted files",
+                imp.impacted_callers.len(),
+                imp.impacted_files.len()
+            ));
         }
     }
     if lines_changed >= 800 || files_changed >= 20 {
@@ -282,9 +370,8 @@ pub fn build_preflight_packet(
         verify_cmd: cfg.verify_cmd.clone(),
         verify_passed,
         verify_summary,
-        flowmap_delta,
-        impact_delta: None,
-        security_findings: Vec::new(),
+        impact_delta,
+        security_findings,
         risk_tier,
         risk_reasons,
     }
@@ -301,13 +388,24 @@ pub async fn run_and_persist_preflight(
         return None;
     }
     let repo_cfg = gates::load_repo_config(&s.ws, &batch.repo_root);
+    let repo_name = Path::new(&batch.repo_root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let map_dir = codemap::map_dir(&s.ws, repo_name);
+    let opts = preflight::PreflightOptions {
+        verify_cmd: repo_cfg.review.verify_cmd.as_deref(),
+        impact_analysis: repo_cfg.review.impact_analysis,
+        impact_map_dir: repo_cfg.review.impact_analysis.then_some(map_dir.as_path()),
+        security_scan: repo_cfg.review.security_scan,
+        opengrep: repo_cfg.review.opengrep,
+    };
     let raw = preflight::run_preflight(
         Path::new(&batch.repo_root),
         effective_worktree,
         &batch.base_branch,
         &batch.integration_branch,
-        repo_cfg.review.verify_cmd.as_deref(),
-        repo_cfg.review.flowmap,
+        &opts,
     )
     .await;
 
@@ -1025,6 +1123,73 @@ mod tests {
         assert_eq!(pkt.scope_drift.in_scope_files, vec!["server/src/app/review.rs"]);
         assert_eq!(pkt.scope_drift.unexpected_files, vec!["server/src/infra/db/batches.rs"]);
         assert!(pkt.verify_passed == Some(true));
+    }
+
+    #[test]
+    fn build_preflight_packet_maps_impact_and_security_findings() {
+        let batch = db::BatchRow {
+            id: 2,
+            goal_id: None,
+            source_session_id: "s0".into(),
+            title: "B2".into(),
+            project: None,
+            repo_root: "C:/repo".into(),
+            base_branch: "main".into(),
+            integration_branch: "relie/b2".into(),
+            integration_worktree: String::new(),
+            status: "completed".into(),
+            max_concurrency: 2,
+            expected_result: None,
+            preflight_json: None,
+            risk_tier: None,
+        };
+        let raw = preflight::RawPreflight {
+            changed_files: vec!["src/auth.rs".into()],
+            insertions: 10,
+            deletions: 2,
+            impact: Some(codemap::RawImpactDelta {
+                changed_files: vec!["src/auth.rs".into()],
+                modified_symbols: vec![codemap::ModifiedSymbol {
+                    file: "src/auth.rs".into(),
+                    name: "verify_token".into(),
+                    line: 12,
+                    scopes: vec![],
+                }],
+                untouched_callers: vec![codemap::UntouchedCaller {
+                    file: "src/api.rs".into(),
+                    hop: 1,
+                    via_symbols: vec!["verify_token".into()],
+                    defs: vec![],
+                }],
+                cochange_gaps: vec![],
+                test_gaps: vec![],
+            }),
+            security_findings: vec![security_scan::RawSecurityFinding {
+                rule_id: "aws-access-key".into(),
+                source: security_scan::FindingSource::SecretScan,
+                severity: security_scan::FindingSeverity::Error,
+                file: "src/auth.rs".into(),
+                line: 42,
+                end_line: None,
+                column: None,
+                message: "AWS access key detected".into(),
+                snippet: None,
+                cwe: None,
+            }],
+            ..Default::default()
+        };
+        let cfg = gates::ReviewConfig::default();
+
+        let pkt = build_preflight_packet(&batch, &[], &raw, &cfg);
+        assert_eq!(pkt.risk_tier, RiskTier::Critical);
+        let imp = pkt.impact_delta.expect("impact_delta expected");
+        assert_eq!(imp.changed_symbols, vec!["src/auth.rs:12 verify_token"]);
+        assert_eq!(imp.impacted_callers, vec!["src/api.rs (hop 1, via verify_token)"]);
+        assert_eq!(imp.impacted_files, vec!["src/api.rs"]);
+        assert_eq!(pkt.security_findings.len(), 1);
+        assert_eq!(pkt.security_findings[0].id, "SEC-1");
+        assert_eq!(pkt.security_findings[0].severity, SecuritySeverity::Critical);
+        assert_eq!(pkt.security_findings[0].line, Some(42));
     }
 
     #[tokio::test]

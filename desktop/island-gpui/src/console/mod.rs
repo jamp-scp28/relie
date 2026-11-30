@@ -18,6 +18,7 @@ pub mod hubs_work;
 pub mod mermaid;
 pub mod model;
 pub mod notes;
+pub mod review_card;
 pub mod session;
 pub mod settings;
 pub mod view;

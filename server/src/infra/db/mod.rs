@@ -12,6 +12,7 @@ mod memories;
 mod notes;
 mod proposals;
 mod recall;
+mod reviews;
 mod routines;
 mod sessions;
 mod shortcuts;
@@ -30,6 +31,7 @@ pub use memories::*;
 pub use notes::*;
 pub use proposals::*;
 pub use recall::*;
+pub use reviews::*;
 pub use routines::*;
 pub use sessions::*;
 pub use shortcuts::*;
@@ -158,10 +160,25 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
            branch_name TEXT NOT NULL DEFAULT '', error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS batch_tasks_batch ON batch_tasks(batch_id, wave, ord);
          CREATE INDEX IF NOT EXISTS batch_tasks_session ON batch_tasks(session_id);
+         CREATE TABLE IF NOT EXISTS batch_reviews (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+           round INTEGER NOT NULL DEFAULT 1,
+           profile TEXT NOT NULL DEFAULT 'two-stage',
+           session_id TEXT,
+           status TEXT NOT NULL DEFAULT 'running',
+           verdict TEXT,
+           summary TEXT NOT NULL DEFAULT '',
+           result_json TEXT,
+           created_at TEXT NOT NULL,
+           updated_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS batch_reviews_batch ON batch_reviews(batch_id, round, id);
+         CREATE INDEX IF NOT EXISTS batch_reviews_session ON batch_reviews(session_id);
          UPDATE jobs SET last_status = 'interrupted' WHERE last_status = 'running';
          UPDATE sessions SET status = 'idle' WHERE status = 'running';
          UPDATE batch_tasks SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'merging');
-         UPDATE batches SET status = 'failed' WHERE status = 'running';",
+         UPDATE batches SET status = 'failed' WHERE status = 'running';
+         UPDATE batch_reviews SET status = 'failed' WHERE status = 'running';",
     )?;
     // Columns that arrived after their table did.
     add_column(&c, "sessions", "dirs", "TEXT NOT NULL DEFAULT '[]'")?; // linked folder paths (JSON)
@@ -186,6 +203,11 @@ pub fn open(ws: &Path) -> rusqlite::Result<Connection> {
     add_column(&c, "goals", "autopilot", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&c, "goals", "reopen_count", "INTEGER NOT NULL DEFAULT 0")?; // times it came back after done
     add_column(&c, "tasks", "goal_id", "INTEGER")?; // its goal or group (Loose when it has none)
+    add_column(&c, "batches", "expected_result", "TEXT")?;
+    add_column(&c, "batches", "preflight_json", "TEXT")?;
+    add_column(&c, "batches", "risk_tier", "TEXT")?;
+    add_column(&c, "batch_tasks", "owned_files", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column(&c, "batch_tasks", "expected_outcome", "TEXT NOT NULL DEFAULT ''")?;
     migrate(&c, ws)?;
 
     // Migrate project_items to 3-column primary key (kind, ref, project) if it was created with (kind, ref)

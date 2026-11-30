@@ -18,38 +18,97 @@ use std::path::{Path, PathBuf};
 pub type Heads = HashMap<String, (Option<String>, Option<String>)>;
 
 /// `maps/<link>/repo.toml`. No file means not prod, so no promote gate.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct RepoConfig {
     pub prod: bool,
     pub api_paths: Vec<String>,
     /// Free text shown on the Decision; `tag <pattern>` also says how a release is marked (e.g. `tag v*`).
     pub promote: String,
+    pub review: ReviewConfig,
 }
 
-/// The few keys repo.toml has: `prod = true`, `api_paths = ["a/**", "b.rs"]` (may span lines), `promote = "tag v*"`.
+/// Optional `[review]` section in `maps/<link>/repo.toml`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ReviewConfig {
+    pub critical_paths: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub flowmap: bool,
+    pub auto_review: Option<String>,
+    pub default_profile: Option<String>,
+    pub reviewer_engine: Option<String>,
+    pub reviewer_model: Option<String>,
+    pub max_fix_rounds: Option<u32>,
+}
+
+/// Parses `maps/<link>/repo.toml`: top-level (`prod`, `api_paths`, `promote`) and optional `[review]` section.
 pub fn parse_repo_toml(text: &str) -> RepoConfig {
     let mut cfg = RepoConfig::default();
+    let mut section = String::new();
     let mut lines = text.lines();
-    while let Some(line) = lines.next() {
+    while let Some(raw) = lines.next() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else { continue };
         let key = key.trim();
         let mut value = value.trim().to_string();
-        if key == "api_paths" && value.starts_with('[') {
+        if (key == "api_paths" || key == "critical_paths") && value.starts_with('[') {
             while !value.contains(']') {
                 match lines.next() {
-                    Some(more) => value += more,
+                    Some(more) => {
+                        value.push(' ');
+                        value.push_str(strip_comment(more).trim());
+                    }
                     None => break,
                 }
             }
         }
-        match key {
-            "prod" => cfg.prod = value.split('#').next().unwrap_or("").trim() == "true",
-            "api_paths" => cfg.api_paths = quoted(&value),
-            "promote" => cfg.promote = quoted(&value).into_iter().next().unwrap_or_default(),
+        match section.as_str() {
+            "" => match key {
+                "prod" => cfg.prod = value.trim() == "true",
+                "api_paths" => cfg.api_paths = quoted(&value),
+                "promote" => cfg.promote = first_quoted(&value).unwrap_or_default(),
+                _ => {}
+            },
+            "review" => match key {
+                "critical_paths" => cfg.review.critical_paths = quoted(&value),
+                "verify_cmd" => cfg.review.verify_cmd = first_quoted(&value),
+                "flowmap" => cfg.review.flowmap = value.trim() == "true",
+                "auto_review" => cfg.review.auto_review = first_quoted(&value),
+                "default_profile" => cfg.review.default_profile = first_quoted(&value),
+                "reviewer_engine" => cfg.review.reviewer_engine = first_quoted(&value),
+                "reviewer_model" => cfg.review.reviewer_model = first_quoted(&value),
+                "max_fix_rounds" => cfg.review.max_fix_rounds = value.trim().parse::<u32>().ok(),
+                _ => {}
+            },
             _ => {}
         }
     }
     cfg
+}
+
+/// Strips a `#` comment outside double-quoted strings.
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }
 
 /// The "..." strings in a value.
@@ -57,10 +116,20 @@ fn quoted(v: &str) -> Vec<String> {
     v.split('"').skip(1).step_by(2).map(String::from).collect()
 }
 
+fn first_quoted(v: &str) -> Option<String> {
+    quoted(v).into_iter().next().filter(|s| !s.is_empty())
+}
+
 fn repo_config(ws: &Path, link: Option<&str>) -> RepoConfig {
     link.and_then(|l| std::fs::read_to_string(ws.join("maps").join(l).join("repo.toml")).ok())
         .map(|t| parse_repo_toml(&t))
         .unwrap_or_default()
+}
+
+/// Loads `maps/<repo_name>/repo.toml` for `repo_root` under `ws`, returning defaults if missing.
+pub fn load_repo_config(ws: &Path, repo_root: &str) -> RepoConfig {
+    let name = Path::new(repo_root).file_name().and_then(|n| n.to_str());
+    repo_config(ws, name)
 }
 
 /// HEAD and the upstream's commit of each repo among `dirs`, before a turn.
@@ -106,7 +175,7 @@ pub async fn after_turn(s: &AppState, session: &str, before: Heads) {
     let now = chrono::Utc::now().to_rfc3339();
     let asks = {
         let c = s.db.lock();
-        if db::is_batch_worker(&c, session) {
+        if db::is_batch_worker(&c, session) || db::find_review_by_session(&c, session).ok().flatten().is_some() {
             return;
         }
         match gather(&c, &s.ws, session) {
@@ -471,10 +540,99 @@ mod tests {
         let cfg = parse_repo_toml("prod = true # live\napi_paths = [\n  \"server/src/app/**\",\n  \"server/src/main.rs\"\n]\npromote = \"tag v*\"\n");
         assert_eq!(
             cfg,
-            RepoConfig { prod: true, api_paths: vec!["server/src/app/**".into(), "server/src/main.rs".into()], promote: "tag v*".into() }
+            RepoConfig {
+                prod: true,
+                api_paths: vec!["server/src/app/**".into(), "server/src/main.rs".into()],
+                promote: "tag v*".into(),
+                review: ReviewConfig::default(),
+            }
         );
         assert_eq!(parse_repo_toml(""), RepoConfig::default());
         assert!(!parse_repo_toml("prod = false").prod);
+    }
+
+    #[test]
+    fn repo_toml_parses_review_section_and_ignores_unknown_sections() {
+        let toml = r#"
+prod = true
+promote = "tag v*"
+
+[other]
+verify_cmd = "should-ignore"
+prod = false
+
+[review]
+critical_paths = [
+  "server/src/infra/db/**", # "commented-out"
+  "server/src/app/gates.rs",
+  "**/auth/**",
+]
+verify_cmd = "cargo test -q -p relie-server" # run tests
+flowmap = true # auto-run `flowmap delta`
+auto_review = "critical" # "off" | "critical" | "always"
+default_profile = "two-stage"
+reviewer_engine = "claude"
+reviewer_model = "opus"
+max_fix_rounds = 2 # max rounds
+
+[trailing]
+max_fix_rounds = 99
+"#;
+        let cfg = parse_repo_toml(toml);
+        assert!(cfg.prod);
+        assert_eq!(cfg.promote, "tag v*");
+        assert_eq!(
+            cfg.review,
+            ReviewConfig {
+                critical_paths: vec![
+                    "server/src/infra/db/**".into(),
+                    "server/src/app/gates.rs".into(),
+                    "**/auth/**".into(),
+                ],
+                verify_cmd: Some("cargo test -q -p relie-server".into()),
+                flowmap: true,
+                auto_review: Some("critical".into()),
+                default_profile: Some("two-stage".into()),
+                reviewer_engine: Some("claude".into()),
+                reviewer_model: Some("opus".into()),
+                max_fix_rounds: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn repo_toml_review_section_handles_partial_and_empty_values() {
+        let toml = r#"
+[review]
+flowmap = false
+verify_cmd = ""
+max_fix_rounds = not_a_number
+"#;
+        let cfg = parse_repo_toml(toml);
+        assert_eq!(cfg.review, ReviewConfig::default());
+    }
+
+    #[test]
+    fn load_repo_config_reads_from_maps_by_repo_name_and_defaults_when_missing() {
+        let ws = std::env::temp_dir().join(format!("relie-repo-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let map_dir = ws.join("maps").join("demo");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(
+            map_dir.join("repo.toml"),
+            "prod = true\n[review]\nverify_cmd = \"cargo test -q\"\nmax_fix_rounds = 3\n",
+        )
+        .unwrap();
+
+        let loaded = load_repo_config(&ws, "C:/repos/demo");
+        assert!(loaded.prod);
+        assert_eq!(loaded.review.verify_cmd.as_deref(), Some("cargo test -q"));
+        assert_eq!(loaded.review.max_fix_rounds, Some(3));
+
+        assert_eq!(load_repo_config(&ws, "C:/repos/missing"), RepoConfig::default());
+        assert_eq!(load_repo_config(&ws, ""), RepoConfig::default());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     fn now_of(ask: RepoAsk) -> RepoNow {
@@ -487,7 +645,7 @@ mod tests {
             root: "C:/r".into(),
             name: "relie".into(),
             claims: vec!["a.rs".into(), "b.rs".into()],
-            config: RepoConfig { prod: true, api_paths: vec!["server/**".into()], promote: "tag v*".into() },
+            config: RepoConfig { prod: true, api_paths: vec!["server/**".into()], promote: "tag v*".into(), ..Default::default() },
             tag: Some("v*".into()),
             since: String::new(),
         };

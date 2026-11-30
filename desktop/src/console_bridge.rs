@@ -182,6 +182,8 @@ pub enum ConsoleBridgeEvent {
     MergeBatch { id: i64 },
     CancelBatch { id: i64 },
     ResolveBatch { id: i64 },
+    ReviewBatch { id: i64, profile: Option<String> },
+    FixBatchFindings { id: i64, finding_ids: Vec<String> },
 
     // Hub 1: Projects (/api/projects*)
     UpdateProject {
@@ -514,6 +516,9 @@ pub struct ConsoleBatchRow {
     pub merge_branch: Option<String>,
     pub repo_root: Option<String>,
     pub tasks: Vec<Value>,
+    pub risk_tier: Option<String>,
+    pub preflight: Option<Value>,
+    pub reviews: Vec<Value>,
     pub created_at: String,
     pub raw: Value,
 }
@@ -836,6 +841,17 @@ pub fn parse_batch(v: &Value) -> Option<ConsoleBatchRow> {
         merge_branch: non_empty_str(b, "mergeBranch"),
         repo_root: non_empty_str(b, "repoRoot"),
         tasks: b.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default(),
+        risk_tier: non_empty_str(b, "riskTier"),
+        preflight: b
+            .get("preflight")
+            .filter(|x| !x.is_null())
+            .cloned()
+            .or_else(|| {
+                b.get("preflightJson")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            }),
+        reviews: b.get("reviews").and_then(Value::as_array).cloned().unwrap_or_default(),
         created_at: str_field(b, "createdAt").unwrap_or_default(),
         raw: b.clone(),
     })
@@ -1437,6 +1453,22 @@ impl ConsoleClient {
 
     pub async fn resolve_batch(&self, id: i64) -> ClientResult<Value> {
         self.post_empty(&format!("/batches/{id}/resolve")).await
+    }
+
+    pub async fn review_batch(&self, id: i64, profile: Option<&str>) -> ClientResult<Value> {
+        let body = match profile {
+            Some(p) if !p.trim().is_empty() => serde_json::json!({ "profile": p.trim() }),
+            _ => serde_json::json!({}),
+        };
+        self.post(&format!("/batches/{id}/review"), body).await
+    }
+
+    pub async fn fix_batch_findings(&self, id: i64, finding_ids: Vec<String>) -> ClientResult<Value> {
+        self.post(
+            &format!("/batches/{id}/fix"),
+            serde_json::json!({ "findingIds": finding_ids }),
+        )
+        .await
     }
 
     // ---- Hub 1: Projects (/api/projects*) ----
@@ -2905,6 +2937,30 @@ fn handle_event(
         ConsoleBridgeEvent::ResolveBatch { id } => {
             tauri::async_runtime::spawn(async move {
                 match c.resolve_batch(id).await {
+                    Ok(_) => {
+                        if let Ok(b) = c.batches(None).await {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetBatches(b));
+                        }
+                    }
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::ReviewBatch { id, profile } => {
+            tauri::async_runtime::spawn(async move {
+                match c.review_batch(id, profile.as_deref()).await {
+                    Ok(_) => {
+                        if let Ok(b) = c.batches(None).await {
+                            let _ = tx.try_send(ConsoleBridgeCommand::SetBatches(b));
+                        }
+                    }
+                    Err(e) => send_err(&tx, e),
+                }
+            });
+        }
+        ConsoleBridgeEvent::FixBatchFindings { id, finding_ids } => {
+            tauri::async_runtime::spawn(async move {
+                match c.fix_batch_findings(id, finding_ids).await {
                     Ok(_) => {
                         if let Ok(b) = c.batches(None).await {
                             let _ = tx.try_send(ConsoleBridgeCommand::SetBatches(b));

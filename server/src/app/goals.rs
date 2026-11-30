@@ -273,7 +273,7 @@ pub struct TurnEnd {
 /// to the Ideas list. `blocked` / `reopen` move the goal and a `<lesson>` is logged on it. Whatever has no goal lands
 /// in the project's Loose group. Returns how many steps were saved.
 pub fn save_steps(c: &rusqlite::Connection, session: &str, end: &TurnEnd, handoff: &[String], now: &str) -> rusqlite::Result<usize> {
-    if db::is_batch_worker(c, session) {
+    if db::is_batch_worker(c, session) || db::find_review_by_session(c, session).ok().flatten().is_some() {
         return Ok(0);
     }
     let (goal_id, parent_id, mut depth) = db::session_lineage(c, session)?;

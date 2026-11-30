@@ -25,6 +25,7 @@ pub mod notes;
 pub mod plugins;
 pub mod reflex;
 pub mod relie_tools;
+pub mod review;
 pub mod routines;
 pub mod screen;
 pub mod settings;

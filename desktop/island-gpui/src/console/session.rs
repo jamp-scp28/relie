@@ -27,7 +27,7 @@ use gpui::{
     UnderlineStyle,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -1442,7 +1442,12 @@ fn render_goal_panel_with_focus(
                     ))
                 })
                 .when(!model.compact && !detail.batches.is_empty(), |d| {
-                    d.child(render_batches_section(&detail.batches, &detail.sessions, sink))
+                    d.child(render_batches_section(
+                        &detail.batches,
+                        &detail.sessions,
+                        &detail.selected_findings,
+                        sink,
+                    ))
                 })
                 .when(!model.compact && !detail.parked.is_empty(), |d| {
                     d.child(render_parked_section(&detail.parked, sink))
@@ -4977,8 +4982,10 @@ fn render_step_proposal_card(
 fn render_batches_section(
     batches: &[BatchRow],
     sessions: &[SessionSummary],
+    selected_findings: &BTreeMap<i64, BTreeSet<String>>,
     sink: &ConsoleSink,
 ) -> gpui::Div {
+    let empty = BTreeSet::new();
     div()
         .flex()
         .flex_col()
@@ -4987,12 +4994,16 @@ fn render_batches_section(
             format!("PARALLEL BATCH PROGRESS ({})", batches.len()),
             None,
         ))
-        .children(batches.iter().map(|b| render_batch_card(b, sessions, sink)))
+        .children(batches.iter().map(|b| {
+            let sel = selected_findings.get(&b.id).unwrap_or(&empty);
+            render_batch_card(b, sessions, sel, sink)
+        }))
 }
 
 fn render_batch_card(
     batch: &BatchRow,
     sessions: &[SessionSummary],
+    selected_findings: &BTreeSet<String>,
     sink: &ConsoleSink,
 ) -> gpui::Stateful<gpui::Div> {
     let stats = summarize_batch(batch);
@@ -5160,6 +5171,11 @@ fn render_batch_card(
                             }),
                     )
                 }),
+        )
+        // Decision Packet (preflight risk/drift/verify/flowmap + review findings)
+        .when_some(
+            crate::console::review_card::render_decision_packet(batch, selected_findings, sink),
+            |d, card| d.child(card),
         )
         // Individual worker tasks
         .child(

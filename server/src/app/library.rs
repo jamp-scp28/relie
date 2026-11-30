@@ -199,18 +199,24 @@ pub fn upload(s: &AppState, dir: &str, name: &str, bytes: &[u8]) -> Result<Value
     Ok(json!({ "path": path.strip_prefix(&lib).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
 }
 
-/// An image pasted into a prompt: saved to downloads/attachments/ (not the library, whose top-level folders are
-/// projects), answered with its workspace path for the agent to open.
+/// An image or offloaded text pasted into a prompt: saved to downloads/attachments/ (not the library, whose
+/// top-level folders are projects), answered with its workspace path for the agent to open.
 pub fn attach(s: &AppState, name: &str, bytes: &[u8]) -> Result<Value> {
+    save_attachment(&s.ws, name, bytes)
+}
+
+fn save_attachment(ws: &std::path::Path, name: &str, bytes: &[u8]) -> Result<Value> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
-        return Err(Error::Bad("Only images (png, jpg, gif, webp) can be attached".into()));
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "txt" | "md") {
+        return Err(Error::Bad(
+            "Only images (png, jpg, gif, webp) or text (txt, md) can be attached".into(),
+        ));
     }
-    let dir = s.ws.join("downloads").join("attachments");
+    let dir = ws.join("downloads").join("attachments");
     std::fs::create_dir_all(&dir).map_err(e500)?;
     let path = safe_name(&dir, name);
     std::fs::write(&path, bytes).map_err(e500)?;
-    Ok(json!({ "path": path.strip_prefix(&s.ws).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
+    Ok(json!({ "path": path.strip_prefix(ws).unwrap_or(&path).to_string_lossy().replace('\\', "/") }))
 }
 
 pub fn new_folder(s: &AppState, rel: &str) -> Result<Value> {
@@ -287,5 +293,20 @@ mod tests {
         prune_empty(&lib, Some(&lib.join("a/b/c")));
         assert!(!lib.join("a/b").exists() && lib.join("a/keep.pdf").exists() && lib.exists());
         std::fs::remove_dir_all(&lib).unwrap();
+    }
+
+    #[test]
+    fn saves_image_and_text_attachments_only() {
+        let ws = std::env::temp_dir().join(format!("relie-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let md = save_attachment(&ws, "pasted-1.md", b"hello world").unwrap();
+        assert_eq!(md["path"], "downloads/attachments/pasted-1.md");
+        assert_eq!(std::fs::read(ws.join("downloads/attachments/pasted-1.md")).unwrap(), b"hello world");
+
+        let txt = save_attachment(&ws, "note.txt", b"abc").unwrap();
+        assert_eq!(txt["path"], "downloads/attachments/note.txt");
+
+        assert!(save_attachment(&ws, "bad.exe", b"nope").is_err());
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 }

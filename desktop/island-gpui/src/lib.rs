@@ -203,6 +203,8 @@ pub const SPEAKING_MAX: Duration = Duration::from_secs(300);
 /// Animated faces (speaking, thinking, easing) redraw at ~60 fps; [`FaceRaster`] caches rasterized
 /// frames in an LRU so repeated/snapped poses are free.
 pub const ANIM_FRAME: Duration = Duration::from_millis(16);
+/// Caret blink half-period in Point & Ask.
+const CARET_BLINK: Duration = Duration::from_millis(530);
 
 /// The web island capped expanded content at 440px.
 pub const MAX_EXPANDED_H: f32 = 440.0;
@@ -443,6 +445,7 @@ pub struct IslandView {
     face_raster: FaceRaster,
     focus: FocusHandle,
     caret_on: bool,
+    next_caret: Instant,
     wants_focus: bool,
     release_focus: bool,
     face_press_pos: Option<Point<Pixels>>,
@@ -491,9 +494,8 @@ impl IslandView {
             }
         });
 
-        // Wakes the view for idle blinks, the Point & Ask caret and flash expiry without per-frame rendering.
-        // Re-renders only when something visible changed: most 100 ms float ticks leave the snapped pose where
-        // it was, and each skipped render saves a full GPUI frame and DirectX present.
+        // Wakes the view for idle drift/blinks, the Point & Ask caret, and flash/voice expiry without
+        // competing with `schedule_frame` when an active mode is already animating at `ANIM_FRAME`.
         let ticker = cx.spawn_in(window, async move |this, cx| loop {
             let wait = this
                 .update_in(cx, |view, _w, cx| {
@@ -502,12 +504,21 @@ impl IslandView {
                     if !view.model.visible {
                         return Duration::from_secs(1);
                     }
-                    if view.model.point_ask.is_some() {
+                    if view.model.point_ask.is_some() && now >= view.next_caret {
                         view.caret_on = !view.caret_on;
+                        view.next_caret = now + CARET_BLINK;
                         dirty = true;
                     }
-                    let mode = view.model.face_mode(now);
-                    if dirty || face::face_changed(&view.face, mode, view.model.level, &view.face_raster, now) {
+                    if dirty
+                        || (!view.frame_pending
+                            && face::face_changed(
+                                &view.face,
+                                view.model.face_mode(now),
+                                view.model.level,
+                                &view.face_raster,
+                                now,
+                            ))
+                    {
                         cx.notify();
                     }
                     view.next_tick(now)
@@ -517,14 +528,16 @@ impl IslandView {
             cx.background_executor().timer(wait).await;
         });
 
+        let now = Instant::now();
         Self {
             model: IslandModel::new(visible),
             events,
             hwnd,
-            face: FaceAnim::new(Instant::now()),
+            face: FaceAnim::new(now),
             face_raster: FaceRaster::default(),
             focus: cx.focus_handle(),
             caret_on: true,
+            next_caret: now + CARET_BLINK,
             wants_focus: false,
             release_focus: false,
             face_press_pos: None,
@@ -537,10 +550,16 @@ impl IslandView {
     }
 
     fn next_tick(&self, now: Instant) -> Duration {
+        // When `schedule_frame` is driving an active animation at `ANIM_FRAME`, the ticker only needs
+        // to wake for low-frequency housekeeping (caret blink, flash expiry, stale-voice expiry).
+        let mut wake = if self.frame_pending {
+            now + Duration::from_millis(250)
+        } else {
+            self.face.next_wake(now)
+        };
         if self.model.point_ask.is_some() {
-            return Duration::from_millis(530);
+            wake = wake.min(self.next_caret);
         }
-        let mut wake = self.face.next_wake(now);
         if let Some((_, until)) = self.model.flash {
             if until > now {
                 wake = wake.min(until);
@@ -698,6 +717,7 @@ impl IslandView {
                     if let Some(p) = &mut self.model.point_ask {
                         if p.insert_str(&text) {
                             self.caret_on = true;
+                            self.next_caret = Instant::now() + CARET_BLINK;
                         }
                     }
                 }
@@ -716,8 +736,12 @@ impl IslandView {
             Some(KeyAction::Cut(text)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.caret_on = true;
+                self.next_caret = Instant::now() + CARET_BLINK;
             }
-            Some(KeyAction::Edited) => self.caret_on = true,
+            Some(KeyAction::Edited) => {
+                self.caret_on = true;
+                self.next_caret = Instant::now() + CARET_BLINK;
+            }
             Some(KeyAction::Ignored) | None => return,
         }
         cx.stop_propagation();

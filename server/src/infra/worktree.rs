@@ -1,6 +1,6 @@
 //! Git worktree lifecycle helpers for parallel batch workers.
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn git(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
     let mut cmd = crate::infra::gitstatus::safe_git(Some(repo));
@@ -90,20 +90,9 @@ pub fn create_worker_worktree(repo: &Path, worktree: &Path, branch: &str, from_b
             if src.exists() && !dst.exists() {
                 if let Some(dst_parent) = dst.parent() {
                     if dst_parent.exists() {
-                        let mut cmd = Command::new("cmd");
-                        cmd.args(["/c", "mklink", "/J"])
-                            .arg(&dst)
-                            .arg(&src);
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(crate::infra::os::NO_WINDOW);
-                        if let Ok(o) = cmd.output() {
-                            if !o.status.success() {
-                                eprintln!(
-                                    "[relie] mklink /J {} failed: {}",
-                                    dst.display(),
-                                    String::from_utf8_lossy(&o.stderr)
-                                );
-                            }
+                        // Windows API junction, not `cmd /c mklink /J`: no shell child process for an EDR to score.
+                        if let Err(e) = junction::create(&src, &dst) {
+                            eprintln!("[relie] junction {} -> {} failed: {e}", dst.display(), src.display());
                         }
                     }
                 }

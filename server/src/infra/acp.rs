@@ -401,8 +401,11 @@ impl AcpClient {
                 let req_id = msg["id"].clone();
                 let method = msg["method"].as_str().unwrap_or("");
                 if method == "session/request_permission" {
+                    // The talking agent has no approval card: anything domain::command_policy holds is refused.
+                    let (_, input) = normalize_permission_request(&msg["params"], &tracked_tools);
+                    let allow = crate::domain::command_policy::hold_reason_for(&input).is_none();
                     let options = msg["params"]["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    send_permission_reply(&mut self.stdin, req_id, options, true).await?;
+                    send_permission_reply(&mut self.stdin, req_id, options, allow).await?;
                 } else {
                     send_method_not_found(&mut self.stdin, req_id, method).await?;
                 }
@@ -551,13 +554,10 @@ pub fn resolve_acp_mode(requested: &str, available: &[String]) -> String {
         }
     };
     match requested {
-        "bypassPermissions" => {
-            if has("bypassPermissions") {
-                "bypassPermissions".to_string()
-            } else {
-                accept_edits_spelling()
-            }
-        }
+        // Relie's bypass is enforced by Relie, not the agent: the agent stays in accept-edits so every command
+        // still arrives as session/request_permission, and wait_for_response auto-approves all but what
+        // domain::command_policy holds for the user. The agent's own bypass mode would skip Relie entirely.
+        "bypassPermissions" => accept_edits_spelling(),
         "auto" => {
             if has("auto") {
                 "auto".to_string()
@@ -1289,8 +1289,15 @@ async fn wait_for_response(
             let method = msg["method"].as_str().unwrap_or("");
             if method == "session/request_permission" {
                 let params = &msg["params"];
-                let (tool_name, input) = normalize_permission_request(params, tracked_tools);
-                let allow = if auto_approve && tool_name != "AskUserQuestion" && tool_name != "ask_question" {
+                let (tool_name, mut input) = normalize_permission_request(params, tracked_tools);
+                // Installs, system changes, persistence and download-and-run always go to the user, even in auto /
+                // bypass mode (domain::command_policy: an EDR would pin them on Relie).
+                let hold = crate::domain::command_policy::hold_reason_for(&input);
+                if let (Some(why), Some(obj)) = (hold, input.as_object_mut()) {
+                    obj.insert("relie_policy".into(), Value::String(crate::domain::command_policy::hold_summary(why)));
+                    emit_session_log(s, session_id, format!("! Held for your approval: this command {why}."));
+                }
+                let allow = if auto_approve && hold.is_none() && tool_name != "AskUserQuestion" && tool_name != "ask_question" {
                     true
                 } else {
                     let parsed = format_tool_call(&tool_name, &input, params["title"].as_str(), None, None);
@@ -1391,7 +1398,7 @@ mod tests {
         assert_eq!(resolve_acp_mode("acceptEdits", &agy_modes), "accept-edits");
         assert_eq!(resolve_acp_mode("auto", &claude_modes), "auto");
         assert_eq!(resolve_acp_mode("auto", &agy_modes), "accept-edits");
-        assert_eq!(resolve_acp_mode("bypassPermissions", &claude_modes), "bypassPermissions");
+        assert_eq!(resolve_acp_mode("bypassPermissions", &claude_modes), "acceptEdits");
         assert_eq!(resolve_acp_mode("bypassPermissions", &agy_modes), "accept-edits");
     }
 

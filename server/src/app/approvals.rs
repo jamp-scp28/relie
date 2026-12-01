@@ -47,6 +47,8 @@ pub fn list(s: &AppState) -> Value {
             "session": p.session,
             "tool": p.tool,
             "input": p.input,
+            // set when domain::command_policy held the command; the card shows it as its summary line
+            "summary": p.input.get("relie_policy").and_then(Value::as_str),
             "project": project,
             "archived": is_archived
         })

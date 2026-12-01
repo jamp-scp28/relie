@@ -3,6 +3,7 @@ pub mod activity;
 pub mod agents;
 pub mod cards;
 pub mod clock;
+pub mod command_policy;
 pub mod commit_msg;
 pub mod limits;
 pub mod mcp;

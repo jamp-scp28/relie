@@ -81,7 +81,18 @@ pub fn prompt_for(ws: &Path, session: &str, plugins: &str, user: &str) -> String
          Worktrees & Repos (FORBIDDEN inside Workspace): NEVER create git worktrees, clone repositories, or install \
          node_modules/build outputs inside the Relie workspace folder (including scratch/, library/, or the workspace root). \
          Always create git worktrees outside the workspace (e.g. in a sibling `.relie-worktrees/` folder next to the target \
-         repo, or in system temp) so Relie's workspace scanners and indexers never traverse them.\n\
+         repo) so Relie's workspace scanners and indexers never traverse them. New repos and worktrees never go in \
+         Documents, Desktop or OneDrive folders (protected/synced on work machines): use a folder like %USERPROFILE%\\source.\n\
+         Shell & machine hygiene (CRITICAL, this machine may run an EDR such as SentinelOne or Defender that blames Relie for \
+         what you run): never install, upgrade or uninstall software yourself (winget, choco, scoop, msiexec, installers, \
+         npm/pnpm -g, pip --user, cargo install, Install-Module); if a tool is missing, stop and tell the user exactly what to \
+         install and from where, so they install it from their company portal or the vendor. Never change system, security, \
+         firewall, Defender or execution-policy settings, never create scheduled tasks, services or startup entries, never \
+         pipe a download into a shell (irm|iex, curl|sh), and never use -EncodedCommand, -WindowStyle Hidden or \
+         -ExecutionPolicy Bypass. Relie holds all of these for the user's approval anyway. Prefer running a program directly \
+         (`git status`, `cargo test -q`, `node x.js`) over wrapping it in a multi-line PowerShell script; keep one command per \
+         call, don't rewrite $env:Path, and use your built-in Read/Edit/Glob/Grep tools for files instead of shell commands. \
+         Write temporary scripts to your scratch folder, never to %TEMP% or AppData.\n\
          Library: \"{}\". Every file worth keeping (reports, research, specs, summaries) goes in a library/ folder, never \
          in the workspace root. Each top-level library folder keeps its own wiki (the project-wiki skill): README.md = \
          brief + index of every file, log.md = history, wiki/ = pages you write. A library folder is not a project: \

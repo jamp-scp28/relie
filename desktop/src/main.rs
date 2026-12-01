@@ -26,7 +26,7 @@ mod islandclient;
 mod omnibar_bridge;
 mod ops_bridge;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -295,8 +295,8 @@ fn spawn_topmost_monitor(app: AppHandle) {
 }
 
 
-/// Point the server at what the installer ships (plugins, the workspace template) and at a workspace
-/// in Documents until one is chosen in Settings. Anything already set in the environment wins.
+/// Point the server at what the installer ships (plugins, the workspace template) and at the default workspace
+/// until one is chosen in Settings. Anything already set in the environment wins.
 fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
     let set = |var: &str, value: &Path| {
         if std::env::var_os(var).is_none() {
@@ -313,9 +313,21 @@ fn point_at_bundle(app: &AppHandle) -> tauri::Result<()> {
     }
     let pointer = std::env::var_os("APPDATA").map(|a| Path::new(&a).join("Relie").join("config.json"));
     if !pointer.is_some_and(|p| p.is_file()) {
-        set("RELIE_WORKSPACE", &app.path().document_dir()?.join("Relie"));
+        let legacy = app.path().document_dir().ok().map(|d| d.join("Relie"));
+        set("RELIE_WORKSPACE", &default_workspace(app.path().home_dir()?, legacy));
     }
     Ok(())
+}
+
+/// `%USERPROFILE%\Relie`, not Documents: Documents is a Controlled Folder Access / ransomware-protected folder
+/// (an EDR flags an unknown app writing there in bulk) and on work machines it is often synced to OneDrive, which
+/// would upload the workspace's secrets/. A workspace that already lives in `Documents\Relie` (installs before
+/// this default changed) keeps working there; Settings can move it.
+fn default_workspace(home: PathBuf, legacy_documents: Option<PathBuf>) -> PathBuf {
+    match legacy_documents {
+        Some(old) if old.join("relie.db").is_file() || old.join("settings.json").is_file() => old,
+        _ => home.join("Relie"),
+    }
 }
 
 /// Ops radar selection id -> Console target: `goal-<n>` opens the Goal view, anything else is a
@@ -1128,6 +1140,23 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod workspace_default_tests {
+    use super::default_workspace;
+
+    #[test]
+    fn new_installs_use_home_and_existing_documents_workspaces_stay() {
+        let root = std::env::temp_dir().join(format!("relie-wsdef-{}", std::process::id()));
+        let (home, docs) = (root.join("home"), root.join("docs").join("Relie"));
+        assert_eq!(default_workspace(home.clone(), Some(docs.clone())), home.join("Relie"));
+        assert_eq!(default_workspace(home.clone(), None), home.join("Relie"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("relie.db"), "").unwrap();
+        assert_eq!(default_workspace(home.clone(), Some(docs.clone())), docs);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

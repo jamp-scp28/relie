@@ -29,7 +29,7 @@ pub fn update(s: &AppState, patch: &Value) -> Result<Value> {
 pub fn choose_workspace(s: &AppState, path: &str) -> Result<Value> {
     let p = Path::new(path.trim().trim_matches('"'));
     if !p.is_absolute() {
-        return Err(Error::Bad(r"Write the folder in full, e.g. C:\Users\you\Documents\Relie".into()));
+        return Err(Error::Bad(r"Write the folder in full, e.g. C:\Users\you\Relie".into()));
     }
     let empty = std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(true);
     if empty {

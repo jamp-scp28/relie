@@ -80,11 +80,9 @@ pub fn acp_command(engine: &str, dirs: &[String], permission_mode: Option<&str>)
     match engine {
         "agy" => {
             let mut args = vec!["acp".to_string()];
-            // agy has no --allowedTools list or auto-classifier mode, so only an explicit bypass skips its prompts;
-            // every other mode routes permission requests through ACP to Relie's approval cards.
-            if permission_mode == Some("bypassPermissions") {
-                args.push("--dangerously-skip-permissions".into());
-            }
+            // Never --dangerously-skip-permissions: every permission request comes to Relie over ACP, which
+            // auto-approves it in bypass/auto mode except what domain::command_policy holds for the user.
+            let _ = permission_mode;
             for d in dirs {
                 args.extend(["--add-dir".into(), d.clone()]);
             }
@@ -121,10 +119,10 @@ mod tests {
         let (agy_exe, agy_args) = acp_command("agy", &["C:/repo".into()], Some("bypassPermissions")).unwrap();
         assert!(!agy_exe.is_empty());
         assert_eq!(agy_args[0], "acp");
-        assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!agy_args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(agy_args.windows(2).any(|w| w == ["--add-dir", "C:/repo"]));
 
-        for mode in [Some("acceptEdits"), Some("auto"), Some("plan"), None] {
+        for mode in [Some("bypassPermissions"), Some("acceptEdits"), Some("auto"), Some("plan"), None] {
             let (_, agy_args) = acp_command("agy", &[], mode).unwrap();
             assert!(!agy_args.contains(&"--dangerously-skip-permissions".to_string()), "{mode:?}");
         }

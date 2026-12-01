@@ -928,6 +928,7 @@ pub fn console_command_to_bridge(ev: ConsoleEvent) -> Option<ConsoleBridgeEvent>
         E::LaunchBatch(draft) => B::CreateBatch { payload: batch_payload(&draft) },
         E::CancelBatch { batch_id } => B::CancelBatch { id: batch_id },
         E::MergeBatch { batch_id } => B::MergeBatch { id: batch_id },
+        E::ResolveBatch { batch_id } => B::ResolveBatch { id: batch_id },
         E::ReviewBatch { batch_id, profile } => B::ReviewBatch { id: batch_id, profile },
         E::FixBatchFindings { batch_id, finding_ids } => {
             B::FixBatchFindings { id: batch_id, finding_ids }

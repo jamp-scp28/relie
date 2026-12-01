@@ -1926,6 +1926,9 @@ pub enum ConsoleEvent {
     MergeBatch {
         batch_id: i64,
     },
+    ResolveBatch {
+        batch_id: i64,
+    },
     ReviewBatch {
         batch_id: i64,
         profile: Option<String>,

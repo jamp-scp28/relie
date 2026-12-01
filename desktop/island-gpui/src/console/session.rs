@@ -985,6 +985,7 @@ pub struct BatchProgressSummary {
     pub percent: u8,
     pub can_merge: bool,
     pub can_cancel: bool,
+    pub can_resolve: bool,
     pub has_issues: bool,
     /// `(wave_number, completed_in_wave, active_in_wave)` sorted ascending by wave.
     pub waves: Vec<(u32, usize, usize)>,
@@ -1034,6 +1035,11 @@ pub fn summarize_batch(batch: &BatchRow) -> BatchProgressSummary {
     let can_merge = batch.status.eq_ignore_ascii_case("completed")
         && !batch.integration_branch.trim().is_empty();
     let can_cancel = batch.status.eq_ignore_ascii_case("running");
+    let can_resolve = failed > 0
+        && running == 0
+        && !batch.status.eq_ignore_ascii_case("running")
+        && !batch.status.eq_ignore_ascii_case("merged")
+        && !batch.status.eq_ignore_ascii_case("cancelled");
 
     BatchProgressSummary {
         total,
@@ -1045,6 +1051,7 @@ pub fn summarize_batch(batch: &BatchRow) -> BatchProgressSummary {
         percent,
         can_merge,
         can_cancel,
+        can_resolve,
         has_issues: failed > 0,
         waves: wave_map
             .into_iter()
@@ -5096,6 +5103,19 @@ fn render_batch_card(
                                 },
                             )))
                         })
+                        .when(stats.can_resolve, |d| {
+                            let s = sink.clone();
+                            d.child(div().flex_none().child(action_button(
+                                ("batch-resolve", bid as usize),
+                                "⚡ Resolve & Unblock",
+                                Some(ACCENT_AMBER),
+                                true,
+                                false,
+                                move || {
+                                    s.emit(ConsoleEvent::ResolveBatch { batch_id: bid });
+                                },
+                            )))
+                        })
                         .when(stats.can_cancel, |d| {
                             let s = sink.clone();
                             d.child(div().flex_none().child(action_button(
@@ -5897,9 +5917,47 @@ mod tests {
         assert_eq!(s.percent, 50);
         assert!(s.can_merge);
         assert!(!s.can_cancel);
+        assert!(!s.can_resolve);
         assert!(s.has_issues);
         assert_eq!(s.waves, vec![(1, 2, 2), (2, 0, 2)]);
         assert_eq!(short_repo_name(&batch.repo_root), "relie");
+    }
+
+    #[test]
+    fn summarize_batch_allows_resolve_only_when_stopped_with_failures() {
+        let mut batch = BatchRow {
+            id: 12,
+            status: "failed".into(),
+            tasks: vec![
+                BatchTaskRow {
+                    id: 1,
+                    wave: 1,
+                    status: "merged".into(),
+                    ..Default::default()
+                },
+                BatchTaskRow {
+                    id: 2,
+                    wave: 1,
+                    status: "conflict".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let s = summarize_batch(&batch);
+        assert!(s.can_resolve);
+        assert!(!s.can_merge);
+        assert!(!s.can_cancel);
+
+        batch.status = "running".into();
+        assert!(!summarize_batch(&batch).can_resolve);
+
+        batch.status = "cancelled".into();
+        assert!(!summarize_batch(&batch).can_resolve);
+
+        batch.status = "merged".into();
+        assert!(!summarize_batch(&batch).can_resolve);
     }
 
     #[test]

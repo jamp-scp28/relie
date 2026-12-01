@@ -271,10 +271,10 @@ async fn run_tool(s: &AppState, job: &Value) -> std::result::Result<(String, Opt
         .map(|a| a.replace("{out_abs}", &out_abs.display().to_string()).replace("{out}", &out_ws_rel).replace("{project}", project).replace("{job}", name))
         .collect();
 
-    let mut parts = tool.command.split_whitespace();
-    let program = parts.next().ok_or("Empty tool command")?;
+    let parts = crate::domain::plugins::split_command(&tool.command);
+    let (program, rest) = parts.split_first().ok_or("Empty tool command")?;
     let mut cmd = Command::new(program);
-    cmd.args(parts)
+    cmd.args(rest)
         .args(&args)
         .current_dir(&s.ws)
         .env("RELIE_WORKSPACE", &s.ws)

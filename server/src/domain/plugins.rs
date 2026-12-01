@@ -168,13 +168,40 @@ pub fn slash(p: &Path) -> String {
 }
 
 /// The command for a tool file; None for files that aren't tools.
-/// ponytail: unquoted path, so plugin folders can't contain spaces.
+/// The path is double-quoted only when it has whitespace (e.g. the per-machine install in `C:/Program Files`), so
+/// commands and allow rules for space-free paths stay unchanged. Parse them back with [`split_command`].
 pub fn command_for(file: &Path) -> Option<String> {
+    let p = slash(file);
+    let p = if p.chars().any(char::is_whitespace) { format!("\"{p}\"") } else { p };
     match file.extension()?.to_str()? {
-        "ps1" => Some(format!("powershell -NoProfile -File {}", slash(file))),
-        "py" => Some(format!("python {}", slash(file))),
+        "ps1" => Some(format!("powershell -NoProfile -File {p}")),
+        "py" => Some(format!("python {p}")),
         _ => None,
     }
+}
+
+/// Splits a tool command into program and arguments: whitespace-separated, with "double-quoted" words kept whole.
+pub fn split_command(command: &str) -> Vec<String> {
+    let (mut words, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in command.chars() {
+        match c {
+            '"' => (quoted, any) = (!quoted, true),
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    words.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(cur);
+    }
+    words
 }
 
 /// The value of a "**Key:**" line in a SKILL.md.
@@ -250,7 +277,11 @@ pub fn tool_usage(text: &str) -> String {
 
 /// The script a tool's command runs (its last word: plugin paths have no spaces, see `command_for`).
 pub fn tool_file(command: &str) -> Option<&str> {
-    command.split_whitespace().last()
+    let c = command.trim_end();
+    match c.strip_suffix('"') {
+        Some(rest) => rest.rfind('"').map(|i| &rest[i + 1..]),
+        None => c.split_whitespace().last(),
+    }
 }
 
 /// The name a plugin tool has on the Relie MCP: `plugin_<file stem>` (music.ps1 → plugin_music), limited to the
@@ -286,6 +317,12 @@ mod tests {
         assert_eq!(tool_description("\"\"\"Removes PDF passwords.\n\nUsage\"\"\"\nimport os"), "Removes PDF passwords.");
         assert_eq!(command_for(Path::new(r"C:\r\plugins\git\tools\git.ps1")).unwrap(), "powershell -NoProfile -File C:/r/plugins/git/tools/git.ps1");
         assert!(command_for(Path::new("notes.md")).is_none());
+        // per-machine install: a path with a space is quoted, and splits/resolves back whole
+        let pf = command_for(Path::new(r"C:\Program Files\Relie\plugins\music\tools\music.ps1")).unwrap();
+        assert_eq!(pf, "powershell -NoProfile -File \"C:/Program Files/Relie/plugins/music/tools/music.ps1\"");
+        assert_eq!(split_command(&pf), ["powershell", "-NoProfile", "-File", "C:/Program Files/Relie/plugins/music/tools/music.ps1"]);
+        assert_eq!(tool_file(&pf), Some("C:/Program Files/Relie/plugins/music/tools/music.ps1"));
+        assert_eq!(split_command("python  C:/p/x.py "), ["python", "C:/p/x.py"]);
 
         assert_eq!(tool_usage("# Control music.\n# Usage: music.ps1 <play|pause>\nparam()"), "Control music.\nUsage: music.ps1 <play|pause>");
         assert_eq!(tool_usage("\"\"\"Extracts text.\n\nUsage: x\n\"\"\"\nimport os"), "Extracts text.\n\nUsage: x");

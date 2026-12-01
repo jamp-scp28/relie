@@ -602,10 +602,10 @@ pub async fn run_tool_with_env(
     env: &[(&str, &str)],
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value, String> {
-    let mut words = command.split_whitespace();
-    let bin = words.next().ok_or("empty tool command")?;
+    let words = crate::domain::plugins::split_command(command);
+    let (bin, rest) = words.split_first().ok_or("empty tool command")?;
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(words)
+    cmd.args(rest)
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

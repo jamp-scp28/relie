@@ -25,6 +25,10 @@ use crate::console::model::{
     LinkRow, MemoriesHubState, MemoryRow, ProjectContextRow, ProjectFilter, ProjectItemRow,
     ProjectsHubState, RoutineRow, SessionSummary, ShortcutKind, ShortcutRow,
 };
+use crate::text_input::{
+    render_text_buffer, ActiveCursor, TextBuffer, TextInputRenderStyle, TextKeyAction,
+    TextKeyConfig,
+};
 use gpui::{
     div, prelude::*, px, relative, rgb, AnyElement, App, ClickEvent, ClipboardItem, FontWeight,
     Rgba, SharedString, Window,
@@ -159,6 +163,234 @@ pub struct WorkHubUiState {
     pub memories_new_kind: String,
     pub memories_new_project: String,
     pub memories_new_content: String,
+
+    // Active text input cursor & clipboard state
+    pub active_field: Option<String>,
+    pub cursor: ActiveCursor,
+    pub last_field_tag: String,
+    pub pending_clipboard: Option<String>,
+}
+
+fn field_belongs_to_tab(field_id: &str, tab: ConsoleTab) -> bool {
+    match tab {
+        ConsoleTab::Projects => field_id.starts_with("proj-"),
+        ConsoleTab::History => field_id.starts_with("hist-"),
+        ConsoleTab::Library => field_id.starts_with("lib-"),
+        ConsoleTab::Links => field_id.starts_with("links-"),
+        ConsoleTab::Launchpad => field_id.starts_with("lp-"),
+        ConsoleTab::Learn => field_id.starts_with("learn-"),
+        _ => false,
+    }
+}
+
+impl WorkHubUiState {
+    fn sync_cursor_field(&mut self, tag: &str) {
+        if self.last_field_tag != tag {
+            self.last_field_tag = tag.to_string();
+            self.cursor.reset();
+        }
+    }
+
+    fn field_mut(&mut self, id: &str) -> Option<&mut String> {
+        match id {
+            "proj-new-name" => Some(&mut self.projects_new_name),
+            "proj-new-cat" => Some(&mut self.projects_new_category),
+            "proj-search" => Some(self.projects_search_draft.get_or_insert_with(String::new)),
+            _ if id.starts_with("proj-tag-ref-") => Some(&mut self.projects_tag_ref),
+            "hist-search" => Some(self.history_search_draft.get_or_insert_with(String::new)),
+            "lib-search" => Some(self.library_search_draft.get_or_insert_with(String::new)),
+            "lib-nf" => Some(&mut self.library_new_folder_path),
+            "links-add-name" => Some(&mut self.links_add_name),
+            "links-add-path" => Some(&mut self.links_add_path),
+            "links-search" => Some(self.links_search_draft.get_or_insert_with(String::new)),
+            "lp-search" => Some(self.launchpad_search_draft.get_or_insert_with(String::new)),
+            "lp-new-label" => Some(&mut self.launchpad_new_label),
+            "lp-new-val" => Some(&mut self.launchpad_new_value),
+            _ if id.starts_with("lp-blank-") => {
+                let var = &id["lp-blank-".len()..];
+                Some(self.launchpad_filling_values.entry(var.to_string()).or_default())
+            }
+            "learn-teach" => Some(&mut self.learn_teach_topic),
+            "learn-subj" => Some(&mut self.learn_new_subject_name),
+            _ if id.starts_with("learn-nt-title-") => Some(&mut self.learn_note_title),
+            _ if id.starts_with("learn-nt-body-") => Some(&mut self.learn_note_text),
+            "mem-new-key" => Some(&mut self.memories_new_key),
+            "mem-new-content" => Some(&mut self.memories_new_content),
+            "mem-new-proj" => Some(&mut self.memories_new_project),
+            "mem-search" => Some(self.memories_search_draft.get_or_insert_with(String::new)),
+            _ => None,
+        }
+    }
+
+    fn handle_key(
+        &mut self,
+        tab: ConsoleTab,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        sink: &ConsoleSink,
+    ) -> bool {
+        let Some(field_id) = self.active_field.clone() else {
+            return false;
+        };
+        if !field_belongs_to_tab(&field_id, tab) {
+            return false;
+        }
+        self.sync_cursor_field(&field_id);
+
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "escape" && !ctrl && !alt && !shift {
+            if let Some(buf) = self.field_mut(&field_id) {
+                if self.cursor.edit(buf, |b| b.clear_selection()) {
+                    return true;
+                }
+            }
+            self.active_field = None;
+            self.cursor.reset();
+            return true;
+        }
+
+        if tab == ConsoleTab::Links && (field_id == "links-add-name" || field_id == "links-add-path") {
+            if key_lower == "tab" && !ctrl && !alt && !self.links_add_each {
+                let next = if field_id == "links-add-name" {
+                    "links-add-path"
+                } else {
+                    "links-add-name"
+                };
+                self.active_field = Some(next.to_string());
+                self.cursor.reset();
+                return true;
+            }
+            if key_lower == "enter" && !ctrl && !alt && !shift {
+                let each = self.links_add_each;
+                let path = self.links_add_path.trim().to_string();
+                let name = if each {
+                    String::new()
+                } else if self.links_add_name.trim().is_empty() && !path.is_empty() {
+                    derive_link_name_from_path(&path)
+                } else {
+                    self.links_add_name.trim().trim_start_matches('@').to_string()
+                };
+                if !path.is_empty() && (each || !name.is_empty()) {
+                    sink.emit(ConsoleEvent::AddLink { name, path, each });
+                    self.links_add_name.clear();
+                    self.links_add_path.clear();
+                    self.links_add_open = false;
+                    self.active_field = None;
+                    self.cursor.reset();
+                }
+                return true;
+            }
+        }
+
+        let cfg = if field_id.starts_with("learn-nt-body-") {
+            TextKeyConfig::multiline_field()
+        } else {
+            TextKeyConfig::single_line()
+        };
+        let mut cursor = self.cursor;
+        let mut clip: Option<String> = None;
+        let handled = if let Some(buf) = self.field_mut(&field_id) {
+            match cursor.edit(buf, |b| b.handle_key(&key_lower, key_char, ctrl, alt, shift, cfg)) {
+                TextKeyAction::Edited => true,
+                TextKeyAction::Copy(s) | TextKeyAction::Cut(s) => {
+                    clip = Some(s);
+                    true
+                }
+                TextKeyAction::Ignored | TextKeyAction::Submit | TextKeyAction::Paste => false,
+            }
+        } else {
+            false
+        };
+        self.cursor = cursor;
+        if let Some(s) = clip {
+            self.pending_clipboard = Some(s);
+        }
+        handled
+    }
+}
+
+/// Returns `true` when `tab` is owned by the Work & Knowledge hubs module.
+pub fn handles_tab(tab: ConsoleTab) -> bool {
+    matches!(
+        tab,
+        ConsoleTab::Projects
+            | ConsoleTab::History
+            | ConsoleTab::Library
+            | ConsoleTab::Links
+            | ConsoleTab::Launchpad
+            | ConsoleTab::Learn
+    )
+}
+
+/// Routes a keyboard event to the active Work hub's focused input field.
+pub fn handle_key(
+    tab: ConsoleTab,
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    _model: &ConsoleModel,
+    sink: &ConsoleSink,
+) -> bool {
+    if !handles_tab(tab) {
+        return false;
+    }
+    ui_state()
+        .lock()
+        .map(|mut ui| ui.handle_key(tab, key, key_char, ctrl, alt, shift, sink))
+        .unwrap_or(false)
+}
+
+/// Pastes clipboard text into whichever Work hub input field is focused.
+pub fn paste_text(tab: ConsoleTab, text: &str) -> bool {
+    if !handles_tab(tab) {
+        return false;
+    }
+    let Ok(mut ui) = ui_state().lock() else {
+        return false;
+    };
+    let Some(field_id) = ui.active_field.clone() else {
+        return false;
+    };
+    if !field_belongs_to_tab(&field_id, tab) {
+        return false;
+    }
+    ui.sync_cursor_field(&field_id);
+    let clean = if field_id.starts_with("learn-nt-body-") {
+        text.to_string()
+    } else {
+        text.replace(['\r', '\n'], " ").trim().to_string()
+    };
+    let cfg = if field_id.starts_with("learn-nt-body-") {
+        TextKeyConfig::multiline_field()
+    } else {
+        TextKeyConfig::single_line()
+    };
+    let mut cursor = ui.cursor;
+    let Some(buf) = ui.field_mut(&field_id) else {
+        return false;
+    };
+    cursor.edit(buf, |b| b.insert_str(&clean, cfg));
+    ui.cursor = cursor;
+    if field_id == "links-add-path" {
+        let path_now = ui.links_add_path.clone();
+        if ui.links_add_name.trim().is_empty() && !path_now.trim().is_empty() {
+            ui.links_add_name = derive_link_name_from_path(&path_now);
+        }
+    }
+    true
+}
+
+/// Drains any pending clipboard write queued by copy/cut in a Work hub input.
+pub fn take_clipboard() -> Option<String> {
+    ui_state()
+        .lock()
+        .ok()
+        .and_then(|mut ui| ui.pending_clipboard.take())
 }
 
 fn ui_state() -> &'static Mutex<WorkHubUiState> {
@@ -1248,13 +1480,37 @@ fn field_preview_row(
     on_clear: impl Fn(&mut Window) + 'static,
 ) -> AnyElement {
     let empty = value.trim().is_empty();
-    let display = if empty {
-        placeholder.to_string()
-    } else {
-        value.to_string()
-    };
+    let (focused, buf) = ui_state()
+        .lock()
+        .map(|ui| {
+            let is_focused = ui.active_field.as_deref() == Some(id_prefix);
+            let buf = if is_focused {
+                ui.cursor.buffer_for(value)
+            } else {
+                TextBuffer::new(value.to_string())
+            };
+            (is_focused, buf)
+        })
+        .unwrap_or_else(|_| (false, TextBuffer::new(value.to_string())));
+
+    let display = render_text_buffer(
+        &buf,
+        placeholder,
+        TextInputRenderStyle {
+            focused,
+            caret_visible: true,
+            line_height: 15.0,
+            text_color: INK_BRIGHT,
+            placeholder_color: FAINT,
+            caret_color: AZURE,
+        },
+    );
+
+    let input_id = SharedString::from(format!("{id_prefix}-input"));
     let paste_id = SharedString::from(format!("{id_prefix}-paste"));
     let clear_id = SharedString::from(format!("{id_prefix}-clear"));
+    let focus_key = id_prefix.to_string();
+    let paste_focus_key = id_prefix.to_string();
 
     div()
         .w_full()
@@ -1272,18 +1528,33 @@ fn field_preview_row(
         )
         .child(
             div()
+                .id(input_id)
                 .flex_1()
                 .min_w(px(0.0))
+                .min_h(px(26.0))
                 .px(px(9.0))
                 .py(px(5.0))
                 .rounded(px(8.0))
                 .bg(rgb(SURFACE_INPUT))
                 .border_1()
-                .border_color(alpha(BORDER_HEX, 0.22))
+                .border_color(if focused {
+                    alpha(AZURE, 0.72)
+                } else {
+                    alpha(BORDER_HEX, 0.22)
+                })
                 .when(mono, |d| d.font_family("Cascadia Mono"))
                 .text_size(px(11.0))
-                .text_color(if empty { rgb(FAINT) } else { rgb(INK_BRIGHT) })
-                .truncate()
+                .cursor_text()
+                .overflow_hidden()
+                .on_click(move |_, window, _| {
+                    let k = focus_key.clone();
+                    update_ui(window, move |s| {
+                        if s.active_field.as_deref() != Some(k.as_str()) {
+                            s.active_field = Some(k);
+                            s.cursor.reset();
+                        }
+                    });
+                })
                 .child(display),
         )
         .child(small_chip_btn(
@@ -1295,6 +1566,11 @@ fn field_preview_row(
                 if let Some(txt) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let clean = txt.trim().to_string();
                     if !clean.is_empty() {
+                        let k = paste_focus_key.clone();
+                        update_ui(window, move |s| {
+                            s.active_field = Some(k);
+                            s.cursor.reset();
+                        });
                         on_paste(clean, window);
                     }
                 }
@@ -3088,12 +3364,22 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
     if ui.links_add_open {
         let each = ui.links_add_each;
         let path_val = ui.links_add_path.clone();
-        let name_val = if each {
-            String::new()
-        } else if ui.links_add_name.trim().is_empty() && !path_val.trim().is_empty() {
+        let derived_name = if !path_val.trim().is_empty() {
             derive_link_name_from_path(&path_val)
         } else {
+            String::new()
+        };
+        let name_val = if each {
+            String::new()
+        } else if ui.links_add_name.trim().is_empty() {
+            derived_name.clone()
+        } else {
             ui.links_add_name.clone()
+        };
+        let name_placeholder = if !derived_name.is_empty() {
+            format!("Auto: {derived_name} (or type custom @name)")
+        } else {
+            "Auto-derived from path, or type alias (e.g. my-app)".to_string()
         };
         let can_add = !path_val.trim().is_empty() && (each || !name_val.trim().is_empty());
         let add_sink = sink.clone();

@@ -1179,7 +1179,7 @@ pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Resul
             names.push(p.clone());
         }
         for l in db::links_named(&c, &names).map_err(e500)? {
-            if !dirs.contains(&l.1) && !linked.contains(&l) {
+            if std::path::Path::new(&l.1).is_dir() && !dirs.contains(&l.1) && !linked.contains(&l) {
                 linked.push(l);
             }
         }
@@ -1197,7 +1197,7 @@ pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Resul
                 ref_links.push(ref_p.clone());
             }
             for l in db::links_named(&c, &ref_links).unwrap_or_default() {
-                if !dirs.contains(&l.1) && !linked.contains(&l) {
+                if std::path::Path::new(&l.1).is_dir() && !dirs.contains(&l.1) && !linked.contains(&l) {
                     linked.push(l);
                 }
             }
@@ -1225,7 +1225,7 @@ pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Resul
                     ref_links.push(ref_clean.to_string());
                 }
                 for l in db::links_named(&c, &ref_links).unwrap_or_default() {
-                    if !dirs.contains(&l.1) && !linked.contains(&l) {
+                    if std::path::Path::new(&l.1).is_dir() && !dirs.contains(&l.1) && !linked.contains(&l) {
                         linked.push(l);
                     }
                 }
@@ -1800,10 +1800,6 @@ pub async fn update_permissions(
             return Err(Error::Bad("Permission mode must be acceptEdits, auto or bypassPermissions".into()));
         }
     }
-    // Folders become --add-dir: whole, existing folders only. Services: only ones Relie knows (MCP or plugin mentions).
-    if let Some(bad) = dirs.iter().flatten().find(|d| !std::path::Path::new(d.as_str()).is_absolute() || !std::path::Path::new(d.as_str()).is_dir()) {
-        return Err(Error::Bad(format!("Not an existing folder (full path needed): {bad}")));
-    }
     if let Some(m) = &mcp {
         let known = available_services(s);
         if let Some(bad) = m.iter().find(|x| !known.contains(x)) {
@@ -1812,8 +1808,17 @@ pub async fn update_permissions(
     }
     {
         let c = s.db.lock();
-        let _ = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
+        let meta = db::session_meta(&c, id).map_err(|_| Error::NotFound("No such session".into()))?;
+        // Folders become --add-dir: validate newly added folders exist in full, while allowing
+        // stale/deleted dirs already in meta.dirs so they don't block other permission updates.
         if let Some(ref d) = dirs {
+            if let Some(bad) = d.iter().find(|dir| {
+                !meta.dirs.iter().any(|existing| existing.eq_ignore_ascii_case(dir))
+                    && (!std::path::Path::new(dir.as_str()).is_absolute()
+                        || !std::path::Path::new(dir.as_str()).is_dir())
+            }) {
+                return Err(Error::Bad(format!("Not an existing folder (full path needed): {bad}")));
+            }
             db::set_dirs(&c, id, d).map_err(e500)?;
         }
         if let Some(ref m) = mcp {
@@ -2200,6 +2205,53 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(from_goal["session"]["project"], "Engineering");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn update_permissions_allows_stale_existing_dirs_but_rejects_new_missing_dirs() {
+        let (s, ws) = test_app_state("sess-perms");
+        let valid_dir = ws.join("valid-repo");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let stale_dir = ws.join("deleted-repo").display().to_string();
+        let valid_str = valid_dir.display().to_string();
+
+        {
+            let c = s.db.lock();
+            db::create_session(&c, "s-perm", "Test", "claude", None, "2026-12-01T00:00:00Z").unwrap();
+            db::set_dirs(&c, "s-perm", std::slice::from_ref(&stale_dir)).unwrap();
+        }
+
+        // Adding a valid folder succeeds even when a stale folder is already in meta.dirs.
+        let res = update_permissions(
+            &s,
+            "s-perm",
+            Some(vec![stale_dir.clone(), valid_str.clone()]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["dirs"], json!([stale_dir, valid_str]));
+
+        // Adding a genuinely non-existent folder still fails with the full-path error.
+        let new_missing = ws.join("never-existed").display().to_string();
+        let err = update_permissions(
+            &s,
+            "s-perm",
+            Some(vec![valid_str.clone(), new_missing.clone()]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Bad(ref m) if m.contains("Not an existing folder (full path needed)")),
+            "unexpected err: {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }

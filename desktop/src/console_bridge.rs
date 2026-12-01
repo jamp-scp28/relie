@@ -2094,6 +2094,25 @@ async fn refresh_hub_if_selected(
     let _ = out.try_send(ConsoleBridgeCommand::SetHubCounts(counts));
 }
 
+/// Refreshes `Projects` whenever `Projects`, `Links`, or `Library` is open (Links and Library
+/// group and tag items using `model.work.projects`).
+async fn refresh_projects_and_dependents(
+    client: &ConsoleClient,
+    out: &Sender<ConsoleBridgeCommand>,
+    focus: &Arc<Mutex<FocusState>>,
+) {
+    refresh_hub_if_selected(HubId::Projects, client, out, focus).await;
+    let active_hub = focus.lock().unwrap().hub;
+    if matches!(active_hub, Some(HubId::Links | HubId::Library)) {
+        if let Ok(data) = client.load_hub(HubId::Projects).await {
+            let _ = out.try_send(ConsoleBridgeCommand::SetHubData {
+                hub: HubId::Projects,
+                data,
+            });
+        }
+    }
+}
+
 async fn handle_sse_value(
     val: &Value,
     client: &ConsoleClient,
@@ -2163,7 +2182,7 @@ async fn handle_sse_value(
                 let _ = out.try_send(ConsoleBridgeCommand::SetBatches(b));
             }
         }
-        ConsoleSseEvent::ProjectsChanged => refresh_hub_if_selected(HubId::Projects, client, out, focus).await,
+        ConsoleSseEvent::ProjectsChanged => refresh_projects_and_dependents(client, out, focus).await,
         ConsoleSseEvent::JobsChanged => refresh_hub_if_selected(HubId::Jobs, client, out, focus).await,
         ConsoleSseEvent::PluginsChanged => refresh_hub_if_selected(HubId::Plugins, client, out, focus).await,
         ConsoleSseEvent::McpsChanged => refresh_hub_if_selected(HubId::Mcps, client, out, focus).await,
@@ -2991,7 +3010,7 @@ fn handle_event(
         ConsoleBridgeEvent::TagProject { kind, item_ref, project } => {
             tauri::async_runtime::spawn(async move {
                 match c.tag_project(&kind, &item_ref, &project).await {
-                    Ok(_) => refresh_hub_if_selected(HubId::Projects, &c, &tx, &f).await,
+                    Ok(_) => refresh_projects_and_dependents(&c, &tx, &f).await,
                     Err(e) => send_err(&tx, e),
                 }
             });

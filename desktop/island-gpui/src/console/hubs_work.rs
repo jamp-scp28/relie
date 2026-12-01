@@ -1976,6 +1976,7 @@ fn render_projects_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiS
                     list_col = list_col.child(render_project_row(
                         proj,
                         &active_names,
+                        &model.work.links.links,
                         sink,
                         ui,
                     ));
@@ -2013,6 +2014,7 @@ fn render_projects_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiS
 fn render_project_row(
     proj: &ProjectEntry,
     active_names: &[String],
+    links: &[LinkRow],
     sink: &ConsoleSink,
     ui: &WorkHubUiState,
 ) -> AnyElement {
@@ -2071,6 +2073,8 @@ fn render_project_row(
                     if s.projects_tag_open_for.as_deref() == Some(name.as_str()) {
                         s.projects_tag_open_for = None;
                     } else {
+                        s.active_field = Some(format!("proj-tag-ref-{name}"));
+                        s.cursor.reset();
                         s.projects_tag_open_for = Some(name);
                         if s.projects_tag_kind.is_empty() {
                             s.projects_tag_kind = "link".to_string();
@@ -2286,9 +2290,38 @@ fn render_project_row(
             ));
         }
 
-        // Quick-link archived/other project chips when kind == "project"
-        let mut quick_proj_row = div().flex().flex_wrap().items_center().gap(px(4.0));
-        if cur_kind == "project" {
+        // Quick-link chips for available @links or other projects
+        let mut quick_tag_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+        if cur_kind == "link" {
+            for lk in links
+                .iter()
+                .filter(|l| {
+                    !proj.items.iter().any(|it| {
+                        it.kind.eq_ignore_ascii_case("link")
+                            && it.item_ref.eq_ignore_ascii_case(&l.name)
+                    })
+                })
+                .take(8)
+            {
+                let l_ref = lk.name.clone();
+                let l_sink = sink.clone();
+                let p_name = proj.name.clone();
+                quick_tag_row = quick_tag_row.child(small_chip_btn(
+                    format!("proj-tag-quick-link-{}-{}", proj.name, lk.name),
+                    format!("+ @{}", lk.name),
+                    AZURE,
+                    false,
+                    move |_, window, _| {
+                        l_sink.emit(ConsoleEvent::TagProjectItem {
+                            kind: "link".to_string(),
+                            item_ref: l_ref.clone(),
+                            project: p_name.clone(),
+                        });
+                        update_ui(window, |s| s.projects_tag_open_for = None);
+                    },
+                ));
+            }
+        } else if cur_kind == "project" {
             for other in active_names
                 .iter()
                 .filter(|o| !o.eq_ignore_ascii_case(&proj.name))
@@ -2297,7 +2330,7 @@ fn render_project_row(
                 let o_ref = other.clone();
                 let o_sink = sink.clone();
                 let p_name = proj.name.clone();
-                quick_proj_row = quick_proj_row.child(small_chip_btn(
+                quick_tag_row = quick_tag_row.child(small_chip_btn(
                     format!("proj-tag-quick-{}-{other}", proj.name),
                     format!("+ {other}"),
                     VIOLET,
@@ -2350,7 +2383,7 @@ fn render_project_row(
                     },
                     |window| update_ui(window, |s| s.projects_tag_ref.clear()),
                 ))
-                .when(cur_kind == "project", |d| d.child(quick_proj_row))
+                .when(cur_kind == "link" || cur_kind == "project", |d| d.child(quick_tag_row))
                 .child(
                     div()
                         .flex()
@@ -2362,12 +2395,13 @@ fn render_project_row(
                             AZURE,
                             can_tag,
                             move |_, window, _| {
-                                if cur_ref.trim().is_empty() {
+                                let clean = cur_ref.trim().trim_start_matches('@');
+                                if clean.is_empty() {
                                     return;
                                 }
                                 tag_sink.emit(ConsoleEvent::TagProjectItem {
                                     kind: cur_kind.clone(),
-                                    item_ref: cur_ref.trim().to_string(),
+                                    item_ref: clean.to_string(),
                                     project: target_proj.clone(),
                                 });
                                 update_ui(window, |s| {

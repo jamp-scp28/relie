@@ -191,8 +191,7 @@ Everything stays on your machine: your workspace, the SQLite database, your docu
 
 ### Install
 1. Download the latest `Relie_x.x.x_x64_en-US.msi` (**recommended** Windows Installer, installs per-machine to `C:\Program Files\Relie` via `msiexec.exe`) or `Relie_x.x.x_x64-setup.exe` (NSIS per-machine installer) from [GitHub Releases](https://github.com/jamp-scp28/relie/releases).
-2. Run the installer. Free code signing for official releases is provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (see [Code signing & verification](#code-signing-policy--verification)).
-   > Until signed releases ship, SmartScreen may warn you on first launch. Click **More info → Run anyway**, and optionally verify the download hash against `SHA256SUMS.txt`.
+2. Run the installer. Releases aren't code-signed yet, so SmartScreen may warn you on first launch: click **More info → Run anyway**. To check the file first, see [Verifying a download](#verifying-a-download).
 3. On first launch Relie creates your workspace in `%USERPROFILE%\Relie` (older installs keep using `Documents\Relie`). You can move it later in **Settings → Workspace**.
 
 ### Run from source
@@ -251,22 +250,14 @@ relie/
 
 ---
 
-## Code signing policy & verification
+## Verifying a download
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Release installers are not code-signed yet. Each release ships a `SHA256SUMS.txt` built by this repository's CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)); compare it with:
 
-- **What gets signed:** `relie-desktop.exe` and the NSIS/MSI installers that wrap it, built only by this repository's CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) from a `v*` release tag. Every signing request is approved by hand in SignPath.
-- **Policy:** who can approve a signature, what the signed software does and our privacy terms are in [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md). The setup steps are in [`docs/code-signing.md`](docs/code-signing.md).
-- **Status:** the SignPath Foundation application is in progress. Until it's approved, release installers are published unsigned and the release run says so.
-- **Check a download yourself:**
+```powershell
+Get-FileHash .\Relie_x.x.x_x64-setup.exe
+```
 
-  ```powershell
-  .\scripts\verify-signature.ps1 -Path .\Relie_x.x.x_x64-setup.exe   # from a clone; exit 0 = signed and valid
-  # no clone? Windows has this built in:
-  Get-AuthenticodeSignature .\Relie_x.x.x_x64-setup.exe | Format-List Status, SignerCertificate
-  ```
-
-  Each release also ships a `SHA256SUMS.txt`; compare it with `Get-FileHash .\Relie_x.x.x_x64-setup.exe`.
 - **IT and security review:** [`docs/it-review.md`](docs/it-review.md) lists what Relie installs, which processes it starts, the files it writes and every network destination, plus a suggested EDR policy.
 - **Security issues:** please report them privately as described in [`SECURITY.md`](SECURITY.md), not as public issues.
 

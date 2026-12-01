@@ -33,4 +33,4 @@ Bugs in third-party agent CLIs, MCP servers or cloud APIs that Relie talks to sh
 
 ## Code signing
 
-Release binaries are signed through SignPath Foundation under our [code signing policy](CODE_SIGNING_POLICY.md). If you find a file signed with Relie's certificate that was not published on our Releases page, or that behaves maliciously, report it as a vulnerability using the steps above. You can also tell SignPath Foundation directly through [signpath.org](https://signpath.org/).
+Release binaries are not code-signed yet. Check each download against the `SHA256SUMS.txt` published with its release. If you find a Relie installer that doesn't match those hashes, wasn't published on our Releases page, or behaves maliciously, report it as a vulnerability using the steps above.

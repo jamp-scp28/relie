@@ -20,7 +20,7 @@ Relie is a desktop app for Windows 10 and 11 (x64) that runs AI coding agents (C
 | Registry written by installer | `HKLM\...\Uninstall\Relie` (uninstall entry) and `HKLM`/`HKCU\SOFTWARE\Jorge Molano\Relie` (install path) |
 | Uninstall | Both installers register a standard uninstaller in **Settings → Apps** |
 | Prerequisite | Microsoft Edge WebView2 Runtime (the Microsoft-signed bootstrapper installs it if it's missing) |
-| Signing | Releases are signed through SignPath Foundation once the project's application is approved. Until then, check each download against the release's `SHA256SUMS.txt` |
+| Signing | Releases are not code-signed yet. Check each download against the release's `SHA256SUMS.txt` |
 
 ## What it changes on the machine
 
@@ -94,7 +94,7 @@ These features can look like spyware to an EDR. Here is what each one does and d
 
 ## Suggested EDR policy (SentinelOne, Defender for Endpoint)
 
-- **Allowlist by signer, not by path.** Once releases are signed, trust the Relie publisher certificate (issued through SignPath Foundation). Until then, allowlist by the SHA-256 hashes in each release's `SHA256SUMS.txt`.
+- **Allowlist by signer, not by path.** Releases aren't code-signed yet, so allowlist by the SHA-256 hashes in each release's `SHA256SUMS.txt`. If signing is added later, switch to a publisher-certificate rule.
 - **Don't add a blanket path or folder exclusion.** Agents run real shell commands, and those should stay visible to the EDR.
 - For a pilot, put the `relie-desktop.exe` process tree in monitor-only or detect-only mode, review the alerts, then tighten the policy.
 - PowerShell plugins need an execution policy that allows local scripts (`RemoteSigned`, the Windows default for clients). Under `AllSigned` or Constrained Language Mode, plugin tools fail, but the rest of the app keeps working.

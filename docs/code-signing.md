@@ -48,7 +48,7 @@ Requirements met (from the SignPath Foundation terms):
 Steps:
 
 1. [x] Apply at <https://signpath.org/apply> with the public repository URL, the policy page URL and a short project description.
-2. [ ] Wait for approval. SignPath creates an organization and a project for Relie and issues the certificate (subject: SignPath Foundation, with Relie as the product).
+2. [ ] ~~Wait for approval.~~ **Declined 2026-12-01:** SignPath said the project is too new (no forks, stars or public adoption yet). Reapply once the repo has real usage. If approved, SignPath creates an organization and a project for Relie and issues the certificate (subject: SignPath Foundation, with Relie as the product).
 3. [ ] In SignPath, connect the GitHub repository as a **trusted build system** (GitHub Actions connector) so only artifacts produced by this repo's workflow can be submitted.
 4. [ ] Create two **artifact configurations**:
    - `exe`: a single PE file, `relie-desktop.exe`, Authenticode SHA-256 with RFC 3161 timestamp.

@@ -1,6 +1,6 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+> **Status: not active.** Relie's releases are not code-signed yet. Our SignPath Foundation application was declined on 2026-12-01 because the project is still new; we plan to reapply once it has an established public history. Until then, verify downloads with the release's `SHA256SUMS.txt`. This page describes the policy that will apply once signing is live.
 
 This page describes how Relie's Windows release binaries are signed, who can approve a signature, and what the signed software does on your machine. How we set this up is in [docs/code-signing.md](docs/code-signing.md).
 

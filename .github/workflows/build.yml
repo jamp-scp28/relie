@@ -196,11 +196,13 @@ jobs:
           {
             if [[ "$SIGNED" == "true" ]]; then
               echo "Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)."
+              echo
+              echo "[Code signing policy]($policy) · [Security policy](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md)"
             else
               echo "> These installers are **not signed**. Verify them against \`SHA256SUMS.txt\`."
+              echo
+              echo "[Security policy](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md)"
             fi
-            echo
-            echo "[Code signing policy]($policy) · [Security policy](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md)"
           } > release-notes.md
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber

@@ -242,10 +242,13 @@ impl WorkHubUiState {
 
         let key_lower = key.to_ascii_lowercase();
         if key_lower == "escape" && !ctrl && !alt && !shift {
-            if let Some(buf) = self.field_mut(&field_id) {
-                if self.cursor.edit(buf, |b| b.clear_selection()) {
-                    return true;
-                }
+            let mut cursor = self.cursor;
+            let cleared = self
+                .field_mut(&field_id)
+                .is_some_and(|buf| cursor.edit(buf, |b| b.clear_selection()));
+            self.cursor = cursor;
+            if cleared {
+                return true;
             }
             self.active_field = None;
             self.cursor.reset();
@@ -3428,8 +3431,8 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
                     d.child(field_preview_row(
                         "links-add-name",
                         "@name",
-                        &name_val,
-                        "Auto-derived from path, or paste alias (e.g. my-app)",
+                        &ui.links_add_name,
+                        &name_placeholder,
                         true,
                         |val, window| {
                             let clean = val.trim().trim_start_matches('@').to_string();
@@ -3443,9 +3446,9 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
                     "Path",
                     &path_val,
                     if each {
-                        "Paste parent folder, e.g. C:\\Users\\you\\source\\repos"
+                        "Type or paste parent folder, e.g. C:\\Users\\you\\source\\repos"
                     } else {
-                        "Paste repo path, e.g. C:\\Users\\you\\source\\repos\\my-app"
+                        "Type or paste repo path, e.g. C:\\Users\\you\\source\\repos\\my-app"
                     },
                     true,
                     |val, window| {
@@ -3477,7 +3480,7 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
                                     return;
                                 }
                                 add_sink.emit(ConsoleEvent::AddLink {
-                                    name: name_val.trim().to_string(),
+                                    name: name_val.trim().trim_start_matches('@').to_string(),
                                     path: path_val.trim().to_string(),
                                     each,
                                 });
@@ -3485,6 +3488,8 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
                                     s.links_add_name.clear();
                                     s.links_add_path.clear();
                                     s.links_add_open = false;
+                                    s.active_field = None;
+                                    s.cursor.reset();
                                 });
                             },
                         )),
@@ -3683,7 +3688,20 @@ fn render_links_hub(model: &ConsoleModel, sink: &ConsoleSink, ui: &WorkHubUiStat
         AZURE,
         true,
         |_, window, _| {
-            update_ui(window, |s| s.links_add_open = !s.links_add_open);
+            update_ui(window, |s| {
+                s.links_add_open = !s.links_add_open;
+                if s.links_add_open {
+                    s.active_field = Some("links-add-path".to_string());
+                    s.cursor.reset();
+                } else if s
+                    .active_field
+                    .as_deref()
+                    .is_some_and(|f| f == "links-add-path" || f == "links-add-name")
+                {
+                    s.active_field = None;
+                    s.cursor.reset();
+                }
+            });
         },
     )];
 
@@ -5801,5 +5819,58 @@ mod tests {
             ..Default::default()
         }]);
         assert!(chars > 70 && chars < MEMORIES_MAX_CHARS);
+    }
+
+    #[test]
+    fn links_form_supports_typing_tab_enter_and_escape() {
+        assert!(handles_tab(ConsoleTab::Links));
+        assert!(!handles_tab(ConsoleTab::Jobs));
+
+        let (sink, rx) = ConsoleSink::channel();
+
+        let mut ui = WorkHubUiState {
+            links_add_open: true,
+            active_field: Some("links-add-path".to_string()),
+            ..Default::default()
+        };
+
+        for ch in r"C:\repos\my-app".chars() {
+            let s = ch.to_string();
+            assert!(ui.handle_key(ConsoleTab::Links, &s, Some(&s), false, false, false, &sink));
+        }
+        assert_eq!(ui.links_add_path, r"C:\repos\my-app");
+
+        // Tab switches to @name
+        assert!(ui.handle_key(ConsoleTab::Links, "tab", None, false, false, false, &sink));
+        assert_eq!(ui.active_field.as_deref(), Some("links-add-name"));
+
+        // Typing custom @name
+        for ch in "@custom".chars() {
+            let s = ch.to_string();
+            assert!(ui.handle_key(ConsoleTab::Links, &s, Some(&s), false, false, false, &sink));
+        }
+        assert_eq!(ui.links_add_name, "@custom");
+
+        // Enter submits AddLink, clears draft, closes form
+        assert!(ui.handle_key(ConsoleTab::Links, "enter", None, false, false, false, &sink));
+        assert!(!ui.links_add_open);
+        assert!(ui.links_add_path.is_empty());
+        assert!(ui.links_add_name.is_empty());
+        assert!(ui.active_field.is_none());
+
+        let emitted = rx.try_recv().expect("expected AddLink event");
+        match emitted {
+            ConsoleEvent::AddLink { name, path, each } => {
+                assert_eq!(name, "custom");
+                assert_eq!(path, r"C:\repos\my-app");
+                assert!(!each);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Escape blurs active field
+        ui.active_field = Some("links-search".to_string());
+        assert!(ui.handle_key(ConsoleTab::Links, "escape", None, false, false, false, &sink));
+        assert!(ui.active_field.is_none());
     }
 }

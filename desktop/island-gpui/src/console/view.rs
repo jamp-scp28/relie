@@ -22,7 +22,7 @@
 use crate::console::file_preview::{self, FilePreviewState};
 use crate::console::hubs_system::{self, render_system_hub};
 use crate::console::notes;
-use crate::console::hubs_work::{render_work_hub_with_preview, FilePreviewHandler};
+use crate::console::hubs_work::{self, render_work_hub_with_preview, FilePreviewHandler};
 use crate::console::model::{
     ConsoleCommand, ConsoleDictation, ConsoleEffect, ConsoleEvent, ConsoleModel, ConsoleSink,
     ConsoleTab, ConsoleTarget, GoalKind, GoalUiAction, HubGroup, PasteTarget, ToastKind,
@@ -1348,6 +1348,34 @@ impl ConsoleView {
                     &self.sink,
                 ) {
                     if let Some(clip) = hubs_system::take_clipboard() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                    }
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
+            }
+            ConsoleTarget::Hub(tab) if hubs_work::handles_tab(tab) => {
+                if m.control && !m.alt && !m.shift && key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        if hubs_work::paste_text(tab, &text) {
+                            cx.stop_propagation();
+                            window.refresh();
+                            return;
+                        }
+                    }
+                }
+                if hubs_work::handle_key(
+                    tab,
+                    &ks.key,
+                    ks.key_char.as_deref(),
+                    m.control,
+                    m.alt,
+                    m.shift,
+                    &self.model,
+                    &self.sink,
+                ) {
+                    if let Some(clip) = hubs_work::take_clipboard() {
                         cx.write_to_clipboard(ClipboardItem::new_string(clip));
                     }
                     cx.stop_propagation();

@@ -1506,7 +1506,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "tok".into(), agent_token: "agent-tok".into(),
+            token: "tok".into(), agent_token: "agent-tok".into(), talk_token: "talk-tok".into(), session_tokens: Default::default(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

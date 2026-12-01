@@ -1,8 +1,11 @@
 //! Who may call the API. It listens on 127.0.0.1 only, and on top of that:
 //! - Host must be this server (127.0.0.1 / localhost on our port): a web page that rebinds its own domain to
 //!   127.0.0.1 still sends its domain as Host, so DNS rebinding is refused.
-//! - Origin, when a browser sends one, must be a strict local HTTP origin (127.0.0.1 or localhost with an optional
-//!   numeric port): another website can't drive Relie from your browser.
+//! - Origin, when a browser sends one, must be this server's own origin (`http://127.0.0.1:<port>` or
+//!   `http://localhost:<port>`), and `Sec-Fetch-Site` must be `same-origin` or `none`: neither another website nor a
+//!   page on another local port (a dev server, another app) can drive Relie from your browser.
+//! - Each agent session gets its own agent token ([`crate::app::session_token`]); the guard adds the session it is
+//!   bound to ([`BoundSession`]), and the MCP handlers use that instead of the caller's `?session=` or path.
 //! - Every /api call carries the launch token, random per start and written to workspace/secrets/api.json:
 //!   tools send it as x-relie-token; a browser gets it as a cookie by opening /api/auth?t=<token> once (start.ps1
 //!   and the desktop app open that link). Other users' processes can't read the file, so they don't have it.
@@ -11,6 +14,10 @@
 //!   agent token (handed to agent CLIs and the plugin tools they run as RELIE_TOKEN, never written to disk) only
 //!   reaches /api/mcp/* and the non-privileged routes plugins call ([`agent_may`]). A prompt-injected agent can't
 //!   change settings, install plugins, approve its own jobs or proposals, or open sessions with wider grants.
+//! - A third token, the talk token ([`CallerRole::Talk`]), goes only to the Talking Agent. It reaches the same routes
+//!   as the agent token, but only it (or the master token) gets the `?audience=talk` tool set on /api/mcp/relie,
+//!   which can answer pending approvals, start and message sessions. With the agent token that query is ignored
+//!   (api/http/relie_mcp.rs), so a coding agent can't approve its own (or another session's) permission prompts.
 use crate::app::AppState;
 use axum::{
     extract::{Request, State},
@@ -45,6 +52,24 @@ fn cookie_token<'a>(cookies: &'a str, port: u16) -> Option<&'a str> {
     cookies.split(';').filter_map(|c| c.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
 }
 
+/// Where the browser says a request comes from: only this server's own origin. The UI is native (no web page talks
+/// to the API), and any other local port could be a dev server running untrusted packages.
+fn own_origin(origin: &str, port: u16) -> bool {
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
+/// `Sec-Fetch-Site`, which browsers send on every request (also `<img>` and form GETs, which carry no Origin):
+/// only same-origin requests and ones the user started (`none`: a link opened by start.ps1 or the app). A page on
+/// another local port is `same-site` and gets the `SameSite=Strict` cookie, so it is refused here.
+fn fetch_site_ok(site: Option<&str>) -> bool {
+    matches!(site, None | Some("same-origin") | Some("none"))
+}
+
+/// The session a per-session agent token is bound to ([`crate::app::session_token`]), for handlers that act in a
+/// session's name. Only set for those tokens; the shared agent token and the talk token have no session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSession(pub String);
+
 /// Strict check that `authority` (after stripping `http://`) is `127.0.0.1` or `localhost`, optionally followed
 /// by a valid numeric TCP port (no userinfo, path, or trailing domain suffix).
 fn local(authority: &str) -> bool {
@@ -64,6 +89,15 @@ fn local(authority: &str) -> bool {
 pub enum CallerRole {
     Master,
     Agent,
+    /// The Talking Agent: agent routes, plus the `?audience=talk` tool set on /api/mcp/relie.
+    Talk,
+}
+
+impl CallerRole {
+    /// The user (UI, hand-run tools). Agents and the Talking Agent are not: what they create stays unapproved.
+    pub fn is_user(self) -> bool {
+        self == CallerRole::Master
+    }
 }
 
 /// The routes the agent token may reach: the relie-backend MCP endpoints and what the bundled plugins call
@@ -97,6 +131,7 @@ pub fn authorize(
     port: u16,
     master: &str,
     agent: &str,
+    talk: &str,
 ) -> Result<CallerRole, &'static str> {
     let ours = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     if !host.is_some_and(|h| ours.iter().any(|o| o == h)) {
@@ -104,7 +139,7 @@ pub fn authorize(
     }
     if let Some(o) = origin {
         let host = o.strip_prefix("http://").unwrap_or("");
-        if !local(host) {
+        if !local(host) || !own_origin(o, port) {
             return Err("Requests from other websites are refused");
         }
     }
@@ -120,6 +155,13 @@ pub fn authorize(
                 Err("The agent token can't call this route (agents reach /api/mcp/* and plugin routes only)")
             }
         }
+        Some(t) if !talk.is_empty() && token_matches(Some(t), talk) => {
+            if agent_may(method, path) {
+                Ok(CallerRole::Talk)
+            } else {
+                Err("The talk token can't call this route (it reaches /api/mcp/* and plugin routes only)")
+            }
+        }
         _ => Err("Missing or wrong x-relie-token (see workspace/secrets/api.json)"),
     }
 }
@@ -127,7 +169,7 @@ pub fn authorize(
 /// Why a request is refused, or None (the master-token-only view of [`authorize`]).
 #[cfg(test)]
 pub fn refusal(path: &str, host: Option<&str>, origin: Option<&str>, token: Option<&str>, port: u16, expected: &str) -> Option<&'static str> {
-    authorize(&Method::GET, path, host, origin, token, port, expected, "").err()
+    authorize(&Method::GET, path, host, origin, token, port, expected, "", "").err()
 }
 
 pub async fn check(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -135,12 +177,27 @@ pub async fn check(State(s): State<AppState>, mut req: Request, next: Next) -> R
     let who = {
         let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let token = h(TOKEN_HEADER).or_else(|| h(header::COOKIE.as_str()).and_then(|c| cookie_token(c, s.port)));
-        authorize(req.method(), &path, h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token, &s.agent_token)
+        // A per-session token is the agent token for that session: same routes, plus the session it is bound to.
+        let bound = token.and_then(|t| s.session_tokens.lock().get(t).cloned());
+        let agent = match (&bound, token) {
+            (Some(_), Some(t)) => t,
+            _ => &*s.agent_token,
+        };
+        // Only /api carries the cookie; the Drive OAuth callback is a cross-site redirect from Google by design.
+        if path.starts_with("/api/") && !fetch_site_ok(h("sec-fetch-site")) {
+            Err("Requests from other websites are refused")
+        } else {
+            authorize(req.method(), &path, h(header::HOST.as_str()), h(header::ORIGIN.as_str()), token, s.port, &s.token, agent, &s.talk_token)
+                .map(|role| (role, bound.filter(|_| role == CallerRole::Agent)))
+        }
     };
     match who {
         Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
-        Ok(role) => {
+        Ok((role, bound)) => {
             req.extensions_mut().insert(role);
+            if let Some(sid) = bound {
+                req.extensions_mut().insert(BoundSession(sid));
+            }
             let mut res = next.run(req).await;
             let headers = res.headers_mut();
             if !path.starts_with("/_next/static/") && !headers.contains_key(header::CACHE_CONTROL) {
@@ -192,8 +249,13 @@ mod tests {
     fn only_local_callers_with_the_token() {
         let r = |path, host, origin, token| refusal(path, host, origin, token, 7777, "t0k");
         assert_eq!(r("/api/tasks", Some("127.0.0.1:7777"), None, Some("t0k")), None);
-        assert_eq!(r("/api/tasks", Some("localhost:7777"), Some("http://127.0.0.1:3001"), Some("t0k")), None); // the UI via its proxy
-        assert_eq!(r("/api/tasks", Some("127.0.0.1:7777"), Some("http://localhost"), Some("t0k")), None);
+        assert_eq!(r("/api/tasks", Some("localhost:7777"), Some("http://localhost:7777"), Some("t0k")), None); // own origin
+        assert_eq!(r("/api/tasks", Some("127.0.0.1:7777"), Some("http://127.0.0.1:7777"), Some("t0k")), None);
+        // another local web server (any other port, or none) is another origin
+        assert!(r("/api/tasks", Some("localhost:7777"), Some("http://127.0.0.1:3001"), Some("t0k")).is_some());
+        assert!(r("/api/tasks", Some("127.0.0.1:7777"), Some("http://localhost"), Some("t0k")).is_some());
+        assert!(r("/api/tasks", Some("127.0.0.1:7777"), Some("https://127.0.0.1:7777"), Some("t0k")).is_some());
+        assert!(r("/api/tasks", Some("127.0.0.1:7777"), Some("null"), Some("t0k")).is_some());
         assert!(r("/api/tasks", Some("127.0.0.1:7777"), None, None).is_some()); // no token
         assert!(r("/api/tasks", Some("127.0.0.1:7777"), None, Some("guess")).is_some());
         assert!(r("/api/tasks", Some("evil.example:7777"), None, Some("t0k")).is_some()); // DNS rebinding
@@ -214,7 +276,7 @@ mod tests {
 
     #[test]
     fn agent_token_reaches_mcp_and_plugin_routes_only() {
-        let a = |m: Method, path| authorize(&m, path, Some("127.0.0.1:7777"), None, Some("ag3nt"), 7777, "t0k", "ag3nt");
+        let a = |m: Method, path| authorize(&m, path, Some("127.0.0.1:7777"), None, Some("ag3nt"), 7777, "t0k", "ag3nt", "t4lk");
         assert_eq!(a(Method::POST, "/api/mcp/relie"), Ok(CallerRole::Agent));
         assert_eq!(a(Method::POST, "/api/mcp/sess-1"), Ok(CallerRole::Agent));
         assert_eq!(a(Method::GET, "/api/brief"), Ok(CallerRole::Agent));
@@ -242,13 +304,36 @@ mod tests {
             assert!(a(m.clone(), p).is_err(), "{m} {p} must be refused for the agent token");
         }
         // the master token reaches them; an empty agent token never matches
-        assert_eq!(authorize(&Method::PATCH, "/api/settings", Some("127.0.0.1:7777"), None, Some("t0k"), 7777, "t0k", "ag3nt"), Ok(CallerRole::Master));
-        assert!(authorize(&Method::GET, "/api/brief", Some("127.0.0.1:7777"), None, Some(""), 7777, "t0k", "").is_err());
+        assert_eq!(authorize(&Method::PATCH, "/api/settings", Some("127.0.0.1:7777"), None, Some("t0k"), 7777, "t0k", "ag3nt", "t4lk"), Ok(CallerRole::Master));
+        assert!(authorize(&Method::GET, "/api/brief", Some("127.0.0.1:7777"), None, Some(""), 7777, "t0k", "", "").is_err());
+    }
+
+    #[test]
+    fn talk_token_gets_its_own_role_on_agent_routes_only() {
+        let t = |m: Method, path| authorize(&m, path, Some("127.0.0.1:7777"), None, Some("t4lk"), 7777, "t0k", "ag3nt", "t4lk");
+        assert_eq!(t(Method::POST, "/api/mcp/relie"), Ok(CallerRole::Talk));
+        assert_eq!(t(Method::GET, "/api/brief"), Ok(CallerRole::Talk));
+        assert!(t(Method::PATCH, "/api/settings").is_err());
+        assert!(t(Method::POST, "/api/approvals/1").is_err());
+        // the agent token never becomes Talk, and an empty talk token never matches
+        let a = authorize(&Method::POST, "/api/mcp/relie", Some("127.0.0.1:7777"), None, Some("ag3nt"), 7777, "t0k", "ag3nt", "t4lk");
+        assert_eq!(a, Ok(CallerRole::Agent));
+        assert!(authorize(&Method::POST, "/api/mcp/relie", Some("127.0.0.1:7777"), None, Some(""), 7777, "t0k", "", "").is_err());
+        assert!(!CallerRole::Talk.is_user() && !CallerRole::Agent.is_user() && CallerRole::Master.is_user());
     }
 
     #[test]
     fn token_from_the_cookie_for_this_port_only() {
         assert_eq!(cookie_token("a=1; relie_7777=t0k; b=2", 7777), Some("t0k"));
+    }
+
+    #[test]
+    fn fetch_site_refuses_other_local_pages() {
+        assert!(fetch_site_ok(None)); // native clients and tools
+        assert!(fetch_site_ok(Some("same-origin")));
+        assert!(fetch_site_ok(Some("none"))); // the /api/auth link the user opens
+        assert!(!fetch_site_ok(Some("same-site"))); // a page on another 127.0.0.1 port
+        assert!(!fetch_site_ok(Some("cross-site")));
         assert_eq!(cookie_token("relie_3001=t0k", 7777), None);
         assert_eq!(cookie_token("xrelie_7777=t0k", 7777), None);
     }

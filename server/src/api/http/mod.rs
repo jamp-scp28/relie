@@ -305,11 +305,55 @@ mod tests {
             port: 0,
             token: Arc::from("test-token"),
             agent_token: Arc::from("agent-token"),
+            talk_token: Arc::from("talk-token"), session_tokens: Default::default(),
             settings: Arc::new(RwLock::new(crate::domain::settings::Settings::default())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             activity: Arc::new(Mutex::new(HashMap::new())),
         };
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn session_tokens_and_browser_origins_through_the_real_guard() {
+        let (dir, mut s) = test_state();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        s.port = listener.local_addr().unwrap().port();
+        let tok_a = crate::app::session_token(&s, "sess-a");
+        assert_eq!(crate::app::session_token(&s, "sess-a"), tok_a, "one token per session");
+        assert_ne!(crate::app::session_token(&s, "sess-b"), tok_a);
+        let base = format!("http://127.0.0.1:{}", s.port);
+        let app = router(s.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let http = reqwest::Client::new();
+        let rpc = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "clock", "arguments": {} } });
+        let post = |path: &str, tok: &str| http.post(format!("{base}{path}")).header(TOKEN_HEADER, tok).json(&rpc);
+
+        // the session token is an agent token: agent routes yes, privileged routes no
+        assert_eq!(post("/api/mcp/relie?session=sess-b", &tok_a).send().await.unwrap().status(), 200);
+        let r = http.get(format!("{base}/api/settings")).header(TOKEN_HEADER, &tok_a).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        // permission prompts only in its own session's name
+        assert_eq!(post("/api/mcp/sess-b", &tok_a).send().await.unwrap().status(), 403);
+        assert_eq!(post("/api/mcp/sess-b", "agent-token").send().await.unwrap().status(), 403);
+        // the shared agent token (RELIE_TOKEN) can't call relie-backend tools without a session
+        let v: serde_json::Value = post("/api/mcp/relie?session=sess-a", "agent-token").send().await.unwrap().json().await.unwrap();
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(v["result"]["content"][0]["text"].as_str().unwrap_or("").contains("bound"), "{v}");
+        // browsers: other local ports and same-site pages are refused, the app's own origin is fine
+        let get = |origin: Option<&str>, site: Option<&str>| {
+            let mut b = http.get(format!("{base}/api/brief")).header(TOKEN_HEADER, "test-token");
+            if let Some(o) = origin { b = b.header("origin", o); }
+            if let Some(f) = site { b = b.header("sec-fetch-site", f); }
+            b.send()
+        };
+        assert_eq!(get(Some("http://127.0.0.1:3001"), None).await.unwrap().status(), 403);
+        assert_eq!(get(None, Some("same-site")).await.unwrap().status(), 403);
+        assert_ne!(get(Some(&base), Some("same-origin")).await.unwrap().status(), 403);
+        assert_ne!(get(None, None).await.unwrap().status(), 403);
+        // the Google sign-in redirect lands on /drive/callback from another site
+        let r = http.get(format!("{base}/drive/callback?error=access_denied")).header("sec-fetch-site", "cross-site").send().await.unwrap();
+        assert_ne!(r.status(), 403);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

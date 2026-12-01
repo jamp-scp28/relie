@@ -3,7 +3,6 @@
 //! here until the user answers in the UI. A turn that ends (timeout, stop) drops the wait and its card goes away.
 use super::{emit, AppState, Error, Result};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 pub struct Pending {
@@ -76,8 +75,8 @@ impl Drop for Open<'_> {
 /// Waits for the user's answer to one prompt. Returns the CLI's decision:
 /// {"behavior":"allow","updatedInput":{..}} or {"behavior":"deny","message":".."}.
 pub async fn ask(s: &AppState, session: &str, tool: &str, input: Value) -> Value {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let id = format!("ap-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    // Random, not a counter: an id is a capability to answer the prompt, so it must not be guessable.
+    let id = format!("ap-{}", &crate::infra::secrets::random_token()[..16]);
     let (tx, rx) = oneshot::channel();
     s.approvals.lock().insert(id.clone(), Pending { session: session.into(), tool: tool.into(), input, reply: tx });
     let _open = Open(s, id);
@@ -115,7 +114,7 @@ mod tests {
         AppState {
             ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), agent_token: "agent-t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
+            token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         }
     }
 
@@ -164,7 +163,7 @@ mod tests {
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), agent_token: "agent-t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
+            token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {
@@ -204,7 +203,7 @@ mod tests {
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(parking_lot::Mutex::new(db)),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), agent_token: "agent-t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
+            token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
 
         {

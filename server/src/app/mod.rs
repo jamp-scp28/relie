@@ -74,12 +74,30 @@ pub struct AppState {
     /// Token handed to agents and the tools they run (RELIE_TOKEN, relie-backend MCP header). Random per start and
     /// never written to disk; guard.rs limits it to /api/mcp/* and the non-privileged routes plugins call.
     pub agent_token: Arc<str>,
+    /// Token for the Talking Agent only (its relie-backend MCP header). Same routes as the agent token, but only it
+    /// (or the master token) unlocks `?audience=talk` (approval answers, session control). Random per start, never
+    /// written to disk.
+    pub talk_token: Arc<str>,
+    /// Per-session agent tokens (token → session id), minted by [`session_token`] for the relie-backend MCP header.
+    /// The guard maps one back to its session, so an agent can't act or ask approvals in another session's name.
+    pub session_tokens: Arc<Mutex<HashMap<String, String>>>,
     /// workspace/settings.json, kept in memory (app::settings saves changes).
     pub settings: Arc<RwLock<crate::domain::settings::Settings>>,
     /// Agents' open questions (permission prompts, AskUserQuestion), waiting for the user (app::approvals).
     pub approvals: Arc<Mutex<HashMap<String, approvals::Pending>>>,
     /// Ephemeral live ACP activity & 3-bullet smart summaries per session.
     pub activity: Arc<Mutex<HashMap<String, crate::domain::activity::TurnActivity>>>,
+}
+
+/// The agent token bound to `session` (random, minted once per session per start, never written to disk).
+pub fn session_token(s: &AppState, session: &str) -> String {
+    let mut map = s.session_tokens.lock();
+    if let Some((t, _)) = map.iter().find(|(_, sid)| sid.as_str() == session) {
+        return t.clone();
+    }
+    let t = crate::infra::secrets::random_token();
+    map.insert(t.clone(), session.to_string());
+    t
 }
 
 /// Broadcasts an event to the UI. No listeners is fine.

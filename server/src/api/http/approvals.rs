@@ -1,9 +1,9 @@
 //! Agent questions: the MCP endpoint claude agents call for permission prompts (--permission-prompt-tool), and the
 //! UI's list/answer calls. MCP here is the minimum of streamable HTTP: JSON-RPC over POST, one tool, no SSE stream.
-use super::Answer;
+use super::{guard::{BoundSession, CallerRole}, Answer};
 use crate::app::{approvals, AppState};
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -13,7 +13,25 @@ use serde_json::{json, Value};
 
 pub const TOOL: &str = "approve";
 
-pub async fn mcp(State(s): State<AppState>, Path(session): Path<String>, Json(req): Json<Value>) -> Response {
+/// Whether this caller may ask in `session`'s name. An agent only for the session its token is bound to, so it
+/// can't put an approval card under another session; the shared agent and talk tokens not at all.
+fn may_ask_for(role: Option<CallerRole>, bound: Option<&str>, session: &str) -> bool {
+    match role {
+        Some(CallerRole::Master) => true,
+        _ => bound == Some(session),
+    }
+}
+
+pub async fn mcp(
+    State(s): State<AppState>,
+    role: Option<Extension<CallerRole>>,
+    bound: Option<Extension<BoundSession>>,
+    Path(session): Path<String>,
+    Json(req): Json<Value>,
+) -> Response {
+    if !may_ask_for(role.map(|Extension(r)| r), bound.as_ref().map(|Extension(b)| b.0.as_str()), &session) {
+        return (StatusCode::FORBIDDEN, "This token can't ask in that session's name").into_response();
+    }
     let id = req["id"].clone();
     let result = match req["method"].as_str() {
         Some("initialize") => json!({
@@ -56,4 +74,19 @@ pub struct AnswerReq {
 
 pub async fn answer(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<AnswerReq>) -> Answer {
     approvals::answer(&s, &id, r.allow, r.answers, r.message).map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_ask_only_in_their_own_session() {
+        assert!(may_ask_for(Some(CallerRole::Agent), Some("sess-a"), "sess-a"));
+        assert!(!may_ask_for(Some(CallerRole::Agent), Some("sess-a"), "sess-b"));
+        assert!(!may_ask_for(Some(CallerRole::Agent), None, "sess-a")); // shared agent token
+        assert!(!may_ask_for(Some(CallerRole::Talk), None, "sess-a"));
+        assert!(!may_ask_for(None, None, "sess-a"));
+        assert!(may_ask_for(Some(CallerRole::Master), None, "sess-a"));
+    }
 }

@@ -345,7 +345,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let s = AppState {
             ws: ws.clone(), db: std::sync::Arc::new(Mutex::new(crate::infra::db::open(&ws).unwrap())), procs: Default::default(),
-            events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0, token: "t".into(), agent_token: "agent-t".into(), settings: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0, token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(), settings: Default::default(),
             approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         };
         new_subject(&s, "Italian A1").unwrap();

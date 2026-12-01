@@ -10,7 +10,7 @@ use serde_json::Value;
 /// Whether the caller is an agent, from the role guard.rs attached. Missing (a handler reached without the guard)
 /// counts as an agent: fail closed. The token decides, not the body: an agent can't send createdBy "user".
 fn from_agent(role: Option<Extension<CallerRole>>) -> bool {
-    role.map_or(true, |Extension(r)| r == CallerRole::Agent)
+    role.map_or(true, |Extension(r)| !r.is_user())
 }
 
 pub async fn list(State(s): State<AppState>) -> Answer {

@@ -651,7 +651,7 @@ mod tests {
         AppState {
             ws, db: std::sync::Arc::new(parking_lot::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             procs: Default::default(), events: tokio::sync::broadcast::channel(8).0, sse: Default::default(), mcp: Default::default(), port: 0,
-            token: "t".into(), agent_token: "agent-t".into(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
+            token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(), settings: Default::default(), approvals: Default::default(), queues: Default::default(), activity: Default::default(),
         }
     }
 

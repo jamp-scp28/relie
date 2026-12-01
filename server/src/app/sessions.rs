@@ -1487,19 +1487,21 @@ pub(crate) async fn start_turn(s: AppState, id: String, prompt: String) -> Resul
             read: read_dirs,
         };
         let mut turn_mcp = crate::app::mcp::get_acp_servers(&s, &services);
+        // The token is bound to this session (guard.rs), so the server knows who is calling; `?session=` is only a label.
         let relie_mcp_url = format!("http://127.0.0.1:{}/api/mcp/relie?session={id}", s.port);
+        let session_token = crate::app::session_token(&s, &id);
         turn_mcp.acp.push(json!({
             "type": "http",
             "name": "relie-backend",
             "url": &relie_mcp_url,
-            "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &*s.agent_token }]
+            "headers": [{ "name": crate::api::http::TOKEN_HEADER, "value": &session_token }]
         }));
         turn_mcp.native.insert(
             "relie-backend".into(),
             json!({
                 "type": "http",
                 "url": &relie_mcp_url,
-                "headers": { crate::api::http::TOKEN_HEADER: &*s.agent_token }
+                "headers": { crate::api::http::TOKEN_HEADER: &session_token }
             }),
         );
         for (name, why) in &turn_mcp.skipped {
@@ -1925,7 +1927,7 @@ mod tests {
             sse: Default::default(),
             mcp: Default::default(),
             port: 0,
-            token: "t".into(), agent_token: "agent-t".into(),
+            token: "t".into(), agent_token: "agent-t".into(), talk_token: "talk-t".into(), session_tokens: Default::default(),
             settings: Default::default(),
             approvals: Default::default(),
             queues: Default::default(),

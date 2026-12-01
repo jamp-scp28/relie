@@ -7,6 +7,7 @@ Plan: get a **free certificate from SignPath Foundation** (for open-source proje
 Related files:
 
 - [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md): the public policy SignPath Foundation requires (roles, scope, privacy)
+- [`it-review.md`](it-review.md): behavior, file and network manifest for IT and EDR reviewers
 - [`SECURITY.md`](../SECURITY.md): how to report vulnerabilities and misused signatures
 - [`.github/workflows/build.yml`](../.github/workflows/build.yml): builds, signs, verifies and publishes
 - [`LICENSE`](../LICENSE): GPL-3.0-or-later, an OSI-approved license (a SignPath Foundation requirement)
@@ -41,7 +42,7 @@ Requirements met (from the SignPath Foundation terms):
 - [x] Binaries built from source by a CI system SignPath can verify (GitHub Actions on `windows-latest`).
 - [x] Only the project's own binaries are signed: see "What gets signed" in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
 - [x] A code signing policy page published in the repository or on the project website, including the attribution line *"Free code signing provided by SignPath.io, certificate by SignPath Foundation"*, team roles, and a privacy statement: done in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
-- [x] MFA on GitHub and SignPath for everyone listed under team roles.
+- [x] MFA on GitHub and SignPath for everyone listed under team roles (GitHub MFA confirmed 2026-12-01).
 - [x] No malware, no potentially unwanted behavior (bundled offers, hidden network calls, unremovable components); the installer uninstalls cleanly.
 
 Steps:

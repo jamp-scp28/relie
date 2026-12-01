@@ -191,8 +191,19 @@ jobs:
           if [[ "$SIGNED" != "true" ]]; then
             echo "::warning::Publishing UNSIGNED installers for $GITHUB_REF_NAME (SIGNPATH_API_TOKEN not set)"
           fi
+          # SignPath Foundation terms: release pages must carry the attribution and link the code signing policy.
+          policy="https://github.com/$GITHUB_REPOSITORY/blob/main/CODE_SIGNING_POLICY.md"
+          {
+            if [[ "$SIGNED" == "true" ]]; then
+              echo "Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)."
+            else
+              echo "> These installers are **not signed**. Verify them against \`SHA256SUMS.txt\`."
+            fi
+            echo
+            echo "[Code signing policy]($policy) · [Security policy](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md)"
+          } > release-notes.md
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --generate-notes
           fi

@@ -4,7 +4,6 @@ The main README uses these files. Take them on a **demo workspace** (sample proj
 
 | File | What to show |
 | :--- | :--- |
-| `ops-radar.png` | The full Ops radar with 3-4 project sectors, a few goals working, at least one waiting (hero image) |
 | `ops-sector.png` | One sector focused (`F`) with a goal selected and its card open |
 | `omnibar.png` | The Omnibar (`Ctrl+Alt+K`) with a prompt typed and the project / engine / model pickers visible |
 | `next-steps.png` | A next-steps board with `[Immediate]` / `[Next]` / `[Verify]` cards and their Approve / Decline buttons |
